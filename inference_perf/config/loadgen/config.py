@@ -15,14 +15,15 @@ import logging
 import math
 import time
 from enum import Enum
-from typing import List, Optional, Sequence, Union
+from typing import Annotated, List, Optional, Sequence, Union
 
 from inference_perf.config.common import StrictBaseModel
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from inference_perf.config.datagen.replay import TraceConfig
 from inference_perf.utils.cpu_count import default_cpu_count
-from inference_perf.utils.numeric.expression import Predicate
+from inference_perf.utils.numeric.expression import Expression, Predicate
+from inference_perf.utils.numeric.rate_schedule import RateSchedule
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,14 @@ class StandardLoadStage(LoadStage):
     stage early on what it observes.
     """
 
-    rate: float = Field(..., gt=0, description="Request rate (QPS)")
+    rate: Union[Annotated[float, Field(gt=0)], str] = Field(
+        ...,
+        description=(
+            "Request rate (QPS): a positive number, or an expression over stage time t (seconds) such as "
+            "'10 + 5*sin(2*pi*t/60)' or 'Min(5 + t/2, 40)'. An expression must be deterministic and "
+            "nonnegative over the stage."
+        ),
+    )
     duration: Optional[int] = Field(
         default=None, gt=0, description="Seconds to sustain the rate. Exactly one of duration or stop_condition is required."
     )
@@ -89,6 +97,7 @@ class StandardLoadStage(LoadStage):
     concurrency_level: Optional[int] = Field(default=None, description="Not used for standard load types")
 
     _predicate: Optional[Predicate] = PrivateAttr(default=None)
+    _rate_schedule: Optional[RateSchedule] = PrivateAttr(default=None)
 
     def __getstate__(self) -> dict[str, object]:
         # Predicate holds SymPy AST nodes and a lambdify closure that cannot be
@@ -111,7 +120,11 @@ class StandardLoadStage(LoadStage):
         # Built here so a bad stop_condition fails at config load; Predicate raises
         # ValueError with the precise reason and pydantic surfaces it as-is.
         predicate = self.predicate
-        sends = int(self.rate * predicate.boundary)
+        # Same for the rate, which is integrated over the window the predicate
+        # just fixed.
+        if self.rate_schedule.total <= 0:
+            raise ValueError(f"rate {self.rate!r} is zero over the whole stage, so the stage would send nothing")
+        sends = self.expected_requests
         for term in predicate.terms.values():
             if term.sent_stop is not None and term.sent_stop > sends:
                 raise ValueError(
@@ -149,6 +162,32 @@ class StandardLoadStage(LoadStage):
         condition over measured terms can end the stage before it, never after.
         """
         return self.predicate.boundary
+
+    @property
+    def rate_schedule(self) -> RateSchedule:
+        """The stage's rate integrated over its dispatch window.
+
+        A number compiles to a constant expression, so the load generator only
+        ever reads the schedule. Rebuilt whenever the rate or the window
+        changes, for the same reason as :attr:`predicate`.
+        """
+        duration = self.effective_duration
+        cached = self._rate_schedule
+        if cached is None or cached.rate.raw != self.rate or cached.duration != duration:
+            expression = Expression(self.rate, allow_random=False, minimum=0, duration=duration)
+            self._rate_schedule = RateSchedule(expression, duration)
+        assert self._rate_schedule is not None
+        return self._rate_schedule
+
+    @property
+    def expected_requests(self) -> int:
+        """Requests the stage dispatches: the rate integrated over the window, truncated."""
+        return self.rate_schedule.expected_requests
+
+    @property
+    def mean_rate(self) -> float:
+        """Average rate over the window; equals ``rate`` when the rate is a number."""
+        return self.rate_schedule.mean_rate
 
 
 class ConcurrentLoadStage(LoadStage):
@@ -500,6 +539,11 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None
             raise ValueError(
                 f"Stage {i}: stop_condition has no effect under TRACE_REPLAY, "
                 "where the trace sets when each request is sent. Remove it."
+            )
+        if load_type == LoadType.TRACE_REPLAY and isinstance(stage, StandardLoadStage) and isinstance(stage.rate, str):
+            raise ValueError(
+                f"Stage {i}: a rate expression has no effect under TRACE_REPLAY, "
+                "where the trace sets when each request is sent. Use a number."
             )
 
 

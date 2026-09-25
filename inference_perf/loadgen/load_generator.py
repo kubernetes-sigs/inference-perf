@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.datagen.base import BaseGenerator
+from inference_perf.utils.numeric.rate_schedule import RateSchedule
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from inference_perf.utils.request_queue import RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
@@ -1100,7 +1101,7 @@ class LoadGenerator:
         idx = self._get_traffic_class_idx()
         return self.traffic_classes[idx] if idx is not None else None
 
-    def get_timer(self, rate: float, duration: float) -> LoadTimer:
+    def get_timer(self, rate: Union[float, RateSchedule], duration: float) -> LoadTimer:
         if self.load_type == LoadType.POISSON:
             return PoissonLoadTimer(rate=rate, duration=duration)
         elif self.load_type == LoadType.TRACE_REPLAY:
@@ -1874,7 +1875,7 @@ class LoadGenerator:
     async def run_stage(
         self,
         stage_id: int,
-        rate: float,
+        rate: Union[float, RateSchedule],
         duration: float,
         request_queue: RequestQueue[RequestQueueData],
         active_requests_counter: "Synchronized[int]",
@@ -1911,7 +1912,9 @@ class LoadGenerator:
         if isinstance(self.datagen, DataGenerator) and self.datagen.trace is not None:
             num_requests = self.datagen.get_request_count()
         else:
-            num_requests = int(rate * duration)
+            num_requests = rate.expected_requests if isinstance(rate, RateSchedule) else int(rate * duration)
+        # Reports carry one rate per stage; a time-varying rate reports its mean.
+        report_rate = rate.mean_rate if isinstance(rate, RateSchedule) else rate
 
         stage_status = StageStatus.RUNNING
         # Reported from here, not from the driver loop, because the planned
@@ -2019,7 +2022,7 @@ class LoadGenerator:
 
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id,
-            rate=rate,
+            rate=report_rate,
             start_time=start_time_epoch,
             end_time=end_time_epoch,
             status=stage_status,
@@ -2316,14 +2319,13 @@ class LoadGenerator:
                         ),
                     )
                 elif self.load_type != LoadType.CONCURRENT and isinstance(stage, StandardLoadStage):
-                    rate = stage.rate
                     duration = stage.effective_duration
                     concurrency_level = None
                     await self._run_reported_stage(
                         stage_id,
                         self.run_stage(
                             stage_id,
-                            rate,
+                            stage.rate_schedule,
                             duration,
                             request_queue,
                             active_requests_counter,
@@ -2410,7 +2412,7 @@ class LoadGenerator:
     ) -> None:
         """Send one stage's requests from this process and record its StageRuntimeInfo."""
         duration = stage.effective_duration
-        timer = self.get_timer(stage.rate, duration)
+        timer = self.get_timer(stage.rate_schedule, duration)
         start_time_epoch = time.time()
         start_time = time.perf_counter()
         end_time = start_time + duration
@@ -2430,7 +2432,7 @@ class LoadGenerator:
         self._stage_started(
             StageContext(
                 stage_id=stage_id,
-                planned_requests=int(stage.rate * duration),
+                planned_requests=stage.expected_requests,
                 requests_finished=lambda: self._local_finished,
             )
         )
@@ -2510,7 +2512,7 @@ class LoadGenerator:
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id,
-            rate=stage.rate,
+            rate=stage.mean_rate,
             start_time=start_time_epoch,
             end_time=time.time(),
             status=stage_status,
