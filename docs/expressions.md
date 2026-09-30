@@ -19,6 +19,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`load.stages[].rate`](./config.md#rate-expressions) | yes | no | Nonnegative over the stage. Zero for the whole stage sends nothing. Works with `load.type: constant` (or omitted); rejected under `poisson` and `trace_replay`. |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (trace_session_replay) | yes | no | A [condition](#conditions) without `_over_sent` windows. |
+| `concurrency_level` (concurrent stages) | Yes | No | [Piecewise linear](#piecewise-linear-expressions), rounded down, at least 1, bounded. See [Concurrency Expressions](config.md#concurrency-expressions). |
 
 ## Grammar
 
