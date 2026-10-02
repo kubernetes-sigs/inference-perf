@@ -22,6 +22,7 @@ from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_vali
 
 from inference_perf.config.datagen.replay import TraceConfig
 from inference_perf.utils.cpu_count import default_cpu_count
+from inference_perf.utils.numeric.request_schedule import RequestSchedule
 from inference_perf.utils.numeric.expression import Expression, Predicate
 from inference_perf.utils.numeric.rate_schedule import RateSchedule, random_rate_error
 
@@ -67,14 +68,30 @@ class StandardLoadStage(LoadStage):
     to the same :class:`Predicate`. The load generator schedules against the
     predicate's deadline and, when the condition reads measured terms, ends the
     stage early on what it observes.
+
+    How requests are spaced inside the window is set by exactly one of ``rate``
+    (requests per second, spaced by ``load.type``) or ``request_interval`` (the gap
+    between consecutive requests, which may be a random variable and is the
+    arrival process itself, so ``load.type`` is not set alongside it).
     """
 
-    rate: Union[Annotated[float, Field(ge=0, allow_inf_nan=False)], str] = Field(
-        ...,
+    rate: Optional[Union[Annotated[float, Field(ge=0, allow_inf_nan=False)], str]] = Field(
+        default=None,
         description=(
             "Request rate (QPS): a nonnegative number, or an expression over stage time t (seconds) such as "
             "'10 + 5*sin(2*pi*t/60)' or 'Min(5 + t/2, 40)'. An expression is never random, need not mention t, "
-            "and must be nonnegative over the stage. A rate that is zero for the whole stage sends zero requests."
+            "and must be nonnegative over the stage. A rate that is zero for the whole stage sends zero requests. "
+            "Exactly one of rate or request_interval is required."
+        ),
+    )
+    request_interval: Optional[Union[Annotated[float, Field(gt=0)], str]] = Field(
+        default=None,
+        description=(
+            "Seconds between consecutive requests: a positive number for even spacing, or an expression that "
+            "may draw from a distribution, such as 'Exponential(10)' (a Poisson process at 10 QPS), "
+            "'Uniform(0.05, 0.15)' or 'Gamma(0.5, 0.2)'. Must be nonnegative. The stage sends however many "
+            "requests fit in its window. Exactly one of rate or request_interval is required, and load.type is "
+            "not set with request_interval."
         ),
     )
     duration: Optional[int] = Field(
@@ -98,6 +115,7 @@ class StandardLoadStage(LoadStage):
 
     _predicate: Optional[Predicate] = PrivateAttr(default=None)
     _rate_schedule: Optional[RateSchedule] = PrivateAttr(default=None)
+    _request_schedule: Optional[RequestSchedule] = PrivateAttr(default=None)
 
     def __getstate__(self) -> dict[str, object]:
         # Predicate and RateSchedule hold SymPy AST nodes and lambdify closures
@@ -122,6 +140,16 @@ class StandardLoadStage(LoadStage):
         # Built here so a bad stop_condition fails at config load; Predicate raises
         # ValueError with the precise reason and pydantic surfaces it as-is.
         predicate = self.predicate
+        if (self.rate is None) == (self.request_interval is None):
+            raise ValueError("Exactly one of rate or request_interval must be set for CONSTANT/POISSON load types")
+        if self.request_interval is not None:
+            # A fixed gap longer than the window never fits. A random gap is not
+            # held to this: an empty draw is a possible outcome, not a config error.
+            schedule = self.request_schedule
+            if not schedule.request_interval.is_random and schedule.expected_requests == 0:
+                raise ValueError(
+                    f"request_interval {self.request_interval!r} is longer than the stage, so the stage would send nothing"
+                )
         # Same for the rate, which is integrated over the window the predicate
         # just fixed.
         sends = self.expected_requests
@@ -171,6 +199,8 @@ class StandardLoadStage(LoadStage):
         ever reads the schedule. Rebuilt whenever the rate or the window
         changes, for the same reason as :attr:`predicate`.
         """
+        if self.rate is None:
+            raise ValueError("The stage sets request_interval, not rate, so it has no rate schedule.")
         duration = self.effective_duration
         cached = self._rate_schedule
         if cached is None or cached.rate.raw != self.rate or cached.duration != duration:
@@ -186,19 +216,43 @@ class StandardLoadStage(LoadStage):
         return self._rate_schedule
 
     @property
+    def request_schedule(self) -> RequestSchedule:
+        """The stage's arrival times, drawn from ``request_interval`` over its dispatch window.
+
+        Drawn once and kept, so the request count read before the run is the
+        count the run dispatches. Redrawn only when the request_interval or the
+        window changes, for the same reason as :attr:`predicate`.
+        """
+        if self.request_interval is None:
+            raise ValueError("The stage sets rate, not request_interval, so it has no arrival schedule.")
+        duration = self.effective_duration
+        cached = self._request_schedule
+        if cached is None or cached.request_interval.raw != self.request_interval or cached.duration != duration:
+            expression = Expression(self.request_interval, allow_time=False, minimum=0)
+            self._request_schedule = RequestSchedule(expression, duration)
+        assert self._request_schedule is not None
+        return self._request_schedule
+
+    @property
+    def schedule(self) -> Union[RateSchedule, RequestSchedule]:
+        """What the load generator dispatches against: whichever of the two the stage sets."""
+        return self.request_schedule if self.request_interval is not None else self.rate_schedule
+
+    @property
     def expected_requests(self) -> int:
-        """Requests the stage dispatches: the rate integrated over the window, truncated."""
-        return self.rate_schedule.expected_requests
+        """Requests the stage dispatches: the rate integrated over the window, truncated,
+        or the number of request_interval gaps that fit in it."""
+        return self.schedule.expected_requests
 
     @property
     def mean_rate(self) -> float:
         """Average rate over the window; equals ``rate`` when the rate is a number."""
-        return self.rate_schedule.mean_rate
+        return self.schedule.mean_rate
 
     @property
     def rate_is_zero(self) -> bool:
         """True when the rate is zero for the whole stage, so the stage sends zero requests."""
-        return self.rate_schedule.total <= 0
+        return self.rate is not None and self.rate_schedule.total <= 0
 
     @property
     def zero_requests_reason(self) -> Optional[str]:
@@ -207,7 +261,7 @@ class StandardLoadStage(LoadStage):
         Set for a rate that is zero for the whole stage and for a rate whose
         area over the stage is less than one request.
         """
-        return self.rate_schedule.zero_requests_reason
+        return None if self.rate is None else self.rate_schedule.zero_requests_reason
 
 
 class ConcurrentLoadStage(LoadStage):
@@ -544,7 +598,13 @@ _STAGE_MODELS: dict[LoadType, type[LoadStage]] = {
 }
 
 
-def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None:
+def _check_stage_types(
+    load_type: LoadType,
+    stages: Sequence[LoadStage],
+    *,
+    type_was_set: bool = False,
+    has_sweep: bool = False,
+) -> None:
     """Raise unless every stage is the model its load type takes.
 
     Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
@@ -577,6 +637,13 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None
             and stage.zero_requests_reason is not None
         ):
             logger.warning("Stage %d will send zero requests: %s.", i, stage.zero_requests_reason)
+        if isinstance(stage, StandardLoadStage) and stage.request_interval is not None and type_was_set:
+            raise ValueError(
+                f"Stage {i}: request_interval is the arrival process itself, so load.type "
+                f"({load_type.value}) cannot be set alongside it. Remove load.type, or use rate."
+            )
+        if isinstance(stage, StandardLoadStage) and stage.request_interval is not None and has_sweep:
+            raise ValueError(f"Stage {i}: sweep generates rate stages and cannot be combined with request_interval.")
 
 
 class LoadConfig(StrictBaseModel):
@@ -664,7 +731,12 @@ class LoadConfig(StrictBaseModel):
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
 
         # Validate stage types match load type
-        _check_stage_types(self.type, self.stages)
+        _check_stage_types(
+            self.type,
+            self.stages,
+            type_was_set="type" in self.model_fields_set,
+            has_sweep=self.sweep is not None,
+        )
 
         # Validate multilora traffic split adds up to 1.0 if present
         if self.lora_traffic_split is not None:
