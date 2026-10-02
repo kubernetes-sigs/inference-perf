@@ -484,6 +484,14 @@ def _check_stage_types(
     Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
     """
     expected = _STAGE_MODELS.get(load_type, StandardLoadStage)
+    if load_type == LoadType.POISSON:
+        # request_interval makes the arrival process a per-stage setting;
+        # Exponential gaps are a Poisson process, so the load type is
+        # redundant. Warn now, remove in a later release.
+        logger.warning(
+            'load.type: poisson is deprecated. Set request_interval: "Exponential(<rate>)" on each stage '
+            "instead of rate, and remove load.type."
+        )
     for i, stage in enumerate(stages):
         if not isinstance(stage, expected):
             raise ValueError(
