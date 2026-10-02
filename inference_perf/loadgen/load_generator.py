@@ -2079,7 +2079,12 @@ class LoadGenerator:
         # load, so including it would stretch every server-side rate average.
         end_time_epoch = time.time()
         met_at = stop_monitor.met_at if stop_monitor is not None else None
-        report_rate = _reported_stage_rate(rate, stage_status, time.perf_counter() - start_time, met_at)
+        if isinstance(rate, RequestSchedule):
+            report_rate: Optional[float] = None
+            report_request_interval: Optional[str] = str(rate.request_interval.raw)
+        else:
+            report_rate = _reported_stage_rate(rate, stage_status, time.perf_counter() - start_time, met_at)
+            report_request_interval = None
 
         # Bounded teardown: stop dispatching, give in-flight requests the
         # configured grace to complete, then force the stage boundary.
@@ -2092,6 +2097,7 @@ class LoadGenerator:
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id,
             rate=report_rate,
+            request_interval=report_request_interval,
             start_time=start_time_epoch,
             end_time=end_time_epoch,
             status=stage_status,
@@ -2638,7 +2644,12 @@ class LoadGenerator:
         elapsed = (dispatch_end_perf if dispatch_end_perf is not None else time.perf_counter()) - start_time
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id,
-            rate=_reported_stage_rate(stage.rate_schedule, stage_status, elapsed, met_at),
+            rate=(
+                _reported_stage_rate(stage.rate_schedule, stage_status, elapsed, met_at)
+                if stage.request_interval is None
+                else None
+            ),
+            request_interval=None if stage.request_interval is None else str(stage.request_interval),
             start_time=start_time_epoch,
             end_time=time.time(),
             status=stage_status,
