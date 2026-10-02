@@ -20,6 +20,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (trace_session_replay) | yes | no | A [condition](#conditions) without `_over_sent` windows. |
 | [`load.stages[].concurrency_level`](./config.md#concurrency-expressions) | yes | no | [Piecewise linear](#piecewise-linear-expressions), rounded (`floor`, `ceiling`, or whole-number steps), at least 1, bounded. |
+| [`load.stages[].request_interval`](./config.md#request-interval) | no | yes | Nonnegative; set instead of `rate`, with no `load.type`. |
 
 ## Grammar
 
