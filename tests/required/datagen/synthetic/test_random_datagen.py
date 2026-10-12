@@ -13,12 +13,13 @@
 # limitations under the License.
 
 from itertools import islice
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from inference_perf.apis import ChatCompletionAPIData, CompletionAPIData, LazyLoadInferenceAPIData, VLLMGenerateAPIData
-from inference_perf.config import APIConfig, APIType, DataConfig, Distribution, DataGenType, DistributionType
+from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, TraceConfig, TraceFormat
 from inference_perf.datagen.synthetic.random_datagen import RandomDataGenerator
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from typing import Any
@@ -53,12 +54,12 @@ def test_random_datagen_yields_string() -> None:
     api_config = APIConfig(type=APIType.Completion, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
     tokenizer = DummyCustomTokenizer()
 
-    generator = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
 
     # RandomDataGenerator uses LazyLoadDataMixin, so get_data() yields LazyLoadInferenceAPIData
     data_gen = generator.get_data()
@@ -79,8 +80,8 @@ def test_worker_rng_uniqueness_per_worker() -> None:
     api_config = APIConfig(type=APIType.Completion, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=10, max=10, mean=10, std_dev=0.0, total_count=5),
-        output_distribution=Distribution(min=5, max=5, mean=5, std_dev=0.0, total_count=5),
+        input_distribution=10,
+        output_distribution=5,
     )
     tokenizer = DummyCustomTokenizer()
 
@@ -88,10 +89,10 @@ def test_worker_rng_uniqueness_per_worker() -> None:
     # Worker 0 and Worker 1 use (base_seed + id) % 2**32, so they differ.
     base_seed = 42
 
-    generator_w0 = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator_w0 = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
     generator_w0.rng = np.random.default_rng((base_seed + 0) % 2**32)
 
-    generator_w1 = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator_w1 = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
     generator_w1.rng = np.random.default_rng((base_seed + 1) % 2**32)
 
     lazy = LazyLoadInferenceAPIData(data_index=0)
@@ -107,12 +108,12 @@ def test_random_datagen_excludes_special_tokens() -> None:
     api_config = APIConfig(type=APIType.Completion, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
     tokenizer = DummyCustomTokenizer()
 
-    generator = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
     data_gen = generator.get_data()
     lazy_data = next(data_gen)
     assert isinstance(lazy_data, LazyLoadInferenceAPIData)
@@ -140,12 +141,12 @@ def test_random_datagen_use_chat_template_wraps_prompt() -> None:
     data_config = DataConfig(
         type=DataGenType.Random,
         use_chat_template=True,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
     tokenizer = ChatTemplateDummyCustomTokenizer()
 
-    generator = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
     for i in range(5):
         real_data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=i))
         assert isinstance(real_data, CompletionAPIData)
@@ -161,10 +162,10 @@ def test_random_datagen_without_chat_template_leaves_request_untouched() -> None
     api_config = APIConfig(type=APIType.Completion, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
-    generator = RandomDataGenerator(api_config, data_config, DummyCustomTokenizer())
+    generator = RandomDataGenerator(api_config, data_config, DummyCustomTokenizer(), total_count=5)
     real_data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
     assert isinstance(real_data, CompletionAPIData)
     assert real_data.add_special_tokens is None
@@ -175,8 +176,8 @@ def test_random_datagen_use_chat_template_requires_template() -> None:
     data_config = DataConfig(
         type=DataGenType.Random,
         use_chat_template=True,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
 
     class NoTemplateDummy(DummyCustomTokenizer):
@@ -184,7 +185,7 @@ def test_random_datagen_use_chat_template_requires_template() -> None:
             return False
 
     with pytest.raises(ValueError, match="no chat template"):
-        RandomDataGenerator(api_config, data_config, NoTemplateDummy())
+        RandomDataGenerator(api_config, data_config, NoTemplateDummy(), total_count=5)
 
 
 def test_random_datagen_use_chat_template_min_length_guard() -> None:
@@ -193,39 +194,25 @@ def test_random_datagen_use_chat_template_min_length_guard() -> None:
     data_config = DataConfig(
         type=DataGenType.Random,
         use_chat_template=True,
-        input_distribution=Distribution(min=1, max=2, mean=2, std_dev=1, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(2, 1), 1), 2)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
     with pytest.raises(ValueError, match="chat template overhead"):
-        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())
+        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer(), total_count=5)
 
 
 def test_random_datagen_distribution_types() -> None:
     api_config = APIConfig(type=APIType.Completion, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(
-            type=DistributionType.FIXED,
-            min=10,
-            max=20,
-            mean=15,
-            std_dev=2,
-            total_count=5,
-        ),
-        output_distribution=Distribution(
-            type=DistributionType.FIXED,
-            min=5,
-            max=10,
-            mean=7,
-            std_dev=1,
-            total_count=5,
-        ),
+        input_distribution=15,
+        output_distribution=7,
     )
     tokenizer = DummyCustomTokenizer()
 
-    generator = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
 
-    # With FIXED type, all generated lengths must be exactly equal to the mean
+    # A bare int is the fixed length: every generated length equals it
     assert len(generator.input_lengths) == 5
     for length in generator.input_lengths:
         assert length == 15
@@ -241,11 +228,11 @@ async def test_random_datagen_chat_yields_chat_completion_data() -> None:
     api_config = APIConfig(type=APIType.Chat, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
     tokenizer = DummyCustomTokenizer()
-    generator = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
 
     assert APIType.Chat in generator.get_supported_apis()
 
@@ -278,12 +265,12 @@ def test_random_datagen_use_chat_template_rejects_chat_api() -> None:
     data_config = DataConfig(
         type=DataGenType.Random,
         use_chat_template=True,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
 
     with pytest.raises(ValueError, match="cannot be combined with api.type: chat"):
-        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())
+        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer(), total_count=5)
 
 
 # api.type vllm_generate with five random prompts -> each request carries exactly input_lengths[i] token ids,
@@ -293,10 +280,10 @@ async def test_random_datagen_vllm_generate_yields_token_ids() -> None:
     api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
-    generator = RandomDataGenerator(api_config, data_config, DummyCustomTokenizer())
+    generator = RandomDataGenerator(api_config, data_config, DummyCustomTokenizer(), total_count=5)
 
     assert APIType.VLLMGenerate in generator.get_supported_apis()
 
@@ -320,25 +307,25 @@ async def test_random_datagen_vllm_generate_yields_token_ids() -> None:
         }
 
 
-# api.type vllm_generate with an input length of 0 drawn -> construction fails: the route rejects an empty
+# api.type vllm_generate with an input length of 0 from a trace -> construction fails: the route rejects an empty
 # token_ids list, so that request could only fail. A length of 1 is accepted.
-def test_random_datagen_vllm_generate_rejects_a_zero_input_length() -> None:
+def test_random_datagen_vllm_generate_rejects_a_zero_input_length(tmp_path: Path) -> None:
     api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
-    output_distribution = Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5)
+    trace_file = tmp_path / "zero_input.csv"
+    trace_file.write_text("TIMESTAMP,ContextTokens,GeneratedTokens\n2023-11-16 18:15:46.680590,0,5\n", encoding="utf-8")
     zero = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=0, max=0, mean=0, std_dev=0, total_count=5),
-        output_distribution=output_distribution,
+        trace=TraceConfig(file=str(trace_file), format=TraceFormat.AZURE_PUBLIC_DATASET),
     )
     with pytest.raises(ValueError, match=r"Minimum input length \(0\) must be at least 1 with api.type: vllm_generate"):
         RandomDataGenerator(api_config, zero, DummyCustomTokenizer())
 
     one = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=1, max=1, mean=1, std_dev=0, total_count=5),
-        output_distribution=output_distribution,
+        input_distribution=1,
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
-    assert RandomDataGenerator(api_config, one, DummyCustomTokenizer()).input_lengths.tolist() == [1] * 5
+    assert RandomDataGenerator(api_config, one, DummyCustomTokenizer(), total_count=5).input_lengths.tolist() == [1] * 5
 
 
 # api.type vllm_generate plus data.use_chat_template=true -> construction fails: the prompt is token ids, and
@@ -348,9 +335,9 @@ def test_random_datagen_use_chat_template_rejects_vllm_generate_api() -> None:
     data_config = DataConfig(
         type=DataGenType.Random,
         use_chat_template=True,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
+        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
     )
 
     with pytest.raises(ValueError, match="not supported with api.type: vllm_generate"):
-        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())
+        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer(), total_count=5)
