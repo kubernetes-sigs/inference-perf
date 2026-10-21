@@ -21,6 +21,7 @@ from inference_perf.config.loadgen.config import (
     MultiLoRAConfig,
     StageGenType,
     StandardLoadStage,
+    StopConditionConfig,
     SweepConfig,
     TraceSessionReplayLoadStage,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "MultiLoRAConfig",
     "StageGenType",
     "StandardLoadStage",
+    "StopConditionConfig",
     "SweepConfig",
     "TraceSessionReplayLoadStage",
 ]
