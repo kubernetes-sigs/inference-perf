@@ -53,6 +53,7 @@ import logging
 import requests
 import ssl
 import urllib.parse
+import uuid
 
 
 logger = logging.getLogger(__name__)
@@ -420,6 +421,18 @@ def _update_headers_case_insensitive(target: dict[str, str], source: dict[str, s
         target[k] = v
 
 
+def _ensure_request_id(headers: dict[str, str], header_key: Optional[str]) -> Optional[str]:
+    """Return the ID sent under ``header_key``, generating one unless the headers set it; None if no key is set."""
+    if not header_key:
+        return None
+    for name, value in headers.items():
+        if name.lower() == header_key.lower():
+            return value
+    request_id = uuid.uuid4().hex
+    headers[header_key] = request_id
+    return request_id
+
+
 def _build_request_headers(
     api_config: APIConfig, api_key: Optional[str], *, default_content_type: Optional[str] = "application/json"
 ) -> dict[str, str]:
@@ -771,6 +784,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
             if session_token:
                 headers[session_token_header] = session_token
 
+        # Generated before the attempt loop, so every retry of this request carries the same ID.
+        request_id = _ensure_request_id(headers, self.client.api_config.request_id_header_key)
+
         request_data = json.dumps(payload)
         # Keep what the wire payload actually asked for (not the client defaults),
         # so requested-versus-delivered output length and ignore_eos shortfalls are
@@ -1082,6 +1098,7 @@ class openAIModelServerClientSession(ModelServerClientSession):
             stage_id=stage_id,
             session_id=data.session_id if isinstance(data.session_id, str) else None,
             request_session_id=data.request_session_id if isinstance(data.request_session_id, str) else None,
+            request_id=request_id,
             request_data=request_data,
             response_data=response_content,
             info=info,
