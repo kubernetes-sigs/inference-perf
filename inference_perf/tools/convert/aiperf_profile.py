@@ -11,19 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""``aiperf profile`` argv -> inference-perf config, keyed to AIPerf v0.12.0.
+"""``aiperf profile`` argv -> inference-perf config, keyed to AIPerf v0.12.0 and v0.14.0.
 
-The flag surface is the 252 CLI-named fields of AIPerf's ``CLIConfig``
-(``src/aiperf/config/flags/cli_config.py`` at the pinned tag), mirrored below
-as a flat table so an unknown flag is a refusal rather than a silent drop.
-Aliases (``--isl``/``--synthetic-input-tokens-mean``) resolve to one field.
+The flag surface is the CLI-named fields of AIPerf's ``CLIConfig``
+(``src/aiperf/config/flags/cli_config.py``): 252 at v0.12.0 and 282 at
+v0.14.0, which adds thirty and adds ``--no-export-outputs-json`` to
+``export_outputs_json``. They are mirrored below as a flat table so an unknown
+flag is a refusal rather than a silent drop. A field a later tag adds is
+unknown at an earlier one. Aliases
+(``--isl``/``--synthetic-input-tokens-mean``) resolve to one field.
 AIPerf's ``CLIParameter`` defaults ``negative=False``, so no boolean flag
-grows an automatic ``--no-`` spelling: the only negations are the nine
-``negative=`` declarations mirrored in the rows below, plus four fields whose
-own primary name starts with ``--no-``. Any other ``--no-`` token whose
-positive spelling is a known flag is a usage error here, as it is for aiperf.
+grows an automatic ``--no-`` spelling: the only negations are the ``negative=``
+declarations mirrored in the rows below (nine at v0.12.0, eleven at v0.14.0),
+plus four fields whose own primary name starts with ``--no-``, the same at both
+tags. Any other ``--no-`` token whose positive spelling is a known flag at the
+tag is a usage error here, as it is for aiperf.
 
-Verified v0.12.0 behavior the rows rely on:
+Verified behavior the rows rely on, the same at both tags unless the v0.14.0
+list below says otherwise:
 
 - Synthetic lengths sample a positive normal (ceiling, floor 1, no upper
   clamp); ``stddev <= 0`` returns a true fixed length.
@@ -31,11 +36,12 @@ Verified v0.12.0 behavior the rows rely on:
   ``stream`` follows ``--streaming`` (default false; streaming is opt-in,
   unlike vllm bench, which always streams).
 - No sampling parameters are injected by the client.
-- ``--request-count`` unset on an unbounded run means exactly 10 requests
-  whatever the concurrency (``prof.setdefault("requests", 10)`` in
+- At v0.12.0, ``--request-count`` unset on an unbounded run means exactly 10
+  requests whatever the concurrency (``prof.setdefault("requests", 10)`` in
   ``_validate_profiling``); the ``max(10, concurrency * 2)`` in the flag's
-  help string is not what the code does. The default load shape is a
-  concurrency phase at concurrency 1.
+  help string is not what the code does. v0.14.0 changes concurrency phases to
+  ``max(10, 2 * concurrency)`` while rate runs still send 10. The default load
+  shape is a concurrency phase at concurrency 1.
 - A comma-separated value on a magic-list field (``--concurrency 8,16``,
   ``--request-count 100,500``, ``--request-rate 10,20``, the ISL and OSL
   means and stddevs, and the rest of ``MAGIC_LIST_FIELDS``) is a parameter
@@ -57,21 +63,25 @@ Verified v0.12.0 behavior the rows rely on:
   config (string values only) then rejects, so such a value is a usage error
   here. A name that is not an HTTP token (a JSON object with a leading space,
   say, whose name would come out as ``{"X-C"``) refuses.
-- Twelve fields are ``consume_multiple`` flags (``--url``, ``--extra-inputs``,
-  ``--header``, ``--dataset-filter``, ``--stream``,
-  ``--otel-resource-attributes``, ``--mlflow-tag``, ``--mlflow-artifact-glob``,
-  ``--wandb-tag``, ``--server-metrics``, ``--server-metrics-formats``,
-  ``--gpu-telemetry``): each keeps taking value tokens, negative numbers
-  included, until the next flag, so ``--header X-A:a X-B:b`` is two headers.
-  The ``=`` spelling keeps consuming after its inline value, and an occurrence
-  with no value tokens leaves the field at its default (verified against
-  cyclopts 4.25.3, the current resolution of the pin's ``cyclopts>=4,<5``).
+- Twelve fields at v0.12.0 and fourteen at v0.14.0 are ``consume_multiple``
+  flags (``--url``, ``--server-profiler-url``, ``--extra-inputs``,
+  ``--header``, ``--mooncake-trace-to-hf-mapping``, ``--dataset-filter``,
+  ``--stream``, ``--otel-resource-attributes``, ``--mlflow-tag``,
+  ``--mlflow-artifact-glob``, ``--wandb-tag``, ``--server-metrics``,
+  ``--server-metrics-formats``, ``--gpu-telemetry``): each keeps taking value
+  tokens, negative numbers included, until the next flag, so
+  ``--header X-A:a X-B:b`` is two headers. The ``=`` spelling keeps consuming
+  after its inline value, and an occurrence with no value tokens leaves the
+  field at its default (verified against cyclopts 4.25.3, the current
+  resolution of the pin's ``cyclopts>=4,<5``. The 4.23.2 that v0.14.0's
+  ``uv.lock`` pins has the same consume loop).
 - ``--num-dataset-entries`` (default 100) is a pool of unique entries reused
   across requests, a false friend of vllm's ``--num-prompts``. An explicit
   ``--request-count`` sizes the pool to itself when the entry count is not
   set (``_resolve_entries`` in ``_converter_dataset.py``), so the pool only
   falls short of the converted request count when it is set smaller on
-  purpose or a ``--benchmark-duration`` run derives a count past the default.
+  purpose, when a ``--benchmark-duration`` run derives a count past the
+  default, or at v0.14.0 when an unbounded concurrency run exceeds 50 slots.
 - The default endpoint is ``chat``, and the emitted ``data.type: random``
   serves only the completions path (``RandomDataGenerator`` refuses any other
   API type at load), so chat and messages conversions refuse rather than
@@ -85,7 +95,42 @@ Verified v0.12.0 behavior the rows rely on:
   prompt instead of reproducing that length compensation.
 - ``--isl`` is content tokens on the wire and a BOS-prepending server reads
   one more; inference-perf counts the BOS inside the input length, so the
-  converted prompts run one token shorter on such servers.
+  converted prompts run one token shorter on such servers. v0.14.0 changes
+  this.
+
+What v0.14.0 changes (``AiperfProfileFacts`` carries each difference):
+
+- ``_default_stop_condition`` sizes unbounded concurrency runs to
+  ``max(10, 2 * concurrency)`` requests (rate runs still default to 10).
+- ``_get_turn_sequence_lengths`` subtracts the tokenizer's
+  ``num_special_tokens_to_add()`` from the ``--isl`` mean, so ``--isl`` is the
+  length the server sees, which is how ``data.input_distribution`` counts. The
+  emitted distribution is the same at both tags. Each tag records its own
+  reading, and only v0.12.0 runs one token shorter on a BOS server.
+- ``build_headers`` also sends ``X-Session-Affinity`` with the correlation id
+  on every request (``AIPERF_HTTP_X_SESSION_AFFINITY_FROM_CORRELATION_ID``
+  defaults to true) and replaces a ``--header`` of that name.
+- ``audio_transcription`` joins the endpoint registry, and ``sagemaker`` joins
+  the transport registry alongside ``http`` (refusing ``--transport sagemaker``
+  and unknown transports).
+- Streaming completions send ``stream_options.include_usage`` on every streaming
+  run (matching inference-perf's completions client), whereas v0.12.0 sent it
+  only under ``--use-server-token-count``.
+- ``--export-outputs-json`` gains ``--no-export-outputs-json`` (dropped in
+  ``OUTPUT`` at v0.14.0; stays a usage error at v0.12.0).
+- New flags: ``--per-chunk-usage``, ``--allow-empty-content``,
+  ``--cache-bust-media-uuids``, ``--random-range-ratio``, ``--system-prompt``,
+  ``--system-prompt-file``, ``--warmup-requests-per-lane``, AWS SigV4 flags
+  (``--auth-type``, ``--aws-region``, ``--aws-profile``, ``--aws-service``),
+  AWS SageMaker flags (``--sagemaker-*``), and HuggingFace Mooncake/Weka trace
+  flags (``--hf-mooncake-dataset``, ``--hf-mooncake-split``,
+  ``--mooncake-trace-to-hf-mapping``, ``--weka-nested-timestamp-basis``)
+  refuse. ``--reset-kv-cache`` and ``--server-profiler`` (including
+  ``--server-profiler-url`` and ``--server-profiler-start-body``) act on the
+  server outside the request stream and drop with a note.
+  ``--random-corpus-style`` and ``--end-conversation-on-truncation`` (with
+  ``--no-end-conversation-on-truncation``) are inert for convertible runs and
+  drop.
 
 Whole subsystems inference-perf does not have (multi-run sweeps and searches,
 accuracy evaluation, trace and file datasets, rankings endpoints, agentic
@@ -159,9 +204,11 @@ class _F(NamedTuple):
     negative: Optional[str] = None
 
 
-# The verified v0.12.0 surface: field name, CLI aliases, arity kind, and the
-# CLIParameter group. Generated from the pinned tag's cli_config.py; edits
-# here mean the pin moved and every affected table row was re-verified.
+# The verified surface: field name, CLI aliases, arity kind, and the
+# CLIParameter group, in v0.14.0 cli_config.py order. v0.12.0 is the same
+# table minus the fields AiperfProfileFacts.added_fields names for v0.14.0
+# and minus the negations added_negations names.
+# Edits here mean the pin moved and every affected table row was re-verified.
 _FIELDS: Tuple[_F, ...] = (
     _F(
         "model_names",
@@ -185,6 +232,7 @@ _FIELDS: Tuple[_F, ...] = (
     ),
     _F("endpoint_type", ("--endpoint-type",), "value", "ENDPOINT"),
     _F("streaming", ("--streaming",), "flag", "ENDPOINT"),
+    _F("allow_empty_content", ("--allow-empty-content",), "flag", "ENDPOINT"),
     _F(
         "urls",
         (
@@ -200,6 +248,15 @@ _FIELDS: Tuple[_F, ...] = (
     _F("wait_for_model_timeout", ("--wait-for-model-timeout",), "value", "ENDPOINT"),
     _F("wait_for_model_mode", ("--wait-for-model-mode",), "value", "ENDPOINT"),
     _F("wait_for_model_interval", ("--wait-for-model-interval",), "value", "ENDPOINT"),
+    _F("reset_kv_cache", ("--reset-kv-cache",), "flag", "ENDPOINT"),
+    _F("reset_kv_cache_timeout_seconds", ("--reset-kv-cache-timeout-seconds",), "value", "ENDPOINT"),
+    _F("reset_kv_cache_path", ("--reset-kv-cache-path",), "value", "ENDPOINT"),
+    _F("server_profiler", ("--server-profiler",), "flag", "ENDPOINT"),
+    _F("server_profiler_urls", ("--server-profiler-url",), "list", "ENDPOINT", multi=True),
+    _F("server_profiler_start_body", ("--server-profiler-start-body",), "value", "ENDPOINT"),
+    _F("server_profiler_timeout_seconds", ("--server-profiler-timeout-seconds",), "value", "ENDPOINT"),
+    _F("server_profiler_start_path", ("--server-profiler-start-path",), "value", "ENDPOINT"),
+    _F("server_profiler_stop_path", ("--server-profiler-stop-path",), "value", "ENDPOINT"),
     _F("api_key", ("--api-key",), "value", "ENDPOINT"),
     _F(
         "transport",
@@ -210,8 +267,17 @@ _FIELDS: Tuple[_F, ...] = (
         "value",
         "ENDPOINT",
     ),
+    _F("aws_region", ("--aws-region",), "value", "ENDPOINT"),
+    _F("aws_profile", ("--aws-profile",), "value", "ENDPOINT"),
+    _F("auth_type", ("--auth-type",), "value", "ENDPOINT"),
+    _F("aws_service", ("--aws-service",), "value", "ENDPOINT"),
+    _F("sagemaker_endpoint_name", ("--sagemaker-endpoint-name",), "value", "ENDPOINT"),
+    _F("sagemaker_target_model", ("--sagemaker-target-model",), "value", "ENDPOINT"),
+    _F("sagemaker_inference_component_name", ("--sagemaker-inference-component-name",), "value", "ENDPOINT"),
+    _F("sagemaker_target_variant", ("--sagemaker-target-variant",), "value", "ENDPOINT"),
     _F("use_legacy_max_tokens", ("--use-legacy-max-tokens",), "flag", "ENDPOINT"),
     _F("use_server_token_count", ("--use-server-token-count",), "flag", "ENDPOINT"),
+    _F("per_chunk_usage", ("--per-chunk-usage",), "flag", "ENDPOINT"),
     _F("connection_reuse_strategy", ("--connection-reuse-strategy",), "value", "ENDPOINT"),
     _F("download_video_content", ("--download-video-content",), "flag", "ENDPOINT"),
     _F("request_content_type", ("--request-content-type",), "value", "ENDPOINT"),
@@ -235,7 +301,11 @@ _FIELDS: Tuple[_F, ...] = (
     _F("input_file", ("--input-file",), "value", "INPUT"),
     _F("public_dataset", ("--public-dataset",), "value", "INPUT"),
     _F("hf_dataset_subset", ("--hf-subset",), "value", "INPUT"),
+    _F("hf_mooncake_dataset", ("--hf-mooncake-dataset",), "value", "INPUT"),
+    _F("hf_mooncake_split", ("--hf-mooncake-split",), "value", "INPUT"),
+    _F("mooncake_trace_to_hf_mapping", ("--mooncake-trace-to-hf-mapping",), "list", "INPUT", multi=True),
     _F("hf_weka_dataset", ("--hf-weka-dataset",), "value", "INPUT"),
+    _F("weka_nested_timestamp_basis", ("--weka-nested-timestamp-basis",), "value", "INPUT"),
     _F("dataset_filters", ("--dataset-filter",), "list", "INPUT", multi=True),
     _F("custom_dataset_type", ("--custom-dataset-type",), "value", "INPUT"),
     _F("ignore_trace_delays", ("--ignore-trace-delays",), "flag", "INPUT"),
@@ -325,6 +395,13 @@ _FIELDS: Tuple[_F, ...] = (
         "CONVERSATION_INPUT",
     ),
     _F("inter_turn_delay_cap_seconds", ("--inter-turn-delay-cap-seconds",), "value", "CONVERSATION_INPUT"),
+    _F(
+        "end_conversation_on_truncation",
+        ("--end-conversation-on-truncation",),
+        "flag",
+        "CONVERSATION_INPUT",
+        negative="--no-end-conversation-on-truncation",
+    ),
     _F("max_idle_gap_cap_seconds", ("--max-idle-gap-cap-seconds",), "value", "CONVERSATION_INPUT"),
     _F("replay_speedup", ("--replay-speedup",), "value", "CONVERSATION_INPUT"),
     _F("open_loop_replay", ("--open-loop-replay",), "flag", "CONVERSATION_INPUT", negative="--no-open-loop-replay"),
@@ -344,6 +421,9 @@ _FIELDS: Tuple[_F, ...] = (
     ),
     _F("prompt_corpus", ("--prompt-corpus",), "value", "PROMPT"),
     _F("cache_bust", ("--cache-bust",), "value", "CACHE_BUST"),
+    _F("cache_bust_media_uuids", ("--cache-bust-media-uuids",), "flag", "CACHE_BUST"),
+    _F("system_prompt", ("--system-prompt",), "value", "PREFIX_PROMPT"),
+    _F("system_prompt_file", ("--system-prompt-file",), "value", "PREFIX_PROMPT"),
     _F(
         "prompt_prefix_pool_size",
         (
@@ -404,6 +484,8 @@ _FIELDS: Tuple[_F, ...] = (
         "value",
         "ISL",
     ),
+    _F("prompt_random_range_ratio", ("--random-range-ratio",), "value", "ISL"),
+    _F("prompt_random_corpus_style", ("--random-corpus-style",), "value", "ISL"),
     _F(
         "prompt_output_tokens_mean",
         (
@@ -543,6 +625,7 @@ _FIELDS: Tuple[_F, ...] = (
     ),
     _F("warmup_duration", ("--warmup-duration",), "value", "WARMUP"),
     _F("agentic_cache_warmup_duration", ("--agentic-cache-warmup-duration",), "value", "WARMUP"),
+    _F("warmup_requests_per_lane", ("--warmup-requests-per-lane",), "value", "WARMUP"),
     _F("agentic_warmup_grace_period", ("--agentic-warmup-grace-period",), "value", "WARMUP"),
     _F("warmup_num_sessions", ("--num-warmup-sessions",), "value", "WARMUP"),
     _F("warmup_concurrency", ("--warmup-concurrency",), "value", "WARMUP"),
@@ -587,7 +670,7 @@ _FIELDS: Tuple[_F, ...] = (
     _F("slice_duration", ("--slice-duration",), "value", "OUTPUT"),
     _F("auto_plot", ("--auto-plot",), "flag", "OUTPUT", negative="--no-auto-plot"),
     _F("plot_required", ("--plot-required",), "flag", "OUTPUT"),
-    _F("export_outputs_json", ("--export-outputs-json",), "flag", "OUTPUT"),
+    _F("export_outputs_json", ("--export-outputs-json",), "flag", "OUTPUT", negative="--no-export-outputs-json"),
     _F("otel_url", ("--otel-url",), "value", "OUTPUT"),
     _F("stream", ("--stream",), "list", "OUTPUT", multi=True),
     _F("otel_resource_attributes", ("--otel-resource-attributes",), "list", "OUTPUT", multi=True),
@@ -782,16 +865,35 @@ _BESPOKE: Set[str] = {
     "custom_endpoint",
     "endpoint_type",
     "streaming",
+    "allow_empty_content",
     "urls",
     "url_selection_strategy",
     "timeout_seconds",
     "wait_for_model_timeout",
     "wait_for_model_mode",
     "wait_for_model_interval",
+    "reset_kv_cache",
+    "reset_kv_cache_timeout_seconds",
+    "reset_kv_cache_path",
+    "server_profiler",
+    "server_profiler_urls",
+    "server_profiler_start_body",
+    "server_profiler_timeout_seconds",
+    "server_profiler_start_path",
+    "server_profiler_stop_path",
     "api_key",
     "transport",
+    "aws_region",
+    "aws_profile",
+    "auth_type",
+    "aws_service",
+    "sagemaker_endpoint_name",
+    "sagemaker_target_model",
+    "sagemaker_inference_component_name",
+    "sagemaker_target_variant",
     "use_legacy_max_tokens",
     "use_server_token_count",
+    "per_chunk_usage",
     "connection_reuse_strategy",
     "download_video_content",
     "request_content_type",
@@ -806,7 +908,11 @@ _BESPOKE: Set[str] = {
     "input_file",
     "public_dataset",
     "hf_dataset_subset",
+    "hf_mooncake_dataset",
+    "hf_mooncake_split",
+    "mooncake_trace_to_hf_mapping",
     "hf_weka_dataset",
+    "weka_nested_timestamp_basis",
     "dataset_filters",
     "custom_dataset_type",
     "ignore_trace_delays",
@@ -826,6 +932,7 @@ _BESPOKE: Set[str] = {
     "conversation_turn_delay_stddev",
     "conversation_turn_delay_ratio",
     "inter_turn_delay_cap_seconds",
+    "end_conversation_on_truncation",
     "max_idle_gap_cap_seconds",
     "replay_speedup",
     "open_loop_replay",
@@ -835,6 +942,9 @@ _BESPOKE: Set[str] = {
     "prompt_batch_size",
     "prompt_corpus",
     "cache_bust",
+    "cache_bust_media_uuids",
+    "system_prompt",
+    "system_prompt_file",
     "prompt_prefix_pool_size",
     "prompt_prefix_length",
     "prompt_prefix_shared_system_length",
@@ -843,6 +953,8 @@ _BESPOKE: Set[str] = {
     "prompt_input_tokens_stddev",
     "prompt_input_tokens_block_size",
     "prompt_sequence_distribution",
+    "prompt_random_range_ratio",
+    "prompt_random_corpus_style",
     "prompt_output_tokens_mean",
     "prompt_output_tokens_stddev",
     "benchmark_duration",
@@ -870,7 +982,11 @@ _BESPOKE: Set[str] = {
     "server_metrics",
 }
 
-_WARMUP_AGENTIC: Set[str] = {"agentic_cache_warmup_duration", "agentic_warmup_grace_period"}
+_WARMUP_AGENTIC: Set[str] = {
+    "agentic_cache_warmup_duration",
+    "warmup_requests_per_lane",
+    "agentic_warmup_grace_period",
+}
 
 
 def _field_aliases(field: str) -> FrozenSet[str]:
@@ -903,6 +1019,17 @@ UNBOUNDED_COUNT_NOTE = (
     " concurrency (_validate_profiling in aiperf/config/flags/_converter_profiling.py,"
     ' prof.setdefault("requests", {count})); the max(10, concurrency * 2) in the --request-count help'
     " string is not what the code does"
+)
+
+UNBOUNDED_CONCURRENCY_COUNT_NOTE = (
+    "--request-count unset: an unbounded aiperf {version} concurrency run sends {count} requests"
+    " (max({floor}, {multiplier} x concurrency {concurrency}) in _default_stop_condition,"
+    " aiperf/config/flags/_converter_profiling.py)"
+)
+
+UNBOUNDED_RATE_COUNT_NOTE = (
+    "--request-count unset: an unbounded aiperf {version} rate run sends {count} requests"
+    " (_default_stop_condition in aiperf/config/flags/_converter_profiling.py)"
 )
 
 SYNTHETIC_NOTE = (
@@ -969,7 +1096,7 @@ def _alias_index() -> Dict[str, Tuple[_F, bool]]:
     """CLI alias -> (field, is_negation). Only the negations cli_config.py
 
     declares exist: ``CLIParameter`` defaults ``negative=False``, so cyclopts
-    generates no ``--no-`` spelling of its own at v0.12.0.
+    generates no ``--no-`` spelling of its own at either verified tag.
     """
     index: Dict[str, Tuple[_F, bool]] = {}
     for spec in _FIELDS:
@@ -982,8 +1109,21 @@ def _alias_index() -> Dict[str, Tuple[_F, bool]]:
 
 _ALIASES: Dict[str, Tuple[_F, bool]] = _alias_index()
 
+# A field one tag adds has to refuse as unknown at every tag that lacks it.
+_ADDED_FIELDS: FrozenSet[str] = frozenset().union(*(facts.added_fields for facts in AIPERF_PROFILE_VERSIONS.values()))
+# A negation one tag adds to an existing field has to fail as a usage error at earlier tags.
+_ADDED_NEGATIONS: FrozenSet[str] = frozenset().union(*(facts.added_negations for facts in AIPERF_PROFILE_VERSIONS.values()))
 
-def _parse(argv: List[str], conversion: Conversion) -> _Parsed:
+
+def _known_at(spec: _F, facts: AiperfProfileFacts) -> bool:
+    return spec.field not in _ADDED_FIELDS or spec.field in facts.added_fields
+
+
+def _negation_known_at(spec: _F, facts: AiperfProfileFacts) -> bool:
+    return spec.field not in _ADDED_NEGATIONS or spec.field in facts.added_negations
+
+
+def _parse(argv: List[str], conversion: Conversion, facts: AiperfProfileFacts) -> _Parsed:
     parsed = _Parsed()
     i = 0
     while i < len(argv):
@@ -994,16 +1134,19 @@ def _parse(argv: List[str], conversion: Conversion) -> _Parsed:
             continue
         name, eq, inline = token.partition("=")
         entry = _ALIASES.get(name)
+        if entry is not None and (not _known_at(entry[0], facts) or (entry[1] and not _negation_known_at(entry[0], facts))):
+            entry = None
         if entry is None:
-            if name.startswith("--no-") and "--" + name[len("--no-") :] in _ALIASES:
-                # The positive spelling exists, so this is an attempted
-                # negation; aiperf declares none for it (CLIParameter
+            positive = _ALIASES.get("--" + name[len("--no-") :]) if name.startswith("--no-") else None
+            if positive is not None and _known_at(positive[0], facts):
+                # The positive spelling exists at this tag, so this is an
+                # attempted negation; aiperf declares none for it (CLIParameter
                 # defaults negative=False) and rejects the token.
                 raise PeerUsageError(
-                    f"{name} is not an aiperf flag at v0.12.0: boolean flags take no automatic --no-"
+                    f"{name} is not an aiperf flag at {facts.version}: boolean flags take no automatic --no-"
                     f" negation there, and cli_config.py declares none for --{name[len('--no-') :]}"
                 )
-            conversion.refuse(name, f"not in the verified {TOOL_NAME} v0.12.0 flag surface")
+            conversion.refuse(name, f"not in the verified {TOOL_NAME} {facts.version} flag surface")
             # Consume the flag's one value, a negative number included, so an
             # unknown flag refuses once rather than once per token.
             if not eq and i < len(argv) and is_value_token(argv[i]):
@@ -1035,6 +1178,8 @@ def _parse(argv: List[str], conversion: Conversion) -> _Parsed:
             while i < len(argv) and is_value_token(argv[i]):
                 tokens.append(argv[i])
                 i += 1
+            if not tokens:
+                continue
         elif eq:
             tokens.append(inline)
         else:
@@ -1059,7 +1204,7 @@ def _parse(argv: List[str], conversion: Conversion) -> _Parsed:
 def _refuse_sweeps(conversion: Conversion, parsed: _Parsed, facts: AiperfProfileFacts) -> None:
     """Refuse the magic-list sweep spelling on the fields that parse it.
 
-    At v0.12.0 ``parse_int_or_int_list`` and ``parse_float_or_float_list``
+    At both verified tags ``parse_int_or_int_list`` and ``parse_float_or_float_list``
     turn ``--concurrency 8,16`` into a parameter sweep, one run per value, and
     collapse a lone value with a trailing comma to that value. The converter
     emits one config for one run, and the peer accepts the argv, so a sweep is
@@ -1112,7 +1257,7 @@ def _convert_api_type(conversion: Conversion, parsed: _Parsed, facts: AiperfProf
             f"endpoint type '{endpoint}' has no API type (only completions converts with random data)",
         )
     else:
-        conversion.refuse("--endpoint-type", f"'{endpoint}' is not in the verified v0.12.0 endpoint registry")
+        conversion.refuse("--endpoint-type", f"'{endpoint}' is not in the verified {facts.version} endpoint registry")
     return None
 
 
@@ -1221,15 +1366,17 @@ def _redact_argv(argv: List[str]) -> List[str]:
     return rewrite_values(argv, rewriters, multi_flags=_MULTI_VALUE_FLAGS)
 
 
-def _convert_headers(conversion: Conversion, parsed: _Parsed) -> Optional[Dict[str, str]]:
+def _convert_headers(conversion: Conversion, parsed: _Parsed, facts: AiperfProfileFacts) -> Optional[Dict[str, str]]:
     """``api.headers`` from every ``--header`` occurrence, minus the credentials.
 
     Each occurrence is read the way AIPerf reads it (``_header_pairs``). A
     value AIPerf's ``headers`` map would reject is a usage error, a name that
     is not an HTTP token refuses, and a credential header is dropped with an
-    assumption to set it on the run host, as ``--api-key`` is.
+    assumption to set it on the run host, as ``--api-key`` is. A header AIPerf
+    overwrites with the correlation id never reaches its server, so it drops.
     """
     headers: Dict[str, str] = {}
+    affinity = facts.session_affinity_header
     for occurrence, entry in enumerate(parsed.items("headers"), start=1):
         is_json, pairs = _header_pairs(entry, occurrence)
         for name, value in pairs:
@@ -1249,6 +1396,10 @@ def _convert_headers(conversion: Conversion, parsed: _Parsed) -> Optional[Dict[s
                 raise PeerUsageError(
                     f"--header {name}: aiperf reads this value as {coerced} and its headers map takes strings"
                 )
+            # build_headers strips a caller's copy case-insensitively before adding its own.
+            if affinity is not None and name.lower() == affinity.lower():
+                conversion.drop(f"--header {name} (aiperf {facts.version} replaces it with the correlation id)")
+                continue
             if _is_credential_header(name):
                 conversion.assume(
                     f"--header {name} is not written: the converted file is meant to be checked in, so set"
@@ -1261,6 +1412,75 @@ def _convert_headers(conversion: Conversion, parsed: _Parsed) -> Optional[Dict[s
                 return None
             headers[name] = value
     return headers or None
+
+
+_RESET_KV_CACHE_OPTIONS = (
+    ("reset_kv_cache_path", "--reset-kv-cache-path"),
+    ("reset_kv_cache_timeout_seconds", "--reset-kv-cache-timeout-seconds"),
+)
+_SERVER_PROFILER_OPTIONS = (
+    ("server_profiler_urls", "--server-profiler-url"),
+    ("server_profiler_start_body", "--server-profiler-start-body"),
+    ("server_profiler_start_path", "--server-profiler-start-path"),
+    ("server_profiler_stop_path", "--server-profiler-stop-path"),
+    ("server_profiler_timeout_seconds", "--server-profiler-timeout-seconds"),
+)
+
+
+def _hook_path(parsed: _Parsed, field: str, flag: str, default: str) -> str:
+    """A control-hook path as aiperf's ``require_relative_path`` accepts it, or its default."""
+    path = parsed.raw(field)
+    if path is None:
+        return default
+    if "://" in path or not path.startswith("/"):
+        raise PeerUsageError(f"{flag} must be a relative path starting with '/', got '{path}'")
+    return path
+
+
+def _validate_profiler_start_body(parsed: _Parsed) -> None:
+    """Validate --server-profiler-start-body as a JSON object, matching aiperf."""
+    raw = parsed.raw("server_profiler_start_body")
+    if raw is None:
+        return
+    try:
+        loaded = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise PeerUsageError("--server-profiler-start-body must be a JSON object") from exc
+    if not isinstance(loaded, dict):
+        raise PeerUsageError("--server-profiler-start-body must be a JSON object")
+
+
+def _convert_control_hooks(conversion: Conversion, parsed: _Parsed) -> None:
+    """Note the server-side hooks aiperf fires outside the request stream.
+
+    A hook is on when its switch is set or any of its options is
+    (``_maybe_build_reset_kv_cache`` and ``_maybe_build_server_profiler`` in
+    ``_converter_endpoint.py``). Neither changes the requests sent, so the
+    flags drop with a note on what the converted run leaves undone.
+    """
+    if parsed.flag("reset_kv_cache") or any(parsed.present(field) for field, _ in _RESET_KV_CACHE_OPTIONS):
+        path = _hook_path(parsed, "reset_kv_cache_path", "--reset-kv-cache-path", "/reset_prefix_cache")
+        conversion.no_equivalent(
+            f"KV-cache reset: aiperf POSTs {path} to the server once before the run starts. The converted run"
+            " sends no reset, so reset the server's prefix cache on the run host first"
+        )
+    if parsed.flag("server_profiler") or any(parsed.present(field) for field, _ in _SERVER_PROFILER_OPTIONS):
+        _validate_profiler_start_body(parsed)
+        start = _hook_path(parsed, "server_profiler_start_path", "--server-profiler-start-path", "/start_profile")
+        stop = _hook_path(parsed, "server_profiler_stop_path", "--server-profiler-stop-path", "/stop_profile")
+        conversion.no_equivalent(
+            f"server profiler: aiperf POSTs {start} before each profiling phase and {stop} after it, and a"
+            " profiled server runs slower. The converted run leaves the profiler off"
+        )
+    hooks = (
+        ("reset_kv_cache", "--reset-kv-cache"),
+        *_RESET_KV_CACHE_OPTIONS,
+        ("server_profiler", "--server-profiler"),
+        *_SERVER_PROFILER_OPTIONS,
+    )
+    for field, flag in hooks:
+        if parsed.present(field):
+            conversion.drop(flag)
 
 
 def _convert_goodput(conversion: Conversion, parsed: _Parsed, facts: AiperfProfileFacts) -> Optional[GoodputConfig]:
@@ -1385,7 +1605,10 @@ def _convert_load(conversion: Conversion, parsed: _Parsed, facts: AiperfProfileF
         else:
             if request_count is None:
                 request_count = facts.unbounded_request_count
-                conversion.assume(UNBOUNDED_COUNT_NOTE.format(count=request_count))
+                if facts.unbounded_concurrency_multiplier is None:
+                    conversion.assume(UNBOUNDED_COUNT_NOTE.format(count=request_count))
+                else:
+                    conversion.assume(UNBOUNDED_RATE_COUNT_NOTE.format(version=facts.version, count=request_count))
             implied = request_count / rate
             if implied <= 0 or implied != int(implied):
                 conversion.refuse(
@@ -1417,8 +1640,20 @@ def _convert_load(conversion: Conversion, parsed: _Parsed, facts: AiperfProfileF
             f" at concurrency {facts.default_concurrency}"
         )
     if request_count is None:
-        request_count = facts.unbounded_request_count
-        conversion.assume(UNBOUNDED_COUNT_NOTE.format(count=request_count))
+        if facts.unbounded_concurrency_multiplier is None:
+            request_count = facts.unbounded_request_count
+            conversion.assume(UNBOUNDED_COUNT_NOTE.format(count=request_count))
+        else:
+            request_count = max(facts.unbounded_request_count, level * facts.unbounded_concurrency_multiplier)
+            conversion.assume(
+                UNBOUNDED_CONCURRENCY_COUNT_NOTE.format(
+                    version=facts.version,
+                    count=request_count,
+                    floor=facts.unbounded_request_count,
+                    multiplier=facts.unbounded_concurrency_multiplier,
+                    concurrency=level,
+                )
+            )
     conversion.assume(
         "the worker pool must cover the concurrency level: load.num_workers x load.worker_max_concurrency"
         f" (defaults: cpu count x 100) must be at least {level}"
@@ -1453,6 +1688,16 @@ def _convert_data(
             "--seq-dist",
             "a correlated (ISL, OSL) pair mixture is not expressible with independent input and output distributions",
         )
+    if parsed.present("prompt_random_range_ratio"):
+        conversion.refuse(
+            "--random-range-ratio",
+            "a uniform ratio window around the ISL and OSL means (vllm or sglang formula) has no verified mapping",
+        )
+    if parsed.present("prompt_random_corpus_style"):
+        conversion.drop(
+            "--random-corpus-style (picks the random corpus token pool and the ratio-window formula,"
+            " and prompt text never transfers between tools)"
+        )
 
     osl_mean = parsed.floating("prompt_output_tokens_mean", "--osl")
     osl_stddev = parsed.floating("prompt_output_tokens_stddev", "--osl-stddev") or 0.0
@@ -1466,11 +1711,18 @@ def _convert_data(
         return None, None
 
     conversion.no_equivalent(SYNTHETIC_NOTE)
-    conversion.assume(
-        f"--isl {isl_mean:g}: aiperf puts that many content tokens on the wire and a BOS-prepending server"
-        " reads one more, while inference-perf counts the BOS inside the input length, so the converted"
-        " prompts run one token shorter on such servers; mapped verbatim"
-    )
+    if facts.isl_counts_special_tokens:
+        conversion.assume(
+            f"--isl {isl_mean:g}: aiperf {facts.version} subtracts the tokenizer's special tokens"
+            " (num_special_tokens_to_add, 1 for a BOS tokenizer) from the mean, so --isl is the length the"
+            " server sees, the length data.input_distribution targets. The tokenizer has to match the server's"
+        )
+    else:
+        conversion.assume(
+            f"--isl {isl_mean:g}: aiperf puts that many content tokens on the wire and a BOS-prepending server"
+            " reads one more, while inference-perf counts the BOS inside the input length, so the converted"
+            " prompts run one token shorter on such servers; mapped verbatim"
+        )
     if isl_stddev <= 0:
         input_dist = fixed_dist(int(round(isl_mean)))
     else:
@@ -1516,7 +1768,7 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
         return conversion
     conversion.source_version = facts.version
 
-    parsed = _parse(argv, conversion)
+    parsed = _parse(argv, conversion, facts)
     _refuse_sweeps(conversion, parsed, facts)
     # The comment block records the argv; no key or credential header value
     # may survive there either.
@@ -1527,7 +1779,11 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
         ("input_file", "--input-file"),
         ("public_dataset", "--public-dataset"),
         ("hf_dataset_subset", "--hf-subset"),
+        ("hf_mooncake_dataset", "--hf-mooncake-dataset"),
+        ("hf_mooncake_split", "--hf-mooncake-split"),
+        ("mooncake_trace_to_hf_mapping", "--mooncake-trace-to-hf-mapping"),
         ("hf_weka_dataset", "--hf-weka-dataset"),
+        ("weka_nested_timestamp_basis", "--weka-nested-timestamp-basis"),
         ("dataset_filters", "--dataset-filter"),
         ("custom_dataset_type", "--custom-dataset-type"),
         ("max_context_length", "--max-context-length"),
@@ -1568,6 +1824,7 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
         ("conversation_turn_delay_mean", "--conversation-turn-delay-mean"),
         ("conversation_turn_delay_stddev", "--conversation-turn-delay-stddev"),
         ("conversation_turn_delay_ratio", "--conversation-turn-delay-ratio"),
+        ("end_conversation_on_truncation", "--end-conversation-on-truncation"),
         ("open_loop_replay", "--open-loop-replay"),
         ("open_loop_strict", "--open-loop-strict"),
         ("omit_kv_hints", "--omit-kv-hints"),
@@ -1593,6 +1850,13 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
         conversion.refuse(
             "--cache-bust", "cache-bust markers shape prefix-cache behavior; approximating changes what is measured"
         )
+    if parsed.flag("cache_bust_media_uuids"):
+        conversion.refuse(
+            "--cache-bust-media-uuids",
+            "media UUID cache busting shapes multimodal processor-cache behavior and has no equivalent",
+        )
+    elif parsed.present("cache_bust_media_uuids"):
+        conversion.drop("--cache-bust-media-uuids (explicitly disabled; inert)")
     pool = parsed.integer("prompt_prefix_pool_size", "--prompt-prefix-pool-size") or 0
     if pool > 0:
         conversion.refuse(
@@ -1608,6 +1872,9 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
     ):
         if parsed.present(field):
             conversion.refuse(flag, "structured shared or per-session context has no verified equivalent")
+    for field, flag in (("system_prompt", "--system-prompt"), ("system_prompt_file", "--system-prompt-file")):
+        if parsed.present(field):
+            conversion.refuse(flag, "a verbatim system prompt shared by every request has no verified equivalent")
 
     # Endpoint block.
     api_type = _convert_api_type(conversion, parsed, facts)
@@ -1641,6 +1908,14 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
         conversion.assume(
             "api.streaming: false emitted explicitly: aiperf streaming is opt-in (vllm bench cannot even express false)"
         )
+    if parsed.flag("allow_empty_content"):
+        conversion.refuse(
+            "--allow-empty-content",
+            "retaining empty streaming chat chunks as timed responses changes TTFT and timeline metrics,"
+            " and has no counterpart",
+        )
+    elif parsed.present("allow_empty_content"):
+        conversion.drop("--allow-empty-content (explicitly disabled; inert)")
     reuse = _norm(parsed.raw("connection_reuse_strategy")) if parsed.present("connection_reuse_strategy") else "pooled"
     if reuse != "pooled":
         conversion.refuse(
@@ -1656,7 +1931,46 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
     if parsed.flag("uuid_and_strip"):
         conversion.refuse("--uuid-and-strip", "the multimodal processor-cache stripping protocol has no equivalent")
     if parsed.present("transport"):
-        conversion.drop("--transport (only http is registered at v0.12.0)")
+        transport = _norm(parsed.raw("transport"))
+        if transport not in facts.transports:
+            conversion.refuse(
+                "--transport",
+                f"'{transport}' is not in the verified {facts.version} transport registry",
+            )
+        elif facts.transports == frozenset({"http"}):
+            conversion.drop(f"--transport (only http is registered at {facts.version})")
+        elif transport == "http":
+            conversion.drop("--transport http (inference-perf uses HTTP)")
+        else:
+            conversion.refuse(
+                "--transport",
+                f"transport '{transport}' has no equivalent (only http converts)",
+            )
+    for field, flag in (
+        ("auth_type", "--auth-type"),
+        ("aws_region", "--aws-region"),
+        ("aws_profile", "--aws-profile"),
+        ("aws_service", "--aws-service"),
+    ):
+        if parsed.present(field):
+            conversion.refuse(flag, "AWS SigV4 request signing has no equivalent")
+    for field, flag in (
+        ("sagemaker_endpoint_name", "--sagemaker-endpoint-name"),
+        ("sagemaker_target_model", "--sagemaker-target-model"),
+        ("sagemaker_inference_component_name", "--sagemaker-inference-component-name"),
+        ("sagemaker_target_variant", "--sagemaker-target-variant"),
+    ):
+        if parsed.present(field):
+            conversion.refuse(flag, "AWS SageMaker Runtime transport has no equivalent")
+    if parsed.flag("per_chunk_usage"):
+        conversion.refuse(
+            "--per-chunk-usage",
+            "it adds stream_options.continuous_usage_stats to every chat request and divides inter-token"
+            " latency by the server's first-chunk token count, and neither has a counterpart",
+        )
+    elif parsed.present("per_chunk_usage"):
+        conversion.drop("--per-chunk-usage (explicitly disabled; inert)")
+    _convert_control_hooks(conversion, parsed)
     for field, flag in (
         ("wait_for_model_timeout", "--wait-for-model-timeout"),
         ("wait_for_model_mode", "--wait-for-model-mode"),
@@ -1690,7 +2004,7 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
             "server.ignore_eos: false is emitted explicitly: inference-perf defaults it to true, while"
             " aiperf sends ignore_eos only when injected via --extra-inputs"
         )
-    headers = _convert_headers(conversion, parsed)
+    headers = _convert_headers(conversion, parsed, facts)
     goodput = _convert_goodput(conversion, parsed, facts)
 
     load_shape = _convert_load(conversion, parsed, facts)
@@ -1698,7 +2012,7 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
 
     # The dataset-entry pool must cover the converted request count, since the
     # generated data pool is unique per request and never reused. aiperf sizes
-    # the pool itself (_resolve_entries in _converter_dataset.py at v0.12.0):
+    # the pool itself (_resolve_entries in _converter_dataset.py, the same at both tags):
     # an explicit --num-dataset-entries wins, else an explicit --request-count
     # sizes the pool to itself, else the SyntheticDataset default applies.
     # --num-conversations sits between the two there, but it refuses above.
@@ -1742,6 +2056,14 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
         conversion.no_equivalent(
             "session header: aiperf sends its default X-Correlation-ID header on every request; the"
             " converted run sends no session header"
+        )
+    affinity = facts.session_affinity_header
+    # --session-header naming the affinity header already maps it to api.session_id_header_key.
+    if affinity is not None and (parsed.raw("session_header") or "").lower() != affinity.lower():
+        conversion.no_equivalent(
+            f"{affinity}: aiperf {facts.version} also sends the correlation id under {affinity} on every request"
+            " (AIPERF_HTTP_X_SESSION_AFFINITY_FROM_CORRELATION_ID defaults to true), so a session-affinity router"
+            f" pins each conversation to one replica. The converted run sends no {affinity} header"
         )
 
     if parsed.present("api_key"):
