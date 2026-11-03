@@ -743,8 +743,8 @@ In `trace_session_replay` runs, each entry also carries a top-level
 `session_id` naming the session the request belongs to, regardless of
 `per_request_fields`. Other workloads do not set it.
 
-When available, `request_id` is included as a top-level field, regardless of
-`per_request_fields`. See [Report Files](reports.md#report-files).
+When available, `request_id` and `server_request_id` are included as top-level
+fields, regardless of `per_request_fields`. See [Report Files](reports.md#report-files).
 
 `computed_metrics` (off by default) adds a `computed_metrics` block to each
 successful entry with `request_latency`, `normalized_time_per_output_token`,
