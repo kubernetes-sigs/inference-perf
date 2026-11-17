@@ -16,7 +16,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`data.synthetic_agentic` knobs and `context_compaction`](./synthetic_agentic.md) | no | yes | Counts are whole numbers; latencies take fractions. |
 | [`data.multimodal.*.count`, `data.shared_prefix.multimodal.*.count`](./config.md#multimodal-data-generation) | no | yes | Whole items, see [Whole numbers](#whole-numbers). |
 | [`data.multimodal.*.insertion_point`, `data.shared_prefix.multimodal.*.insertion_point`, `data.visionarena.insertion_point`](./config.md#multimodal-data-generation) | no | yes | Provably within [0, 1]. |
-| [`load.stages[].rate`](./config.md#rate-expressions) (constant, poisson) | yes | no | Nonnegative over the stage and not zero everywhere. |
+| [`load.stages[].rate`](./config.md#rate-expressions) (constant, poisson) | yes | no | Nonnegative over the stage. Zero for the whole stage sends nothing. |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
 
 ## Grammar
