@@ -530,7 +530,7 @@ _STAGE_MODELS: dict[LoadType, type[LoadStage]] = {
 }
 
 
-def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None:
+def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage], *, type_was_set: bool = False) -> None:
     """Raise unless every stage is the model its load type takes.
 
     Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
@@ -550,6 +550,12 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None
             raise ValueError(
                 f"Stage {i}: a rate expression has no effect under TRACE_REPLAY, "
                 "where the trace sets when each request is sent. Use a number."
+            )
+        # load.type picks how a numeric rate is spaced. An expression is
+        # spaced by its own shape, so the two are not set together.
+        if isinstance(stage, StandardLoadStage) and isinstance(stage.rate, str) and type_was_set:
+            raise ValueError(
+                f"Stage {i}: load.type ({load_type.value}) cannot be set alongside a rate expression. Remove load.type."
             )
         # legal, since a stage may idle between two others, but worth saying out loud
         if load_type != LoadType.TRACE_REPLAY and isinstance(stage, StandardLoadStage) and stage.rate_is_zero:
@@ -641,7 +647,7 @@ class LoadConfig(StrictBaseModel):
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
 
         # Validate stage types match load type
-        _check_stage_types(self.type, self.stages)
+        _check_stage_types(self.type, self.stages, type_was_set="type" in self.model_fields_set)
 
         # Validate multilora traffic split adds up to 1.0 if present
         if self.lora_traffic_split is not None:
