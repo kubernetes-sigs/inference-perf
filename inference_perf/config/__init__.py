@@ -60,12 +60,14 @@ from inference_perf.config.datagen import (
     TraceConfig,
     TraceFormat,
     TraceLabTraceReplayConfig,
+    TraceReplayConfig,
     VideoDatagenConfig,
     VideoProfile,
     VisionArenaConfig,
     WeightedDuration,
     WeightedResolution,
     WeightedVideoProfile,
+    WorkloadReplayConfig,
 )
 from inference_perf.config.loadgen import (
     BatchJobConfig,
@@ -160,6 +162,7 @@ __all__ = [
     "TraceConfig",
     "TraceFormat",
     "TraceLabTraceReplayConfig",
+    "TraceReplayConfig",
     "TraceSessionReplayLoadStage",
     "TrafficClass",
     "TriggerConsecutive",
@@ -172,6 +175,7 @@ __all__ = [
     "WeightedDuration",
     "WeightedResolution",
     "WeightedVideoProfile",
+    "WorkloadReplayConfig",
     "deep_merge",
     "read_config",
 ]
