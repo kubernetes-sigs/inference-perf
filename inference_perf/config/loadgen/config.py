@@ -636,7 +636,8 @@ def _check_stage_types(
         if load_type == LoadType.POISSON and isinstance(stage, StandardLoadStage) and isinstance(stage.rate, str):
             raise ValueError(
                 f"Stage {i}: load.type (poisson) cannot be used alongside a rate expression. "
-                "Use load.type 'constant' or omit load.type."
+                "Use load.type 'constant' or omit load.type. "
+                'Poisson arrivals are written as request_interval: "Exponential(<rate>)".'
             )
         # legal, since a stage may idle between two others, but worth saying out loud
         if (
