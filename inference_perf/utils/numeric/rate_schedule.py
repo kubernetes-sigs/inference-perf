@@ -46,6 +46,12 @@ _GRID_STEP = 0.01
 _MAX_GRID_POINTS = 1_000_000
 
 
+def integration_grid(duration: float) -> NDArray[np.float64]:
+    """The stage times a time-varying rate is evaluated at, from 0 to ``duration`` inclusive."""
+    points = min(max(math.ceil(duration / _GRID_STEP), 1) + 1, _MAX_GRID_POINTS)
+    return np.linspace(0.0, duration, points)
+
+
 class RateSchedule:
     """Cumulative request intensity of a rate expression over ``[0, duration]``.
 
@@ -86,8 +92,7 @@ class RateSchedule:
             self._total = total
             return
 
-        points = min(max(math.ceil(self.duration / _GRID_STEP), 1) + 1, _MAX_GRID_POINTS)
-        self._grid = np.linspace(0.0, self.duration, points)
+        self._grid = integration_grid(self.duration)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             try:
                 values = rate.evaluate(self._grid)
