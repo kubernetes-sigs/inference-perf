@@ -1971,7 +1971,7 @@ class LoadGenerator:
         # TRACE_REPLAY gets its timing from the trace rather than stage.rate.
         is_trace_replay = self.load_type == LoadType.TRACE_REPLAY
         idle_until: Optional[float] = None
-        zero_requests_reason = rate.zero_requests_reason if not is_trace_replay and isinstance(rate, RateSchedule) else None
+        zero_requests_reason = None if is_trace_replay or isinstance(rate, (float, int)) else rate.zero_requests_reason
         if num_requests == 0 and zero_requests_reason is not None:
             idle_until = start_time + duration
             logger.warning("Stage %d sends zero requests: %s.", stage_id, zero_requests_reason)
