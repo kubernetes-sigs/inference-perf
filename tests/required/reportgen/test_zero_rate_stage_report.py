@@ -44,12 +44,15 @@ def _request_metric(stage_id: int, start: float) -> RequestLifecycleMetric:
     )
 
 
-# What a run recorded about one stage: its rate, a 3s window, and for a concurrent or
-# session stage its concurrency level.
-def _stage_info(stage_id: int, rate: float, concurrency_level: int | None = None) -> StageRuntimeInfo:
+# What a run recorded about one stage: its rate or its request_interval, a 3s window, and for
+# a concurrent or session stage its concurrency level.
+def _stage_info(
+    stage_id: int, rate: float | None, concurrency_level: int | None = None, request_interval: str | None = None
+) -> StageRuntimeInfo:
     return StageRuntimeInfo(
         stage_id=stage_id,
         rate=rate,
+        request_interval=request_interval,
         start_time=3.0 * stage_id,
         end_time=3.0 * stage_id + 3.0,
         status=StageStatus.COMPLETED,
@@ -68,14 +71,23 @@ async def _reports(
     metrics = [_request_metric(stage, start) for stage in stages_with_requests for start in (0.0, 1.0)]
     configured_stages = (
         [
-            StandardLoadStage(rate=info.rate, duration=3)
+            (
+                StandardLoadStage(request_interval=info.request_interval, duration=3)
+                if info.request_interval is not None
+                else StandardLoadStage(rate=info.rate if info.rate is not None else 0.0, duration=3)
+            )
             for stage_id, info in sorted(stages.items())
             if stage_id >= 0 and info.concurrency_level is None
         ]
         if load_type in (LoadType.CONSTANT, LoadType.POISSON)
         else []
     )
-    config = Config(load=LoadConfig(type=load_type, stages=configured_stages))
+    has_request_interval = any(stage.request_interval is not None for stage in configured_stages)
+    config = Config(
+        load=LoadConfig(stages=configured_stages)
+        if has_request_interval
+        else LoadConfig(type=load_type, stages=configured_stages)
+    )
     generator = ReportGenerator(
         metrics_client=None, metrics_collector=Mock(get_metrics=Mock(return_value=metrics)), config=config
     )
@@ -199,3 +211,15 @@ async def test_non_rate_load_types_do_not_synthesize_empty_stage_reports(load_ty
     reports = await _reports({0: _stage_info(0, 0.0)}, [], load_type=load_type)
     assert not any(name.startswith("stage_") for name in reports)
     assert not any(name.startswith("inference-perf.partial") for name in reports)
+
+
+# A request_interval stage that sent nothing reports too. Stages at rate 4, request_interval "oo", rate 4
+# with two requests in each of stages 0 and 2: stage 1 reports count 0 and carries its request_interval
+# in place of a requested rate.
+async def test_request_interval_stage_that_sent_nothing_reports_a_count_of_zero() -> None:
+    stages = {0: _stage_info(0, 4.0), 1: _stage_info(1, None, request_interval="oo"), 2: _stage_info(2, 4.0)}
+    reports = await _reports(stages, [0, 2])
+    idle = reports["stage_1_lifecycle_metrics"].get_contents()["load_summary"]
+    assert (idle["count"], idle["request_interval"], idle["achieved_rate"]) == (0, "oo", 0.0)
+    assert "requested_rate" not in idle
+    assert reports["validation"].get_contents()["global"]["errors"] == []
