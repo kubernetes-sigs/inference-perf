@@ -511,7 +511,8 @@ def _check_stage_types(
         # spaced by its own shape, so the two are not set together.
         if isinstance(stage, StandardLoadStage) and isinstance(stage.rate, str) and type_was_set:
             raise ValueError(
-                f"Stage {i}: load.type ({load_type.value}) cannot be set alongside a rate expression. Remove load.type."
+                f"Stage {i}: load.type ({load_type.value}) cannot be set alongside a rate expression. "
+                'Remove load.type. Poisson arrivals are written as request_interval: "Exponential(<rate>)".'
             )
         # legal, since a stage may idle between two others, but worth saying out loud
         if (
