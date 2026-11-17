@@ -158,6 +158,12 @@ def _evaluate_real(rate: Expression, t: Union[float, NDArray[np.float64]]) -> ND
     return values
 
 
+def integration_grid(duration: float) -> NDArray[np.float64]:
+    """The stage times a time-varying rate is evaluated at, from 0 to ``duration`` inclusive."""
+    points = min(max(math.ceil(duration / _GRID_STEP), 1) + 1, _MAX_GRID_POINTS)
+    return np.linspace(0.0, duration, points)
+
+
 class RateSchedule:
     """Cumulative request intensity of a rate expression over ``[0, duration]``.
 

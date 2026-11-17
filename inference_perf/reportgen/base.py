@@ -1365,10 +1365,11 @@ class ReportGenerator:
         """Stages that report even when they sent nothing, in stage order.
 
         A stage that sent zero requests is still a stage: its rate was zero,
-        or too low to reach one request, or it ended before its first send.
-        Only CONSTANT and POISSON runs have rate stages; batch, concurrent,
-        trace-replay and session stages are excluded, as is stage -1 (the
-        sweep's probe).
+        or too low to reach one request, its request_interval was infinite or
+        longer than the stage, or it ended before its first send. Only CONSTANT
+        and POISSON runs have rate or request_interval stages; batch,
+        concurrent, trace-replay and session stages are excluded, as is stage
+        -1 (the sweep's probe).
         """
         if self.config.load.type not in (LoadType.CONSTANT, LoadType.POISSON):
             return []
