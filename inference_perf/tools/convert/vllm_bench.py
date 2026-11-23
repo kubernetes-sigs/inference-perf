@@ -655,6 +655,22 @@ def _convert_data(
         if not 0.0 <= ratio < 1.0:
             conversion.refuse("--random-range-ratio", f"vllm {facts.version} requires a range ratio in [0, 1), got {ratio}")
             return None
+    if facts.range_bounds_floor_ceil:
+        # get_sampling_params floors output at 1 token, so only the input lower bound can drop below 1.
+        input_low = math.floor(input_len * (1 - input_ratio))
+        if input_low < 1:
+            conversion.refuse(
+                "--random-input-len",
+                f"vllm draws lengths down to {input_low} here, and an inference-perf length is at least 1",
+            )
+            return None
+    else:
+        for flag, length in (("--random-input-len", input_len), ("--random-output-len", output_len)):
+            # vllm passes int(len * (1 - ratio)) straight to randint, so it can send a zero length
+            low = int(length * (1 - input_ratio))
+            if low < 1:
+                conversion.refuse(flag, f"vllm draws lengths down to {low} here, and an inference-perf length is at least 1")
+                return None
     conversion.assume(
         f"--random-input-len {input_len}: vllm subtracts the tokenizer's special tokens before sampling,"
         " inference-perf also counts those tokens inside the input length, so the realized lengths match"
