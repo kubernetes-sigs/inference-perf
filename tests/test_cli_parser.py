@@ -213,3 +213,17 @@ def test_main_cli_reports_missing_per_request_report_as_usage_error(
     stderr = capsys.readouterr().err
     assert "per_request_lifecycle_metrics.json not found" in stderr
     assert "Traceback" not in stderr
+
+
+# --analyze-group-by-labels with no --analyze: main_cli exits with status 2 and says the flag needs
+# --analyze, instead of starting a benchmark.
+def test_main_cli_rejects_group_by_labels_without_analyze(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], quiet_main: None
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze-group-by-labels", "tenant"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main.main_cli()
+
+    assert exit_info.value.code == 2
+    assert "--analyze-group-by-labels needs --analyze" in capsys.readouterr().err

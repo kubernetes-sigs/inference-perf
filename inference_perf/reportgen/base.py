@@ -28,7 +28,13 @@ import numpy as np
 from pydantic import BaseModel, ValidationError, model_serializer
 
 from inference_perf.apis.base import is_stage_teardown_cancelled
-from inference_perf.apis import RequestLifecycleMetric, ResponseMetrics, SessionLifecycleMetric, StreamedResponseMetrics
+from inference_perf.apis import (
+    RequestLifecycleMetric,
+    ResponseMetrics,
+    SessionLifecycleMetric,
+    StreamedResponseMetrics,
+    UnaryResponseMetrics,
+)
 from inference_perf.apis.chat import reasoning_field
 from inference_perf.apis.response_errors import InBandError
 from inference_perf.payloads import Audios, Images, Videos
@@ -1169,8 +1175,9 @@ def build_per_request_lifecycle_entry(
         entry["session_id"] = metric.session_id
     if metric.request_session_id is not None:
         entry["request_session_id"] = metric.request_session_id
-    # Per-request SLOs, on failed and cancelled requests too: goodput counts those against
-    # their SLO, so a reader of this file needs the values to rebuild it.
+    # Per-request SLOs, whatever per_request_fields is and on failed and cancelled requests
+    # too, so goodput can be rebuilt from this file. A set of requests has goodput metrics
+    # when any of them carries an SLO, a failed or cancelled one included.
     for slo_field in _SLO_FIELDS:
         slo = _numeric_slo(metric, slo_field)
         if slo is not None:
@@ -1233,16 +1240,22 @@ def metric_from_per_request_entry(entry: Mapping[str, object]) -> RequestLifecyc
         ValidationError: If the entry lacks a field the metric needs.
     """
     computed = entry.get("computed_metrics")
-    return RequestLifecycleMetric.model_validate(
-        {
-            # Older entries have SLOs only under computed_metrics, and no scheduled_time.
-            **({field: computed.get(field) for field in _SLO_FIELDS} if isinstance(computed, dict) else {}),
-            "scheduled_time": entry.get("start_time"),
-            **entry,
-            "request_data": entry.get("request") or "",
-            "response_data": entry.get("response"),
-        }
-    )
+    fields: dict[str, object] = {
+        # Older entries have SLOs only under computed_metrics, and no scheduled_time.
+        **({field: computed.get(field) for field in _SLO_FIELDS} if isinstance(computed, dict) else {}),
+        "scheduled_time": entry.get("start_time"),
+        **entry,
+        "request_data": entry.get("request") or "",
+        "response_data": entry.get("response"),
+    }
+    info = fields.get("info")
+    response = info.get("response_metrics") if isinstance(info, dict) else None
+    if isinstance(info, dict) and isinstance(response, dict):
+        # The dump has no type tag, and validated as the base type a streamed response would
+        # lose its token times. Only a streamed response has chunk_times.
+        response_type = StreamedResponseMetrics if "chunk_times" in response else UnaryResponseMetrics
+        fields["info"] = {**info, "response_metrics": response_type.model_validate(response)}
+    return RequestLifecycleMetric.model_validate(fields)
 
 
 class ReportGenerator:

@@ -50,11 +50,14 @@ LabelSlice = tuple[dict[str, str], ResponsesSummary]
 
 
 def parse_label_groups(specs: List[str]) -> List[List[str]]:
-    """Turn each "key,key" argument into one grouping of label keys."""
-    groups = [[key.strip() for key in spec.split(",")] for spec in specs]
-    for spec, group in zip(specs, groups, strict=True):
+    """Turn each "key,key" argument into one grouping of label keys. A repeated label or grouping is kept once."""
+    groups: List[List[str]] = []
+    for spec in specs:
+        group = list(dict.fromkeys(key.strip() for key in spec.split(",")))
         if not all(group):
             raise AnalysisOptionError(f"Label group '{spec}' has an empty label. Give label names separated by commas.")
+        if group not in groups:
+            groups.append(group)
     return groups
 
 
@@ -129,7 +132,13 @@ def _ms(seconds: Optional[float]) -> str:
 def print_label_slice_table(slices: List[LabelSlice]) -> None:
     """Print one row per group, for the first MAX_TABLE_ROWS groups."""
     has_goodput = any("goodput_metrics" in summary.successes for _, summary in slices)
-    headers = ["Requests", "Error Rate", "Req/s", "TTFT Mean (ms)", "TTFT P90 (ms)"] + (["Goodput %"] if has_goodput else [])
+    # The run's percentiles decide whether there is a P90 to show.
+    has_p90 = any("p90" in (summary.successes.get("latency", {}).get("time_to_first_token") or {}) for _, summary in slices)
+    headers = (
+        ["Requests", "Error Rate", "Req/s", "TTFT Mean (ms)"]
+        + (["TTFT P90 (ms)"] if has_p90 else [])
+        + (["Goodput %"] if has_goodput else [])
+    )
 
     table = Table(title="[bold magenta]Summary by Request Labels[/bold magenta]", show_header=True, header_style="bold cyan")
     # Label values come from trace attributes: fold long ones instead of cutting them off.
@@ -149,8 +158,9 @@ def print_label_slice_table(slices: List[LabelSlice]) -> None:
             f"{failed / answered * 100.0 if answered else 0.0:0.1f}%",
             f"{successes.get('throughput', {}).get('requests_per_sec', 0.0):.2f}",
             _ms(ttft.get("mean")),
-            _ms(ttft.get("p90")),
         ]
+        if has_p90:
+            row.append(_ms(ttft.get("p90")))
         if has_goodput:
             goodput = successes.get("goodput_metrics", {}).get("goodput_percentage")
             row.append("-" if goodput is None else f"{goodput:.1f}")

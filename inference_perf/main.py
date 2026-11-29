@@ -216,6 +216,8 @@ def main_cli() -> None:
         except AnalysisOptionError as e:
             parser.error(str(e))
         return
+    if args.analyze_group_by_labels:
+        parser.error("--analyze-group-by-labels needs --analyze with the report directories to group.")
 
     cli_overrides_flat = {k: v for k, v in vars(args).items() if k not in base_args}
     cli_overrides = unflatten_dict(cli_overrides_flat)

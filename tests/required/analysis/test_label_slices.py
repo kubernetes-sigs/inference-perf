@@ -112,8 +112,10 @@ def _recorded_console(monkeypatch: pytest.MonkeyPatch, width: int = 200) -> Cons
 
 
 # "tenant" and "tenant, priority" parse to [["tenant"], ["tenant", "priority"]]; a group with an empty name is rejected.
+# A grouping given twice, or a label repeated inside one, is kept once.
 def test_parse_label_groups() -> None:
     assert parse_label_groups(["tenant", "tenant, priority"]) == [["tenant"], ["tenant", "priority"]]
+    assert parse_label_groups(["tenant", "tenant", "tenant,tenant", "priority"]) == [["tenant"], ["priority"]]
     with pytest.raises(AnalysisOptionError, match="has an empty label"):
         parse_label_groups(["tenant,"])
 
@@ -153,9 +155,50 @@ def test_loaded_metrics_summarize_like_the_run(tmp_path: Path, response_chunks: 
     assert loaded["failures"]["count"] == 1
 
 
-# A dumped InferenceInfo validates back with its response type: streamed keeps its token times, unary stays unary.
-def test_inference_info_dump_keeps_the_response_type() -> None:
-    streamed, unary, _, cancelled = (InferenceInfo.model_validate(metric.info.model_dump()) for metric in _run())
+# A streamed tool-call response: a reasoning chunk at 0.1s that also carries the tool name, then content at 0.3s.
+# The run reports a 0.1s time to first output token. Read back with the raw chunks, the report gives 0.1s too.
+# Read back without them (response_chunks off) it gives 0.3s, the documented limit; TTFT is 0.1s either way.
+@pytest.mark.parametrize(("response_chunks", "ttfo"), [(True, 0.1), (False, 0.3)])
+def test_time_to_first_output_token_needs_the_raw_chunks(tmp_path: Path, response_chunks: bool, ttfo: float) -> None:
+    tool_delta = {"reasoning_content": "hm", "tool_calls": [{"index": 0, "function": {"name": "f", "arguments": "{"}}]}
+    response = StreamedResponseMetrics(
+        output_tokens=2,
+        response_chunks=["a"],
+        chunk_times=[0.3],
+        reasoning_chunks=[json.dumps({"choices": [{"delta": tool_delta}]})],
+        reasoning_chunk_times=[0.1],
+        output_token_times=[0.1, 0.3],
+        has_tool_calls=True,
+    )
+    in_run = summarize_requests([_req({"tenant": "a"}, response=response.model_copy(deep=True))], [50])
+    assert in_run.successes["latency"]["time_to_first_output_token"]["mean"] == pytest.approx(0.1)
+
+    _write_per_request(
+        tmp_path, [_req({"tenant": "a"}, response=response)], PerRequestFieldsConfig(response_chunks=response_chunks)
+    )
+    latency = summarize_requests(load_per_request_metrics(tmp_path), [50]).successes["latency"]
+
+    assert latency["time_to_first_output_token"]["mean"] == pytest.approx(ttfo)
+    assert latency["time_to_first_token"]["mean"] == pytest.approx(0.1)
+
+
+# A response that returned token ids, with 3 token times against a server count of 7: read back, it is
+# still counted as a token count mismatch, since that check needs no tokenizer.
+def test_token_id_mismatch_is_counted_without_a_tokenizer(tmp_path: Path) -> None:
+    response = _streamed(0.0, 0.2)
+    response.token_ids_returned = True
+    response.server_usage = {"completion_tokens": 7}
+    _write_per_request(tmp_path, [_req({"tenant": "a"}, response=response)])
+
+    assert summarize_requests(load_per_request_metrics(tmp_path), [50]).successes["token_count_mismatches"] == 1
+
+
+# An entry read back keeps its response type: streamed keeps its token times, unary stays unary.
+def test_entry_read_back_keeps_the_response_type() -> None:
+    streamed, unary, _, cancelled = (
+        metric_from_per_request_entry(build_per_request_lifecycle_entry(metric, PerRequestFieldsConfig())).info
+        for metric in _run()
+    )
 
     assert isinstance(streamed.response_metrics, StreamedResponseMetrics)
     assert streamed.response_metrics.output_token_times == pytest.approx([0.2, 0.3, 0.4])
@@ -329,7 +372,21 @@ def test_table_row(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "tenant=a" in text
     assert "0.0%" in text
     assert "200.0" in text
+    assert "TTFT P90" in text
     assert "Goodput" not in text
+
+
+# The same request summarized with percentiles [50, 75]: the table has no TTFT P90 column, and keeps the mean.
+def test_table_has_no_p90_column_without_the_percentile(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = _recorded_console(monkeypatch)
+    report_config = ReportConfig.model_validate({"request_lifecycle": {"percentiles": [50, 75]}})
+    print_label_slice_table(
+        summarize_label_slices([_req({"tenant": "a"}, response=_streamed(0.0, 0.2))], ["tenant"], report_config)
+    )
+    text = console.export_text()
+    assert "TTFT Mean" in text
+    assert "TTFT P90" not in text
+    assert "200.0" in text
 
 
 # In an 80-column console a tenant value of 40 "z" folds onto further lines: all 40 are printed, none cut off.
