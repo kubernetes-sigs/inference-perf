@@ -11,9 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from pathlib import Path
+
 import pytest
 
 from utils.benchmark import run_benchmark_minimal
+
+# Absolute, because run_benchmark_minimal starts the run from a temp directory.
+_OTEL_TRACES = Path(__file__).resolve().parents[2] / "examples" / "otel" / "test_traces" / "simple"
 
 
 @pytest.mark.asyncio
@@ -34,3 +39,42 @@ async def test_simple_mock_client_benchmark():
         1, abs=0.2
     ), "the achieved rate should be close to 1.0"
     assert summary_report["successes"]["count"] == 10
+
+
+# OTel replay of the two sample chains (6 requests) against the mock server, with one span
+# attribute the traces carry and one they lack mapped to labels. Every per-request entry
+# records provider=openai and the missing attribute's fallback, tier=default.
+@pytest.mark.asyncio
+async def test_otel_replay_records_request_labels() -> None:
+    config = {
+        "data": {
+            "type": "otel_trace_replay",
+            "otel_trace_replay": {
+                "trace_files": [
+                    str(_OTEL_TRACES / "simple_chain.json"),
+                    str(_OTEL_TRACES / "simple_chain_alt.json"),
+                ],
+                "use_static_model": True,
+                "static_model_name": "mock_model",
+                "attribute_to_label_map": {"gen_ai.provider.name": "provider", "no.such.attribute": "tier"},
+            },
+        },
+        "load": {
+            "type": "trace_session_replay",
+            "stages": [{"concurrent_sessions": 2}],
+            "num_workers": 2,
+            "worker_max_concurrency": 4,
+        },
+        "api": {"type": "chat"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=180)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    entries = result.reports["per_request_lifecycle_metrics.json"]
+    assert len(entries) == 6
+    for entry in entries:
+        assert entry["info"]["labels"] == {"provider": "openai", "tier": "default"}
