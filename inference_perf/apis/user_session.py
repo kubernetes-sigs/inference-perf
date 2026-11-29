@@ -14,7 +14,7 @@
 import logging
 import asyncio
 from typing import Optional
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, PrivateAttr
 
 from aiohttp import ClientResponse
 from inference_perf.apis import CompletionAPIData, InferenceInfo
@@ -95,12 +95,28 @@ class LocalUserSession:
         if not self._waiting_rounds.empty() or self._in_flight.locked():
             future: asyncio.Future[bool] = asyncio.Future()
             self._waiting_rounds.put_nowait(future)
-            await future
+            try:
+                await future
+            except asyncio.CancelledError:
+                # Woken, then cancelled before it could take the turn: pass the wake-up
+                # on, or the turns queued behind this one are never woken.
+                if future.done() and not future.cancelled():
+                    self._wake_next_turn()
+                raise
         await self._in_flight.acquire()
         self._current_round += 1
         return self.context
 
     def update_context(self, response: str) -> None:
+        """End the turn with ``response`` as the conversation so far."""
+        # The turn is given back even if storing the response raises, so one bad
+        # response does not leave the session's later turns waiting forever.
+        try:
+            self._store_response(response)
+        finally:
+            self.release_turn()
+
+    def _store_response(self, response: str) -> None:
         if self._accumulates_history and self.tokenizer and self.max_model_len:
             if self._preserves_initial_prompt_boundary:
                 prefix = self.system_prompt + "".join(self.history)
@@ -141,30 +157,77 @@ class LocalUserSession:
         else:
             self.context = response
 
+    def abandon_turn(self, context: str) -> None:
+        """End a turn that got no response, leaving the conversation as it was.
+
+        ``context`` is the context the turn was given. A session that accumulates history
+        derives its context from that history, which the turn did not add to, so there is
+        nothing to restore; replaying ``context`` through update_context would append its
+        tail to the history as if it were a new turn.
+        """
+        if not (self._accumulates_history and self.tokenizer and self.max_model_len):
+            self.context = context
+        self.release_turn()
+
+    def release_turn(self) -> None:
+        """Give the turn back and wake the next waiting turn."""
         self._ensure_initialized()
-        assert self._waiting_rounds is not None
         assert self._in_flight is not None
-
-        if not self._waiting_rounds.empty():
-            future = self._waiting_rounds.get_nowait()
-            future.set_result(True)
-
-        # Release defensively: failure paths can call update_context after the
-        # success path already released (e.g. process_response raises post-release,
-        # then process_failure runs), so calling release() unconditionally raises
+        self._wake_next_turn()
+        # Release defensively: release() on a lock that is not held raises
         # RuntimeError("Lock is not acquired."). Skip if already released.
         if self._in_flight.locked():
             self._in_flight.release()
+
+    def _wake_next_turn(self) -> None:
+        assert self._waiting_rounds is not None
+        # A waiter cancelled in get_context leaves a finished future in the queue; it
+        # cannot be woken and must not use up the wake-up.
+        while not self._waiting_rounds.empty():
+            future = self._waiting_rounds.get_nowait()
+            if not future.done():
+                future.set_result(True)
+                break
 
 
 class UserSessionCompletionAPIData(CompletionAPIData):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     user_session_id: str = Field(exclude=True)
     target_round: int
+    # The session whose turn this request holds, from to_request_body until the turn ends.
+    # The object, not the id: a later stage re-primes the same id with a new session, and
+    # the turn must be given back to the session it was taken from.
+    _held_session: Optional[LocalUserSession] = PrivateAttr(default=None)
 
     @property
     def user_session(self) -> LocalUserSession:
         return LocalUserSession.get_instance(self.user_session_id)
+
+    def _end_turn(self, response: Optional[str] = None) -> None:
+        """Give the session's turn back.
+
+        ``response`` is the conversation so far, ending with the model's response. None
+        means the turn got no response and leaves the conversation as it was.
+
+        Does nothing unless this request holds the turn, so a request ends its turn once
+        however many of process_response, process_failure, on_completion and
+        on_request_finished run for it.
+        """
+        session = self._held_session
+        if session is None:
+            return
+        self._held_session = None
+        if response is None:
+            session.abandon_turn(self._session_context)
+        else:
+            session.update_context(response)
+
+    def on_request_finished(self) -> None:
+        # The worker calls this once when the request's task ends, whatever the client
+        # did. A request still holding its turn here was cancelled in flight or was
+        # never completed or failed by its client: give the turn back with the
+        # conversation unchanged, so the session's next turn is not left waiting.
+        self._end_turn()
 
     async def to_request_body(
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
@@ -173,35 +236,37 @@ class UserSessionCompletionAPIData(CompletionAPIData):
         # resolving the sentinel, and truncation only needs the value it will resolve to.
         effective_max_tokens = self.max_tokens if self.max_tokens != 0 else max_tokens
 
-        self._session_context = await self.user_session.get_context(self.target_round)
+        session = self.user_session
+        self._session_context = await session.get_context(self.target_round)
+        self._held_session = session
 
-        if self.user_session.tokenizer and self.user_session.max_model_len:
+        if session.tokenizer and session.max_model_len:
             # Reserve the limit this request will send, not the client-wide default.
             # Clamped rather than raised on: this runs outside the client's failure handling, so an
             # exception would abort the stage. Conversation replay rejects an unusable output
             # ceiling when its datagen is built, so the warnings below are a backstop for other
             # session sources and for values that check cannot anticipate; they keep a squeezed
             # budget visible instead of silently gutting the prompt.
-            target_len = max(0, self.user_session.max_model_len - effective_max_tokens - PROMPT_TOKEN_BUFFER)
-            if target_len == 0 and not self.user_session._warned_empty_budget:
-                self.user_session._warned_empty_budget = True
+            target_len = max(0, session.max_model_len - effective_max_tokens - PROMPT_TOKEN_BUFFER)
+            if target_len == 0 and not session._warned_empty_budget:
+                session._warned_empty_budget = True
                 logger.warning(
                     "Session %s: max_tokens=%d leaves no prompt budget within max_model_len=%d "
                     "(%d token buffer); prompts are being sent empty. Lower max_tokens or raise "
                     "max_model_len.",
                     self.user_session_id,
                     effective_max_tokens,
-                    self.user_session.max_model_len,
+                    session.max_model_len,
                     PROMPT_TOKEN_BUFFER,
                 )
-            hf_tokenizer = self.user_session.tokenizer.get_tokenizer()
+            hf_tokenizer = session.tokenizer.get_tokenizer()
 
-            system_prompt = self.user_session.system_prompt
-            history = list(self.user_session.history)
+            system_prompt = session.system_prompt
+            history = list(session.history)
             current_prompt = self.prompt
 
             def get_text(sys: str, hist: list[str], curr: str) -> str:
-                if not self.user_session._preserves_initial_prompt_boundary:
+                if not session._preserves_initial_prompt_boundary:
                     parts = []
                     if sys:
                         parts.append(sys)
@@ -250,8 +315,8 @@ class UserSessionCompletionAPIData(CompletionAPIData):
                     else:
                         # Zero budget is already reported above, so only warn here when the budget
                         # is positive but still cannot fit both the input and the system prompt.
-                        if target_len > 0 and not self.user_session._warned_system_prompt_dropped:
-                            self.user_session._warned_system_prompt_dropped = True
+                        if target_len > 0 and not session._warned_system_prompt_dropped:
+                            session._warned_system_prompt_dropped = True
                             logger.warning(
                                 "Session %s: the prompt budget of %d tokens (max_model_len=%d, "
                                 "max_tokens=%d) cannot fit both this turn's input and the system "
@@ -260,7 +325,7 @@ class UserSessionCompletionAPIData(CompletionAPIData):
                                 "prompt shape.",
                                 self.user_session_id,
                                 target_len,
-                                self.user_session.max_model_len,
+                                session.max_model_len,
                                 effective_max_tokens,
                             )
                         system_prompt = ""
@@ -270,16 +335,16 @@ class UserSessionCompletionAPIData(CompletionAPIData):
 
                     combined_text = get_text(system_prompt, [], current_prompt)
 
-                    if system_prompt != self.user_session.system_prompt:
-                        self.user_session.system_prompt = system_prompt
+                    if system_prompt != session.system_prompt:
+                        session.system_prompt = system_prompt
 
             # update_context bounds accumulated history against the absolute model context.
             # This request applies the smaller request-specific prompt budget because max_tokens
             # can vary between turns and is not known when the preceding response is stored.
             # TODO: the truncated system prompt and history are written back here, so one tight
             # request permanently discards context that might fit in a later request.
-            self.user_session.history = history
-            self.user_session.context = (
+            session.history = history
+            session.context = (
                 system_prompt + " " + " ".join(history)
                 if history and system_prompt
                 else " ".join(history)
@@ -295,7 +360,10 @@ class UserSessionCompletionAPIData(CompletionAPIData):
 
     def update_inference_info(self, inference_info: InferenceInfo) -> None:
         inference_info.extra_info["user_session"] = self.user_session_id
-        inference_info.extra_info["chat_round"] = self.user_session._current_round
+        # The session whose turn this request holds, when it holds one: after a later
+        # stage re-primes the id, the id resolves to a different session.
+        session = self._held_session or self.user_session
+        inference_info.extra_info["chat_round"] = session._current_round
 
     async def process_response(
         self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
@@ -304,7 +372,7 @@ class UserSessionCompletionAPIData(CompletionAPIData):
         self.update_inference_info(inference_info)
         # The response text continues the prompt as generated, including any leading space.
         # Adding a separator puts a token the server never generated into the next turn.
-        self.user_session.update_context(self.prompt + self.model_response)
+        self._end_turn(self.prompt + self.model_response)
         return inference_info
 
     def on_completion(self, info: InferenceInfo) -> None:
@@ -314,7 +382,7 @@ class UserSessionCompletionAPIData(CompletionAPIData):
         # calls this. Subclasses that hold the turn longer in process_response
         # (conversation replay's tool_call_latency_sec) do not do so here.
         self.update_inference_info(info)
-        self.user_session.update_context(self.prompt + self.model_response)
+        self._end_turn(self.prompt + self.model_response)
 
     async def process_failure(
         self,
@@ -327,7 +395,7 @@ class UserSessionCompletionAPIData(CompletionAPIData):
         # no response returned, use context from the last round
         inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
         self.update_inference_info(inference_info)
-        self.user_session.update_context(self._session_context)
+        self._end_turn()
         return inference_info
 
 

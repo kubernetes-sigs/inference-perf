@@ -89,8 +89,8 @@ class MockModelServerClient(ModelServerClient):
             # Built before the simulated latency, as the real client builds it before
             # sending. Session data waits here for its session's turn and holds it until
             # on_completion or process_failure below, so a session's turns run one at a
-            # time. A cancelled request keeps its turn, as with the real client: stage
-            # teardown clears the sessions. The clock restarts once the body is built, so
+            # time. A cancelled request gives its turn back when the worker finishes its
+            # task (on_request_finished). The clock restarts once the body is built, so
             # the wait for a turn is not reported as latency.
             request_data = str(await data.to_request_body(effective_model_name, 3, False, False))
             start = time.perf_counter()

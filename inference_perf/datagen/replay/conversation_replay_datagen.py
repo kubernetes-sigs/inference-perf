@@ -142,7 +142,7 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
             await asyncio.sleep(self.tool_call_latency_sec)
 
         # Release the session lock by updating context (allows next turn).
-        self.user_session.update_context(self.prompt + self.model_response)
+        self._end_turn(self.prompt + self.model_response)
         return inference_info
 
     async def process_failure(
@@ -156,7 +156,7 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
         # On failure, release the lock without sleeping (no tool was called).
         inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
         self.update_inference_info(inference_info)
-        self.user_session.update_context(self._session_context)
+        self._end_turn()
         return inference_info
 
 
