@@ -10,6 +10,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-labels` | list of str | Display names for the --analyze report directories, in the same order. The unified analysis legend uses them |
 | `--analyze-rate` | Enum (achieved, requested) | Request rate on the QPS axis of the analysis charts: the achieved rate or the requested (configured) rate (default: achieved) |
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
+| `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
 | `--api.type` | Enum (completion, chat, anthropic_messages, embeddings, rerank, sglang_generate) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank or SGLang's native /generate. |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
@@ -434,7 +435,6 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.request_lifecycle.percentiles` | JSON | Percentiles reported for each metric. |
 | `--report.request_lifecycle.use_server_output_tokens` | boolean | Use the server-reported output token counts in metrics instead of tokenizing the response text. |
 | `--report.request_lifecycle.max_error_messages` | int | Cap on the number of distinct example error messages retained per error label in the failure report, and per substitution entry. |
-| `--report.request_lifecycle.group_by_labels` | JSON | Generate a report for each combination of values of the listed request labels. Each inner list is one grouping: [[tenant], [tenant, priority]] reports per tenant and per (tenant, priority) pair. |
 | `--report.prometheus.summary` | boolean | Generate a summary report across the whole run. |
 | `--report.prometheus.per_stage` | boolean | Generate a report for each load stage. |
 | `--report.session_lifecycle.summary` | boolean | Generate a summary report across the whole run. |

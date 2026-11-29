@@ -132,12 +132,10 @@ data:
 
 report:
   request_lifecycle:
-    group_by_labels:
-      - [tenant]
-      - [tenant, priority]
+    per_request: true                # needed to group the results by label afterwards
 ```
 
-A span with `"tenant.id": "acme"`, `"priority.class": "high"` and `"slo.ttft_ms": 200` in its `attributes` is replayed with the headers `x-tenant: acme` and `x-slo-ttft-ms: 200`, and its metrics carry the labels `tenant=acme` and `priority=high`. With `group_by_labels` the run then writes one report per tenant and one per tenant and priority pair, see [Reports by request label](reports.md#reports-by-request-label).
+A span with `"tenant.id": "acme"`, `"priority.class": "high"` and `"slo.ttft_ms": 200` in its `attributes` is replayed with the headers `x-tenant: acme` and `x-slo-ttft-ms: 200`, and its metrics carry the labels `tenant=acme` and `priority=high`. After the run, `inference-perf --analyze <report-dir> --analyze-group-by-labels tenant tenant,priority` summarizes the results per tenant and per tenant and priority pair, see [Grouping by Request Label](analysis.md#grouping-by-request-label).
 
 - Values are read from the span's `attributes` and converted to strings.
 - A span that lacks a mapped attribute gets the value `default`, as a header value and as a label value.

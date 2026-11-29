@@ -15,7 +15,15 @@
 from abc import abstractmethod
 from typing import Any, List, Optional
 from aiohttp import ClientResponse
-from pydantic import BaseModel, Field, SerializeAsAny, SerializerFunctionWrapHandler, computed_field, model_serializer
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializeAsAny,
+    SerializerFunctionWrapHandler,
+    computed_field,
+    field_validator,
+    model_serializer,
+)
 from inference_perf.payloads import Audios, Images, RequestBody, RequestMetrics, Videos
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig, APIType
@@ -73,6 +81,14 @@ class StreamedResponseMetrics(ResponseMetrics):
     token_ids_returned: bool = False
 
 
+# Undecorated so mutation testing reaches it, as with _drop_absent_media.
+def _typed_response_metrics(value: object) -> object:
+    """Give a dumped response back its type. The dump has no type tag: only a streamed response has chunk_times."""
+    if isinstance(value, dict):
+        return (StreamedResponseMetrics if "chunk_times" in value else UnaryResponseMetrics).model_validate(value)
+    return value
+
+
 class InferenceInfo(BaseModel):
     request_metrics: RequestMetrics
     response_metrics: Optional[SerializeAsAny[ResponseMetrics]] = None
@@ -92,6 +108,12 @@ class InferenceInfo(BaseModel):
     # retry happened, so RequestLifecycleMetric.start_time stays the single definition
     # of when the request was dispatched.
     retry_wasted_sec: Optional[float] = None
+
+    @field_validator("response_metrics", mode="before")
+    @classmethod
+    def _restore_response_metrics_type(cls, value: object) -> object:
+        """So an InferenceInfo read back from its own dump keeps a streamed response's token times."""
+        return _typed_response_metrics(value)
 
     @model_serializer(mode="wrap")
     def _omit_retry_fields_when_absent(self, handler: Any) -> dict[str, Any]:

@@ -13,6 +13,7 @@
 # limitations under the License.
 import argparse
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -33,6 +34,7 @@ def test_add_global_args_documents_every_flag() -> None:
         "analyze_labels",
         "analyze_rate",
         "analyze_latency_stat",
+        "analyze_group_by_labels",
         "log_level",
     }
     # One doc row per global flag, so a flag added through this helper cannot go undocumented.
@@ -166,3 +168,48 @@ def test_main_cli_keeps_other_value_errors(monkeypatch: pytest.MonkeyPatch, quie
 
     with pytest.raises(ValueError, match="bad value while plotting"):
         main.main_cli()
+
+
+# `inference-perf --analyze a --analyze-group-by-labels tenant tenant,priority` groups the requests
+# of "a" by those two label groups, then draws the charts as it does without the flag.
+def test_main_cli_groups_by_labels_before_charts(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
+    calls: list[tuple[str, list[str], object]] = []
+    monkeypatch.setattr(main, "analyze_label_slices", lambda dirs, groups: calls.append(("slices", dirs, groups)))
+    monkeypatch.setattr(
+        main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: calls.append(("charts", dirs, None))
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["inference-perf", "--analyze", "a", "--analyze-group-by-labels", "tenant", "tenant,priority"]
+    )
+
+    main.main_cli()
+
+    assert calls == [("slices", ["a"], ["tenant", "tenant,priority"]), ("charts", ["a"], None)]
+
+
+# Without --analyze-group-by-labels no grouping runs: only the charts are drawn.
+def test_main_cli_does_not_group_without_the_flag(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(main, "analyze_label_slices", lambda dirs, groups: calls.append("slices"))
+    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: calls.append("charts"))
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", "a"])
+
+    main.main_cli()
+
+    assert calls == ["charts"]
+
+
+# A report directory with no per-request report: main_cli exits with status 2 and names the
+# missing file as a usage error, without a traceback.
+def test_main_cli_reports_missing_per_request_report_as_usage_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], quiet_main: None, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", str(tmp_path), "--analyze-group-by-labels", "tenant"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main.main_cli()
+
+    assert exit_info.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "per_request_lifecycle_metrics.json not found" in stderr
+    assert "Traceback" not in stderr

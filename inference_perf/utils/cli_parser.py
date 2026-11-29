@@ -70,6 +70,15 @@ def add_global_args(
             default="mean",
         ),
         parser.add_argument(
+            "--analyze-group-by-labels",
+            nargs="+",
+            metavar="LABELS",
+            help="Group the requests of each --analyze report directory by request label and summarize each group. "
+            "Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and "
+            "per (tenant, priority) pair. Needs the per-request report of the run",
+            required=False,
+        ),
+        parser.add_argument(
             "--log-level", help="Logging level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
         ),
     ]

@@ -17,6 +17,7 @@ from argparse import ArgumentParser
 
 import yaml
 from inference_perf.analysis.analyze import AnalysisOptionError, analyze_reports
+from inference_perf.analysis.label_slices import analyze_label_slices
 from inference_perf.utils.mp_context import MP_CONTEXT, start_forkserver
 from typing import Callable, List, Optional, Sequence
 from inference_perf.client.modelserver.tgi_client import TGImodelServerClient
@@ -202,6 +203,9 @@ def main_cli() -> None:
 
     if args.analyze and len(args.analyze) > 0:
         try:
+            # Before the charts: grouping needs neither matplotlib nor the per-stage reports.
+            if args.analyze_group_by_labels:
+                analyze_label_slices(args.analyze, args.analyze_group_by_labels)
             analyze_reports(
                 args.analyze,
                 args.unified_analysis_dir,
