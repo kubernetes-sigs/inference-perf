@@ -78,3 +78,82 @@ async def test_otel_replay_records_request_labels() -> None:
     assert len(entries) == 6
     for entry in entries:
         assert entry["info"]["labels"] == {"provider": "openai", "tier": "default"}
+
+
+# Two shared-prefix users in multi-turn chat against the mock server, three turns each
+# (6 requests), with and without a request timeout shorter than the mock latency.
+# Expects the run to end with all 6 recorded: a turn that completes or times out hands
+# its session to the next turn.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_timeout, expected_error", [(None, None), (0.2, "TimeoutError")])
+async def test_multi_turn_sessions_run_every_turn(request_timeout: float | None, expected_error: str | None) -> None:
+    config = {
+        "data": {
+            "type": "shared_prefix",
+            "shared_prefix": {
+                "num_unique_system_prompts": 1,
+                "num_users_per_system_prompt": 2,
+                "system_prompt_len": 20,
+                "question_len": 10,
+                "output_len": 10,
+                "enable_multi_turn_chat": True,
+            },
+        },
+        "load": {
+            "type": "constant",
+            "stages": [{"rate": 2, "duration": 3}],
+            "num_workers": 1,
+            "worker_max_concurrency": 10,
+            "request_timeout": request_timeout,
+        },
+        "api": {"type": "completion"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=120)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    entries = result.reports["per_request_lifecycle_metrics.json"]
+    assert len(entries) == 6
+    for entry in entries:
+        assert (entry["error"] or {}).get("error_type") == expected_error
+
+
+# OTel replay of the two sample chains (3 chained events each) against the mock server,
+# with a request timeout shorter than the mock latency.
+# Expects the run to end with 2 entries, both TimeoutError: each chain's first event
+# times out and fails its session, so the 4 events after them are not sent.
+@pytest.mark.asyncio
+async def test_otel_replay_timeout_fails_the_session_and_ends_the_run() -> None:
+    config = {
+        "data": {
+            "type": "otel_trace_replay",
+            "otel_trace_replay": {
+                "trace_files": [
+                    str(_OTEL_TRACES / "simple_chain.json"),
+                    str(_OTEL_TRACES / "simple_chain_alt.json"),
+                ],
+                "use_static_model": True,
+                "static_model_name": "mock_model",
+            },
+        },
+        "load": {
+            "type": "trace_session_replay",
+            "stages": [{"concurrent_sessions": 2}],
+            "num_workers": 2,
+            "worker_max_concurrency": 4,
+            "request_timeout": 0.2,
+        },
+        "api": {"type": "chat"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=120)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    entries = result.reports["per_request_lifecycle_metrics.json"]
+    assert [entry["error"]["error_type"] for entry in entries] == ["TimeoutError"] * 2

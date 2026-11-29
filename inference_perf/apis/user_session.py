@@ -307,11 +307,20 @@ class UserSessionCompletionAPIData(CompletionAPIData):
         self.user_session.update_context(self.prompt + self.model_response)
         return inference_info
 
+    def on_completion(self, info: InferenceInfo) -> None:
+        # The mock client completes a request without a response, so it never reaches
+        # process_response. End the turn here with the empty response the mock stands
+        # for; otherwise the session's next turn waits forever. Only the mock client
+        # calls this. Subclasses that hold the turn longer in process_response
+        # (conversation replay's tool_call_latency_sec) do not do so here.
+        self.update_inference_info(info)
+        self.user_session.update_context(self.prompt + self.model_response)
+
     async def process_failure(
         self,
         response: Optional[ClientResponse],
         config: APIConfig,
-        tokenizer: CustomTokenizer,
+        tokenizer: Optional[CustomTokenizer],
         exception: Exception,
         lora_adapter: Optional[str] = None,
     ) -> Optional[InferenceInfo]:
