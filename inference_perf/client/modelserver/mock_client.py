@@ -122,7 +122,7 @@ class MockModelServerClient(ModelServerClient):
             self.metrics_collector.record_metric(
                 RequestLifecycleMetric(
                     stage_id=stage_id,
-                    request_data=str(data.to_request_body(effective_model_name, 3, False, False)),
+                    request_data=str(await data.to_request_body(effective_model_name, 3, False, False)),
                     info=self._recorded_info(data, lora_adapter, UnaryResponseMetrics(output_tokens=0)),
                     error=ErrorResponseInfo(
                         error_msg=str(e),

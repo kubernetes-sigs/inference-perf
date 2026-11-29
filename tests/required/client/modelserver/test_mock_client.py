@@ -82,12 +82,14 @@ async def test_cancelled_request_records_request_labels() -> None:
 
 
 # A labelled mock request with 1s latency under a 10ms timeout.
-# Expects the TimeoutError metric to carry the labels {"tenant": "a"}.
+# Expects the TimeoutError metric to carry the labels {"tenant": "a"} and the request body
+# {"prompt": "x"} as its request_data.
 @pytest.mark.asyncio
-async def test_timed_out_request_records_request_labels() -> None:
+async def test_timed_out_request_records_request_labels_and_body() -> None:
     collector = MagicMock()
     client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), timeout=0.01, mock_latency=1)
     data = MagicMock()
+    data.to_request_body = AsyncMock(return_value={"prompt": "x"})
     data.labels = {"tenant": "a"}
 
     await client.process_request(data, stage_id=0, scheduled_time=0.0)
@@ -95,6 +97,7 @@ async def test_timed_out_request_records_request_labels() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error.error_type == "TimeoutError"
     assert metric.info.labels == {"tenant": "a"}
+    assert metric.request_data == str({"prompt": "x"})
 
 
 # A mock request whose data carries no labels. Expects the recorded metric to have empty labels.
