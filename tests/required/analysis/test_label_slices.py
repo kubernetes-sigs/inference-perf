@@ -21,6 +21,7 @@ import pytest
 import yaml
 from rich.console import Console
 
+from inference_perf.analysis import label_slices
 from inference_perf.analysis.analyze import AnalysisOptionError
 from inference_perf.analysis.label_slices import (
     LABEL_SLICES_FILENAME,
@@ -118,6 +119,11 @@ def test_parse_label_groups() -> None:
     assert parse_label_groups(["tenant", "tenant", "tenant,tenant", "priority"]) == [["tenant"], ["priority"]]
     with pytest.raises(AnalysisOptionError, match="has an empty label"):
         parse_label_groups(["tenant,"])
+
+
+# "tenant,priority" and "priority,tenant" are the same grouping: it is kept once, in the order given first.
+def test_parse_label_groups_ignores_label_order() -> None:
+    assert parse_label_groups(["tenant,priority", "priority,tenant", "tenant"]) == [["tenant", "priority"], ["tenant"]]
 
 
 # Grouping by ["tenant", "priority"] keys each group by the value pair in that order, one group per pair seen.
@@ -219,6 +225,29 @@ def test_slo_of_a_failed_request_survives_the_report() -> None:
     assert "ttft_slo_sec" not in build_per_request_lifecycle_entry(unary, PerRequestFieldsConfig())
 
 
+# Each of the three per-request SLOs, set to 0.5s on the failed request, is written at the top level
+# of its entry and read back onto the metric.
+@pytest.mark.parametrize("slo_field", ["ttft_slo_sec", "tpot_slo_sec", "request_latency_slo_sec"])
+def test_each_slo_survives_the_report(slo_field: str) -> None:
+    failed = _run()[2].model_copy(update={"ttft_slo_sec": None, slo_field: 0.5})
+
+    entry = build_per_request_lifecycle_entry(failed, PerRequestFieldsConfig())
+
+    assert entry[slo_field] == 0.5
+    assert getattr(metric_from_per_request_entry(json.loads(json.dumps(entry))), slo_field) == 0.5
+
+
+# A report written with per_request_fields.request off has no request text: the entries load
+# with empty request data and the request size is reported as 0 bytes.
+def test_report_without_request_text_loads(tmp_path: Path) -> None:
+    _write_per_request(tmp_path, _run(), PerRequestFieldsConfig(request=False))
+
+    loaded = load_per_request_metrics(tmp_path)
+
+    assert [metric.request_data for metric in loaded] == [""] * 4
+    assert summarize_requests(loaded, [50]).successes["request_size_bytes"]["mean"] == 0.0
+
+
 # An entry as older runs wrote it, with the SLO only under computed_metrics and no scheduled_time:
 # the 0.5s SLO is read from computed_metrics and the scheduled time is the start time.
 def test_entry_from_an_older_run() -> None:
@@ -247,6 +276,27 @@ def test_unreadable_per_request_report(tmp_path: Path) -> None:
 
     _write_per_request(tmp_path, _run(), PerRequestFieldsConfig(info=False))
     with pytest.raises(AnalysisOptionError, match=r"(?s)info\n.*Field required.*per_request_fields\.info"):
+        load_per_request_metrics(tmp_path)
+
+
+# A per-request report that is JSON but not a list of entries is the same error, not a traceback:
+# a number (cannot be iterated), a list of numbers and an object (their items are not entries).
+@pytest.mark.parametrize("contents", ["5", "[1, 2]", '{"start_time": 0.0}'])
+def test_per_request_report_of_the_wrong_shape(tmp_path: Path, contents: str) -> None:
+    (tmp_path / PER_REQUEST_FILENAME).write_text(contents)
+    with pytest.raises(AnalysisOptionError, match=r"per_request_lifecycle_metrics\.json cannot be read"):
+        load_per_request_metrics(tmp_path)
+
+
+# A per-request report that exists but cannot be opened (permission denied) is the same error.
+def test_per_request_report_that_cannot_be_opened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_per_request(tmp_path, _run())
+
+    def denied(path: Path) -> None:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(label_slices, "open", denied, raising=False)
+    with pytest.raises(AnalysisOptionError, match=r"cannot be read as a per-request report.*Permission denied"):
         load_per_request_metrics(tmp_path)
 
 
@@ -354,11 +404,138 @@ def test_nothing_is_written_when_a_directory_cannot_be_read(tmp_path: Path) -> N
     assert not (good / LABEL_SLICES_FILENAME).exists()
 
 
+# The same report directory given twice is read and grouped once: one table is printed, not two.
+def test_report_directory_given_twice_is_grouped_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_per_request(tmp_path, _run())
+    console = _recorded_console(monkeypatch)
+
+    analyze_label_slices([str(tmp_path), str(tmp_path)], ["tenant"])
+
+    assert console.export_text().count("Summary by Request Labels") == 1
+
+
+# label_slices.json cannot be written because a directory already has that name: the error names
+# the file and says it cannot be written, instead of a traceback.
+def test_label_slices_file_that_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_per_request(tmp_path, _run())
+    _recorded_console(monkeypatch)
+    (tmp_path / LABEL_SLICES_FILENAME).mkdir()
+
+    with pytest.raises(AnalysisOptionError, match=r"label_slices\.json cannot be written"):
+        analyze_label_slices([str(tmp_path)], ["tenant"])
+
+
 # Groups are ordered by request count, largest first: tenant b (2 requests) comes before tenant a (1).
 def test_groups_are_ordered_by_request_count() -> None:
     metrics = [_req({"tenant": "a"}), _req({"tenant": "b"}), _req({"tenant": "b"})]
     slices = summarize_label_slices(metrics, ["tenant"], ReportConfig())
     assert [labels for labels, _ in slices] == [{"tenant": "b"}, {"tenant": "a"}]
+
+
+# A 0.5s request latency constraint in the run's report config, on a request that takes 1s: its group
+# has goodput metrics at 0%. With the default report config there are none.
+def test_goodput_constraints_of_the_run_apply_to_each_group() -> None:
+    metrics = [_req({"tenant": "a"}, response=UnaryResponseMetrics(output_tokens=4))]
+    report_config = ReportConfig(goodput=GoodputConfig(constraints={"request_latency": 0.5}))
+
+    ((_, constrained),) = summarize_label_slices(metrics, ["tenant"], report_config)
+    ((_, unconstrained),) = summarize_label_slices(metrics, ["tenant"], ReportConfig())
+
+    assert constrained.successes["goodput_metrics"]["goodput_percentage"] == 0.0
+    assert "goodput_metrics" not in unconstrained.successes
+
+
+# One 1s request whose response the client counted as 4 output tokens and the server as 8: the group
+# reports 4 output tokens/s by default and 8 with the run's use_server_output_tokens.
+@pytest.mark.parametrize(("use_server_output_tokens", "tokens_per_sec"), [(False, 4.0), (True, 8.0)])
+def test_use_server_output_tokens_of_the_run_applies(use_server_output_tokens: bool, tokens_per_sec: float) -> None:
+    response = UnaryResponseMetrics(output_tokens=4, server_usage={"completion_tokens": 8})
+    report_config = ReportConfig.model_validate({"request_lifecycle": {"use_server_output_tokens": use_server_output_tokens}})
+
+    ((_, summary),) = summarize_label_slices([_req({"tenant": "a"}, response=response)], ["tenant"], report_config)
+
+    assert summary.successes["throughput"]["output_tokens_per_sec"] == pytest.approx(tokens_per_sec)
+
+
+# Two HTTP 500 failures with different messages and the run's max_error_messages at 1: the group
+# counts both failures and keeps one message.
+def test_max_error_messages_of_the_run_applies() -> None:
+    metrics = [
+        _req({"tenant": "a"}, error=ErrorResponseInfo(error_type="HTTP Error 500", error_msg=message))
+        for message in ("first", "second")
+    ]
+    report_config = ReportConfig.model_validate({"request_lifecycle": {"max_error_messages": 1}})
+
+    ((_, summary),) = summarize_label_slices(metrics, ["tenant"], report_config)
+
+    by_label = summary.failures["by_label"]
+    assert sum(label["count"] for label in by_label.values()) == 2
+    assert sum(len(label["messages"]) for label in by_label.values()) == 1
+
+
+# A streamed response with no token ids cannot be compared with the server's count without a tokenizer,
+# so its group reports token_count_mismatches as None, not 0. A group of unary responses, which the run
+# does not check either, keeps 0, and so does a group whose streamed response returned token ids.
+def test_token_count_mismatches_is_none_for_unchecked_responses() -> None:
+    with_ids = _streamed(0.0, 0.2)
+    with_ids.token_ids_returned = True
+    metrics = [
+        _req({"tenant": "unchecked"}, response=_streamed(0.0, 0.2)),
+        _req({"tenant": "unary"}, response=UnaryResponseMetrics(output_tokens=4)),
+        _req({"tenant": "ids"}, response=with_ids),
+    ]
+
+    slices = summarize_label_slices(metrics, ["tenant"], ReportConfig())
+
+    counts = {labels["tenant"]: summary.successes["token_count_mismatches"] for labels, summary in slices}
+    assert counts == {"unchecked": None, "unary": 0, "ids": 0}
+    assert [summary.successes["tool_token_count_mismatches"] for _, summary in slices] == [0, 0, 0]
+
+
+# A group with one streamed response that returned token ids and mismatches the server count (3 token
+# times against 7) and one streamed response with no token ids: the mismatch found is kept, so the count is 1.
+def test_token_count_mismatch_found_is_kept_next_to_an_unchecked_response() -> None:
+    mismatched = _streamed(0.0, 0.2)
+    mismatched.token_ids_returned = True
+    mismatched.server_usage = {"completion_tokens": 7}
+    metrics = [_req({"tenant": "a"}, response=mismatched), _req({"tenant": "a"}, response=_streamed(0.0, 0.2))]
+
+    ((_, summary),) = summarize_label_slices(metrics, ["tenant"], ReportConfig())
+
+    assert summary.successes["token_count_mismatches"] == 1
+
+
+# The tool call counter is marked on its own: a streamed tool call response with no token ids makes
+# tool_token_count_mismatches None and leaves token_count_mismatches at 0.
+def test_tool_token_count_mismatches_is_none_for_unchecked_tool_responses() -> None:
+    tool_response = _streamed(0.0, 0.2)
+    tool_response.has_tool_calls = True
+
+    ((_, summary),) = summarize_label_slices([_req({"tenant": "a"}, response=tool_response)], ["tenant"], ReportConfig())
+
+    assert summary.successes["tool_token_count_mismatches"] is None
+    assert summary.successes["token_count_mismatches"] == 0
+
+
+# A failed streamed response is not compared in the run either: next to a unary success it leaves
+# the group's token_count_mismatches at 0.
+def test_failed_response_does_not_mark_the_count_unchecked() -> None:
+    metrics = [
+        _req({"tenant": "a"}, response=UnaryResponseMetrics(output_tokens=4)),
+        _req({"tenant": "a"}, response=_streamed(0.0, 0.2), error=_HTTP_500),
+    ]
+
+    ((_, summary),) = summarize_label_slices(metrics, ["tenant"], ReportConfig())
+
+    assert summary.successes["token_count_mismatches"] == 0
+
+
+# Tenant a with one success and one HTTP 500: its row shows a 50.0% error rate.
+def test_table_row_shows_the_error_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = _recorded_console(monkeypatch)
+    metrics = [_req({"tenant": "a"}, response=UnaryResponseMetrics(output_tokens=4)), _req({"tenant": "a"}, error=_HTTP_500)]
+    print_label_slice_table(summarize_label_slices(metrics, ["tenant"], ReportConfig()))
+    assert "50.0%" in console.export_text()
 
 
 # A streamed tenant-a request with a 0.2s TTFT: its row shows 1 request, 0.0% errors and 200.0 ms TTFT,

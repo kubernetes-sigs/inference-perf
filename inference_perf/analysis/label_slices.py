@@ -29,7 +29,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from inference_perf.analysis.analyze import AnalysisOptionError
-from inference_perf.apis import RequestLifecycleMetric
+from inference_perf.apis import RequestLifecycleMetric, StreamedResponseMetrics
 from inference_perf.config import ReportConfig
 from inference_perf.reportgen.base import ResponsesSummary, metric_from_per_request_entry, summarize_requests
 from inference_perf.reportgen.validation import CONFIG_FILENAME, PER_REQUEST_FILENAME
@@ -50,15 +50,17 @@ LabelSlice = tuple[dict[str, str], ResponsesSummary]
 
 
 def parse_label_groups(specs: List[str]) -> List[List[str]]:
-    """Turn each "key,key" argument into one grouping of label keys. A repeated label or grouping is kept once."""
-    groups: List[List[str]] = []
+    """Turn each "key,key" argument into one grouping of label keys. A repeated label or grouping is kept once.
+
+    The same labels in another order are the same grouping: the first order given is kept.
+    """
+    groups: dict[frozenset[str], List[str]] = {}
     for spec in specs:
         group = list(dict.fromkeys(key.strip() for key in spec.split(",")))
         if not all(group):
             raise AnalysisOptionError(f"Label group '{spec}' has an empty label. Give label names separated by commas.")
-        if group not in groups:
-            groups.append(group)
-    return groups
+        groups.setdefault(frozenset(group), group)
+    return list(groups.values())
 
 
 def group_metrics_by_labels(
@@ -101,6 +103,24 @@ def load_report_config(report_dir: Path) -> ReportConfig:
         return ReportConfig()
 
 
+def _mark_unchecked_token_counts(summary: ResponsesSummary, group: List[RequestLifecycleMetric]) -> None:
+    """Set a token count mismatch counter that is 0 to None when the group has a response it could not check.
+
+    With no tokenizer, summarize_requests compares only the responses that returned token ids
+    with the server count. A 0 for the others would read as a check that passed. A count
+    above 0 is kept: those mismatches were found.
+    """
+    streamed = [
+        metric.info.response_metrics
+        for metric in group
+        if metric.error is None and isinstance(metric.info.response_metrics, StreamedResponseMetrics)
+    ]
+    for counter, has_tool_calls in (("token_count_mismatches", False), ("tool_token_count_mismatches", True)):
+        unchecked = any(not r.token_ids_returned for r in streamed if r.has_tool_calls == has_tool_calls)
+        if unchecked and summary.successes[counter] == 0:
+            summary.successes[counter] = None
+
+
 def summarize_label_slices(
     metrics: List[RequestLifecycleMetric], label_keys: List[str], report_config: ReportConfig
 ) -> List[LabelSlice]:
@@ -109,19 +129,17 @@ def summarize_label_slices(
     Token times are used as the run wrote them: nothing is tokenized again.
     """
     options = report_config.request_lifecycle
-    slices = [
-        (
-            dict(zip(label_keys, label_values, strict=True)),
-            summarize_requests(
-                group,
-                options.percentiles,
-                goodput_config=report_config.goodput,
-                use_server_output_tokens=options.use_server_output_tokens,
-                max_error_messages=options.max_error_messages,
-            ),
+    slices: List[LabelSlice] = []
+    for label_values, group in group_metrics_by_labels(metrics, label_keys).items():
+        summary = summarize_requests(
+            group,
+            options.percentiles,
+            goodput_config=report_config.goodput,
+            use_server_output_tokens=options.use_server_output_tokens,
+            max_error_messages=options.max_error_messages,
         )
-        for label_values, group in group_metrics_by_labels(metrics, label_keys).items()
-    ]
+        _mark_unchecked_token_counts(summary, group)
+        slices.append((dict(zip(label_keys, label_values, strict=True)), summary))
     return sorted(slices, key=lambda labelled: labelled[1].load_summary["count"], reverse=True)
 
 
@@ -175,14 +193,14 @@ def print_label_slice_table(slices: List[LabelSlice]) -> None:
 def analyze_label_slices(report_dirs: List[str], group_specs: List[str]) -> None:
     """Group each run's requests by label, print a table per grouping and write label_slices.json into the report directory.
 
-    Every report directory is read and checked before anything is written.
+    Every report directory is read and checked before anything is written. A directory given twice is grouped once.
 
     Raises:
         AnalysisOptionError: If a label group is empty, a per-request report cannot be read,
-            or a run has no request with one of the labels.
+            a run has no request with one of the labels, or label_slices.json cannot be written.
     """
     groups = parse_label_groups(group_specs)
-    runs = [(Path(report_dir), load_per_request_metrics(Path(report_dir))) for report_dir in report_dirs]
+    runs = [(Path(report_dir), load_per_request_metrics(Path(report_dir))) for report_dir in dict.fromkeys(report_dirs)]
     for report_path, metrics in runs:
         # A label no request carries would give one group holding the whole run, which reads
         # as a breakdown and is not one. Most often it is a typo.
@@ -202,6 +220,9 @@ def analyze_label_slices(report_dirs: List[str], group_specs: List[str]) -> None
             print_label_slice_table(slices)
             written += [{"labels": labels, **summary.model_dump()} for labels, summary in slices]
         output_path = report_path / LABEL_SLICES_FILENAME
-        with open(output_path, "w") as f:
-            json.dump(written, f, indent=2)
+        try:
+            with open(output_path, "w") as f:
+                json.dump(written, f, indent=2)
+        except OSError as e:
+            raise AnalysisOptionError(f"{output_path} cannot be written: {e}") from e
         logger.info(f"Wrote {len(written)} label groups over {len(metrics)} requests to {output_path}")

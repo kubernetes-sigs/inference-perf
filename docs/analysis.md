@@ -72,7 +72,7 @@ The grouping reads `per_request_lifecycle_metrics.json`, so the run must have `r
 - Percentiles, goodput constraints, `use_server_output_tokens` and `max_error_messages` are read from the `config.yaml` in the report directory. If it is missing, the defaults are used.
 - A request with no value for a listed label is counted under the value `default`. If no request in the run has the label, the command stops with an error that lists the labels the run has.
 - Rates such as requests per second are computed over the time from a group's first request start to its last request end, as they are in the per-adapter reports. A group that was active for part of the run is not measured against the whole run.
-- Token times are used as the run wrote them. Nothing is tokenized again, so `token_count_mismatches` only counts responses that returned token ids. For other responses it is 0.
+- Token times are used as the run wrote them. Nothing is tokenized again, so only responses that returned token ids are compared with the server's token count. A group with a streamed response that returned no token ids reports `token_count_mismatches` as `null` where it would report 0, since that response was not checked. A count above 0 is kept. `tool_token_count_mismatches` does the same for responses with tool calls.
 - Runs made before `scheduled_time` was written on each per-request entry report a schedule delay of 0.
 - Goodput from per-request SLO headers needs the SLO of every request. Runs made before these were written on each per-request entry only have them for successful requests, and only with `per_request_fields.computed_metrics: true`.
 
