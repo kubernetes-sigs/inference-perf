@@ -81,19 +81,18 @@ class MockModelServerClient(ModelServerClient):
     async def process_request(
         self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
     ) -> None:
-        start = time.perf_counter()
         logger.debug("Processing mock request for stage %d", stage_id)
         effective_model_name = lora_adapter if lora_adapter else "mock_model"
-        request_data = ""
+        # Built before the simulated latency and outside the try block, as the real client
+        # builds it before sending. Session data waits here for its session's turn and
+        # holds it until on_completion or process_failure below, so a session's turns run
+        # one at a time. A request cancelled while it waits is not recorded and holds no
+        # turn; one cancelled later gives its turn back when the worker finishes its task
+        # (on_request_finished). The clock starts once the body is built, so the wait for
+        # a turn is not reported as latency.
+        request_data = str(await data.to_request_body(effective_model_name, 3, False, False))
+        start = time.perf_counter()
         try:
-            # Built before the simulated latency, as the real client builds it before
-            # sending. Session data waits here for its session's turn and holds it until
-            # on_completion or process_failure below, so a session's turns run one at a
-            # time. A cancelled request gives its turn back when the worker finishes its
-            # task (on_request_finished). The clock restarts once the body is built, so
-            # the wait for a turn is not reported as latency.
-            request_data = str(await data.to_request_body(effective_model_name, 3, False, False))
-            start = time.perf_counter()
             if self.timeout and self.timeout < self.mock_latency:
                 await asyncio.sleep(self.timeout)
                 raise asyncio.exceptions.TimeoutError()
@@ -116,9 +115,7 @@ class MockModelServerClient(ModelServerClient):
             )
         except asyncio.CancelledError:
             # Cancelled at stage teardown while in flight: record it, as the real
-            # client does, then let the cancellation through. A request cancelled while
-            # still waiting for its session's turn is recorded too, with no body and
-            # timed from its arrival; the real client records nothing for those.
+            # client does, then let the cancellation through.
             self.metrics_collector.record_metric(
                 RequestLifecycleMetric(
                     stage_id=stage_id,
