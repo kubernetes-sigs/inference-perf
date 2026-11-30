@@ -803,7 +803,6 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                 self._session_tokens[session_id] = received_token
                         enqueue_pending = False
                         enqueue_body = ""
-                        enqueue_headers: Dict[str, str] = {}
                         try:
                             if self.client.api_config.streaming and response.status == 200:
                                 info = await data.process_response(
@@ -818,7 +817,6 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                 response_content = info.extra_info.pop("raw_response", "") if info else ""
                             elif response.status == 202 and polling_cfg is not None:
                                 enqueue_body = await response.text()
-                                enqueue_headers = {k: v for k, v in response.headers.items()}
                                 enqueue_pending = True
                             else:
                                 # Read response body once to avoid double-read issue
@@ -906,7 +904,6 @@ class openAIModelServerClientSession(ModelServerClientSession):
                             data=data,
                             polling_cfg=polling_cfg,
                             enqueue_body=enqueue_body,
-                            enqueue_headers=enqueue_headers,
                             request_headers=headers,
                             attempt_start=attempt_start,
                             lora_adapter=lora_adapter,
@@ -1071,14 +1068,13 @@ class openAIModelServerClientSession(ModelServerClientSession):
         data: InferenceAPIData,
         polling_cfg: AsyncPollingConfig,
         enqueue_body: str,
-        enqueue_headers: Mapping[str, str],
         request_headers: Mapping[str, str],
         attempt_start: float,
         lora_adapter: Optional[str],
     ) -> Tuple[
         Optional[aiohttp.ClientResponse], str, Optional[InferenceInfo], Optional[ErrorResponseInfo], Optional[Exception]
     ]:
-        req_id = _extract_async_request_id(enqueue_body, enqueue_headers, polling_cfg)
+        req_id = _extract_async_request_id(enqueue_body, polling_cfg)
         if not req_id:
             err = ErrorResponseInfo(
                 error_msg=enqueue_body or "202 Accepted response missing request ID",
@@ -1098,12 +1094,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
         rendered = polling_cfg.poll_url_template.replace("{id}", encoded_id)
         poll_url = f"{self.client.uri.rstrip('/')}{rendered}"
 
-        excluded = {h.lower() for h in polling_cfg.exclude_request_headers} | {"content-type"}
-        poll_headers: Dict[str, str] = {k: v for k, v in request_headers.items() if k.lower() not in excluded}
+        poll_headers: Dict[str, str] = {k: v for k, v in request_headers.items() if k.lower() != "content-type"}
 
         # Treat client.timeout == 0 as no timeout, matching openAIModelServerClientSession.__init__.
-        default_timeout = self.client.timeout if self.client.timeout else None
-        max_poll = polling_cfg.max_poll_duration_sec if polling_cfg.max_poll_duration_sec is not None else default_timeout
+        max_poll = self.client.timeout if self.client.timeout else None
         poll_deadline = (attempt_start + max_poll) if max_poll is not None else None
 
         while True:
@@ -1245,29 +1239,23 @@ def extract_request_slo_thresholds(
 
 def _extract_async_request_id(
     enqueue_body: str,
-    enqueue_headers: Mapping[str, str],
     polling_cfg: AsyncPollingConfig,
 ) -> Optional[str]:
-    """Extract the enqueued request ID from a 202 JSON body or fallback response header."""
-    if enqueue_body.strip():
-        try:
-            parsed = json.loads(enqueue_body)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, dict):
-            node: object = parsed
-            for part in polling_cfg.id_json_field.split("."):
-                if isinstance(node, dict) and part in node:
-                    node = node[part]
-                else:
-                    node = None
-                    break
-            if isinstance(node, (str, int)) and not isinstance(node, bool) and str(node):
-                return str(node)
-
-    if polling_cfg.response_id_header:
-        target = polling_cfg.response_id_header.lower()
-        for k, v in enqueue_headers.items():
-            if k.lower() == target and v:
-                return v
+    """Extract the enqueued request ID from a 202 JSON response body."""
+    if not enqueue_body.strip():
+        return None
+    try:
+        parsed = json.loads(enqueue_body)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    node: object = parsed
+    for part in polling_cfg.id_json_field.split("."):
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None
+    if isinstance(node, (str, int)) and not isinstance(node, bool) and str(node):
+        return str(node)
     return None

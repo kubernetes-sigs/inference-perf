@@ -108,7 +108,7 @@ class RerankConfig(StrictBaseModel):
 
 
 class AsyncPollingConfig(StrictBaseModel):
-    """Polling options for asynchronous 202-Accepted enqueue endpoints."""
+    """Experimental polling options for asynchronous 202-Accepted enqueue endpoints."""
 
     poll_url_template: str = Field(
         default="/v1/requests/{id}",
@@ -119,23 +119,10 @@ class AsyncPollingConfig(StrictBaseModel):
         min_length=1,
         description="Dot-separated JSON field in the 202 response body carrying the request ID.",
     )
-    response_id_header: Optional[str] = Field(
-        default=None,
-        description="Optional response header fallback used to extract the request ID when id_json_field is absent from the 202 body.",
-    )
     poll_interval_sec: float = Field(
         default=0.5,
         gt=0.0,
         description="Seconds between GET status polls while the server answers 202.",
-    )
-    max_poll_duration_sec: Optional[float] = Field(
-        default=None,
-        gt=0.0,
-        description="Maximum seconds from enqueue dispatch until a terminal poll response before failing with TimeoutError. Must exceed poll_interval_sec. Defaults to load.request_timeout when unset.",
-    )
-    exclude_request_headers: list[str] = Field(
-        default_factory=list,
-        description="Request header names (case-insensitive) omitted from GET poll requests while forwarding remaining headers such as tenant and auth.",
     )
 
     @model_validator(mode="after")
@@ -144,8 +131,6 @@ class AsyncPollingConfig(StrictBaseModel):
             raise ValueError("poll_url_template must contain '{id}'")
         if not self.poll_url_template.startswith("/"):
             raise ValueError("poll_url_template must start with '/'")
-        if self.max_poll_duration_sec is not None and self.max_poll_duration_sec <= self.poll_interval_sec:
-            raise ValueError("max_poll_duration_sec must be greater than poll_interval_sec")
         return self
 
 
@@ -180,7 +165,7 @@ class APIConfig(StrictBaseModel):
     )
     async_polling: Optional[AsyncPollingConfig] = Field(
         default=None,
-        description="Async 202-Accepted enqueue and GET status polling options (e.g. llm-d Coordinator async-broker enqueue mode).",
+        description="Experimental: async 202-Accepted enqueue and GET status polling options (config keys may change until #800 and #909 settle).",
     )
     response_format: Optional[ResponseFormat] = Field(
         default=None, description="Structured output settings sent as the 'response_format' request parameter."

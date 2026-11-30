@@ -93,11 +93,12 @@ async def _make_session(client: MagicMock) -> tuple[openAIModelServerClientSessi
     return session, mock_http
 
 
-# Validate AsyncPollingConfig defaults, relative-path requirement, max > interval check, and streaming incompatibility.
+# Validate AsyncPollingConfig defaults, relative-path requirement, and streaming incompatibility.
 def test_async_polling_config_validation_and_defaults() -> None:
     defaults = AsyncPollingConfig()
-    assert defaults.exclude_request_headers == []
-    assert defaults.response_id_header is None
+    assert defaults.poll_url_template == "/v1/requests/{id}"
+    assert defaults.id_json_field == "id"
+    assert defaults.poll_interval_sec == 0.5
 
     with pytest.raises(ValueError, match="must contain '\\{id\\}'"):
         AsyncPollingConfig(poll_url_template="/v1/requests/static")
@@ -108,12 +109,6 @@ def test_async_polling_config_validation_and_defaults() -> None:
     with pytest.raises(ValueError, match="poll_url_template must start with '/'"):
         AsyncPollingConfig(poll_url_template="https://other.host/v1/requests/{id}")
 
-    with pytest.raises(ValueError, match="max_poll_duration_sec must be greater than poll_interval_sec"):
-        AsyncPollingConfig(poll_interval_sec=1.0, max_poll_duration_sec=1.0)
-
-    with pytest.raises(ValueError, match="max_poll_duration_sec must be greater than poll_interval_sec"):
-        AsyncPollingConfig(poll_interval_sec=2.0, max_poll_duration_sec=1.0)
-
     with pytest.raises(ValueError, match="streaming is not supported when async_polling is configured"):
         APIConfig(
             type=APIType.Completion,
@@ -122,36 +117,26 @@ def test_async_polling_config_validation_and_defaults() -> None:
         )
 
 
-# Cover every branch of _extract_async_request_id: nested fields, non-dict intermediate, empty id, booleans, and header fallback.
+# Cover every branch of _extract_async_request_id: nested fields, non-dict intermediate, empty id, booleans, and invalid JSON.
 def test_extract_async_request_id_variants() -> None:
-    nested_cfg = AsyncPollingConfig(id_json_field="data.job_id", response_id_header="x-request-id")
-    assert _extract_async_request_id(json.dumps({"data": {"job_id": "req-7"}}), {}, nested_cfg) == "req-7"
-    assert _extract_async_request_id(json.dumps({"data": {"job_id": 123}}), {}, nested_cfg) == "123"
+    nested_cfg = AsyncPollingConfig(id_json_field="data.job_id")
+    assert _extract_async_request_id(json.dumps({"data": {"job_id": "req-7"}}), nested_cfg) == "req-7"
+    assert _extract_async_request_id(json.dumps({"data": {"job_id": 123}}), nested_cfg) == "123"
     # Non-dict intermediate node must not crash and returns None.
-    assert _extract_async_request_id(json.dumps({"data": 5}), {}, nested_cfg) is None
+    assert _extract_async_request_id(json.dumps({"data": 5}), nested_cfg) is None
     # Boolean values must not be coerced via isinstance(True, int).
-    assert _extract_async_request_id(json.dumps({"data": {"job_id": True}}), {}, nested_cfg) is None
-    # Empty-string JSON id falls back to response_id_header when configured.
-    flat_cfg = AsyncPollingConfig(id_json_field="id", response_id_header="x-request-id")
-    assert _extract_async_request_id(json.dumps({"id": ""}), {"X-Request-Id": "hdr-from-empty-id"}, flat_cfg) == (
-        "hdr-from-empty-id"
-    )
-    # Non-matching header before the id header is skipped; malformed JSON falls back to case-insensitive header.
-    assert (
-        _extract_async_request_id(
-            "not-json",
-            {"X-Other": "ignored", "X-Request-Id": "hdr-9"},
-            nested_cfg,
-        )
-        == "hdr-9"
-    )
-    # Empty header value is ignored and returns None.
-    assert _extract_async_request_id("{}", {"X-Request-Id": ""}, nested_cfg) is None
-    # Missing from both body and header returns None.
-    assert _extract_async_request_id("{}", {}, nested_cfg) is None
+    assert _extract_async_request_id(json.dumps({"data": {"job_id": True}}), nested_cfg) is None
+    # Empty-string JSON id returns None.
+    flat_cfg = AsyncPollingConfig(id_json_field="id")
+    assert _extract_async_request_id(json.dumps({"id": ""}), flat_cfg) is None
+    # Empty body, malformed JSON, non-object JSON, and missing field all return None.
+    assert _extract_async_request_id("   ", flat_cfg) is None
+    assert _extract_async_request_id("not-json", nested_cfg) is None
+    assert _extract_async_request_id("[1, 2, 3]", flat_cfg) is None
+    assert _extract_async_request_id("{}", nested_cfg) is None
 
 
-# Poll a 202 enqueue response until 200, preserving tenant/auth headers, dropping excluded headers, and skipping process_failure.
+# Poll a 202 enqueue response until 200, preserving tenant/auth headers, omitting content-type, and skipping process_failure.
 @pytest.mark.asyncio
 async def test_enqueue_202_polls_until_200_and_preserves_tenant_header() -> None:
     api_cfg = APIConfig(
@@ -165,7 +150,6 @@ async def test_enqueue_202_polls_until_200_and_preserves_tenant_header() -> None
         async_polling=AsyncPollingConfig(
             poll_url_template="/v1/requests/{id}",
             poll_interval_sec=0.005,
-            exclude_request_headers=["x-llm-d-async-mode"],
         ),
     )
     client = _make_mock_client(api_cfg)
@@ -208,7 +192,6 @@ async def test_enqueue_202_polls_until_200_and_preserves_tenant_header() -> None
     assert poll_url == "http://gateway:8081/v1/requests/job%2F4217"
     assert poll_headers.get("x-llm-d-tenant") == "premium"
     assert poll_headers.get("Authorization") == "Bearer secret-key"
-    assert "x-llm-d-async-mode" not in {k.lower() for k in poll_headers}
     assert "content-type" not in {k.lower() for k in poll_headers}
     assert isinstance(poll_timeout, aiohttp.ClientTimeout)
 
@@ -317,12 +300,9 @@ async def test_enqueue_202_final_poll_at_deadline_catches_late_200() -> None:
     api_cfg = APIConfig(
         type=APIType.Completion,
         streaming=False,
-        async_polling=AsyncPollingConfig(
-            poll_interval_sec=0.03,
-            max_poll_duration_sec=0.05,
-        ),
+        async_polling=AsyncPollingConfig(poll_interval_sec=0.03),
     )
-    client = _make_mock_client(api_cfg, timeout=5.0)
+    client = _make_mock_client(api_cfg, timeout=0.05)
     session, mock_http = await _make_session(client)
 
     mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-late-ok"}))
@@ -358,7 +338,7 @@ async def test_enqueue_202_final_poll_at_deadline_catches_late_200() -> None:
     assert recorded.error is None
 
 
-# Record InvalidEnqueueResponse without polling when a 202 response contains neither JSON ID nor fallback header.
+# Record InvalidEnqueueResponse without polling when a 202 response body contains no request ID.
 @pytest.mark.asyncio
 async def test_enqueue_202_missing_request_id_records_invalid_enqueue_response() -> None:
     api_cfg = APIConfig(
@@ -391,21 +371,12 @@ async def test_enqueue_202_terminal_504_deadline_exceeded_is_not_retried() -> No
             "x-llm-d-tenant": "batch",
             "x-llm-d-request-timeout-seconds": "10",
         },
-        async_polling=AsyncPollingConfig(
-            poll_interval_sec=0.005,
-            response_id_header="x-request-id",
-            exclude_request_headers=["x-llm-d-async-mode"],
-        ),
+        async_polling=AsyncPollingConfig(poll_interval_sec=0.005),
     )
     client = _make_mock_client(api_cfg)
     session, mock_http = await _make_session(client)
 
-    # Body has no id, so opt-in response_id_header ('x-request-id') fallback is exercised too.
-    mock_http.post.return_value = _MockHttpContext(
-        202,
-        "{}",
-        headers={"X-Request-Id": "job-expired-99"},
-    )
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-expired-99"}))
     mock_http.get.return_value = _MockHttpContext(
         504,
         json.dumps({"error": {"code": "DEADLINE_EXCEEDED", "message": "deadline exceeded"}}),
@@ -475,7 +446,7 @@ async def test_enqueue_202_invalid_response_error_preserves_raw_content() -> Non
     assert recorded.response_data == "raw-server-bytes"
 
 
-# Record ValueError and retain the original poll_body when a non-InvalidResponseError is raised on a 200 poll.
+# Record JSONDecodeError and retain the original poll_body when a non-InvalidResponseError is raised on a 200 poll.
 @pytest.mark.asyncio
 async def test_enqueue_202_non_invalid_response_error_keeps_poll_body() -> None:
     api_cfg = APIConfig(
@@ -504,12 +475,9 @@ async def test_enqueue_202_poll_timeout_records_timeout_error() -> None:
     api_cfg = APIConfig(
         type=APIType.Completion,
         streaming=False,
-        async_polling=AsyncPollingConfig(
-            poll_interval_sec=0.01,
-            max_poll_duration_sec=0.025,
-        ),
+        async_polling=AsyncPollingConfig(poll_interval_sec=0.01),
     )
-    client = _make_mock_client(api_cfg, timeout=5.0)
+    client = _make_mock_client(api_cfg, timeout=0.025)
     session, mock_http = await _make_session(client)
 
     mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-stuck"}))
@@ -525,18 +493,15 @@ async def test_enqueue_202_poll_timeout_records_timeout_error() -> None:
     assert recorded.error.error_type == "TimeoutError"
 
 
-# Record TimeoutError immediately before polling if the 202 enqueue itself exhausted max_poll_duration_sec.
+# Record TimeoutError immediately before polling if the 202 enqueue itself exhausted load.request_timeout.
 @pytest.mark.asyncio
 async def test_enqueue_202_deadline_already_expired_skips_poll() -> None:
     api_cfg = APIConfig(
         type=APIType.Completion,
         streaming=False,
-        async_polling=AsyncPollingConfig(
-            poll_interval_sec=0.01,
-            max_poll_duration_sec=0.02,
-        ),
+        async_polling=AsyncPollingConfig(poll_interval_sec=0.01),
     )
-    client = _make_mock_client(api_cfg, timeout=5.0)
+    client = _make_mock_client(api_cfg, timeout=0.02)
     session, mock_http = await _make_session(client)
 
     mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-slow-post"}), delay_sec=0.04)
@@ -556,9 +521,9 @@ async def test_enqueue_202_cancelled_during_poll_records_cancelled_and_reraises(
     api_cfg = APIConfig(
         type=APIType.Completion,
         streaming=False,
-        async_polling=AsyncPollingConfig(poll_interval_sec=5.0, max_poll_duration_sec=30.0),
+        async_polling=AsyncPollingConfig(poll_interval_sec=5.0),
     )
-    client = _make_mock_client(api_cfg)
+    client = _make_mock_client(api_cfg, timeout=30.0)
     session, mock_http = await _make_session(client)
 
     mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-cancel"}))

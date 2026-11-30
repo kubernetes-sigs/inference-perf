@@ -122,8 +122,6 @@ async def test_async_polling_e2e_202_to_200_and_504() -> None:
                     "async_polling": {
                         "poll_url_template": "/v1/requests/{id}",
                         "poll_interval_sec": 0.05,
-                        "max_poll_duration_sec": 5.0,
-                        "exclude_request_headers": ["x-llm-d-async-mode"],
                     },
                 },
                 "data": {"type": "mock"},
@@ -131,6 +129,7 @@ async def test_async_polling_e2e_202_to_200_and_504() -> None:
                     "type": "constant",
                     "stages": [{"rate": 3, "duration": 2}],
                     "num_workers": 1,
+                    "request_timeout": 5.0,
                     "request_retries": 2,
                 },
                 "server": {
@@ -159,7 +158,6 @@ async def test_async_polling_e2e_202_to_200_and_504() -> None:
     for hdrs in gateway.poll_headers:
         lower = {k.lower(): v for k, v in hdrs.items()}
         assert lower.get("x-llm-d-tenant") == "batch"
-        assert "x-llm-d-async-mode" not in lower
         assert "content-type" not in lower
 
     summary = result.reports["summary_lifecycle_metrics.json"]
