@@ -526,8 +526,8 @@ def _as_request_id(candidate: object) -> Optional[str]:
 def _read_server_request_id(headers: Mapping[str, str], body: str) -> Optional[str]:
     """Return the ``id`` in the body, from the first streamed event that has one, else the ``x-request-id`` header."""
     for data in _iter_response_objects(body):
-        # Anthropic's message_start nests the ID in message.
-        for source in (data, data.get("message")):
+        # Anthropic's message_start nests the ID in message, SGLang's /generate in meta_info.
+        for source in (data, data.get("message"), data.get("meta_info")):
             request_id = _as_request_id(source.get("id")) if isinstance(source, dict) else None
             if request_id is not None:
                 return request_id

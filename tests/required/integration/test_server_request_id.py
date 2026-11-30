@@ -18,18 +18,21 @@ holds, rather than in each API's parser. These tests drive the real client and t
 real response parsers against a fake that sends a complete, verbatim body, and assert
 the ID on the recorded metric: for each valid SSE framing, for a stream that opens
 with an event carrying no ID, for a 200 that the client records as an in-band error,
-and for each trace-replay API data, which builds its own ``InferenceInfo`` and so is
-where an ID copied by hand used to go missing (#686).
+for each trace-replay API data, which builds its own ``InferenceInfo`` and so is where
+an ID copied by hand used to go missing (#686), and for SGLang's /generate, which nests
+the ID in ``meta_info``.
 """
 
 import json
 
 import pytest
 
+from fake_sglang_server import FakeSGLangServer
 from fake_truncating_server import TruncatingSSEServer
 from openai_client_harness import ConcreteOpenAIClient, run_request_against
 
 from inference_perf.apis.chat import ChatMessage
+from inference_perf.apis.sglang_generate import SGLangGenerateAPIData
 from inference_perf.config import APIConfig, APIType
 from inference_perf.datagen.replay.replay_graph_session_datagen import (
     EventOutputRegistry,
@@ -211,3 +214,18 @@ async def test_server_request_id_read_for_each_replay_api_data(
 
     assert metric.error is None
     assert metric.server_request_id == expected
+
+
+# SGLang /generate, streamed and unary, against a fake whose meta_info carries id "fake"
+# and that sends no x-request-id. Each must record server_request_id "fake".
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "unary"])
+async def test_server_request_id_read_from_sglang_meta_info(streaming: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """/generate has no top-level ``id``, so the ID must be read from ``meta_info``."""
+    monkeypatch.setattr(ConcreteOpenAIClient, "get_supported_apis", lambda self: [APIType.SGLangGenerate])
+    api_config = APIConfig(type=APIType.SGLangGenerate, streaming=streaming)
+    async with FakeSGLangServer(["hello"], incremental=False) as server:
+        metric = await run_request_against(server.base_url, api_config, SGLangGenerateAPIData(prompt="hi", max_tokens=1))
+
+    assert metric.error is None
+    assert metric.server_request_id == "fake"

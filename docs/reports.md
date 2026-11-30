@@ -25,9 +25,9 @@ no ID is generated or reported.
 
 Entries also carry `server_request_id`, the ID the server reported (`chatcmpl-...`
 from vLLM), for servers that ignore that header: the response body's `id` (from the
-first streamed event that has one, or Anthropic's `message.id`), else the
-`x-request-id` response header. Entries omit it when no ID can be read, including
-when no response came back.
+first streamed event that has one, Anthropic's `message.id` or SGLang's
+`meta_info.id`), else the `x-request-id` response header. Entries omit it when no
+ID can be read, including when no response came back.
 
 A request that carried a per-request SLO (see [Goodput](goodput.md#2-per-request-via-headers))
 has `ttft_slo_sec`, `tpot_slo_sec` or `request_latency_slo_sec` at the top level of its
