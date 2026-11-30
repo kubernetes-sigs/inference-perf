@@ -622,6 +622,8 @@ def test_multiturn_output_len_within_prompt_budget_is_accepted(output_len: Union
     )
 
 
+# Output expressions whose upper bound reaches or exceeds the remaining context budget (99 tokens here)
+# are rejected during generator setup.
 @pytest.mark.parametrize("output_len", ["floor(Uniform(10, 150))", "floor(Max(Normal(50, 10), 1))"])
 def test_multiturn_output_len_expression_over_prompt_budget_is_rejected(output_len: str) -> None:
     with pytest.raises(ValueError, match="is not provably at most 99 tokens"):

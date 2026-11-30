@@ -31,9 +31,7 @@ from transformers import AutoTokenizer
 from utils.absorber import AbsorbedRequest, AbsorberServer
 from utils.benchmark import run_benchmark_minimal
 from utils.net import get_free_port
-from utils.testdata import extract_tarball
-
-MODEL_PATH = str(extract_tarball("e2e/testdata/models/google_gemma-3-270m.tar.gz"))
+from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
 RATE = 20
 DURATION = 2
@@ -53,10 +51,15 @@ OUTPUT_BOUNDS = (8, 24)
 MIN_DISTINCT = 5
 
 
+# Extract the vendored tiny tokenizer tarball inside the test instead of at import time.
+def _model_path() -> str:
+    return str(extract_tarball(TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz"))
+
+
 # 40 synthetic completion requests at 20 per second for 2 seconds, one worker,
 # both length fields set to expression strings. Only base_url is filled in,
 # since the port belongs to the test.
-def _config(base_url: str) -> Dict[str, Any]:
+def _config(base_url: str, model_path: str) -> Dict[str, Any]:
     return {
         "api": {"type": "completion"},
         "data": {
@@ -65,8 +68,8 @@ def _config(base_url: str) -> Dict[str, Any]:
             "output_distribution": OUTPUT_EXPRESSION,
         },
         "load": {"type": "constant", "stages": [{"rate": RATE, "duration": DURATION}], "num_workers": 1},
-        "server": {"type": "vllm", "model_name": MODEL_PATH, "base_url": base_url},
-        "tokenizer": {"pretrained_model_name_or_path": MODEL_PATH},
+        "server": {"type": "vllm", "model_name": model_path, "base_url": base_url},
+        "tokenizer": {"pretrained_model_name_or_path": model_path},
         "report": {"request_lifecycle": {"summary": True, "per_stage": False, "per_request": False}},
     }
 
@@ -74,8 +77,8 @@ def _config(base_url: str) -> Dict[str, Any]:
 # Token count of each recorded prompt, e.g. three requests with 41, 77 and 58
 # token prompts give [41, 77, 58]. Counted the way a server counts a prompt,
 # with the tokenizer's leading special token, which is the length the config sets.
-def _prompt_token_counts(requests: List[AbsorbedRequest]) -> List[int]:
-    oracle = AutoTokenizer.from_pretrained(MODEL_PATH)
+def _prompt_token_counts(requests: List[AbsorbedRequest], model_path: str) -> List[int]:
+    oracle = AutoTokenizer.from_pretrained(model_path)
     counts = []
     for request in requests:
         text = request.prompt_text
@@ -88,8 +91,9 @@ def _prompt_token_counts(requests: List[AbsorbedRequest]) -> List[int]:
 # max_tokens is a whole number in [8, 24], every prompt is 30 to 90 tokens
 # long, and both vary across requests (at least 5 distinct values each).
 async def test_expression_lengths_reach_the_wire() -> None:
-    async with AbsorberServer(port=get_free_port(), model=MODEL_PATH) as absorber:
-        result = await run_benchmark_minimal(_config(absorber.base_url), timeout_sec=None)
+    model_path = _model_path()
+    async with AbsorberServer(port=get_free_port(), model=model_path) as absorber:
+        result = await run_benchmark_minimal(_config(absorber.base_url, model_path), timeout_sec=None)
 
     assert result.success, f"run failed (rc={result.return_code}):\n{result.stdout[-4000:]}"
     requests = absorber.requests
@@ -103,7 +107,7 @@ async def test_expression_lengths_reach_the_wire() -> None:
     )
     assert len(set(outputs)) >= MIN_DISTINCT, f"max_tokens barely varies: {sorted(set(outputs))}"
 
-    inputs = _prompt_token_counts(requests)
+    inputs = _prompt_token_counts(requests, model_path)
     low, high = INPUT_BOUNDS
     assert all(low <= value <= high for value in inputs), f"prompt length outside [{low}, {high}] tokens: {inputs}"
     assert len(set(inputs)) >= MIN_DISTINCT, f"prompt length barely varies: {sorted(set(inputs))}"
@@ -112,8 +116,9 @@ async def test_expression_lengths_reach_the_wire() -> None:
 # The same run with output_distribution 'Uniform(8, 24)', which can draw fractions. Expected: the CLI
 # exits non-zero before sending anything and prints the floor() form to paste.
 async def test_continuous_length_expression_is_refused_with_the_fix() -> None:
-    async with AbsorberServer(port=get_free_port(), model=MODEL_PATH) as absorber:
-        config = _config(absorber.base_url)
+    model_path = _model_path()
+    async with AbsorberServer(port=get_free_port(), model=model_path) as absorber:
+        config = _config(absorber.base_url, model_path)
         config["data"]["output_distribution"] = "Uniform(8, 24)"
         result = await run_benchmark_minimal(config, timeout_sec=None)
 

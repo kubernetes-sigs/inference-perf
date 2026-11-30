@@ -64,14 +64,23 @@ WHOLE = Kind(
 )
 SECONDS = Kind(
     accepted=("Uniform(0.1, 0.4)", "2"),
-    rejected=(("0.1 + t", "disallowed symbol"), ("Uniform(-1, 1)", "not provably at least 0")),
+    rejected=(
+        ("0.1 + t", "disallowed symbol"),
+        ("Uniform(-1, 1)", "not provably at least 0"),
+        ("oo", "always infinite"),
+        ("1 + oo", "always infinite"),
+    ),
     range_text="At least 0.",
     bad_number=lambda m: -0.5,
     bad_number_reason="below 0",
 )
 UNIT_INTERVAL = Kind(
     accepted=("Beta(2, 5)", "Min(Max(Normal(0.5, 0.1), 0), 1)"),
-    rejected=(("Uniform(0, 2)", "provably within"),),
+    rejected=(
+        ("Uniform(0, 2)", "provably within"),
+        ("0.5 + t", "disallowed symbol"),
+        ("Piecewise((0.2, Uniform(0, 1) < 1/2), (0.8, True))", "provably within"),
+    ),
     range_text="Within [0, 1].",
     bad_number=lambda m: 1.5,
     bad_number_reason="within",

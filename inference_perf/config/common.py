@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from enum import Enum
-from math import sqrt
+from math import isfinite, sqrt
 from typing import Annotated, Optional, Union
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -65,8 +65,11 @@ def validate_seconds_expression(value: str) -> str:
     """Validate an expression string for a duration in seconds, which may be fractional but never negative."""
     from inference_perf.utils.numeric.expression import Expression
 
-    if not Expression(value, allow_time=False).is_within(0):
+    bounds = Expression(value, allow_time=False).bounds
+    if bounds is None or bounds[0] < 0:
         raise ValueError(f"{value!r} is not provably at least 0, and a duration cannot be negative. Write 'Max({value}, 0)'.")
+    if not isfinite(bounds[0]):
+        raise ValueError(f"{value!r} is always infinite, and a duration must be finite.")
     return value
 
 

@@ -23,6 +23,7 @@ import pytest
 from pydantic import ValidationError
 
 from inference_perf.config import DataConfig, DataGenType, Distribution, SharedPrefix
+from inference_perf.config.common import check_seconds
 
 
 class TestSharedPrefixLengthExpressions:
@@ -44,12 +45,19 @@ class TestSharedPrefixLengthExpressions:
         with pytest.raises(ValidationError, match="disallowed symbol"):
             SharedPrefix(question_len="50 + t")
 
-    # An expression on question_len plus the legacy question_distribution is
+    # An expression on question_len or output_len plus its legacy *_distribution field is
     # ambiguous, exactly like an inline Distribution plus the legacy field.
-    def test_expression_conflicts_with_legacy_distribution(self) -> None:
+    @pytest.mark.parametrize(
+        ("field", "legacy_field"),
+        [("question_len", "question_distribution"), ("output_len", "output_distribution")],
+    )
+    def test_expression_conflicts_with_legacy_distribution(self, field: str, legacy_field: str) -> None:
         with pytest.raises(ValidationError, match="one or the other"):
             SharedPrefix(
-                question_len="floor(Max(Normal(50, 10), 1))", question_distribution=Distribution(mean=50.0, min=1, max=100)
+                **{
+                    field: "floor(Max(Normal(50, 10), 1))",
+                    legacy_field: Distribution(mean=50.0, min=1, max=100),
+                }
             )
 
     # The pre-existing forms keep working: a plain int and an inline
@@ -74,11 +82,12 @@ class TestDataConfigDistributionExpressions:
         assert config.output_distribution == "floor(Uniform(10, 100))"
 
     # shareGPT filters its dataset by the distribution's min/max, which an
-    # expression string does not define; the scope validator rejects it at
-    # config-load time.
-    def test_expression_string_rejected_for_dataset_types(self) -> None:
+    # expression string does not define; the scope validator rejects either
+    # input_distribution or output_distribution as a string at config-load time.
+    @pytest.mark.parametrize("field", ["input_distribution", "output_distribution"])
+    def test_expression_string_rejected_for_dataset_types(self, field: str) -> None:
         with pytest.raises(ValidationError, match="only supported by"):
-            DataConfig(type=DataGenType.ShareGPT, input_distribution="floor(Uniform(256, 768))")
+            DataConfig(type=DataGenType.ShareGPT, **{field: "floor(Uniform(256, 768))"})
 
     # Invalid expression strings fail field validation before the scope check.
     def test_invalid_expression_rejected(self) -> None:
@@ -114,3 +123,10 @@ class TestWholeNumberExpressions:
     def test_io_field_rejects_continuous_expression(self) -> None:
         with pytest.raises(ValidationError, match="not whole numbers"):
             DataConfig(type=DataGenType.Synthetic, output_distribution="Uniform(10, 100)")
+
+    # check_seconds accepts non-negative numeric durations and rejects negative ones directly.
+    def test_check_seconds_numeric_bounds(self) -> None:
+        check_seconds(0)
+        check_seconds(0.5)
+        with pytest.raises(ValueError, match="below 0"):
+            check_seconds(-0.5)

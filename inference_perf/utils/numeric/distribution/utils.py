@@ -13,7 +13,8 @@
 # limitations under the License.
 from __future__ import annotations
 
-from math import log, sqrt
+from functools import lru_cache
+from math import log, log1p, sqrt
 from typing import TYPE_CHECKING, Literal, Optional, Union, cast, overload
 
 import numpy as np
@@ -22,7 +23,81 @@ from numpy.typing import NDArray
 from inference_perf.utils.numeric.expression import Expression
 
 if TYPE_CHECKING:
-    from inference_perf.config import Distribution
+    from inference_perf.config import Distribution, DistributionType
+
+
+@lru_cache(maxsize=256)
+def _compile_expression(raw: str) -> Expression:
+    """Parse and compile a time-free expression once per raw string.
+
+    Expression.sample() takes the caller's rng per call and keeps no mutable
+    per-call state, so reusing the compiled object avoids paying SymPy parse
+    and lambdify overhead on per-request and per-event draws.
+    """
+    return Expression(raw, allow_time=False)
+
+
+@lru_cache(maxsize=256)
+def _is_integer_valued(raw: str) -> bool:
+    """Cache the whole-number proof for a compiled time-free expression."""
+    return _compile_expression(raw).is_integer_valued
+
+
+@lru_cache(maxsize=256)
+def _expression_bounds(raw: str) -> Optional[tuple[float, float]]:
+    """Cache provable (lower, upper) bounds for a compiled time-free expression."""
+    return _compile_expression(raw).bounds
+
+
+@lru_cache(maxsize=256)
+def _distribution_key_to_expression(
+    dist_type: "DistributionType",
+    min_val: int,
+    max_val: int,
+    mean: float,
+    std_dev: float,
+    skew: float,
+    integer: bool,
+) -> str:
+    from inference_perf.config import DistributionType
+
+    if dist_type == DistributionType.FIXED:
+        return str(int(mean)) if integer else repr(float(mean))
+
+    if dist_type == DistributionType.NORMAL:
+        if std_dev <= 0:
+            return repr(float(mean))
+        return f"Normal({float(mean)!r}, {float(std_dev)!r})"
+
+    if dist_type == DistributionType.SKEW_NORMAL:
+        if std_dev <= 0:
+            return repr(float(mean))
+        delta = skew / sqrt(1.0 + skew**2)
+        tail = sqrt(1.0 - delta**2)
+        return f"{float(mean)!r} + {float(std_dev)!r}*({delta!r}*Abs(Normal(0, 1)) + {tail!r}*Normal(0, 1))"
+
+    if dist_type == DistributionType.LOGNORMAL:
+        if mean <= 0:
+            raise ValueError("Lognormal distribution requires mean > 0.")
+        if std_dev <= 0:
+            return repr(float(mean))
+        sigma_sq = log1p((std_dev / mean) ** 2)
+        if sigma_sq <= 0:
+            return repr(float(mean))
+        mu = log(mean) - sigma_sq / 2.0
+        return f"LogNormal({mu!r}, {sqrt(sigma_sq)!r})"
+
+    if dist_type == DistributionType.UNIFORM:
+        high = max_val + int(integer)
+        if min_val == high:
+            return repr(float(min_val))
+        return f"Uniform({float(min_val)!r}, {float(high)!r})"
+
+    if dist_type == DistributionType.POISSON:
+        lam = mean if mean > 0 else 1.0
+        return f"Poisson({float(lam)!r})"
+
+    raise ValueError(f"Unsupported distribution type: {dist_type}")
 
 
 def distribution_to_expression(config: "Distribution", *, integer: bool = True) -> str:
@@ -32,7 +107,8 @@ def distribution_to_expression(config: "Distribution", *, integer: bool = True) 
     previously drew from directly, before the clip-and-round tail that
     :func:`sample_from_distribution` applies on top:
 
-    - ``fixed``: the constant ``int(mean)`` (truncated, not rounded).
+    - ``fixed``: the constant ``int(mean)`` (truncated, not rounded) when
+      ``integer``, or ``float(mean)`` otherwise.
     - ``normal``: ``Normal(mean, std_dev)``; ``std_dev == 0`` degenerates to
       the constant ``mean``.
     - ``skew_normal``: the Azzalini (1985) two-normal construction
@@ -41,50 +117,22 @@ def distribution_to_expression(config: "Distribution", *, integer: bool = True) 
       parameter, not the sample mean. The two normals must be independent,
       which Expression guarantees by naming random variables per occurrence.
     - ``lognormal``: ``LogNormal(mu, sigma)`` moment-matched so the lognormal
-      itself (not the underlying normal) has the requested ``mean``/``std_dev``.
+      itself (not the underlying normal) has the requested ``mean``/``std_dev``;
+      degenerates to ``mean`` when ``std_dev`` is zero or underflows against
+      ``mean``.
     - ``uniform``: ``Uniform(min, max + 1)`` when ``integer``, so ``max`` stays
       fully reachable after rounding rather than a half-weight edge;
-      ``Uniform(min, max)`` otherwise.
+      ``Uniform(min, max)`` otherwise, collapsing to the constant ``min`` when
+      the endpoints coincide.
     - ``poisson``: ``Poisson(mean)``, with nonpositive ``mean`` falling back
       to lambda 1.
 
     Raises:
         ValueError: For a lognormal with ``mean <= 0``, or an unsupported type.
     """
-    from inference_perf.config import DistributionType
-
-    if config.type == DistributionType.FIXED:
-        return str(int(config.mean))
-
-    if config.type == DistributionType.NORMAL:
-        if config.std_dev <= 0:
-            return repr(float(config.mean))
-        return f"Normal({float(config.mean)!r}, {float(config.std_dev)!r})"
-
-    if config.type == DistributionType.SKEW_NORMAL:
-        if config.std_dev <= 0:
-            return repr(float(config.mean))
-        delta = config.skew / sqrt(1.0 + config.skew**2)
-        tail = sqrt(1.0 - delta**2)
-        return f"{float(config.mean)!r} + {float(config.std_dev)!r}*({delta!r}*Abs(Normal(0, 1)) + {tail!r}*Normal(0, 1))"
-
-    if config.type == DistributionType.LOGNORMAL:
-        if config.mean <= 0:
-            raise ValueError("Lognormal distribution requires mean > 0.")
-        if config.std_dev <= 0:
-            return repr(float(config.mean))
-        sigma_sq = log(1.0 + (config.std_dev / config.mean) ** 2)
-        mu = log(config.mean) - sigma_sq / 2.0
-        return f"LogNormal({mu!r}, {sqrt(sigma_sq)!r})"
-
-    if config.type == DistributionType.UNIFORM:
-        return f"Uniform({float(config.min)!r}, {float(config.max + int(integer))!r})"
-
-    if config.type == DistributionType.POISSON:
-        lam = config.mean if config.mean > 0 else 1.0
-        return f"Poisson({float(lam)!r})"
-
-    raise ValueError(f"Unsupported distribution type: {config.type}")
+    return _distribution_key_to_expression(
+        config.type, config.min, config.max, config.mean, config.std_dev, config.skew, integer
+    )
 
 
 def generate_distribution(
@@ -143,9 +191,12 @@ def generate_distribution(
         if std_dev == 0:
             raw = repr(float(min + shifted_mean))
         else:
-            sigma_sq = log(1.0 + (std_dev / shifted_mean) ** 2)
-            mu = log(shifted_mean) - sigma_sq / 2.0
-            raw = f"{float(min)!r} + LogNormal({mu!r}, {sqrt(sigma_sq)!r})"
+            sigma_sq = log1p((std_dev / shifted_mean) ** 2)
+            if sigma_sq <= 0:
+                raw = repr(float(min + shifted_mean))
+            else:
+                mu = log(shifted_mean) - sigma_sq / 2.0
+                raw = f"{float(min)!r} + LogNormal({mu!r}, {sqrt(sigma_sq)!r})"
     elif dist_type == "normal":
         if mean < min or mean > max:
             raise ValueError("Mean cannot be outside min and max range.")
@@ -156,7 +207,7 @@ def generate_distribution(
     if rng is None:
         rng = np.random.default_rng()
 
-    expression = Expression(raw, allow_time=False)
+    expression = _compile_expression(raw)
     generated_numbers = np.atleast_1d(np.asarray(expression.sample(rng=rng, size=total_count), dtype=np.float64))
 
     clipped_numbers = np.clip(generated_numbers, min, max)
@@ -204,8 +255,8 @@ def sample_values(
     if isinstance(value, str):
         if rng is None:
             rng = np.random.default_rng()
-        expression = Expression(value, allow_time=False)
-        if integer and not expression.is_integer_valued:
+        expression = _compile_expression(value)
+        if integer and not _is_integer_valued(value):
             raise ValueError(f"{value!r} can take values that are not whole numbers; wrap it in floor().")
         return np.atleast_1d(np.asarray(expression.sample(rng=rng, size=count), dtype=np.float64))
 
@@ -239,7 +290,7 @@ def value_ceiling(value: Union[int, float, "Distribution", str]) -> Optional[flo
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str):
-        bounds = Expression(value, allow_time=False).bounds
+        bounds = _expression_bounds(value)
         return None if bounds is None else bounds[1]
     if value.type == DistributionType.FIXED:
         return float(value.mean)
@@ -307,7 +358,7 @@ def sample_from_distribution(
     if rng is None:
         rng = np.random.default_rng()
 
-    expression = Expression(distribution_to_expression(config, integer=integer), allow_time=False)
+    expression = _compile_expression(distribution_to_expression(config, integer=integer))
     samples = np.atleast_1d(np.asarray(expression.sample(rng=rng, size=count), dtype=np.float64))
 
     clipped = np.clip(samples, config.min, config.max)

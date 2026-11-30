@@ -14,8 +14,8 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`data.shared_prefix.system_prompt_len`, `question_len`, `output_len`](./config.md#data-generation) | no | yes | Whole tokens, see [Whole numbers](#whole-numbers). |
 | [`data.conversation_replay` knobs](./conversation_replay.md#configuration-guide) | no | yes | Counts are whole numbers; `tool_call_latency_sec` takes fractions. |
 | [`data.synthetic_agentic` knobs and `context_compaction`](./synthetic_agentic.md) | no | yes | Counts are whole numbers; latencies take fractions. |
-| [`data.multimodal.*.count`](./config.md#multimodal-data-generation) | no | yes | Whole items, see [Whole numbers](#whole-numbers). |
-| [`data.multimodal.*.insertion_point`](./config.md#multimodal-data-generation) | no | yes | Provably within [0, 1]. |
+| [`data.multimodal.*.count`, `data.shared_prefix.multimodal.*.count`](./config.md#multimodal-data-generation) | no | yes | Whole items, see [Whole numbers](#whole-numbers). |
+| [`data.multimodal.*.insertion_point`, `data.shared_prefix.multimodal.*.insertion_point`, `data.visionarena.insertion_point`](./config.md#multimodal-data-generation) | no | yes | Provably within [0, 1]. |
 
 ## Grammar
 
@@ -263,7 +263,7 @@ Some fields need an expression's largest possible value, for example to check th
 
 A token length or a count takes an expression only when every value it can take is provably a whole number. Nothing is rounded for you. A discrete distribution such as `Poisson` or `Binomial` is whole-numbered already. Wrap a continuous one in `floor(...)` to round down, `ceiling(...)` to round up, or `floor(... + 1/2)` to round to the nearest. Bounds pass through the wrapper, so `floor(Min(Normal(50, 10), 99))` is at most 99.
 
-Each field also has a range, stated in its description and in [cli_flags.md](./cli_flags.md): a token length is at least 1, a count or a duration at least 0, and `insertion_point` within [0, 1]. The expression's bounds must prove it stays in range when the config loads, so an unbounded `floor(Normal(50, 10))` on a token length is rejected with the form that fits, `Max(floor(Normal(50, 10)), 1)`. An expression whose bounds can't be proven, such as a `Piecewise` mixture, is rejected the same way.
+Each field also has a range, stated in its description and in [cli_flags.md](./cli_flags.md): a token length is at least 1 (except `system_prompt_len` and `dynamic_system_prompt_len`, which allow 0), a count or a duration at least 0, and `insertion_point` within [0, 1]. The expression's bounds must prove it stays in range when the config loads, so an unbounded `floor(Normal(50, 10))` on a token length is rejected with the form that fits, `Max(floor(Normal(50, 10)), 1)`. An expression whose bounds can't be proven, such as a `Piecewise` mixture, is rejected the same way.
 
 | Whole-number expression | Lower | Upper |
 | --- | --- | --- |

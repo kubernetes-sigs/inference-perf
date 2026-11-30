@@ -444,7 +444,8 @@ def main_cli() -> None:
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"
                     )
 
-                sample_count = max_stage_requests(config.load.stages) + 1
+                sweep_requests = config.load.sweep.num_requests if config.load.sweep is not None else 0
+                sample_count = max(max_stage_requests(config.load.stages), sweep_requests) + 1
 
         if config.data.type == DataGenType.SharedPrefix and config.data.shared_prefix is None:
             raise Exception(f"{config.data.type.value} data generator requires 'shared_prefix' to be configured")

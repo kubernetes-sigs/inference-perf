@@ -165,35 +165,37 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             raise ValueError("Tokenizer is required for SyntheticDataGenerator")
 
         if self.api_config.type == APIType.Completion:
-            length = self.input_lengths[n]
+            length = self.input_lengths[n % len(self.input_lengths)]
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return CompletionAPIData(
                 prompt=prompt_text,
-                max_tokens=self.output_lengths[n],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
         elif self.api_config.type == APIType.Chat:
-            length = self.input_lengths[n]
+            length = self.input_lengths[n % len(self.input_lengths)]
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return ChatCompletionAPIData(
                 messages=[ChatMessage(role="user", content=prompt_text)],
-                max_tokens=self.output_lengths[n],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
         elif self.api_config.type == APIType.SGLangGenerate:
-            length = self.input_lengths[n]
+            length = self.input_lengths[n % len(self.input_lengths)]
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
-            return SGLangGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n])
+            return SGLangGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n % len(self.output_lengths)])
         elif self.api_config.type == APIType.Embeddings:
-            start = n * self.embeddings_batch_size
+            batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
+            start = (n % batch_count) * self.embeddings_batch_size
             lengths = self.input_lengths[start : start + self.embeddings_batch_size]
             texts = [self._generate_exact_length_text(length) for length in lengths]
             self._log_progress()
             return EmbeddingsAPIData.from_texts(texts, self.api_config.embeddings)
         elif self.api_config.type == APIType.Rerank:
             inputs_per_request = self.rerank_document_count + 1
-            start = n * inputs_per_request
+            batch_count = max(1, len(self.input_lengths) // inputs_per_request)
+            start = (n % batch_count) * inputs_per_request
             lengths = self.input_lengths[start : start + inputs_per_request]
             texts = [self._generate_exact_length_text(length) for length in lengths]
             self._log_progress()

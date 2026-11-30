@@ -16,9 +16,12 @@
 from collections.abc import Iterable
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
-from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, SharedPrefix
+from inference_perf.apis import LazyLoadInferenceAPIData
+from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, Distribution, SharedPrefix
+from inference_perf.datagen.datagen_utils import effective_sample_count, pregenerate_lengths
 from inference_perf.datagen.synthetic.random_datagen import RandomDataGenerator
 from inference_perf.datagen.synthetic.shared_prefix_datagen import SharedPrefixDataGenerator
 from inference_perf.datagen.synthetic.synthetic_datagen import SyntheticDataGenerator
@@ -187,3 +190,45 @@ class TestSharedPrefixExpressionLengths:
             )
 
         assert build().prompts == build().prompts
+
+
+# effective_sample_count picks the larger of run_count and distribution.total_count in both orderings,
+# and rejects when neither is provided.
+def test_effective_sample_count_picks_larger_floor() -> None:
+    dist_small = Distribution(min=10, max=100, mean=50, std_dev=10, total_count=5)
+    dist_large = Distribution(min=10, max=100, mean=50, std_dev=10, total_count=50)
+    dist_none = Distribution(min=10, max=100, mean=50, std_dev=10, total_count=None)
+    assert effective_sample_count(20, dist_small) == 20
+    assert effective_sample_count(20, dist_large) == 50
+    assert effective_sample_count(None, dist_small) == 5
+    assert effective_sample_count(20, dist_none) == 20
+    with pytest.raises(ValueError, match="total_count"):
+        effective_sample_count(None, dist_none)
+
+
+# pregenerate_lengths scales expression counts by per_request (e.g. embeddings batch size 3 -> 4*3=12 values).
+def test_pregenerate_lengths_expression_respects_per_request() -> None:
+    lengths = pregenerate_lengths("floor(Uniform(10, 20))", run_count=4, rng=np.random.default_rng(1), per_request=3)
+    assert len(lengths) == 12
+    assert all(10 <= int(v) <= 20 for v in lengths)
+
+
+# load_lazy_data wraps data_index cleanly past total_count so sweep stages that exceed the initial
+# pre-generated pool do not fail with IndexError.
+def test_synthetic_and_random_wrap_data_index_past_total_count() -> None:
+    syn = SyntheticDataGenerator(
+        APIConfig(type=APIType.Completion),
+        _expression_data_config(DataGenType.Synthetic),
+        DummyCustomTokenizer(),
+        seed=42,
+        total_count=3,
+    )
+    rnd = RandomDataGenerator(
+        APIConfig(type=APIType.Completion),
+        _expression_data_config(DataGenType.Random),
+        DummyCustomTokenizer(),
+        seed=42,
+        total_count=3,
+    )
+    assert syn.load_lazy_data(LazyLoadInferenceAPIData(data_index=5)) is not None
+    assert rnd.load_lazy_data(LazyLoadInferenceAPIData(data_index=5)) is not None

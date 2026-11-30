@@ -16,12 +16,14 @@ import pytest
 
 from inference_perf.config import Distribution, DistributionType
 from inference_perf.utils.numeric.distribution import (
+    distribution_to_expression,
     generate_distribution,
     sample_from_distribution,
     sample_lengths,
     sample_values,
     value_ceiling,
 )
+from inference_perf.utils.numeric.distribution import utils as dist_utils
 
 
 class TestSampleFromDistribution:
@@ -182,3 +184,64 @@ def test_sample_values_integer_rejects_continuous_expression() -> None:
     with pytest.raises(ValueError, match="not whole numbers"):
         sample_values("Normal(100, 20)", 5, np.random.default_rng(0), integer=True)
     assert len(sample_values("Normal(100, 20)", 5, np.random.default_rng(0), integer=False)) == 5
+
+
+# Repeated single-value draws reuse the compiled Expression from the lru_cache instead of re-parsing SymPy
+# per call, while still producing independent draws when driven by a shared or distinct numpy Generator.
+def test_compiled_expression_cache_reuses_expression_across_draws() -> None:
+    dist_utils._compile_expression.cache_clear()
+    dist_utils._is_integer_valued.cache_clear()
+    dist_utils._distribution_key_to_expression.cache_clear()
+
+    rng = np.random.default_rng(7)
+    draws = [int(sample_values("1 + Poisson(5)", 1, rng, integer=True)[0]) for _ in range(25)]
+    assert len(set(draws)) > 1
+    assert dist_utils._compile_expression.cache_info().misses == 1
+    assert dist_utils._compile_expression.cache_info().hits >= 24
+    assert dist_utils._is_integer_valued.cache_info().misses == 1
+    assert dist_utils._is_integer_valued.cache_info().hits == 24
+
+    dist = Distribution(type=DistributionType.NORMAL, mean=100.0, std_dev=15.0, min=10, max=200)
+    dist_draws = [int(sample_from_distribution(dist, 1, rng)[0]) for _ in range(20)]
+    assert len(set(dist_draws)) > 1
+    assert dist_utils._distribution_key_to_expression.cache_info().misses == 1
+    assert dist_utils._distribution_key_to_expression.cache_info().hits == 19
+    assert dist_utils._compile_expression.cache_info().misses == 2
+
+
+# A degenerate uniform Distribution (min == max) in fractional mode compiles to a constant instead of an
+# invalid Uniform(x, x) expression, and a fixed Distribution preserves its fractional mean when integer=False.
+def test_degenerate_uniform_and_fixed_fractional_compile_cleanly() -> None:
+    point_uniform = Distribution(type=DistributionType.UNIFORM, min=1, max=1, mean=1.0, std_dev=0.0)
+    assert distribution_to_expression(point_uniform, integer=False) == "1.0"
+    draws = sample_from_distribution(point_uniform, 5, np.random.default_rng(0), integer=False)
+    np.testing.assert_array_equal(draws, np.full(5, 1.0))
+
+    fixed = Distribution(type=DistributionType.FIXED, mean=0.5, min=0, max=1)
+    assert distribution_to_expression(fixed, integer=False) == "0.5"
+    assert distribution_to_expression(fixed, integer=True) == "0"
+
+
+# A fixed Distribution with a fractional mean truncates to int(mean) in integer mode (matching sample_from_distribution),
+# rather than returning the unrounded float as fractional mode does.
+def test_sample_values_fixed_fractional_mean_truncates_in_integer_mode() -> None:
+    fixed = Distribution(type=DistributionType.FIXED, mean=99.9, min=10, max=200)
+    np.testing.assert_array_equal(sample_values(fixed, 3, np.random.default_rng(0), integer=True), np.full(3, 99.0))
+    np.testing.assert_array_equal(sample_values(fixed, 3, np.random.default_rng(0), integer=False), np.full(3, 99.9))
+
+
+# Tiny std_dev / mean ratios stay accurate via log1p (instead of rounding log(1 + x) to 0.0), and ratios
+# that underflow (std_dev / mean)**2 to 0 in float64 fall back to a constant expression instead of invalid LogNormal(..., 0.0).
+def test_lognormal_tiny_std_dev_ratio_falls_back_to_constant() -> None:
+    mild = Distribution(type=DistributionType.LOGNORMAL, mean=1e6, std_dev=1e-4, min=1, max=2_000_000)
+    mild_draws = sample_from_distribution(mild, 4, np.random.default_rng(0))
+    np.testing.assert_array_equal(mild_draws, np.full(4, 1_000_000))
+
+    extreme = Distribution(type=DistributionType.LOGNORMAL, mean=1e6, std_dev=1e-160, min=1, max=2_000_000)
+    assert distribution_to_expression(extreme) == repr(1e6)
+    draws = sample_from_distribution(extreme, 4, np.random.default_rng(0))
+    np.testing.assert_array_equal(draws, np.full(4, 1_000_000))
+    io_draws = generate_distribution(
+        min=1, max=2_000_000, mean=1e6, std_dev=1e-160, total_count=4, dist_type="lognormal", rng=np.random.default_rng(0)
+    )
+    np.testing.assert_array_equal(io_draws, np.full(4, 1_000_000))

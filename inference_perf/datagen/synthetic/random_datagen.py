@@ -145,18 +145,22 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
             raise ValueError("Tokenizer is required for RandomDataGenerator")
 
         if self.api_config.type == APIType.Completion:
-            length = self.input_lengths[n]
+            length = self.input_lengths[n % len(self.input_lengths)]
             text = self._generate_exact_length_text(length)
             # Templated prompts already embed their special tokens; ask the server
             # not to prepend another BOS so its prefill count matches the target.
             add_special_tokens = False if self.wrap_fn is not None else None
-            return CompletionAPIData(prompt=text, max_tokens=self.output_lengths[n], add_special_tokens=add_special_tokens)
+            return CompletionAPIData(
+                prompt=text,
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+                add_special_tokens=add_special_tokens,
+            )
         elif self.api_config.type == APIType.Chat:
-            length = self.input_lengths[n]
+            length = self.input_lengths[n % len(self.input_lengths)]
             text = self._generate_exact_length_text(length)
             return ChatCompletionAPIData(
                 messages=[ChatMessage(role="user", content=text)],
-                max_tokens=self.output_lengths[n],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
         else:
             raise Exception("Unsupported API type")
