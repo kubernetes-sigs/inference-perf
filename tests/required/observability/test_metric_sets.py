@@ -391,6 +391,32 @@ def test_last_completion_timestamp_is_kept_per_stage() -> None:
     )
 
 
+# A malformed metric whose valuation raises before on_request runs must not advance the per-stage
+# last-completion watermark and block later valid completions with smaller end_time values.
+def test_failed_valuation_does_not_poison_last_completion_watermark(monkeypatch: pytest.MonkeyPatch) -> None:
+    from inference_perf.observability.metrics import registry as metrics_registry
+
+    hub = _streaming_hub()
+    now = time.perf_counter()
+    real_series_values = series_values
+    calls = {"n": 0}
+
+    def flaky_series_values(metric: RequestLifecycleMetric, use_server: bool) -> dict[str, float]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        return real_series_values(metric, use_server)
+
+    monkeypatch.setattr(metrics_registry, "series_values", flaky_series_values)
+    hub.observe_request(_streamed(start=now - 2.0, token_times=[now - 1.5], end=now + 100.0))
+    assert _sample(hub, "inference_perf_last_completion_timestamp_seconds", stage="0") is None
+
+    hub.observe_request(_streamed(start=now - 3.0, token_times=[now - 2.5], end=now - 1.0))
+    assert _sample(hub, "inference_perf_last_completion_timestamp_seconds", stage="0") == pytest.approx(
+        time.time() - 1.0, abs=0.05
+    )
+
+
 # Three requests: a failure, a one-token stream, and a zero-token stream. Expects
 # latency observed twice (failures never), TTFT once (needs a first chunk) and TPOT
 # never, since a single token gives no inter-token interval.
@@ -434,7 +460,7 @@ def test_every_series_has_one_runtime_metric() -> None:
 
 
 # Walks ALL_SPECS for the signals each metric declares. Expects every name in SIGNALS backed by
-# exactly one metric: completed and errors both by inference_perf_requests, the other two by their own.
+# exactly one metric: completed and errors both by inference_perf_requests, the other three by their own.
 def test_every_signal_has_one_runtime_metric() -> None:
     backed = [signal for spec in ALL_SPECS for signal in spec.signals]
     assert sorted(backed) == sorted(SIGNALS), f"backed {sorted(backed)}, signals {sorted(SIGNALS)}"
@@ -483,10 +509,12 @@ def test_token_series_are_what_the_token_counters_add(use_server_output_tokens: 
     assert _sample(hub, "inference_perf_output_tokens_total", stage="0") == values["output_tokens"]
 
 
-# A spec declaring series="ttfb", which is not a series. Expects a ValueError naming it.
+# A spec declaring series="ttfb" or signals=("unknown",), which are not known names. Expects ValueError.
 def test_spec_with_an_unknown_series_is_rejected() -> None:
     with pytest.raises(ValueError, match="unknown series 'ttfb'"):
         MetricSpec(name="inference_perf_x_seconds", documentation="x", metric_type=Histogram, series="ttfb")
+    with pytest.raises(ValueError, match=r"unknown signal\(s\) \['unknown'\]"):
+        MetricSpec(name="inference_perf_x_total", documentation="x", metric_type=Gauge, signals=("unknown",))
 
 
 # --- conventions (the checkable half of #628) -----------------------------------

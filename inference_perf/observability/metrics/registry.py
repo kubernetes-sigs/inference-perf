@@ -234,7 +234,6 @@ class MetricsHub:
     def observe_request(self, metric: RequestLifecycleMetric) -> None:
         # results arrive in queue order, so this one can have finished before one already seen
         stage_last_end_time = max(self._stage_last_end_times.get(metric.stage_id, metric.end_time), metric.end_time)
-        self._stage_last_end_times[metric.stage_id] = stage_last_end_time
         try:
             request = ObservedRequest(
                 metric=metric,
@@ -251,6 +250,7 @@ class MetricsHub:
                 self._failed_request_hooks.add("<values>")
                 logger.exception("valuing a request for the runtime metrics failed; suppressing further logs")
             return
+        self._stage_last_end_times[metric.stage_id] = stage_last_end_time
         for spec, prom_metric in self._bindings:
             if spec.on_request is None:
                 continue

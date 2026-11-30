@@ -321,7 +321,13 @@ class TestLoadGeneratorStageObserver(unittest.IsolatedAsyncioTestCase):
             base_seed=42,
         )
         loadgen = LoadGenerator(datagen, load_config, stage_observer=observer)
-        hub.on_run_start(RunContext(config=Config(load=load_config), in_flight_requests=loadgen.in_flight_requests))
+        hub.on_run_start(
+            RunContext(
+                config=Config(load=load_config),
+                in_flight_requests=loadgen.in_flight_requests,
+                requests_by_phase=loadgen.requests_by_phase,
+            )
+        )
 
         async with collector.start():
             await loadgen.mp_run(client)

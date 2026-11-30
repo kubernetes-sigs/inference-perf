@@ -527,17 +527,37 @@ class TestSignalReads:
         with pytest.raises(ValueError, match=message):
             Predicate(f"(t >= 600) | ({text} > 0)")
 
-    # Braces or an offset with no signal in front are rejected rather than handed to SymPy.
+    # Braces (individually or paired), stray offsets, or modifiers placed after a window function are rejected
+    # cleanly without leaking internal placeholder names.
     @pytest.mark.parametrize(
         ("condition", "message"),
         [
             ('(t >= 600) | ({status="success"} > 0)', "label selector that does not follow a signal"),
+            ("(t >= 600) | ({ > 0)", "label selector that does not follow a signal"),
+            ("(t >= 600) | (} > 0)", "label selector that does not follow a signal"),
             ("(t >= 600) | (completed offset > 0)", "'offset' that does not follow a range or a signal"),
+            ("(t >= 600) | (avg_over_time(ttft[30s]) offset 10s > 2)", "after a window function"),
         ],
     )
     def test_stray_syntax_is_rejected(self, condition: str, message: str) -> None:
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as exc:
             Predicate(condition)
+        assert "_term" not in str(exc.value)
+
+    # Arithmetic operators immediately following an offset duration (no spaces) stay outside the duration token.
+    @pytest.mark.parametrize(
+        ("expr", "expected"),
+        [
+            ("(t >= 600) | (completed offset 60s*2 >= 2)", True),
+            ("(t >= 600) | (completed offset 60s+10 >= 11)", True),
+            ("(t >= 600) | (completed offset 60s/2 >= 1)", False),
+        ],
+    )
+    def test_offset_followed_immediately_by_arithmetic_operator(self, expr: str, expected: bool) -> None:
+        p = Predicate(expr)
+        state = _state_of(p)
+        state.observe(_ok(5.0), 5.0)
+        assert p.holds(70.0, state.values(70.0)) is expected
 
     # Two successes, one failure and one cancellation: each status reads its own count and the bare signal reads all 4.
     def test_selector_counts_one_status(self) -> None:
@@ -652,6 +672,21 @@ class TestLevels:
         state = _state_of(p)
         assert p.holds(1.0, state.values(1.0, phases={"waiting": 4, "streaming": 0}))
         assert not p.holds(1.0, state.values(1.0, phases={"waiting": 0, "streaming": 4}))
+
+    # Partial phase dicts expose only the keys present: {"waiting": 3} leaves bare in_flight (which needs both
+    # waiting and streaming) and queued unknown (NaN), while {"queued": 5} populates queued alone.
+    def test_partial_phases_dict_leaves_missing_signals_unknown(self) -> None:
+        p = Predicate('(t >= 600) | (queued + in_flight{phase="waiting"} + in_flight{phase="streaming"} + in_flight > 0)')
+        state = _state_of(p)
+        waiting_only = state.readings(1.0, phases={"waiting": 3})
+        assert waiting_only['in_flight{phase="waiting"}'] == 3.0
+        assert math.isnan(waiting_only['in_flight{phase="streaming"}'])
+        assert math.isnan(waiting_only["in_flight"])
+        assert math.isnan(waiting_only["queued"])
+
+        queued_only = state.readings(1.0, phases={"queued": 5})
+        assert queued_only["queued"] == 5.0
+        assert math.isnan(queued_only["in_flight"])
 
 
 class TestMeasuredState:

@@ -847,8 +847,9 @@ class LoadGenerator:
         # the two counters are read one after the other, so clamp rather than report a negative phase
         streaming = max(0, min(streaming, in_flight))
         queued = 0
-        if self._stage_schedule is not None:
-            schedule, finished = self._stage_schedule
+        stage_schedule = self._stage_schedule
+        if stage_schedule is not None:
+            schedule, finished = stage_schedule
             due = bisect_right(schedule, time.perf_counter())
             queued = max(0, due - int(finished.value) - in_flight)
         return {"queued": queued, "waiting": in_flight - streaming, "streaming": streaming}
@@ -1766,57 +1767,58 @@ class LoadGenerator:
         if schedule is not None:
             self._stage_schedule = (schedule, finished_requests_counter)
 
-        for _ in range(num_requests):
-            request_data = next(data_generator)
-            request_data.stage_id = stage_id
-            lora_adapter = self._get_lora_adapter()
-            worker_id = request_data.preferred_worker_id
-            if worker_id >= 0:
-                worker_id = worker_id % active_workers
-            scheduled_time = next(time_generator)
-            if schedule is not None:
-                schedule.append(scheduled_time)
-            request_queue.put(
-                RequestQueueData(stage_id, request_data, scheduled_time, lora_adapter),
-                worker_id,
-            )
-
-        # Wait until all requests are finished processing
         stage_task = None
-        if progress_ctx:
-            stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
-
         stage_status = StageStatus.RUNNING
-        while finished_requests_counter.value < num_requests:
-            if timeout and start_time + timeout < time.perf_counter():
-                logger.info(f"Loadgen timed out after {timeout:0.2f}s")
-                stage_status = StageStatus.TIMED_OUT
-                break
-            if self.interrupt_sig:
-                logger.info("Loadgen interrupted by a signal")
-                stage_status = StageStatus.INTERRUPTED
-                break
-            if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
-                logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, exit the stage.')
-                stage_status = StageStatus.FAILED
-                break
-            if self.workers and len([w for w in self.workers if w.is_alive()]) < self.num_workers:
-                failures = collect_worker_failures(self.workers, self.worker_crash_queue)
-                for failure in failures:
-                    logger.error("%s", failure.describe())
-                self.worker_failures.extend(failures)
-                if not failures:
-                    logger.error("A worker process died unexpectedly and left no exit status behind!")
-                stage_status = StageStatus.FAILED  # Trigger cleanup
-                break
-            await sleep(1)
-            if progress_ctx:
-                progress_ctx.refresh()
+        try:
+            for _ in range(num_requests):
+                request_data = next(data_generator)
+                request_data.stage_id = stage_id
+                lora_adapter = self._get_lora_adapter()
+                worker_id = request_data.preferred_worker_id
+                if worker_id >= 0:
+                    worker_id = worker_id % active_workers
+                scheduled_time = next(time_generator)
+                if schedule is not None:
+                    schedule.append(scheduled_time)
+                request_queue.put(
+                    RequestQueueData(stage_id, request_data, scheduled_time, lora_adapter),
+                    worker_id,
+                )
 
-        if stage_task:
-            stage_task.close()
-        # Whatever is still unsent is dropped at teardown, not sent late.
-        self._stage_schedule = None
+            # Wait until all requests are finished processing
+            if progress_ctx:
+                stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
+
+            while finished_requests_counter.value < num_requests:
+                if timeout and start_time + timeout < time.perf_counter():
+                    logger.info(f"Loadgen timed out after {timeout:0.2f}s")
+                    stage_status = StageStatus.TIMED_OUT
+                    break
+                if self.interrupt_sig:
+                    logger.info("Loadgen interrupted by a signal")
+                    stage_status = StageStatus.INTERRUPTED
+                    break
+                if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
+                    logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, exit the stage.')
+                    stage_status = StageStatus.FAILED
+                    break
+                if self.workers and len([w for w in self.workers if w.is_alive()]) < self.num_workers:
+                    failures = collect_worker_failures(self.workers, self.worker_crash_queue)
+                    for failure in failures:
+                        logger.error("%s", failure.describe())
+                    self.worker_failures.extend(failures)
+                    if not failures:
+                        logger.error("A worker process died unexpectedly and left no exit status behind!")
+                    stage_status = StageStatus.FAILED  # Trigger cleanup
+                    break
+                await sleep(1)
+                if progress_ctx:
+                    progress_ctx.refresh()
+        finally:
+            if stage_task:
+                stage_task.close()
+            # Whatever is still unsent is dropped at teardown, not sent late.
+            self._stage_schedule = None
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED

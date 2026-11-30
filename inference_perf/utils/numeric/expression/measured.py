@@ -123,7 +123,7 @@ _SELECTOR = re.compile(r"^(?P<series>[A-Za-z_:][A-Za-z0-9_:]*)\s*\[(?P<range>[^\
 _MODIFIER = re.compile(r"\s*(?:(?P<offset>offset)\s+(?P<duration>[^\s@]+)|@\s*(?P<at>[^\s]+))")
 # A signal read with a selector, an offset or both: completed{status="failure"} offset 60s.
 _SIGNAL_READ = re.compile(
-    r"\b(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*(?P<labels>\{[^{}]*\}))?(?:\s+offset\s+(?P<duration>[^\s()&|<>=,]+))?"
+    r"\b(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*(?P<labels>\{[^{}]*\}))?(?:\s+offset\s+(?P<duration>[^\s()&|<>=,+\-*/]+))?"
 )
 _MATCHER = re.compile(r'^\s*(?P<label>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<op>=~|!~|!=|=)\s*"(?P<value>[^"]*)"\s*$')
 _DURATION_PART = re.compile(r"(\d+)(ms|s|m|h)")
@@ -234,6 +234,11 @@ def _extract_signal_reads(raw: str, text: str, terms: Dict[str, Term]) -> str:
     for match in _SIGNAL_READ.finditer(text):
         if match.group("labels") is None and match.group("duration") is None:
             continue
+        if _PLACEHOLDER_SPELLING.fullmatch(match.group("name")):
+            raise ValueError(
+                f"Predicate {raw!r} puts a label selector or 'offset' after a window function; "
+                f"put 'offset' inside the window range, e.g. 'avg_over_time(ttft[30s] offset 10s)'."
+            )
         term = _parse_signal_read(match)
         symbol = next((s for s, existing in terms.items() if existing == term), f"{_PLACEHOLDER}{len(terms)}")
         terms.setdefault(symbol, term)

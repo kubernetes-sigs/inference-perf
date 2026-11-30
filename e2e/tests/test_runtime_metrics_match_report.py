@@ -18,10 +18,9 @@ The sim's token count and the client tokenizer's disagree on nearly every
 response. With use_server_output_tokens off, the report divides by the client's
 count, and the runtime metrics must too.
 
-The endpoint stops as soon as the run's last result is collected, so a scrape
-never sees the final state of the last stage. Stage 1 exists only to keep the
-endpoint up: by then stage 0's series are final, and its sums are compared
-exactly with the report's per-request values.
+Stage 1 keeps the endpoint serving while stage 0's series are final, and
+linger_seconds is set to 0 so the endpoint exits right after reports are saved.
+Stage 0's sums are compared directly with the report's per-request values.
 """
 
 import asyncio
@@ -34,10 +33,9 @@ from prometheus_client.parser import text_string_to_metric_families
 from utils.benchmark import BenchmarkResult, run_benchmark_minimal
 from utils.llm_d_inference_sim import LLMDInferenceSimRunner
 from utils.net import get_free_port
-from utils.testdata import extract_tarball
+from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
 TEST_MODEL_NAME = "google/gemma-3-270m"
-TEST_MODEL_TARBALL = "e2e/testdata/models/google_gemma-3-270m.tar.gz"
 STAGE_0_REQUESTS = 60
 STAGE_0 = frozenset({("stage", "0")})
 
@@ -88,7 +86,7 @@ def _compare(samples: Samples, metric: str, values: List[Optional[float]]) -> tu
 # Stage 0's latency, TTFT, TPOT, NTPOT and schedule delay histograms and its output token counter
 # equal the report's per-request values summed, and its last completion falls after its start.
 async def test_runtime_metrics_match_the_report() -> None:
-    model_path = extract_tarball(TEST_MODEL_TARBALL)
+    model_path = extract_tarball(TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz")
     port = get_free_port()
 
     async with LLMDInferenceSimRunner(
@@ -112,7 +110,7 @@ async def test_runtime_metrics_match_the_report() -> None:
                         "ignore_eos": True,
                     },
                     "tokenizer": {"pretrained_model_name_or_path": str(model_path)},
-                    "observability": {"metrics": {"port": port}},
+                    "observability": {"metrics": {"port": port, "linger_seconds": 0}},
                     "report": {
                         "request_lifecycle": {
                             "summary": True,

@@ -700,8 +700,8 @@ class Predicate:
     Besides ``t`` a condition may read what the stage measures: window
     functions over finished requests (``quantile_over_time(0.99, ttft[30s])``,
     ``avg_over_last(latency, 100)``, ``avg_over_sent(ttft, 10, 30)``, see
-    :mod:`.measured`) and the signals ``completed``, ``errors``, ``in_flight``
-    and ``since_last_completion``. A count can be read by status and in the
+    :mod:`.measured`) and the signals ``completed``, ``errors``, ``in_flight``,
+    ``queued`` and ``since_last_completion``. A count can be read by status and in the
     past: ``completed{status="success"} offset 60s``. Those are the system under test and cannot
     be solved, so a comparison on one is evaluated as results arrive. The time
     part is still proved, twice. With every measured comparison false the
