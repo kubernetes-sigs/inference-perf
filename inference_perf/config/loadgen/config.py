@@ -119,14 +119,14 @@ class StandardLoadStage(LoadStage):
     _request_schedule: Optional[RequestSchedule] = PrivateAttr(default=None)
 
     def __getstate__(self) -> dict[str, object]:
-        # Predicate and RateSchedule hold SymPy AST nodes and lambdify closures
-        # that cannot be pickled and would clutter startup yaml.dump logs; the
-        # properties rebuild both lazily on demand.
+        # Predicate, RateSchedule, and RequestSchedule hold SymPy AST nodes and
+        # lambdify closures that cannot be pickled and would clutter startup
+        # yaml.dump logs; the properties rebuild them lazily on demand.
         state = dict(super().__getstate__())
         private = state.get("__pydantic_private__")
         if isinstance(private, dict):
             state["__pydantic_private__"] = {
-                k: (None if k in ("_predicate", "_rate_schedule") else v) for k, v in private.items()
+                k: (None if k in ("_predicate", "_rate_schedule", "_request_schedule") else v) for k, v in private.items()
             }
         return state
 

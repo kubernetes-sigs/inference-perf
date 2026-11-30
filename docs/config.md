@@ -279,7 +279,7 @@ Defines the benchmarking load pattern:
 
 ```yaml
 load:
-  type: constant|poisson|concurrent|trace_session_replay|batch # Load pattern type
+  type: constant|poisson|concurrent|trace_session_replay|batch # Load pattern type (`poisson` is deprecated; use request_interval: "Exponential(<rate>)")
   interval: 1.0                     # Seconds between request batches
   stages:                           # Load progression stages
     - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS); a number, or an expression over stage seconds t such as "10 + 5*sin(2*pi*t/60)" (the stage sends the rate integrated over its window, and reports carry the mean), with load.type left out for an expression
@@ -460,7 +460,7 @@ A constant or Poisson stage ends after exactly one of `duration` (seconds) or `s
 <!-- checked-example -->
 ```yaml
 load:
-  type: poisson
+  type: constant
   stages:
   - rate: 5
     duration: 30                              # ends at 30s

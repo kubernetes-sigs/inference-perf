@@ -64,7 +64,7 @@ graph TD
 
 Choose the right machine to run inference-perf on. The maximum concurrency you can get from the benchmarking tool and the ability to hit the desired QPS relies on the machine on which you are running on. Especially the number of CPUs / cores and the clock speed help with the concurrency. 
 
-**For rate-based load types (`constant`, `poisson`):**
+**For rate-based load types (`constant`, deprecated `poisson`):**
 Maximum concurrency you can reach is bounded by `num_workers * worker_max_concurrency`. You can only have as many in-flight requests. Our recommendation is to not change `num_workers` since it is automatically set by inference-perf to `min(CPU affinity, cgroup CPU quota when present, host CPUs)` and change `worker_max_concurrency` when needed. It is set to `100` by default. But more powerful CPUs can handle up to 1000. Note that a fractional CPU quota (e.g. `limits.cpu: "500m"`) yields `num_workers=1`, which lowers the `num_workers * worker_max_concurrency` ceiling; the resolved value and its source are logged at debug level on startup, and the effective config is printed on startup.
 
 **For concurrent load type (`concurrent`):**
