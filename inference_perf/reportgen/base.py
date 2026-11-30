@@ -1026,11 +1026,15 @@ def summarize_requests(
             "requested_rate": stage_rate,
             "achieved_rate": achieved_rate,
         }
-        if stage_concurrency is not None:
-            load_summary["concurrency"] = stage_concurrency
         if stage_concurrency_expression is not None:
-            # A varying level: "concurrency" above is its peak.
+            # A varying level has no single fixed concurrency; record its peak
+            # and expression separately so fixed-concurrency consumers do not
+            # misread the peak as a steady-state level.
             load_summary["concurrency_expression"] = stage_concurrency_expression
+            if stage_concurrency is not None:
+                load_summary["peak_concurrency"] = stage_concurrency
+        elif stage_concurrency is not None:
+            load_summary["concurrency"] = stage_concurrency
 
     # --- Pre-calculate Metrics for all successful requests ---
     # We maintain 1:1 mapping with 'all_successful' to pass to SLO calculator

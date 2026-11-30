@@ -21,17 +21,36 @@ process sees too.
 """
 
 import asyncio
+import json
 import time
-from typing import List, Optional
+from pathlib import Path
+from typing import Generator, List, Optional
+from unittest.mock import Mock
 
 import pytest
 
-from inference_perf.apis.base import InferenceAPIData
+from inference_perf.analysis.analyze import analyze_reports
+from inference_perf.apis.base import InferenceAPIData, InferenceInfo, RequestLifecycleMetric
+from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
 from inference_perf.client.modelserver.base import ModelServerClient
 from inference_perf.client.modelserver.metrics import BaseMetrics
-from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, LoadConfig, LoadType, StandardLoadStage
+from inference_perf.client.server_metrics.base import PerfRuntimeParameters, StageRuntimeInfo, StageStatus
+from inference_perf.config import (
+    APIConfig,
+    APIType,
+    ConcurrentLoadStage,
+    Config,
+    DataConfig,
+    DataGenType,
+    LoadConfig,
+    LoadType,
+    ReportConfig,
+    StandardLoadStage,
+)
 from inference_perf.datagen import MockDataGenerator
 from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, Worker, _ConcurrencyLimit
+from inference_perf.payloads import RequestMetrics, Text
+from inference_perf.reportgen.base import ReportGenerator, summarize_requests
 from inference_perf.utils.mp_context import MP_CONTEXT
 from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
 from inference_perf.utils.request_queue import RequestQueue
@@ -106,6 +125,48 @@ async def test_a_timed_out_acquire_takes_no_permit() -> None:
     limit.set_limit(1)
     await asyncio.wait_for(limit.acquire(), timeout=1.0)
     assert limit.in_use == 1
+
+
+# With 4 waiters queued at limit 1, raising the limit to 2 wakes only 1 waiter (not all 4),
+# and if a woken waiter is cancelled before resuming, it passes the permit to the next waiter.
+async def test_wake_only_wakes_available_slots_and_hands_off_on_cancel() -> None:
+    limit = _ConcurrencyLimit(1)
+    await limit.acquire()
+    waiters = [asyncio.create_task(limit.acquire()) for _ in range(4)]
+    await asyncio.sleep(0.01)
+    assert len(limit._waiters) == 4
+    limit.set_limit(2)
+    # Exactly one waiter popped for the single newly available slot; 3 remain queued.
+    assert len(limit._waiters) == 3
+    # Cancel the woken waiter before it resumes; it must hand off to waiter[1].
+    waiters[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiters[0]
+    await asyncio.wait_for(waiters[1], timeout=1.0)
+    assert limit.in_use == 2
+    for w in waiters[2:]:
+        assert not w.done()
+        w.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w
+
+
+# MockDataGenerator that pins requests round-robin to 4 preferred workers (like conversation_replay).
+class _PinnedMockDataGenerator(MockDataGenerator):
+    def is_preferred_worker_requested(self) -> bool:
+        return True
+
+    def preferred_worker_count(self) -> int:
+        return 4
+
+    def get_data(self) -> Generator[InferenceAPIData, None, None]:
+        i = 0
+        while True:
+            yield ChatCompletionAPIData(
+                messages=[ChatMessage(role="user", content=f"pinned prompt {i}")],
+                preferred_worker_id=i % 4,
+            )
+            i += 1
 
 
 # Worker tests below: every request takes REQUEST_SECONDS, so the in-flight
@@ -230,6 +291,7 @@ def _longest_run_below(samples: List[int], floor: int) -> int:
     return longest
 
 
+# Verifies _longest_run_below counts the longest consecutive dip below floor (2 for [1, 1], 0 when none).
 def test_longest_run_below_counts_consecutive_dips() -> None:
     assert _longest_run_below([2, 1, 1, 2, 0, 2], 2) == 2
     assert _longest_run_below([3, 3], 2) == 0
@@ -325,3 +387,151 @@ async def test_stage_follows_a_concurrency_expression() -> None:
         assert (info.concurrency_level, info.concurrency_expression) == (4, raw)
     finally:
         harness.shutdown()
+
+
+# A constant concurrency stage (integer or constant expression) records concurrency_expression=None
+# on StageRuntimeInfo; a varying one records the expression string.
+async def test_constant_concurrency_stage_records_no_expression() -> None:
+    harness = _WorkerHarness(initial_limit=2)
+    try:
+        await harness.run_stage(6, concurrency=ConcurrencySchedule("2"))
+        info = harness.loadgen.stage_runtime_info[0]
+        assert (info.concurrency_level, info.concurrency_expression) == (2, None)
+    finally:
+        harness.shutdown()
+
+
+# Regression for preferred-worker deadlock: 2 workers, a preferred-worker datagen, and a concurrency
+# schedule that drops from 4 to 1 at t=0.2s. Routing at min_level keeps all pinned requests on
+# workers that retain >= 1 permit throughout the stage, so all 16 requests complete cleanly.
+@pytest.mark.timeout(30)
+async def test_preferred_worker_dropping_concurrency_does_not_deadlock() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = _PinnedMockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = ConcurrentLoadStage(num_requests=16, concurrency_level="Piecewise((4, t < 0.2), (1, True))")
+    stage.rate = 16
+    stage.duration = 1
+    load_config = LoadConfig(
+        type=LoadType.CONCURRENT,
+        stages=[stage],
+        num_workers=2,
+        interval=0,
+        stage_teardown_grace_seconds=5.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    try:
+        await loadgen.mp_run(_SleepClient())
+        info = loadgen.stage_runtime_info[0]
+        assert info.status == StageStatus.COMPLETED
+        assert info.dropped_requests == 0
+    finally:
+        await loadgen.stop()
+
+
+# Regression for multi-stage burst: Stage 0 runs at concurrency 8, Stage 1 drops to concurrency 1
+# on the same worker. The worker refreshes its semaphore synchronously at the start of Stage 1 so
+# in-flight requests in Stage 1 never burst above 1.
+@pytest.mark.timeout(30)
+async def test_multi_stage_drop_does_not_burst_above_new_limit() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage0 = ConcurrentLoadStage(num_requests=8, concurrency_level=8)
+    stage0.rate = 8
+    stage0.duration = 1
+    stage1 = ConcurrentLoadStage(num_requests=4, concurrency_level=1)
+    stage1.rate = 4
+    stage1.duration = 1
+    load_config = LoadConfig(
+        type=LoadType.CONCURRENT,
+        stages=[stage0, stage1],
+        num_workers=1,
+        interval=0,
+        stage_teardown_grace_seconds=5.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    stage1_samples: List[int] = []
+    done = asyncio.Event()
+
+    async def poll_stage1() -> None:
+        while not done.is_set():
+            if 0 in loadgen.stage_runtime_info and loadgen._active_requests_counter is not None:
+                stage1_samples.append(int(loadgen._active_requests_counter.value))
+            await asyncio.sleep(0.01)
+
+    poller = asyncio.create_task(poll_stage1())
+    try:
+        await loadgen.mp_run(_SleepClient())
+    finally:
+        done.set()
+        await poller
+        await loadgen.stop()
+    assert loadgen.stage_runtime_info[0].status == StageStatus.COMPLETED
+    assert loadgen.stage_runtime_info[1].status == StageStatus.COMPLETED
+    assert stage1_samples and max(stage1_samples) == 1
+
+
+# Varying concurrency reports emit peak_concurrency and concurrency_expression while omitting fixed
+# concurrency; constant concurrency reports emit concurrency alone; analyze_reports skips varying
+# stages so they do not pollute steady-state concurrency or QPS charts.
+async def test_varying_concurrency_report_fields_and_analysis(tmp_path: Path) -> None:
+    metric = RequestLifecycleMetric(
+        stage_id=0,
+        scheduled_time=0.0,
+        start_time=0.0,
+        end_time=0.5,
+        request_data="prompt",
+        info=InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=10, output_tokens=5))),
+        error=None,
+    )
+    fixed = summarize_requests([metric], [50], stage_rate=10.0, stage_concurrency=4).model_dump()
+    assert fixed["load_summary"]["concurrency"] == 4
+    assert "peak_concurrency" not in fixed["load_summary"]
+    assert "concurrency_expression" not in fixed["load_summary"]
+
+    varying = summarize_requests(
+        [metric],
+        [50],
+        stage_rate=10.0,
+        stage_concurrency=8,
+        stage_concurrency_expression="Piecewise((2, t < 4), (8, True))",
+    ).model_dump()
+    assert "concurrency" not in varying["load_summary"]
+    assert varying["load_summary"]["peak_concurrency"] == 8
+    assert varying["load_summary"]["concurrency_expression"] == "Piecewise((2, t < 4), (8, True))"
+
+    # Generate full stage report via ReportGenerator and confirm validation passes cleanly.
+    stage_cfg = ConcurrentLoadStage(num_requests=10, concurrency_level="Piecewise((2, t < 4), (8, True))")
+    config = Config(load=LoadConfig(type=LoadType.CONCURRENT, stages=[stage_cfg]))
+    generator = ReportGenerator(
+        metrics_client=None, metrics_collector=Mock(get_metrics=Mock(return_value=[metric])), config=config
+    )
+    runtime_params = PerfRuntimeParameters(
+        start_time=0.0,
+        duration=1.0,
+        model_server_metrics=BaseMetrics(),
+        stages={
+            0: StageRuntimeInfo(
+                stage_id=0,
+                rate=10.0,
+                start_time=0.0,
+                end_time=1.0,
+                status=StageStatus.COMPLETED,
+                concurrency_level=8,
+                concurrency_expression="Piecewise((2, t < 4), (8, True))",
+            )
+        },
+    )
+    reports = {r.name: r for r in await generator.generate_reports(ReportConfig(), runtime_params)}
+    stage_summary = reports["stage_0_lifecycle_metrics"].get_contents()["load_summary"]
+    assert "concurrency" not in stage_summary
+    assert stage_summary["peak_concurrency"] == 8
+    assert stage_summary["concurrency_expression"] == "Piecewise((2, t < 4), (8, True))"
+    validation = reports["validation"].get_contents()
+    assert validation["global"]["errors"] == []
+
+    # Writing the varying stage report into a directory and running analyze_reports skips it
+    # instead of generating misleading latency_vs_concurrency or latency_vs_qps charts.
+    (tmp_path / "stage_0_lifecycle_metrics.json").write_text(json.dumps(reports["stage_0_lifecycle_metrics"].get_contents()))
+    analyze_reports([str(tmp_path)])
+    assert not (tmp_path / "latency_vs_concurrency.png").exists()
+    assert not (tmp_path / "latency_vs_qps.png").exists()

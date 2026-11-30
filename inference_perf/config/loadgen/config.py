@@ -232,6 +232,15 @@ class ConcurrentLoadStage(LoadStage):
     # does not re-validate on assignment).
     _schedule: Optional[ConcurrencySchedule] = PrivateAttr(default=None)
 
+    def __getstate__(self) -> dict[str, object]:
+        # Drop the compiled schedule cache so startup yaml.dump logs stay clean
+        # and pickle payloads stay minimal; .concurrency_schedule rebuilds it lazily.
+        state = dict(super().__getstate__())
+        private = state.get("__pydantic_private__")
+        if isinstance(private, dict):
+            state["__pydantic_private__"] = {k: (None if k == "_schedule" else v) for k, v in private.items()}
+        return state
+
     @model_validator(mode="after")
     def validate_concurrent_fields(self) -> "ConcurrentLoadStage":
         # Allow rate and duration to be set at runtime, but they should start as None

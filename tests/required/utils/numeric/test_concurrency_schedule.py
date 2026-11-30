@@ -100,6 +100,25 @@ class TestLevels:
     def test_jump_is_one_change(self) -> None:
         assert _changes("1 + 9*Heaviside(t - 5)", 100) == [(0.0, 1), (5.0, 10)]
 
+    # Peak, min_level, and lower-bound checks follow the same right-continuous open-right-endpoint
+    # semantics as level_at(t): a sharp peak or falling start that touches an integer for only one
+    # instant does not inflate peak, and a falling ceiling approaching 0 on an open right endpoint
+    # stays at level 1 and is accepted.
+    def test_peak_and_bounds_match_right_continuous_level_at(self) -> None:
+        triangle = ConcurrencySchedule("floor(Max(1, Min(t/2, 120 - t/2)))")
+        assert (triangle.initial, triangle.min_level, triangle.peak) == (1, 1, 59)
+
+        flat_decay = ConcurrencySchedule("floor(Max(1, 2 - t))")
+        assert (flat_decay.initial, flat_decay.min_level, flat_decay.peak) == (1, 1, 1)
+        assert flat_decay.is_constant
+
+        falling = ConcurrencySchedule("floor(Max(1, 5 - t))")
+        assert (falling.initial, falling.min_level, falling.peak) == (4, 1, 4)
+
+        open_end_ceil = ConcurrencySchedule("ceiling(Piecewise((1 - t, t < 1), (4, True)))")
+        assert (open_end_ceil.initial, open_end_ceil.min_level, open_end_ceil.peak) == (1, 1, 4)
+        assert _changes("ceiling(Piecewise((1 - t, t < 1), (4, True)))", 10) == [(0.0, 1), (1.0, 4)]
+
 
 class TestRejected:
     # An uncapped ramp grows forever. Expected: rejected, suggesting a Min cap inside the rounding:
@@ -127,7 +146,8 @@ class TestRejected:
         with pytest.raises(ValueError, match="not piecewise linear"):
             ConcurrencySchedule(raw)
 
-    # Values below 1 are rejected, naming the first t it happens at.
+    # Values below 1 (including expressions unbounded below) are rejected cleanly with ValueError,
+    # naming the first t where the level falls below 1.
     @pytest.mark.parametrize(
         "raw, at",
         [
@@ -136,6 +156,9 @@ class TestRejected:
             ("floor(Max(0.5, 10 - t))", "t=9"),
             ("ceiling(Max(-1, 10 - t))", "t=10"),
             ("Piecewise((4, t < 30), (0, True))", "t=30"),
+            ("floor(10 - t)", "t=9"),
+            ("ceiling(10 - t)", "t=10"),
+            ("floor(64 - Abs(t - 60))", "t=123"),
         ],
     )
     def test_below_one(self, raw: str, at: str) -> None:
