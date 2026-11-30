@@ -67,28 +67,35 @@ def _cross_within(step: float, r0: float, r1: float, r2: float, need: float) -> 
     The rate is ``r0`` at the start of the step, ``r1`` halfway and ``r2`` at
     its end, and is taken to be the parabola through the three, the same one
     Simpson's rule integrates. The area over the whole step is at least
-    ``need``. Newton's method, kept inside a bracket that halves when it
-    would leave it.
+    ``need``. Solved in dimensionless ``u = x / step`` over ``[0, 1]`` so tiny
+    steps never underflow ``step**2`` and large rates never overflow ``4 * r1``.
     """
-    b = (-3.0 * r0 + 4.0 * r1 - r2) / step
-    c = 2.0 * (r0 - 2.0 * r1 + r2) / (step * step)
-    whole = step * (r0 + 4.0 * r1 + r2) / 6.0
-    low, high = 0.0, step
-    x = step * need / whole if whole > 0 else step
+    a0, a1, a2 = step * r0, step * r1, step * r2
+    if not (math.isfinite(a0) and math.isfinite(a1) and math.isfinite(a2)):
+        scale = max(r0, r1, r2)
+        if scale == 0.0 or not math.isfinite(scale):
+            return 0.0 if scale > 0 else step
+        a0, a1, a2 = r0 / scale, r1 / scale, r2 / scale
+        need = (need / scale) / step
+    b_u = -3.0 * a0 + 4.0 * a1 - a2
+    c_u = 2.0 * (a0 - 2.0 * a1 + a2)
+    whole = (a0 + 4.0 * a1 + a2) / 6.0
+    low, high = 0.0, 1.0
+    u = min(1.0, max(0.0, need / whole)) if whole > 0 else 1.0
     for _ in range(100):
-        area = x * (r0 + x * (b / 2.0 + x * c / 3.0))
+        area = u * (a0 + u * (b_u / 2.0 + u * c_u / 3.0))
         if area > need:
-            high = x
+            high = u
         else:
-            low = x
-        rate = r0 + x * (b + x * c)
-        following = x - (area - need) / rate if rate > 0 else low
+            low = u
+        rate_u = a0 + u * (b_u + u * c_u)
+        following = u - (area - need) / rate_u if rate_u > 0 else low
         if not low < following < high:
             following = (low + high) / 2.0
-        if abs(following - x) <= 1e-15 * step:
-            return following
-        x = following
-    return x
+        if abs(following - u) <= 1e-15:
+            return following * step
+        u = following
+    return u * step
 
 
 def _next_arrival(gap_at: Callable[[float], float], raw: object, start: float, end: float) -> Optional[float]:
@@ -112,6 +119,8 @@ def _next_arrival(gap_at: Callable[[float], float], raw: object, start: float, e
         step = min(_MAX_STEP, left)
         if r0 > 0:
             step = min(step, need / r0)
+            if step <= 0.0:
+                return t
         r1 = _progress_rate(gap_at(t + step / 2.0), raw, t + step / 2.0)
         r2 = _progress_rate(gap_at(t + step), raw, t + step)
         if r1 == math.inf or r2 == math.inf:
@@ -129,12 +138,35 @@ def _next_arrival(gap_at: Callable[[float], float], raw: object, start: float, e
                 r2 = _progress_rate(gap_at(t + step), raw, t + step)
             if r1 == math.inf or r2 == math.inf:
                 return t + step
-        gained = step * (r0 + 4.0 * r1 + r2) / 6.0
+        gained = (step * r0) / 6.0 + (2.0 / 3.0) * (step * r1) + (step * r2) / 6.0
         if area + gained >= 1.0:
             return t + _cross_within(step, r0, r1, r2, need)
+        if gained <= 0.0 and t + step <= t:
+            return t
         area += gained
         t += step
         r0 = r2
+
+
+def _check_vanishing_mean(request_interval: Expression, duration: float) -> None:
+    """Reject a nonnegative random gap whose exact mean reaches 0 inside ``[0, duration]``.
+
+    A nonnegative random variable with mean 0 is identically 0 almost surely, so
+    catching it up front fails promptly instead of spinning near a vanishing
+    point such as ``Exponential(5) * (1 - t/10)**2`` or ``DiscreteUniform([0])``.
+    """
+    if not request_interval.is_random or not request_interval.is_within(minimum=0):
+        return
+    times = integration_grid(duration) if request_interval.varies_with_time else np.array([0.0], dtype=np.float64)
+    means = request_interval.evaluate_mean(times)
+    if means is None:
+        return
+    if bool(np.any(means == 0)):
+        at = float(times[int(np.argmax(means == 0))])
+        raise ValueError(
+            f"request_interval {request_interval.raw!r} keeps drawing a zero gap at t={at:g}, "
+            "so the stage would never move on. A gap must be positive."
+        )
 
 
 def arrivals_along_the_curve(request_interval: Expression, duration: float, rng: np.random.Generator) -> NDArray[np.float64]:
@@ -160,6 +192,7 @@ def arrivals_along_the_curve(request_interval: Expression, duration: float, rng:
     The first gap starts when the window opens. A gap still open when the
     window closes ends the stage.
     """
+    _check_vanishing_mean(request_interval, duration)
     raw = request_interval.raw
     offsets: list[float] = []
     elapsed = 0.0
@@ -174,8 +207,8 @@ def arrivals_along_the_curve(request_interval: Expression, duration: float, rng:
             if arrival is None:
                 return np.asarray(offsets, dtype=np.float64)
             # t only moves when a gap is above zero, so a gap that is always
-            # zero at this t would never end
-            stalled = stalled + 1 if arrival <= elapsed else 0
+            # zero (or collapses below _WINDOW_END) at this t would never end
+            stalled = stalled + 1 if arrival - elapsed <= _WINDOW_END else 0
             if stalled > _MAX_ZERO_GAPS:
                 raise ValueError(
                     f"request_interval {raw!r} keeps drawing a zero gap at t={elapsed:g}, "
@@ -222,13 +255,19 @@ class RequestSchedule:
                 self._draw_along_the_curve(generator) if request_interval.varies_with_time else self._draw(generator)
             )
         elif request_interval.is_constant:
-            gap = float(request_interval.sample())
-            if gap <= 0:
+            try:
+                gap = float(request_interval.sample())
+            except TypeError as exc:
+                raise ValueError(f"request_interval {request_interval.raw!r} is not real.") from exc
+            if math.isnan(gap) or gap <= 0:
                 raise ValueError(f"request_interval {request_interval.raw!r} must be positive.")
             self._never_sends = math.isinf(gap)
             # The same float tolerance as RateSchedule.expected_requests: 1 / 0.1
             # must count 10 gaps, not 9.
-            count = math.floor(self.duration / gap + 1e-9)
+            ratio = self.duration / gap
+            if not math.isfinite(ratio) or ratio > _MAX_ARRIVALS:
+                self._check_count(_MAX_ARRIVALS + 1)
+            count = math.floor(ratio + 1e-9)
             self._check_count(count)
             self._offsets = gap * np.arange(1, count + 1, dtype=np.float64)
         else:
@@ -237,14 +276,31 @@ class RequestSchedule:
     def _along_the_rate(self) -> NDArray[np.float64]:
         """Offsets for a gap that varies with ``t`` and is not random: request k where the rate 1/gap has area k."""
         raw = self.request_interval.raw
+        times = integration_grid(self.duration)
+        # Evaluate the gap itself (without Expression's own minimum check so
+        # negative gaps keep RequestSchedule's diagnostic wording) before
+        # forming 1/(raw), preventing sympy ComplexInfinity (zoo) on zero branches.
+        gap_expr = Expression(raw, allow_random=False, duration=self.duration)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            gaps = gap_expr.evaluate(times)
+        if bool(np.any(np.isnan(gaps))):
+            at = float(times[int(np.argmax(np.isnan(gaps)))])
+            raise ValueError(f"request_interval {raw!r} is undefined at t={at:g}. A gap must be positive.")
+        if bool(np.any(gaps < 0)):
+            at = float(times[int(np.argmax(gaps < 0))])
+            raise ValueError(
+                f"request_interval {raw!r} is negative at t={at:g}. A gap must be positive: a zero gap is an infinite rate."
+            )
+        if bool(np.any(gaps == 0)):
+            at = float(times[int(np.argmax(gaps == 0))])
+            raise ValueError(
+                f"request_interval {raw!r} is zero at t={at:g}. A gap must be positive: a zero gap is an infinite rate."
+            )
         rate = Expression(f"1/({raw})", allow_random=False, duration=self.duration)
         # an infinite gap divides to a rate of zero, which is legal, so numpy's
         # warnings about it are not wanted
-        with np.errstate(divide="ignore", invalid="ignore"):
-            times = integration_grid(self.duration)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             values = rate.evaluate(times)
-            # checked on the integration grid, so a gap that touches zero only
-            # between two grid times is not seen
             for wrong, what in ((~np.isfinite(values), "zero"), (values < 0, "negative")):
                 if bool(np.any(wrong)):
                     at = float(times[int(np.argmax(wrong))])
@@ -265,11 +321,31 @@ class RequestSchedule:
             )
 
     def _draw(self, rng: np.random.Generator) -> NDArray[np.float64]:
+        _check_vanishing_mean(self.request_interval, self.duration)
         batches: list[NDArray[np.float64]] = []
         elapsed = 0.0
         count = 0
+        stalled = 0
         while elapsed <= self.duration:
-            gaps = np.asarray(self.request_interval.sample(rng=rng, size=_BATCH), dtype=np.float64)
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                gaps = np.asarray(self.request_interval.sample(rng=rng, size=_BATCH), dtype=np.float64)
+            bad = np.isnan(gaps) | (gaps < 0)
+            if bool(np.any(bad)):
+                offender = float(gaps[int(np.argmax(bad))])
+                raise ValueError(f"request_interval {self.request_interval.raw!r} drew {offender}. A gap must be nonnegative.")
+            if bool(np.any(gaps == 0)):
+                for gap_value in gaps.tolist():
+                    if gap_value <= 0.0:
+                        stalled += 1
+                        if stalled > _MAX_ZERO_GAPS:
+                            raise ValueError(
+                                f"request_interval {self.request_interval.raw!r} keeps drawing a zero gap at t={elapsed:g}, "
+                                "so the stage would never move on. A gap must be positive."
+                            )
+                    else:
+                        stalled = 0
+            else:
+                stalled = 0
             batches.append(elapsed + np.cumsum(gaps))
             elapsed = float(batches[-1][-1])
             count += _BATCH

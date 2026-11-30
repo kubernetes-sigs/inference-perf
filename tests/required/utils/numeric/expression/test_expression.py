@@ -547,3 +547,44 @@ def test_a_draw_is_read_at_any_time() -> None:
     assert Expression("1/(1 + t)").value_given([], 1.0) == pytest.approx(0.5)
     # division by zero reads as an infinite value
     assert Expression("1/t").value_given([], 0.0) == math.inf
+
+
+# Weibull with a time-varying shape proves its finite mean via gamma interval bounds over [0, 10].
+def test_weibull_with_time_varying_shape_passes_require_valid_draws() -> None:
+    _over_time("Weibull(0.1, 2 + t/10)", minimum=0, duration=10).require_valid_draws()
+
+
+# require_valid_draws also validates time-free random expressions: finite mean (rejecting
+# Pareto(1, 1)), provable range bounds (rejecting 0.5 + Normal(0.5, 0.1), an unprovable
+# Piecewise with a draw, and an upper-bound violation).
+@pytest.mark.parametrize(
+    ("raw", "minimum", "maximum", "match"),
+    [
+        ("Pareto(1, 1)", 0, None, "finite mean"),
+        ("0.5 + Normal(0.5, 0.1)", 0, None, "permitted range"),
+        ("Piecewise((Exponential(1), t < 5), (0.1, True))", 0, None, "permitted range"),
+        ("Uniform(1, 5)", 0, 3, "permitted range"),
+    ],
+)
+def test_require_valid_draws_checks_time_free_and_bounds(
+    raw: str, minimum: float | None, maximum: float | None, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        Expression(raw, minimum=minimum, maximum=maximum, duration=10, time_in_parameters=True).require_valid_draws()
+
+
+# Expression.sample rejects NaN draws (such as 0/0 from Poisson/Poisson) instead of letting
+# NaN slip past (samples < lo) | (samples > hi).
+def test_sample_rejects_nan_draws() -> None:
+    expr = Expression("Poisson(0.5)/Poisson(0.5)", minimum=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        with pytest.raises(ValueError, match="drew nan"):
+            expr.sample(rng=np.random.default_rng(0), size=200)
+
+
+# Expression.mean(t) substitutes t outside random variables before checking linearity: a Piecewise
+# that mixes a time-varying Exponential branch with a constant branch evaluates cleanly at both times.
+def test_mean_substitutes_t_outside_random_variables() -> None:
+    expr = _over_time("Piecewise((Exponential(5 + t), t < 5), (0.1, True))")
+    assert expr.mean(t=2.0) == pytest.approx(1.0 / 7.0)
+    assert expr.mean(t=6.0) == pytest.approx(0.1)

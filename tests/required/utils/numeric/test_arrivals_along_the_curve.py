@@ -484,3 +484,17 @@ def test_next_arrival_against_known_answers() -> None:
     assert solve(lambda t: 2 * math.exp(t - 2)) is None
     # a step up in the rate at t=3, from 0.5 to 4: half the gap is used by t=3 and the rest by 3.125
     assert solve(lambda t: 2.0 if t < 3 else 0.25) == pytest.approx(3.125, abs=1e-2)
+    # extreme sub-epsilon gap (1e-308) must not underflow step**2 or overflow 4*r1
+    tiny = request_schedule._next_arrival(lambda t: 1e-308, "tiny", 0.0, 1.0)
+    assert tiny is not None and 0.0 <= tiny <= 1e-300
+
+
+# Heavy-tailed Gamma(0.01, 1/(1 + t)) frequently draws tiny base values where step**2 used to
+# underflow to 0 and raise ZeroDivisionError in _cross_within; all 20 seeds must succeed cleanly.
+def test_tiny_gamma_draws_do_not_divide_by_zero() -> None:
+    expression = _gap("Gamma(0.01, 1/(1 + t))", 1.0)
+    for seed in range(20):
+        got = arrivals_along_the_curve(expression, 1.0, np.random.default_rng(seed))
+        assert bool(np.all(np.diff(got) >= 0))
+        if len(got) > 0:
+            assert float(got[-1]) <= 1.0

@@ -245,6 +245,28 @@ def _interval(expr: SympyNode, duration: Optional[float]) -> Optional[tuple[Symp
         lo, hi = parts[0]
         rounding = sympy.floor if isinstance(expr, sympy.floor) else sympy.ceiling
         return rounding(lo), rounding(hi)
+    if isinstance(expr, sympy.gamma):
+        # On (0, oo), gamma is continuous and strictly convex with its unique
+        # minimum at x ≈ 1.4616321449683623 where gamma(x) ≈ 0.8856031944108887.
+        lo, hi = parts[0]
+        if not (lo.is_number and hi.is_number and lo.is_extended_real is True and hi.is_extended_real is True):
+            return None
+        lo_f, hi_f = float(lo), float(hi)
+        if math.isnan(lo_f) or math.isnan(hi_f) or lo_f < 0.0:
+            return None
+        min_x = 1.4616321449683623
+        min_val = sympy.Float(0.8856031944108886)
+        if lo_f == 0.0:
+            if hi_f == 0.0:
+                return None
+            lower = min_val if hi_f >= min_x else sympy.gamma(hi)
+            return lower, oo
+        if math.isinf(hi_f):
+            lower = min_val if lo_f <= min_x else sympy.gamma(lo)
+            return lower, oo
+        ga, gb = sympy.gamma(lo), sympy.gamma(hi)
+        lower = min_val if lo_f <= min_x <= hi_f else sympy.Min(ga, gb)
+        return lower, sympy.Max(ga, gb)
     try:
         result = expr.func(*(lo if lo == hi else AccumBounds(lo, hi) for lo, hi in parts))
     except (TypeError, ValueError, NotImplementedError):
@@ -471,7 +493,12 @@ class Expression:
             return None
 
         if not self._free_symbols:
-            value = float(self._expr.evalf())
+            try:
+                value = float(self._expr.evalf())
+            except TypeError as exc:
+                raise ValueError(f"Expression {self.raw!r} is not real.") from exc
+            if math.isnan(value):
+                raise ValueError(f"Expression {self.raw!r} is undefined (NaN).")
             point: SympySet = Interval(value, value)
             return point
 
@@ -539,6 +566,38 @@ class Expression:
         }
         return self._expr.xreplace(stand_ins).is_integer is True
 
+    def mean_expression(self) -> Optional[SympyExpr]:
+        """Symbolic mean as a deterministic sympy expression in ``t``, or ``None`` when nonlinear in draws."""
+        placeholders: dict[SympyNode, SympyNode] = {rv: sympy.Dummy(real=True) for rv in self._random_symbols}
+        expr = self._expr.xreplace(placeholders)
+        present = [placeholders[rv] for rv in self._random_symbols if expr.has(placeholders[rv])]
+        if present:
+            try:
+                degree = sympy.Poly(expr, *present).total_degree()
+            except sympy.PolynomialError:
+                return None
+            if degree > 1:
+                return None
+        means: dict[SympyNode, SympyNode] = {placeholders[rv]: self._uses[rv].mean for rv in self._random_symbols}
+        result = expr.xreplace(means)
+        return result if _is_expr(result) else None
+
+    def evaluate_mean(self, t: Union[float, NDArray[np.float64]]) -> Optional[NDArray[np.float64]]:
+        """Evaluate the exact symbolic mean over ``t``, or ``None`` when nonlinear in draws."""
+        mean_expr = self.mean_expression()
+        if mean_expr is None:
+            return None
+        times = np.asarray(t, dtype=np.float64)
+        try:
+            fn = sympy.lambdify([_T], mean_expr, "numpy")
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                raw = fn(times)
+            if np.iscomplexobj(raw):
+                return None
+            return np.broadcast_to(np.asarray(raw, dtype=np.float64), times.shape).copy()
+        except (TypeError, ValueError, KeyError, NameError, NotImplementedError):
+            return None
+
     def mean(self, t: Optional[float] = None) -> Optional[float]:
         """The exact mean of the value, or ``None`` when it cannot be derived.
 
@@ -557,14 +616,14 @@ class Expression:
         if remaining:
             raise ValueError(f"Expression {self.raw!r} requires {sorted(remaining)} but none was provided to mean().")
         at: dict[SympyNode, SympyNode] = {} if t is None else {_T: sympy.Float(t)}
-        expr = self._expr
-        uses = self._uses
-        if self._time_in_parameters:
-            # substituting t into the tree would rebuild each random variable, so read each mean at t instead
-            uses = {rv: use.substitute(at) for rv, use in self._uses.items()}
-        elif t is not None:
+        # Replace random variables with placeholders before substituting t so t
+        # simplifies outer Piecewise/products without rebuilding any RandomSymbol.
+        placeholders: dict[SympyNode, SympyNode] = {rv: sympy.Dummy(real=True) for rv in self._random_symbols}
+        expr = self._expr.xreplace(placeholders)
+        if t is not None:
             expr = expr.subs(_T, sympy.Float(t))
-        present = [rv for rv in self._random_symbols if expr.has(rv)]
+        uses = {rv: use.substitute(at) for rv, use in self._uses.items()} if self._time_in_parameters else self._uses
+        present = [placeholders[rv] for rv in self._random_symbols if expr.has(placeholders[rv])]
         if present:
             try:
                 degree = sympy.Poly(expr, *present).total_degree()
@@ -572,8 +631,8 @@ class Expression:
                 return None
             if degree > 1:
                 return None
-        means: dict[SympyNode, SympyNode] = {rv: uses[rv].mean for rv in present}
-        value = float(expr.xreplace(means).xreplace(at))
+        means: dict[SympyNode, SympyNode] = {placeholders[rv]: uses[rv].mean for rv in self._random_symbols}
+        value = float(expr.xreplace(means))
         return None if math.isnan(value) else value
 
     @property
@@ -612,12 +671,16 @@ class Expression:
         built on it. An error names the parameter and, when one is found, a
         ``t`` at which it fails.
         """
-        if not self._is_random or not self.varies_with_time:
+        if not self._is_random:
             return
         if self._duration is None:
-            raise ValueError(f"Expression {self.raw!r} draws from a distribution over t, which needs a duration to check.")
-        duration = self._duration
-        window = f"for every t from 0 to {duration:g}"
+            if self.varies_with_time:
+                raise ValueError(f"Expression {self.raw!r} draws from a distribution over t, which needs a duration to check.")
+            duration = 0.0
+            window = ""
+        else:
+            duration = self._duration
+            window = f" for every t from 0 to {duration:g}"
 
         for use in self._uses.values():
             try:
@@ -630,7 +693,7 @@ class Expression:
         if found_bounds is None or not (self._within_bounds(found_bounds[0]) and self._within_bounds(found_bounds[1])):
             raise ValueError(
                 f"Expression {self.raw!r} cannot be shown to stay inside the permitted range "
-                f"[{self.minimum}, {self.maximum}] {window}. Keep it in range with Min(...) or Max(...)."
+                f"[{self.minimum}, {self.maximum}]{window}. Keep it in range with Min(...) or Max(...)."
             )
 
     def _compile_coupled(self) -> None:
@@ -706,7 +769,10 @@ class Expression:
 
         if not self._is_random:
             expr = self._expr if t is None else self._expr.subs(_T, sympy.Float(t))
-            value = float(expr.evalf())
+            try:
+                value = float(expr.evalf())
+            except TypeError as exc:
+                raise ValueError(f"Expression {self.raw!r} is not real.") from exc
             if self._runtime_check and not self._within_bounds(value):
                 raise ValueError(
                     f"Expression {self.raw!r} evaluated to {value}"
@@ -740,7 +806,7 @@ class Expression:
         elif self._runtime_check:
             lo = self.minimum if self.minimum is not None else -np.inf
             hi = self.maximum if self.maximum is not None else np.inf
-            out_of_range = (samples < lo) | (samples > hi)
+            out_of_range = np.isnan(samples) | (samples < lo) | (samples > hi)
             if bool(np.any(out_of_range)):
                 offender = float(samples.reshape(-1)[np.argmax(out_of_range.reshape(-1))])
                 raise ValueError(
@@ -774,11 +840,17 @@ class Expression:
             self._evaluator = sympy.lambdify([_T], self._expr, "numpy")
         times = np.asarray(t, dtype=np.float64)
         # A constant lambdifies to a scalar; broadcast it to the input's shape.
-        values = np.broadcast_to(np.asarray(self._evaluator(times), dtype=np.float64), times.shape).copy()
+        raw_values = self._evaluator(times)
+        if np.iscomplexobj(raw_values):
+            raise ValueError(f"Expression {self.raw!r} is not real.")
+        try:
+            values = np.broadcast_to(np.asarray(raw_values, dtype=np.float64), times.shape).copy()
+        except TypeError as exc:
+            raise ValueError(f"Expression {self.raw!r} is not real.") from exc
         if self._runtime_check:
             lo = self.minimum if self.minimum is not None else -np.inf
             hi = self.maximum if self.maximum is not None else np.inf
-            out_of_range = (values < lo) | (values > hi)
+            out_of_range = np.isnan(values) | (values < lo) | (values > hi)
             if bool(np.any(out_of_range)):
                 index = int(np.argmax(out_of_range.reshape(-1)))
                 raise ValueError(
@@ -789,6 +861,8 @@ class Expression:
         return values
 
     def _within_bounds(self, value: float) -> bool:
+        if math.isnan(value):
+            return False
         if self.minimum is not None and value < self.minimum:
             return False
         if self.maximum is not None and value > self.maximum:

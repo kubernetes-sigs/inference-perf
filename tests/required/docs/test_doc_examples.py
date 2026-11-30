@@ -254,13 +254,19 @@ def _check_may_vary_with_time(row: Row) -> None:
             assert free == list(distribution.parameters) and len(free) == 2, name
         else:
             assert free == [_code(row[1])], name
-        # and the grammar agrees: every parameter it lists loads with t in it, and no other does
+        # and the grammar agrees: every parameter it lists loads with t in it and passes require_valid_draws,
+        # and no other parameter may vary with t
         for parameter in distribution.parameters:
             if distribution.takes_list:
                 continue
             use = distribution.use([sympy.Symbol("t") + 1 if p == parameter else 1 for p in distribution.parameters])
             if parameter in free:
                 use.require_standard()
+                if name == "Uniform":
+                    args = ["1 + t", "20"] if parameter == "left" else ["1", "2 + t"]
+                else:
+                    args = ["2 + t" if p == parameter else "2" for p in distribution.parameters]
+                Expression(f"{name}({', '.join(args)})", duration=10, time_in_parameters=True).require_valid_draws()
             else:
                 with pytest.raises(ValueError, match="cannot vary with t"):
                     use.require_standard()
