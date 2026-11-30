@@ -39,6 +39,7 @@ It was founded as a part of the inference benchmarking and metrics standardizati
 - **Load Patterns**: Constant rate, Poisson arrival, and concurrent user simulation.
 - **Multi-Stage Runs**: Define stages with varying rates and durations to find saturation points.
 - **Trace Replay**: Replay real-world traces (e.g., Azure dataset) or OpenTelemetry traces with agentic tree-of-thought simulation and visualization.
+- **Agent Sandbox**: Replay TraceLab coding-agent sessions with every recorded tool call executed in a sandbox actor (GKE Agent Substrate), and report turn latency plus the sandbox's own overheads (actor wake, suspend, tool dispatch). See [sandbox.md](./docs/sandbox.md).
 
 ### 🚀 High Scalability
 - **10k+ QPS**: Scalable to very high load due to optimized multi-process architecture.
@@ -106,6 +107,7 @@ Explore detailed documentation for specific topics:
 | **OTel Trace Replay** | Data/load type for replaying production traces with complex dependency graphs. | [otel_trace_replay.md](./docs/otel_trace_replay.md) |
 | **Synthetic Agentic** | Data/load type for generating agentic workloads (tool loops, sub-agent fan-out, context growth) procedurally, without a recorded trace. | [synthetic_agentic.md](./docs/synthetic_agentic.md) |
 | **Weka Trace Replay** | Data/load type for replaying raw Weka agent traces via graph-based session execution. | [weka_trace_replay.md](./docs/weka_trace_replay.md) |
+| **Sandbox** | Execute replayed TraceLab tool calls in GKE Agent Substrate actors and measure turn latency and sandbox overheads. | [sandbox.md](./docs/sandbox.md) |
 | **Conversation Replay** | Data/load type for benchmarking concurrent multi-turn agentic conversations with configurable distributions. | [conversation_replay.md](./docs/conversation_replay.md) |
 | **BR0.2 Reports** | Always-emitted llm-d-benchmark BR0.2 partial per stage; designed for clean yq-merge with other producers. | [br_v0_2.md](./docs/br_v0_2.md) |
 | **Analysis** | Visualizations and plots for performance metrics. | [analysis.md](./docs/analysis.md) |
