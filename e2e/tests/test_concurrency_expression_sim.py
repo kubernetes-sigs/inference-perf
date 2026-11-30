@@ -32,10 +32,10 @@ from utils.benchmark import run_benchmark_minimal
 from utils.llm_d_inference_sim import LLMDInferenceSimRunner
 from utils.load_shape import Segment, inflight_segments, mean_inflight
 from utils.net import get_free_port
-from utils.testdata import extract_tarball
+from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
 TEST_MODEL_NAME = "google/gemma-3-270m"
-TEST_MODEL_TARBALL = "e2e/testdata/models/google_gemma-3-270m.tar.gz"
+TEST_MODEL_TARBALL = TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz"
 
 # every request takes 150ms + 15 * 15ms = 375ms
 SIM_TTFT_MS = 150
@@ -97,7 +97,7 @@ def _config(sim: LLMDInferenceSimRunner, level: str, num_requests: int) -> Dict[
 )
 # A stage whose level steps at t=4s against a sim that answers in 375ms.
 # step_up: 2 in flight before the step and never more, 8 after. step_down: 8 before, 2 after and never more.
-# Either way the report gives the peak, 8, as `concurrency` and the expression as `concurrency_expression`.
+# Either way the report gives the peak, 8, as `peak_concurrency`, omits `concurrency`, and records `concurrency_expression`.
 async def test_delivered_concurrency_follows_a_step_expression(level: str, before: int, after: int, num_requests: int) -> None:
     async with LLMDInferenceSimRunner(
         TEST_MODEL_NAME,
@@ -116,7 +116,8 @@ async def test_delivered_concurrency_follows_a_step_expression(level: str, befor
 
     assert result.reports
     load_summary = result.reports["stage_0_lifecycle_metrics.json"]["load_summary"]
-    assert load_summary["concurrency"] == max(before, after), load_summary
+    assert "concurrency" not in load_summary, load_summary
+    assert load_summary["peak_concurrency"] == max(before, after), load_summary
     assert load_summary["concurrency_expression"] == level, load_summary
 
     starts = sorted(float(entry["start_time"]) for entry in entries)

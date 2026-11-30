@@ -30,6 +30,7 @@ general expression (``sin``, ``t**2``, ...) cannot promise.
 from __future__ import annotations
 
 import bisect
+import math
 import operator
 from dataclasses import dataclass
 from typing import Callable, Sequence, Union
@@ -39,7 +40,7 @@ from sympy.core.relational import Relational
 from sympy.logic.boolalg import ITE, And, BooleanFalse, BooleanTrue, Not, Or
 
 from .expression import _T, _is_condition, _is_expr, _is_node, _is_random_symbol, _parse_raw, _reject_unknown_functions
-from .sympy_types import SympyNode
+from .sympy_types import SympyExpr, SympyNode
 
 _INF = float("inf")
 
@@ -250,9 +251,20 @@ class _Solver:
     def __init__(self, raw: object) -> None:
         self.raw = raw
 
+    def _constant_float(self, node: SympyExpr) -> float:
+        try:
+            value = float(node)
+        except TypeError as exc:
+            raise ValueError(f"Expression {self.raw!r} contains non-real value {node}.") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"Expression {self.raw!r} contains non-finite value {node}.")
+        if node.is_real is False:
+            raise ValueError(f"Expression {self.raw!r} contains non-real value {node}.")
+        return value
+
     def solve(self, node: SympyNode) -> list[Segment]:
         if _is_constant_subtree(node) and _is_expr(node):
-            return _constant(float(node))
+            return _constant(self._constant_float(node))
         if node == _T:
             return [Segment(0.0, _INF, 1.0, 0.0)]
         if isinstance(node, BooleanTrue):
@@ -270,9 +282,17 @@ class _Solver:
                 node.args[0], lambda seg, v: (-seg.slope, -seg.intercept) if v < 0 else (seg.slope, seg.intercept)
             )
         if isinstance(node, sympy.Heaviside):
-            return self._by_sign(
-                node.args[0], lambda seg, v: (0.0, 1.0 if v > 0 else 0.0 if v < 0 else float(node.func(0, *node.args[1:])))
-            )
+            if len(node.args) > 1:
+                h0_arg = node.args[1]
+                if not (_is_constant_subtree(h0_arg) and _is_expr(h0_arg)):
+                    raise ValueError(
+                        f"Expression {self.raw!r} uses a time-varying second argument in {node}, "
+                        "which is not piecewise linear."
+                    )
+                h0 = self._constant_float(h0_arg)
+            else:
+                h0 = 0.5
+            return self._by_sign(node.args[0], lambda seg, v: (0.0, 1.0 if v > 0 else 0.0 if v < 0 else h0))
         if isinstance(node, Relational):
             compare = _COMPARISONS[type(node)]
             return self._by_sign(node.lhs - node.rhs, lambda seg, v: (0.0, 1.0 if compare(v, 0.0) else 0.0))
@@ -295,6 +315,10 @@ class _Solver:
 
     def _product(self, node: SympyNode) -> Callable[[list[tuple[float, float]]], tuple[float, float]]:
         def line(lines: list[tuple[float, float]]) -> tuple[float, float]:
+            # A constant 0 factor annihilates the whole product regardless of
+            # factor order, e.g. t * t * Heaviside(t - 30) on [0, 30).
+            if any(s == 0 and c == 0 for s, c in lines):
+                return 0.0, 0.0
             slope, intercept = 0.0, 1.0
             for s, c in lines:
                 if slope != 0 and s != 0:
