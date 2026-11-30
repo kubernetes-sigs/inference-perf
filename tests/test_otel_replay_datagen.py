@@ -66,7 +66,6 @@ from inference_perf.config.datagen.replay import (
     BadToolCallHandling,
     OTelTraceReplayConfig,
     ToolChoiceMode,
-    TruncatedOutputHandling,
 )
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
@@ -996,7 +995,6 @@ class TestEndToEndSimpleChain:
         mock_otel_config.attribute_to_label_map = {}
         mock_otel_config.bad_tool_call_handling = BadToolCallHandling.NONE
         mock_otel_config.tool_choice_mode = ToolChoiceMode.FORCE_RECORDED
-        mock_otel_config.truncated_output_handling = TruncatedOutputHandling.NONE
         gen.otel_config = mock_otel_config
         gen.replay_config = mock_otel_config
         gen.session_graph_state = {session_id: MagicMock(graph=graph, random_string=None)}
@@ -2239,6 +2237,22 @@ class TestWorkerSessionEviction:
         assert not self._session_is_resident(gen, "s", 0), "session not evicted after all events completed"
         assert "s" not in gen.worker_tracker._drained_events
 
+    # Eviction removes the finish reason alongside the output so a reused
+    # event ID recorded without a stop reason cannot inherit the old one.
+    def test_finish_reason_is_evicted_with_session(self) -> None:
+        gen = _make_generator()
+        gen.initialize_sessions([ReplaySession(session_id="s", source_id="src", session_index=0, graph=_make_simple_graph(1))])
+        event = gen.load_lazy_data(gen.get_session_events(0)[0])
+        assert isinstance(event, SessionChatCompletionAPIData)
+        registry = gen.output_registry
+        registry.record(event.event_id, "", [], finish_reason="length")
+        assert registry.get_finish_reason_by_event_id(event.event_id) == "length"
+
+        gen.evict_worker_session("s")
+        assert registry.get_finish_reason_by_event_id(event.event_id) is None
+        registry.record(event.event_id, "", [])
+        assert registry.get_finish_reason_by_event_id(event.event_id) is None
+
     def test_evicted_after_failure_and_skips_drain(self) -> None:
         """Root failure + successor skips still drain every event, so the session is freed."""
         graph = _make_simple_graph(event_count=3)
@@ -2772,7 +2786,6 @@ class TestLoadLazyDataPreservesToolLinkage:
         cfg.attribute_to_label_map = {}
         cfg.bad_tool_call_handling = BadToolCallHandling.NONE
         cfg.tool_choice_mode = ToolChoiceMode.FORCE_RECORDED
-        cfg.truncated_output_handling = TruncatedOutputHandling.NONE
         gen.otel_config = cfg
         gen.replay_config = cfg
         gen.session_graph_state = {session_id: MagicMock(graph=graph, random_string=None)}

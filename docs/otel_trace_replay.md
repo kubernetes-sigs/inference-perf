@@ -163,7 +163,7 @@ The `data.otel_trace_replay` section controls what traces to replay and how to p
 | `skip_invalid_files` | boolean | No (default: `false`) | Skip invalid traces instead of failing. Covers both file-level parse errors (bad JSON, missing file) and graph-build errors (malformed spans). Skipped sessions are logged and silently omitted from the run. |
 | `filter` | string | No | Lambda expression applied to each trace record before replay. Evaluated via `eval()` — use only with trusted inputs. Example: `"lambda x: x['benchmark'] == 'gsm8k'"`. Applies uniformly across all three trace sources |
 | `bad_tool_call_handling` | enum | No (default: `none`) | How to handle tool_calls whose `function.arguments` is not valid JSON. `none`: no mitigation (upstream behavior). `use_recorded`: substitute the recorded assistant message at the affected slot. See [Bad tool-call handling](#bad-tool-call-handling) |
-| `truncated_output_handling` | enum | No (default: `none`) | How to handle a predecessor turn stopped for length without the recorded shape (no text, or no tool call). `none`: no mitigation (upstream behavior). `use_recorded`: substitute the recorded assistant message. `fail`: fail the successor event with cause `truncated_output`. See [Truncated turns](#truncated-turns) |
+| `truncated_output_handling` | enum | No (default: `none`) | How to handle a predecessor turn stopped for length without the recorded shape (no text, or no tool call). `none`: no mitigation (upstream behavior). `use_recorded`: substitute the recorded assistant message. `fail`: fail the session with cause `truncated_output`. See [Truncated turns](#truncated-turns) |
 | `tool_choice_mode` | enum | No (default: `force_recorded`) | Whether to inject a `tool_choice` on recorded tool-call turns. `force_recorded`: force the recorded function, or `"required"` when that isn't possible (upstream behavior). `as_recorded`: inject nothing, leaving the choice to the model. See [Forced `tool_choice` and Token Budget](#forced-tool_choice-and-token-budget) |
 | `remote_cache_dir` | string | No (default: `<system temp dir>/inference-perf-<user>/trace-cache`) | Local cache for traces read from `s3://` entries. In Kubernetes, point it at an `emptyDir` |
 | `remote_cache_max_gb` | float | No (default: `10.0`) | Disk budget for `remote_cache_dir`, least-recently-used eviction. A running session keeps its trace on disk until it ends, so many concurrent sessions can exceed the budget by their own files. `0` keeps only the traces of running sessions |
@@ -342,8 +342,10 @@ produces an identical wire format to upstream main.
 
 ### Truncated turns
 
-Replay asks each turn for the recorded output length. A reasoning model can
-spend that budget on reasoning and stop with `finish_reason: "length"` before
+Replay normally bases each turn's token budget on the recording; see
+[Forced `tool_choice` and Token Budget](#forced-tool_choice-and-token-budget)
+for overrides. A reasoning model can
+spend its budget on reasoning and stop with `finish_reason: "length"` before
 producing the recorded shape: no visible text, or no tool call where the
 recording made one. OpenAI reports `length`; Anthropic's Messages API reports
 `max_tokens`. Both are treated as truncation.
@@ -354,23 +356,28 @@ the next request either carries a dangling `tool_call_id` or continues a
 conversation the recording never had. In a text chain the successor sees an
 empty assistant turn where the recording had a full answer.
 
-`truncated_output_handling` selects what replay does when **both** hold:
+`truncated_output_handling` is available only for OTel trace replay. It selects
+what replay does when **both** hold:
 
 - the live turn stopped for length, and
-- the recording had a tool call and the live turn made none, or the recording
-  had text and the live turn has no content.
+- the recording had a tool call and the live turn made none (even if it returned
+  prose), or the recording had text but no tool calls and the live turn has no
+  content.
 
 | Value | Behavior |
 |---|---|
 | `none` (default) | No mitigation. The truncated message enters the next turn's history unchanged (upstream behavior). |
 | `use_recorded` | Substitute the recorded assistant message at this slot. Its `tool_call_id`s line up with the recorded `role: tool` successor, so no ID rewrite is needed. Counted in `recorded_substitution_event_ids`. If the recorded message is itself malformed, the event fails with `recorded_fallback_malformed`. |
-| `fail` | Fail the successor event with cause `truncated_output`; downstream events skip. Use when a truncated turn should count as a failure rather than be repaired. |
+| `fail` | Fail the session with cause `truncated_output`. The successor is not sent, and unstarted events (including parallel branches) are skipped. |
 
-A length-stopped turn that still produced the recorded shape is kept: a valid
-tool call or non-empty text is the model's answer even if it hit the limit. A
-partial answer is not replaced, because doing so would change the workload.
-`max_tokens` is never raised, so replay never asks for more output than the
-recording produced.
+This option does not replace partial text when text was expected, or inspect
+arguments once a tool call is present. If the model stops mid-JSON after emitting
+a tool call, `bad_tool_call_handling` controls what happens: `none` keeps the
+malformed call, and `use_recorded` can repair it even when
+`truncated_output_handling: fail` is set.
+
+`truncated_output_handling` itself never raises `max_tokens`.
+`override_tool_call_max_tokens` can still expand the budget for tool-call turns.
 
 Only substituted turns are affected: with `disable_output_substitution: true`
 replay sends the recorded messages as-is, so this knob is inert.

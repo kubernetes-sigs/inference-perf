@@ -34,7 +34,15 @@ import pytest
 from inference_perf.apis.base import LazyLoadInferenceAPIData
 from inference_perf.apis.chat import ChatMessage
 from inference_perf.config import APIConfig, APIType
-from inference_perf.config.datagen.replay import SessionReplayConfig, TruncatedOutputHandling
+from inference_perf.config.datagen.replay import (
+    BadToolCallHandling,
+    OTelTraceReplayConfig,
+    SessionReplayConfig,
+    SyntheticAgenticConfig,
+    TraceLabTraceReplayConfig,
+    TruncatedOutputHandling,
+    WekaTraceReplayConfig,
+)
 from inference_perf.datagen.replay.replay_graph_session_datagen import (
     EventOutputRegistry,
     ReplayGraphSessionGeneratorBase,
@@ -90,6 +98,7 @@ def _make_api_data(
     expected_tool_call: bool,
     handling: TruncatedOutputHandling,
     disable_output_substitution: bool = False,
+    bad_tool_call_handling: BadToolCallHandling = BadToolCallHandling.NONE,
 ) -> SessionChatCompletionAPIData:
     """Two-event chain: event_0 produces a turn; event_1 replays it from the output segment."""
     return SessionChatCompletionAPIData(
@@ -110,6 +119,7 @@ def _make_api_data(
         expected_output_is_tool_call=expected_tool_call,
         truncated_output_handling=handling,
         disable_output_substitution=disable_output_substitution,
+        bad_tool_call_handling=bad_tool_call_handling,
     )
 
 
@@ -117,7 +127,7 @@ def _record_live_turn(
     registry: EventOutputRegistry,
     message: Dict[str, object],
     *,
-    finish_reason: str = "length",
+    finish_reason: str | None = "length",
     text: str = "",
 ) -> None:
     """Seed the registry with the predecessor's live message and its finish reason."""
@@ -156,20 +166,26 @@ def _process_response_api_data(registry: EventOutputRegistry) -> SessionChatComp
     )
 
 
-# `truncated_output_handling` defaults to `none`, so an unset config keeps the
-# pre-fix wire behavior for every replay type that inherits SessionReplayConfig.
+# OTel replay preserves existing behavior unless the mitigation is enabled.
 def test_default_handling_is_none() -> None:
-    assert SessionReplayConfig().truncated_output_handling == TruncatedOutputHandling.NONE
+    assert OTelTraceReplayConfig(trace_files=["trace.json"]).truncated_output_handling == TruncatedOutputHandling.NONE
 
 
-# A recorded tool call whose live counterpart never arrived: `use_recorded`
-# replaces the empty live turn with the recorded assistant message, so the
-# successor's recorded role:tool result keeps a valid tool_call_id.
-@pytest.mark.asyncio
-async def test_truncated_tool_call_substitutes_recorded_message() -> None:
+# Non-OTel replay configs must not expose the flag through their model fields.
+@pytest.mark.parametrize(
+    "config_class", [SessionReplayConfig, WekaTraceReplayConfig, TraceLabTraceReplayConfig, SyntheticAgenticConfig]
+)
+def test_truncated_handling_is_not_exposed_outside_otel(config_class: type[SessionReplayConfig]) -> None:
+    assert "truncated_output_handling" not in config_class.model_fields
+
+
+# A recorded tool call is restored if the length-stopped turn produced none,
+# regardless of whether the live response is empty or contains only prose.
+@pytest.mark.parametrize("live_content", ["", "I will check the weather."])
+async def test_truncated_tool_call_substitutes_recorded_message(live_content: str) -> None:
     registry = EventOutputRegistry()
     tracker = WorkerSessionTracker()
-    _record_live_turn(registry, {"role": "assistant", "content": "", "reasoning_content": "thinking"})
+    _record_live_turn(registry, {"role": "assistant", "content": live_content, "reasoning_content": "thinking"})
 
     api_data = _make_api_data(
         registry,
@@ -308,13 +324,12 @@ async def test_length_stop_with_recorded_shape_is_not_substituted() -> None:
     assert tracker.get_session_recorded_substitution_event_ids("session_0") == []
 
 
-# Only the length stop is a truncation signal. A normal stop with empty content
-# keeps today's behavior (the empty turn is replayed as recorded).
-@pytest.mark.asyncio
-async def test_non_length_stop_is_not_substituted() -> None:
+# Empty live text without a length stop is kept, including a missing reason.
+@pytest.mark.parametrize("finish_reason", ["stop", None])
+async def test_non_length_stop_is_not_substituted(finish_reason: str | None) -> None:
     registry = EventOutputRegistry()
     tracker = WorkerSessionTracker()
-    _record_live_turn(registry, {"role": "assistant", "content": ""}, finish_reason="stop")
+    _record_live_turn(registry, {"role": "assistant", "content": ""}, finish_reason=finish_reason)
 
     api_data = _make_api_data(
         registry,
@@ -327,6 +342,51 @@ async def test_non_length_stop_is_not_substituted() -> None:
 
     assert api_data.messages[1].content == ""
     assert tracker.get_session_recorded_substitution_event_ids("session_0") == []
+
+
+# Neither turn has visible content or a tool call, so even `fail` keeps the live turn.
+async def test_empty_recorded_text_is_not_a_shape_mismatch() -> None:
+    registry = EventOutputRegistry()
+    _record_live_turn(registry, {"role": "assistant", "content": ""})
+    api_data = _make_api_data(
+        registry,
+        WorkerSessionTracker(),
+        recorded_message={"role": "assistant", "content": ""},
+        expected_tool_call=False,
+        handling=TruncatedOutputHandling.FAIL,
+    )
+    await api_data.wait_for_predecessors_and_substitute()
+
+    assert not api_data.skip_request
+    assert api_data.messages[1].content == ""
+
+
+# A tool call emitted before a length stop counts as present even with partial
+# JSON. The bad-tool-call policy alone decides whether to repair it.
+@pytest.mark.parametrize("bad_tool_handling", [BadToolCallHandling.NONE, BadToolCallHandling.USE_RECORDED])
+async def test_length_stop_mid_tool_json_uses_bad_tool_call_policy(bad_tool_handling: BadToolCallHandling) -> None:
+    registry = EventOutputRegistry()
+    tracker = WorkerSessionTracker()
+    partial_call = {
+        "id": "call_live",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"location":'},
+    }
+    _record_live_turn(registry, {"role": "assistant", "tool_calls": [partial_call]})
+    api_data = _make_api_data(
+        registry,
+        tracker,
+        recorded_message={"role": "assistant", "content": None, "tool_calls": [RECORDED_TOOL_CALL]},
+        expected_tool_call=True,
+        handling=TruncatedOutputHandling.FAIL,
+        bad_tool_call_handling=bad_tool_handling,
+    )
+    await api_data.wait_for_predecessors_and_substitute()
+
+    assert not api_data.skip_request
+    repaired = bad_tool_handling == BadToolCallHandling.USE_RECORDED
+    assert api_data.messages[1].tool_calls == [RECORDED_TOOL_CALL if repaired else partial_call]
+    assert tracker.get_session_recorded_substitution_event_ids("session_0") == (["event_0"] if repaired else [])
 
 
 # A partial answer is still the model's answer. The issue is about turns with
@@ -432,11 +492,15 @@ async def test_streaming_chat_process_response_records_finish_reason() -> None:
     assert registry.get_finish_reason_by_event_id(PREDECESSOR) == "length"
 
 
-# The generator must hand the configured handling to every materialized event;
-# otherwise the knob would parse but never reach the substitution path.
-def test_load_lazy_data_propagates_truncated_handling() -> None:
+# Lazy-loaded OTel events get the configured policy; other replay stays at none.
+@pytest.mark.parametrize("is_otel", [True, False])
+def test_load_lazy_data_propagates_truncated_handling(is_otel: bool) -> None:
     gen = object.__new__(ReplayGraphSessionGeneratorBase)
-    gen.replay_config = SessionReplayConfig(truncated_output_handling=TruncatedOutputHandling.FAIL)
+    gen.replay_config = (
+        OTelTraceReplayConfig(trace_files=["trace.json"], truncated_output_handling=TruncatedOutputHandling.FAIL)
+        if is_otel
+        else SessionReplayConfig()
+    )
     gen.output_registry = EventOutputRegistry()
     gen.worker_tracker = WorkerSessionTracker()
     gen.session_completion_queue = None
@@ -462,12 +526,13 @@ def test_load_lazy_data_propagates_truncated_handling() -> None:
     event = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
 
     assert isinstance(event, SessionChatCompletionAPIData)
-    assert event.truncated_output_handling == TruncatedOutputHandling.FAIL
+    assert event.truncated_output_handling == (TruncatedOutputHandling.FAIL if is_otel else TruncatedOutputHandling.NONE)
 
 
-# Anthropic unary carries the stop reason as `stop_reason`, not finish_reason.
-@pytest.mark.asyncio
-async def test_anthropic_process_response_records_stop_reason() -> None:
+# Anthropic puts the stop reason on the unary body or a streaming message_delta.
+# Both must store it as metadata without adding it to the replayed message.
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_anthropic_process_response_records_stop_reason(streaming: bool) -> None:
     registry = EventOutputRegistry()
     api_data = SessionAnthropicMessagesAPIData(
         messages=[ChatMessage(role="user", content="hi")],
@@ -478,10 +543,17 @@ async def test_anthropic_process_response_records_stop_reason() -> None:
         total_events_in_session=1,
     )
 
-    await api_data.process_response(
-        _unary_response({"content": [], "stop_reason": "max_tokens"}),
-        _config(streaming=False, api_type=APIType.AnthropicMessages),
-        _tokenizer(),
-    )
+    if streaming:
+        response = _streaming_response(
+            [
+                {"type": "message_start", "message": {"content": [], "stop_reason": None, "usage": {"input_tokens": 1}}},
+                {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 1}},
+                {"type": "message_stop"},
+            ]
+        )
+    else:
+        response = _unary_response({"content": [], "stop_reason": "max_tokens"})
+    await api_data.process_response(response, _config(streaming=streaming, api_type=APIType.AnthropicMessages), _tokenizer())
 
     assert registry.get_finish_reason_by_event_id(PREDECESSOR) == "max_tokens"
+    assert "stop_reason" not in (registry.get_message_by_event_id(PREDECESSOR) or {})

@@ -789,5 +789,8 @@ def test_finish_reason_of_reads_openai_and_anthropic_shapes() -> None:
     assert finish_reason_of({"type": "message", "stop_reason": "max_tokens", "content": []}) == "max_tokens"
     assert finish_reason_of({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}) == "end_turn"
     assert finish_reason_of({"choices": [{"delta": {"content": "x"}, "finish_reason": None}]}) is None
+    assert finish_reason_of({"choices": [{"finish_reason": ""}]}) is None
+    assert finish_reason_of({"stop_reason": None}) is None
+    assert finish_reason_of({"delta": {"stop_reason": ""}}) is None
     assert finish_reason_of({"choices": [], "usage": {"completion_tokens": 3}}) is None
     assert finish_reason_of({"error": {"message": "boom"}}) is None

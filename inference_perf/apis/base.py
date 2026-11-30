@@ -191,11 +191,9 @@ class SessionLifecycleMetric(BaseModel):
     # num_sessions_truncated instead. The requests it did complete still count in
     # the request-level metrics.
     truncated: bool = False
-    # Per-session count of events whose live tool_call response was
-    # detected malformed and replaced with the recorded assistant
-    # message at substitution time. None when bad_tool_call_handling
-    # is `none` (the upstream-default). Zero when handling is enabled
-    # but no malformed tool_calls were observed.
+    # Per-session count of predecessor outputs replaced with recorded assistant
+    # messages (malformed tool calls or truncated turns). None if no
+    # substitution occurred.
     n_recorded_substitutions: Optional[int] = None
     recorded_substitution_event_ids: Optional[List[str]] = None
     # Per-session sum of extra attempts spent on connection faults raised before

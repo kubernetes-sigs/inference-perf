@@ -96,6 +96,21 @@ class TestCliSummary(unittest.TestCase):
         # 3 session tables printed (no TFUT data → TFUT table skipped)
         self.assertEqual(mock_console_print.call_count, 3)
 
+    # Both summary views use a neutral heading for the shared substitution counter.
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_recorded_substitutions_heading_in_both_summaries(self, mock_console_print: MagicMock) -> None:
+        session = ReportFile(name="stage_0_session_lifecycle_metrics", contents={"total_recorded_substitutions": {"count": 1}})
+        requests = ReportFile(name="stage_0_lifecycle_metrics", contents={})
+
+        print_session_summary_tables([session])
+        session_table = mock_console_print.call_args_list[0].args[0]
+        assert "Recorded Substitutions" in [column.header for column in session_table.columns]
+
+        mock_console_print.reset_mock()
+        print_error_summary_table([requests, session])
+        error_table = mock_console_print.call_args_list[0].args[0]
+        assert "Recorded Substitutions" in [column.header for column in error_table.columns]
+
     @patch("inference_perf.utils.cli_summary.Console.print")
     def test_print_session_summary_tables_with_tfut(self, mock_console_print: MagicMock) -> None:
         contents = {

@@ -265,25 +265,6 @@ class SessionReplayConfig(StrictBaseModel):
         ),
     )
 
-    # Client-side handling for a predecessor turn the server length-stopped
-    # before it produced the recorded shape (no visible text, or no tool call
-    # where the recording made one). The default `none` keeps the truncated
-    # message in the successor's history, exactly as upstream main does.
-    truncated_output_handling: TruncatedOutputHandling = Field(
-        TruncatedOutputHandling.NONE,
-        description=(
-            "How to handle a predecessor turn stopped for length "
-            "(finish_reason 'length', Anthropic stop_reason 'max_tokens') "
-            "whose live message lacks the recorded shape: a recorded tool "
-            "call and no live tool call, or recorded text and no live "
-            "content. none (default): no mitigation, the truncated message "
-            "enters the next turn's history. use_recorded: substitute the "
-            "recorded assistant message at the affected slot, keeping the "
-            "recorded tool_call_id linkage intact. fail: fail the successor "
-            "event with the truncated_output cause."
-        ),
-    )
-
     @model_validator(mode="after")
     def validate_static_model(self) -> "SessionReplayConfig":
         # Validate static model configuration
@@ -323,6 +304,20 @@ class OTelTraceReplayConfig(SessionReplayConfig):
             "(text and tool calls) instead of substituting the live output from "
             "predecessor calls. Dependency timing (waiting for predecessors) is "
             "still enforced. Default False preserves faithful live-output replay."
+        ),
+    )
+    truncated_output_handling: TruncatedOutputHandling = Field(
+        TruncatedOutputHandling.NONE,
+        description=(
+            "How to handle a predecessor turn stopped for length "
+            "(finish_reason 'length', Anthropic stop_reason 'max_tokens') "
+            "whose live message lacks the recorded shape: a recorded tool "
+            "call and no live tool call, or recorded text and no live "
+            "content. none (default): keep the live message. use_recorded: "
+            "substitute the recorded assistant message at the affected slot, "
+            "keeping the recorded tool_call_id linkage intact. fail: fail "
+            "the session with cause truncated_output. Malformed tool-call "
+            "arguments are handled separately by bad_tool_call_handling."
         ),
     )
     attribute_to_header_map: Optional[Dict[str, str]] = Field(None, description="Map OTel span attributes to HTTP headers")

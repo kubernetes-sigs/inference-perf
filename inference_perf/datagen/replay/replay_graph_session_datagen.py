@@ -64,7 +64,12 @@ from inference_perf.apis.response_errors import EmptyResponseError, InBandError,
 from inference_perf.payloads import Image, Images, RequestMetrics, Text
 from inference_perf.apis.streaming_parser import finish_reason_of, parse_sse_stream
 from inference_perf.config import APIConfig, APIType, DataConfig, SessionReplayConfig
-from inference_perf.config.datagen.replay import BadToolCallHandling, ToolChoiceMode, TruncatedOutputHandling
+from inference_perf.config.datagen.replay import (
+    BadToolCallHandling,
+    OTelTraceReplayConfig,
+    ToolChoiceMode,
+    TruncatedOutputHandling,
+)
 from inference_perf.datagen.base import LazyLoadDataMixin, SessionGenerator
 from inference_perf.datagen.replay.replay_graph_types import InputSegment, ReplayGraph
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -212,7 +217,7 @@ TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
 
 def _is_length_stopped(finish_reason: Optional[str]) -> bool:
     """True when the server stopped this turn at the output limit."""
-    return finish_reason is not None and finish_reason in TRUNCATED_FINISH_REASONS
+    return finish_reason in TRUNCATED_FINISH_REASONS
 
 
 def _live_turn_lacks_recorded_shape(
@@ -1172,10 +1177,8 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                 cause, reason = recorded_failure or (SessionFailureCause.UNKNOWN.value, "session marked failed by worker")
                 completion_data["failure_cause"] = cause
                 completion_data["failure_reason"] = reason
-            # Telemetry: only emit recorded-substitution keys when at least
-            # one substitution fired in this session, so upstream-default runs
-            # (handling=none, or handling set but no malformed tool_calls
-            # observed) produce an identical wire format.
+            # Only emit these keys if a policy actually replaced a live
+            # output, keeping completion records unchanged otherwise.
             recorded_subst_ids = self.worker_tracker.get_session_recorded_substitution_event_ids(session_id)
             if recorded_subst_ids:
                 completion_data["recorded_substitution_event_ids"] = recorded_subst_ids
@@ -2380,7 +2383,7 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
             if self.replay_config
             else BadToolCallHandling.NONE,
             truncated_output_handling=self.replay_config.truncated_output_handling
-            if self.replay_config
+            if isinstance(self.replay_config, OTelTraceReplayConfig)
             else TruncatedOutputHandling.NONE,
             disable_output_substitution=getattr(self.replay_config, "disable_output_substitution", False)
             if self.replay_config
@@ -2402,6 +2405,7 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
             qualified_event_id = f"{session_id}:{event_id}"
             self.output_registry._event_output_text.pop(qualified_event_id, None)
             self.output_registry._event_output_message.pop(qualified_event_id, None)
+            self.output_registry._event_finish_reason.pop(qualified_event_id, None)
             self.output_registry._event_input_messages.pop(qualified_event_id, None)
             self.output_registry._event_signals.pop(qualified_event_id, None)
             self.output_registry._failed_event_ids.discard(qualified_event_id)
