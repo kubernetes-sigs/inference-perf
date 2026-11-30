@@ -31,7 +31,13 @@ from rich.table import Table
 from inference_perf.analysis.analyze import AnalysisOptionError
 from inference_perf.apis import RequestLifecycleMetric, StreamedResponseMetrics
 from inference_perf.config import ReportConfig
-from inference_perf.reportgen.base import ResponsesSummary, metric_from_per_request_entry, summarize_requests
+from inference_perf.reportgen.base import (
+    SERVER_OUTPUT_TOKEN_KEYS,
+    ResponsesSummary,
+    metric_from_per_request_entry,
+    server_reported_tokens,
+    summarize_requests,
+)
 from inference_perf.reportgen.validation import CONFIG_FILENAME, PER_REQUEST_FILENAME
 
 logger = logging.getLogger(__name__)
@@ -109,6 +115,9 @@ def _mark_unchecked_token_counts(summary: ResponsesSummary, group: List[RequestL
     With no tokenizer, summarize_requests compares only the responses that returned token ids
     with the server count. A 0 for the others would read as a check that passed. A count
     above 0 is kept: those mismatches were found.
+
+    A response with no server token count is not one of the others: the run had nothing to
+    compare it with either, and wrote 0.
     """
     streamed = [
         metric.info.response_metrics
@@ -116,7 +125,11 @@ def _mark_unchecked_token_counts(summary: ResponsesSummary, group: List[RequestL
         if metric.error is None and isinstance(metric.info.response_metrics, StreamedResponseMetrics)
     ]
     for counter, has_tool_calls in (("token_count_mismatches", False), ("tool_token_count_mismatches", True)):
-        unchecked = any(not r.token_ids_returned for r in streamed if r.has_tool_calls == has_tool_calls)
+        unchecked = any(
+            not r.token_ids_returned and server_reported_tokens(r.server_usage, SERVER_OUTPUT_TOKEN_KEYS) is not None
+            for r in streamed
+            if r.has_tool_calls == has_tool_calls
+        )
         if unchecked and summary.successes[counter] == 0:
             summary.successes[counter] = None
 
@@ -126,7 +139,8 @@ def summarize_label_slices(
 ) -> List[LabelSlice]:
     """One summary for each combination of values of label_keys, largest group first.
 
-    Token times are used as the run wrote them: nothing is tokenized again.
+    Token times are used as the run wrote them: nothing is tokenized again. A group whose
+    requests were all written without their request text reports no request size.
     """
     options = report_config.request_lifecycle
     slices: List[LabelSlice] = []
@@ -139,6 +153,9 @@ def summarize_label_slices(
             max_error_messages=options.max_error_messages,
         )
         _mark_unchecked_token_counts(summary, group)
+        if not any(metric.request_data for metric in group):
+            # per_request_fields.request was off: the sizes are unknown, not 0.
+            summary.successes["request_size_bytes"] = None
         slices.append((dict(zip(label_keys, label_values, strict=True)), summary))
     return sorted(slices, key=lambda labelled: labelled[1].load_summary["count"], reverse=True)
 
@@ -173,7 +190,8 @@ def print_label_slice_table(slices: List[LabelSlice]) -> None:
             # Escaped so a value such as "[red]" is printed, not read as markup.
             escape(", ".join(f"{key}={value}" for key, value in labels.items())),
             str(summary.load_summary["count"]),
-            f"{failed / answered * 100.0 if answered else 0.0:0.1f}%",
+            # A group with only cancelled requests has no error rate.
+            f"{failed / answered * 100.0:0.1f}%" if answered else "-",
             f"{successes.get('throughput', {}).get('requests_per_sec', 0.0):.2f}",
             _ms(ttft.get("mean")),
         ]
@@ -200,7 +218,8 @@ def analyze_label_slices(report_dirs: List[str], group_specs: List[str]) -> None
             a run has no request with one of the labels, or label_slices.json cannot be written.
     """
     groups = parse_label_groups(group_specs)
-    runs = [(Path(report_dir), load_per_request_metrics(Path(report_dir))) for report_dir in dict.fromkeys(report_dirs)]
+    # As paths, so "runs/a" and "runs/a/" are one directory.
+    runs = [(report_path, load_per_request_metrics(report_path)) for report_path in dict.fromkeys(map(Path, report_dirs))]
     for report_path, metrics in runs:
         # A label no request carries would give one group holding the whole run, which reads
         # as a breakdown and is not one. Most often it is a typo.

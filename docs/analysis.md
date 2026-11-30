@@ -67,12 +67,12 @@ Each value is one grouping of comma-separated labels. A grouping given twice is 
 The grouping reads `per_request_lifecycle_metrics.json`, so the run must have `report.request_lifecycle.per_request: true`.
 
 - `per_request_fields.info` must stay on. It holds the labels and the token counts.
-- With `per_request_fields.request: false` the request size is reported as 0.
+- With `per_request_fields.request: false` the request size is reported as `null`.
 - With `per_request_fields.response_chunks: false` the time to first output token can be later than the run reported, for a streamed response whose reasoning chunks also carry tool call output. The other metrics are not affected.
 - Percentiles, goodput constraints, `use_server_output_tokens` and `max_error_messages` are read from the `config.yaml` in the report directory. If it is missing, the defaults are used.
 - A request with no value for a listed label is counted under the value `default`. If no request in the run has the label, the command stops with an error that lists the labels the run has.
 - Rates such as requests per second are computed over the time from a group's first request start to its last request end, as they are in the per-adapter reports. A group that was active for part of the run is not measured against the whole run.
-- Token times are used as the run wrote them. Nothing is tokenized again, so only responses that returned token ids are compared with the server's token count. A group with a streamed response that returned no token ids reports `token_count_mismatches` as `null` where it would report 0, since that response was not checked. A count above 0 is kept. `tool_token_count_mismatches` does the same for responses with tool calls.
+- Token times are used as the run wrote them. Nothing is tokenized again, so only responses that returned token ids are compared with the server's token count. A group with a streamed response that returned no token ids reports `token_count_mismatches` as `null` where it would report 0, since that response was not checked. A response the server sent no token count for does not count here: the run could not check it either. A count above 0 is kept. `tool_token_count_mismatches` does the same for responses with tool calls.
 - Runs made before `scheduled_time` was written on each per-request entry report a schedule delay of 0.
 - Goodput from per-request SLO headers needs the SLO of every request. Runs made before these were written on each per-request entry only have them for successful requests, and only with `per_request_fields.computed_metrics: true`.
 

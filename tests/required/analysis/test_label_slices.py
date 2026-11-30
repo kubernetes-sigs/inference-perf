@@ -79,10 +79,15 @@ def _req(
 
 
 # A streamed response of 3 tokens, the first `ttft` seconds after `start` and the rest 0.1s apart.
+# The server reports the same 3 output tokens.
 def _streamed(start: float, ttft: float) -> StreamedResponseMetrics:
     times = [start + ttft, start + ttft + 0.1, start + ttft + 0.2]
     return StreamedResponseMetrics(
-        output_tokens=3, response_chunks=["a", "b", "c"], chunk_times=times, output_token_times=times
+        output_tokens=3,
+        response_chunks=["a", "b", "c"],
+        chunk_times=times,
+        output_token_times=times,
+        server_usage={"completion_tokens": 3},
     )
 
 
@@ -238,7 +243,7 @@ def test_each_slo_survives_the_report(slo_field: str) -> None:
 
 
 # A report written with per_request_fields.request off has no request text: the entries load
-# with empty request data and the request size is reported as 0 bytes.
+# with empty request data and the summary gives the request size as 0 bytes.
 def test_report_without_request_text_loads(tmp_path: Path) -> None:
     _write_per_request(tmp_path, _run(), PerRequestFieldsConfig(request=False))
 
@@ -246,6 +251,19 @@ def test_report_without_request_text_loads(tmp_path: Path) -> None:
 
     assert [metric.request_data for metric in loaded] == [""] * 4
     assert summarize_requests(loaded, [50]).successes["request_size_bytes"]["mean"] == 0.0
+
+
+# The same report grouped by tenant: each group reports its request size as None, not the 0 bytes
+# the summary gives. Written with the request text, tenant a reports the 6 bytes of "prompt".
+@pytest.mark.parametrize("request_text, mean_size", [(False, None), (True, 6.0)])
+def test_request_size_is_none_without_request_text(tmp_path: Path, request_text: bool, mean_size: Optional[float]) -> None:
+    _write_per_request(tmp_path, _run(), PerRequestFieldsConfig(request=request_text))
+
+    slices = summarize_label_slices(load_per_request_metrics(tmp_path), ["tenant"], ReportConfig())
+
+    sizes = {labels["tenant"]: summary.successes["request_size_bytes"] for labels, summary in slices}
+    assert (sizes["a"] or {}).get("mean") == mean_size
+    assert sizes["b"] is None
 
 
 # An entry as older runs wrote it, with the SLO only under computed_metrics and no scheduled_time:
@@ -309,6 +327,18 @@ def test_report_config_is_read_from_the_run(tmp_path: Path) -> None:
 
     assert config.request_lifecycle.percentiles == [50, 75]
     assert config.goodput == GoodputConfig(constraints={"request_latency": 5.0})
+
+
+# A config.yaml with no `report` section, or an empty one, is a run made with the default report
+# options: they are used and nothing is warned about.
+@pytest.mark.parametrize("contents", ["api: {type: chat}", "report:\napi: {type: chat}"])
+def test_report_config_defaults_without_a_report_section(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, contents: str
+) -> None:
+    (tmp_path / "config.yaml").write_text(contents)
+
+    assert load_report_config(tmp_path) == ReportConfig()
+    assert caplog.text == ""
 
 
 # With no config.yaml, one that is not YAML, or one with a report option this version does not know,
@@ -414,6 +444,16 @@ def test_report_directory_given_twice_is_grouped_once(tmp_path: Path, monkeypatc
     assert console.export_text().count("Summary by Request Labels") == 1
 
 
+# "runs/a" and "runs/a/" are the same report directory: it is grouped once.
+def test_report_directory_given_with_a_trailing_slash_is_grouped_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_per_request(tmp_path, _run())
+    console = _recorded_console(monkeypatch)
+
+    analyze_label_slices([str(tmp_path), f"{tmp_path}/"], ["tenant"])
+
+    assert console.export_text().count("Summary by Request Labels") == 1
+
+
 # label_slices.json cannot be written because a directory already has that name: the error names
 # the file and says it cannot be written, instead of a traceback.
 def test_label_slices_file_that_cannot_be_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -505,6 +545,17 @@ def test_token_count_mismatch_found_is_kept_next_to_an_unchecked_response() -> N
     assert summary.successes["token_count_mismatches"] == 1
 
 
+# A streamed response with no token ids from a server that sent no usage: the run had no server count
+# to compare it with and wrote 0, so its group keeps 0 too.
+def test_token_count_mismatches_stays_0_without_a_server_token_count() -> None:
+    no_usage = _streamed(0.0, 0.2)
+    no_usage.server_usage = None
+
+    ((_, summary),) = summarize_label_slices([_req({"tenant": "a"}, response=no_usage)], ["tenant"], ReportConfig())
+
+    assert summary.successes["token_count_mismatches"] == 0
+
+
 # The tool call counter is marked on its own: a streamed tool call response with no token ids makes
 # tool_token_count_mismatches None and leaves token_count_mismatches at 0.
 def test_tool_token_count_mismatches_is_none_for_unchecked_tool_responses() -> None:
@@ -536,6 +587,40 @@ def test_table_row_shows_the_error_rate(monkeypatch: pytest.MonkeyPatch) -> None
     metrics = [_req({"tenant": "a"}, response=UnaryResponseMetrics(output_tokens=4)), _req({"tenant": "a"}, error=_HTTP_500)]
     print_label_slice_table(summarize_label_slices(metrics, ["tenant"], ReportConfig()))
     assert "50.0%" in console.export_text()
+
+
+# The cells of the row of `tenant` in the printed table, without the Labels cell.
+def _row_cells(table: str, tenant: str = "a") -> List[str]:
+    (row,) = [line for line in table.splitlines() if f"tenant={tenant}" in line]
+    return [cell.strip() for cell in row.strip("│").split("│")][1:]
+
+
+# A group whose only request was cancelled at stage teardown has no answered request: its row
+# shows "-" for the error rate and the TTFT, not 0.0%.
+def test_table_row_of_an_all_cancelled_group_has_no_error_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = _recorded_console(monkeypatch)
+    metrics = [_req({"tenant": "a"}, error=stage_teardown_cancelled_error())]
+
+    print_label_slice_table(summarize_label_slices(metrics, ["tenant"], ReportConfig()))
+
+    requests, error_rate, _, ttft_mean = _row_cells(console.export_text())
+    assert (requests, error_rate, ttft_mean) == ("1", "-", "-")
+
+
+# Tenant a has a 0.2s TTFT under a 0.5s TTFT SLO and tenant b has no SLO: the Goodput % column
+# shows 100.0 for a and "-" for b, which has no goodput.
+def test_table_goodput_cell(monkeypatch: pytest.MonkeyPatch) -> None:
+    console = _recorded_console(monkeypatch)
+    metrics = [
+        _req({"tenant": "a"}, response=_streamed(0.0, 0.2), ttft_slo_sec=0.5),
+        _req({"tenant": "b"}, response=_streamed(0.0, 0.2)),
+    ]
+
+    print_label_slice_table(summarize_label_slices(metrics, ["tenant"], ReportConfig()))
+
+    table = console.export_text()
+    assert "Goodput %" in table
+    assert (_row_cells(table, "a")[-1], _row_cells(table, "b")[-1]) == ("100.0", "-")
 
 
 # A streamed tenant-a request with a 0.2s TTFT: its row shows 1 request, 0.0% errors and 200.0 ms TTFT,
