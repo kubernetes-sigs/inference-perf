@@ -203,4 +203,4 @@ actors through `atenet-router`, so inference-perf runs as a Pod in the cluster:
 - Tool latency may include human approval time (permission prompts), which the trace does not separate.
 - Tools start only after the LLM call ends (see above).
 - The LLM call does not traverse the actor's egress gateway (inference-perf is the harness, outside the actor).
-- `grpcio` and `protobuf` must be importable for `type: substrate` (they are installed with the `otel` extra).
+- `grpcio` and `protobuf` must be importable for `type: substrate` (install the `sandbox` extra: `pdm install -G sandbox`, or build the image with `--build-arg PDM_GROUPS=sandbox`).

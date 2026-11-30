@@ -119,14 +119,14 @@ A [sandbox](../../docs/sandbox.md) run replays TraceLab sessions and executes ev
 call in a GKE Agent Substrate actor. The pod reaches the Substrate control plane (ateapi) and
 data plane (atenet-router) over mTLS, so it needs a projected pod certificate and the Substrate CA,
 a ServiceAccount the router admits, and the trace file. Run it in a namespace labeled
-`ate.dev/api-access=true`, and use an image built with the `otel` dependency group
-(`docker build --build-arg PDM_GROUPS=otel .`), which brings `grpcio`.
+`ate.dev/api-access=true`, and use an image built with the `sandbox` dependency group
+(`docker build --build-arg PDM_GROUPS=sandbox .`), which brings `grpcio` and `protobuf`.
 
 ```yaml
 job:
   image:
     repository: <registry>/inference-perf
-    tag: <tag built with PDM_GROUPS=otel>
+    tag: <tag built with PDM_GROUPS=sandbox>
   serviceAccountName: inference-perf      # its SPIFFE ID must be in atenet-router's --ingress-allowed-spiffe-ids
   extraVolumeMounts:
     - {name: trace, mountPath: /data, readOnly: true}
