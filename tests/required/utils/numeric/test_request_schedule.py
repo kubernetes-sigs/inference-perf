@@ -186,3 +186,29 @@ def test_random_gap_without_time_is_still_drawn_in_a_batch() -> None:
 def test_gap_stuck_at_zero_is_rejected() -> None:
     with pytest.raises(ValueError, match="keeps drawing a zero gap at t=0"):
         _schedule("t*Exponential(5)", 10)
+
+
+# Deterministic edge cases in _along_the_rate and constant schedules raise ValueError cleanly
+# rather than leaking sympy KeyError('ComplexInfinity'), TypeError, or OverflowError.
+@pytest.mark.parametrize(
+    ("request_interval", "match"),
+    [
+        ("Piecewise((0.1, t < 5), (0, True))", "is zero at t=5"),
+        ("1 / Piecewise((10, t < 5), (oo, True))", "is zero at t=5"),
+        ("1/(t - t)", "not real"),
+        ("1e-320", "gaps are too small"),
+    ],
+)
+def test_degenerate_deterministic_gaps_raise_value_error(request_interval: str, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _schedule(request_interval, 10)
+
+
+# Random gaps whose mean vanishes inside [0, duration] fail promptly on zero-gap detection
+# rather than spinning to _MAX_ARRIVALS: both time-free DiscreteUniform([0]) and time-varying
+# Exponential(5)*(1 - t/10)**2 (which has a non-integrable singularity at t=10).
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("request_interval", ["DiscreteUniform([0])", "Exponential(5)*(1 - t/10)**2"])
+def test_vanishing_random_gaps_fail_promptly(request_interval: str) -> None:
+    with pytest.raises(ValueError, match="keeps drawing a zero gap"):
+        _schedule(request_interval, 10)

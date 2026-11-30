@@ -30,9 +30,9 @@ from typing import Any, Dict, List
 from utils.absorber import AbsorberServer
 from utils.benchmark import run_benchmark_minimal
 from utils.net import get_free_port
-from utils.testdata import extract_tarball
+from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
-MODEL_PATH = str(extract_tarball("e2e/testdata/models/google_gemma-3-270m.tar.gz"))
+TEST_MODEL_TARBALL = TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz"
 
 # Spread of the gaps over their mean. Evenly spaced requests give about 0 and
 # a Poisson process gives about 1, so 0.3 and 0.6 leave each side clear of the other.
@@ -41,24 +41,27 @@ MIN_RANDOM_SPREAD = 0.6
 
 
 # One stage with the given request_interval and duration, mock prompts, one
-# worker, and no load.type, which request_interval replaces. Only base_url is
-# filled in, since the port belongs to the test.
-def _config(base_url: str, request_interval: Any, duration: int) -> Dict[str, Any]:
+# worker, and no load.type, which request_interval replaces. Only base_url and
+# model_path are filled in by the test.
+def _config(base_url: str, model_path: str, request_interval: float | str, duration: int) -> Dict[str, Any]:
     return {
         "api": {"type": "completion"},
         "data": {"type": "mock"},
         "load": {"stages": [{"request_interval": request_interval, "duration": duration}], "num_workers": 1},
-        "server": {"type": "vllm", "model_name": MODEL_PATH, "base_url": base_url},
-        "tokenizer": {"pretrained_model_name_or_path": MODEL_PATH},
+        "server": {"type": "vllm", "model_name": model_path, "base_url": base_url},
+        "tokenizer": {"pretrained_model_name_or_path": model_path},
         "report": {"request_lifecycle": {"summary": True, "per_stage": False, "per_request": False}},
     }
 
 
 # Runs one stage against the absorber and returns the seconds between
 # consecutive arrivals, e.g. arrivals at 0.0, 0.1 and 0.3 give [0.1, 0.2].
-async def _arrival_gaps(request_interval: Any, duration: int) -> List[float]:
-    async with AbsorberServer(port=get_free_port(), model=MODEL_PATH) as absorber:
-        result = await run_benchmark_minimal(_config(absorber.base_url, request_interval, duration), timeout_sec=180)
+async def _arrival_gaps(request_interval: float | str, duration: int) -> List[float]:
+    model_path = str(extract_tarball(TEST_MODEL_TARBALL))
+    async with AbsorberServer(port=get_free_port(), model=model_path) as absorber:
+        result = await run_benchmark_minimal(
+            _config(absorber.base_url, model_path, request_interval, duration), timeout_sec=180
+        )
 
     assert result.success, f"run failed (rc={result.return_code}):\n{result.stdout[-4000:]}"
     arrivals = sorted(request.arrival_s for request in absorber.requests)

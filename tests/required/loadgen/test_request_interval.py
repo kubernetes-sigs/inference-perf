@@ -21,6 +21,7 @@ many requests fit in its window.
 
 import logging
 import pathlib
+import pickle
 import unittest.mock
 import numpy as np
 import pytest
@@ -110,8 +111,9 @@ def test_poisson_load_type_warns_deprecated(caplog: pytest.LogCaptureFixture) ->
 
 
 # The arrivals are drawn once: reading the stage twice gives the same schedule object,
-# so the count read before the run is the count the run dispatches. Changing the
-# request_interval after construction (0.1 -> 0.2 over 60s) redraws it: 600 -> 300 requests.
+# so the count read before the run is the count the run dispatches. Changing either
+# request_interval or duration after construction redraws it: 0.1 -> 0.2 over 60s moves
+# 600 -> 300, and duration 60 -> 30 moves 300 -> 150.
 def test_schedule_is_kept_until_the_stage_changes() -> None:
     stage = StandardLoadStage(request_interval="Exponential(10)", duration=60)
     assert stage.request_schedule is stage.request_schedule
@@ -120,6 +122,8 @@ def test_schedule_is_kept_until_the_stage_changes() -> None:
     assert fixed.expected_requests == 600
     fixed.request_interval = 0.2
     assert fixed.expected_requests == 300
+    fixed.duration = 30
+    assert fixed.expected_requests == 150
 
 
 # The load generator gives a request_interval stage the request_interval timer, and a rate
@@ -138,10 +142,8 @@ def test_timer_follows_the_drawn_arrivals() -> None:
 
 
 # In-process run of a 0.25s fixed gap over 1s (4 requests, at 0.25, 0.5, 0.75 and 1.0)
-# against the mock server: the stage completes and records 3 or 4 requests. The last one
-# is due exactly at the window's end, where the in-process loop can drop it (a known
-# pre-existing edge that rate stages share). The stage's runtime info carries the
-# request_interval "0.25" and no rate, which is what the per-stage report then shows.
+# against the mock server: the stage completes, sends all 4 requests, and its runtime info
+# carries the request_interval "0.25" and no rate.
 async def test_in_process_run_sends_the_scheduled_requests() -> None:
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
@@ -152,7 +154,7 @@ async def test_in_process_run_sends_the_scheduled_requests() -> None:
     info = loadgen.stage_runtime_info[0]
     assert info.status.name == "COMPLETED"
     assert (info.rate, info.request_interval) == (None, "0.25")
-    assert len(collector.get_metrics()) in (3, 4)
+    assert len(collector.get_metrics()) == 4
 
 
 # Multiprocess run with two workers: a random-gap stage (Exponential(8) over 1s) followed
@@ -362,3 +364,29 @@ def test_rate_t_and_request_interval_one_over_t_are_identical() -> None:
     by_rate = StandardLoadStage(rate="t", duration=10).rate_schedule.send_times()
     by_gap = StandardLoadStage(request_interval="1/t", duration=10).request_schedule.offsets
     assert np.array_equal(by_rate, by_gap)
+
+
+# Weibull with a time-varying shape loads cleanly as a stage request_interval.
+def test_weibull_with_time_varying_shape_loads() -> None:
+    stage = StandardLoadStage(request_interval="Weibull(0.1, 2 + t/10)", duration=10)
+    assert stage.expected_requests > 0
+
+
+# Time-free random request_interval expressions that can draw negative values, NaN, or have
+# infinite mean are rejected at config load just like time-varying ones.
+@pytest.mark.parametrize(
+    "request_interval",
+    ["0.5 + Normal(0.5, 0.1)", "Poisson(0.5)/Poisson(0.5)", "Pareto(1, 1)"],
+)
+def test_invalid_time_free_random_request_interval_rejected(request_interval: str) -> None:
+    with pytest.raises(ValidationError):
+        StandardLoadStage(request_interval=request_interval, duration=10)
+
+
+# A StandardLoadStage with a compiled request_schedule pickles cleanly by dropping the
+# SymPy-backed private cache and rebuilding it lazily after unpickling.
+def test_request_interval_stage_pickles_cleanly() -> None:
+    stage = StandardLoadStage(request_interval="1/(2 + t)", duration=10)
+    expected = stage.expected_requests
+    restored = pickle.loads(pickle.dumps(stage))
+    assert restored.expected_requests == expected
