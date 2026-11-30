@@ -13,6 +13,9 @@
 # limitations under the License.
 """AteSubstrateBackend wire format and calls, against in-process gRPC and HTTP fakes."""
 
+import datetime
+import ipaddress
+import ssl
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Tuple
 
@@ -154,3 +157,89 @@ async def test_backend_calls_control_plane_and_router(tmp_path: Path) -> None:
     assert all(md.get("authorization") == "Bearer jwt-123" for _, _, md in api.calls)
     assert executed == [("bench/ip-1", {"command": "sleep 0.1"})]
     assert result.exit_code == 3
+
+
+def _self_signed() -> Tuple[bytes, bytes]:
+    """A self-signed CA certificate for localhost/127.0.0.1 and its key, both PEM."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    key_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    return cert.public_bytes(serialization.Encoding.PEM), key_pem
+
+
+async def test_backend_dials_both_planes_over_tls_with_the_pod_certificate(tmp_path: Path) -> None:
+    """The real connection setup: CA file, credential bundle split for gRPC, whole bundle for HTTPS."""
+    cert_pem, key_pem = _self_signed()
+    ca = tmp_path / "ca.crt"
+    ca.write_bytes(cert_pem)
+    bundle = tmp_path / "credential-bundle.pem"
+    bundle.write_bytes(key_pem + cert_pem)
+
+    api = _FakeAteApi()
+    server = grpc.aio.server()
+    server.add_generic_rpc_handlers((api.handler(),))
+    grpc_port = server.add_secure_port("127.0.0.1:0", grpc.ssl_server_credentials([(key_pem, cert_pem)]))
+    await server.start()
+
+    async def execute(request: web.Request) -> web.Response:
+        return web.Response(status=503, text="no healthy upstream")
+
+    app = web.Application()
+    app.router.add_post("/execute", execute)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    server_ctx.load_cert_chain(str(bundle))
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_ctx)
+    await site.start()
+    http_port = int(runner.addresses[0][1])
+
+    backend = AteSubstrateBackend(
+        SubstrateConfig.model_validate(
+            {
+                "atespace": "bench",
+                "actor_template": "python-runtime",
+                "api": {
+                    "endpoint": f"127.0.0.1:{grpc_port}",
+                    "server_name": "localhost",
+                    "ca_path": str(ca),
+                    "cert_bundle_path": str(bundle),
+                },
+                "router": {"url": f"https://127.0.0.1:{http_port}", "ca_path": str(ca), "cert_bundle_path": str(bundle)},
+            }
+        )
+    )
+    try:
+        await backend.create_actor("ip-1")
+        with pytest.raises(RuntimeError, match="HTTP 503: no healthy upstream"):
+            await backend.execute("ip-1", "sleep 0", timeout_sec=5)
+    finally:
+        await backend.aclose()
+        await runner.cleanup()
+        await server.stop(None)
+
+    assert [name for name, _, _ in api.calls] == ["CreateActor"]
+    # No token_path: the call carries no bearer token.
+    assert "authorization" not in api.calls[0][2]
+    assert backend._channel is None and backend._http is None

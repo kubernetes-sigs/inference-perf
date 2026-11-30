@@ -13,7 +13,9 @@
 # limitations under the License.
 """SubstrateToolExecutor lifecycle and timing against the fake Substrate backend."""
 
-from typing import List, Sequence, Tuple
+import asyncio
+import logging
+from typing import List, Optional, Sequence, Tuple
 
 import pytest
 
@@ -106,6 +108,10 @@ class TestParsePlannedTools:
 
     def test_missing_attribute_is_empty(self) -> None:
         assert parse_planned_tools(None) == []
+
+    def test_non_numeric_timings_and_missing_name_fall_back(self) -> None:
+        tools = parse_planned_tools([{"start_sec": "soon", "duration_sec": None}])
+        assert tools == [PlannedTool("unknown", 0.0, 0.0)]
 
 
 class TestSubstrateExecutor:
@@ -235,6 +241,176 @@ class TestSubstrateExecutor:
         metrics = err.value.metrics
         assert metrics is not None and metrics.error is not None and "router 503" in metrics.error
         assert metrics.tools[0].error is not None and "router 503" in metrics.tools[0].error
+
+
+class _FailingBackend(FakeSubstrateBackend):
+    """Fake backend whose chosen operations raise."""
+
+    def __init__(self, fail: Sequence[str], exc: Optional[Exception] = None, exit_code: int = 0) -> None:
+        super().__init__(FAKE)
+        self.fail = set(fail)
+        self.exc = exc if exc is not None else RuntimeError("boom")
+        self.exit_code = exit_code
+
+    async def create_actor(self, name: str) -> None:
+        if "create" in self.fail:
+            self.calls.append(("create", name))
+            raise self.exc
+        await super().create_actor(name)
+
+    async def suspend_actor(self, name: str, synchronous: bool) -> None:
+        if "suspend" in self.fail:
+            self.calls.append(("suspend", name))
+            raise self.exc
+        await super().suspend_actor(name, synchronous)
+
+    async def delete_actor(self, name: str) -> None:
+        if "delete" in self.fail:
+            self.calls.append(("delete", name))
+            raise self.exc
+        await super().delete_actor(name)
+
+    async def execute(self, name: str, command: str, timeout_sec: float) -> ExecResult:
+        result = await super().execute(name, command, timeout_sec)
+        return ExecResult(exit_code=self.exit_code) if self.exit_code else result
+
+
+def _failing(
+    fail: Sequence[str] = (), exc: Optional[Exception] = None, exit_code: int = 0
+) -> Tuple[SubstrateToolExecutor, _FailingBackend]:
+    backend = _FailingBackend(fail, exc=exc, exit_code=exit_code)
+    return SubstrateToolExecutor(_config(), backend, name="fake"), backend
+
+
+class TestFailurePaths:
+    async def test_backend_error_becomes_tool_execution_error_with_metrics(self) -> None:
+        executor, _ = _failing(["create"])
+        with pytest.raises(ToolExecutionError) as err:
+            await executor.run_gap(_ctx(GapKind.IDLE))
+        metrics = err.value.metrics
+        assert metrics is not None and metrics.error == "RuntimeError: boom"
+        assert metrics.gap_end is not None and metrics.actor == executor.actor_name("s0")
+
+    async def test_tool_execution_error_from_backend_passes_through(self) -> None:
+        executor, _ = _failing(["create"], exc=ToolExecutionError("already wrapped"))
+        with pytest.raises(ToolExecutionError, match="already wrapped") as err:
+            await executor.run_gap(_ctx(GapKind.IDLE))
+        assert err.value.metrics is None
+
+    async def test_cancelling_a_gap_propagates(self) -> None:
+        executor, _ = _executor()
+        task = asyncio.ensure_future(executor.run_gap(_ctx(GapKind.NONE, wait_sec=10)))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def test_cancelling_a_running_tool_propagates(self) -> None:
+        executor, backend = _executor()
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        task = asyncio.ensure_future(executor.run_gap(_ctx(GapKind.TOOL, tools=(PlannedTool("Bash", 0.0, 10.0),))))
+        while "execute" not in _ops(backend):
+            await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def test_nonzero_exit_is_recorded_but_not_an_error(self) -> None:
+        executor, _ = _failing(exit_code=2)
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        assert m.error is None and m.tools[0].exit_code == 2 and m.tools[0].error is None
+
+    async def test_failed_background_suspend_is_logged_and_the_actor_keeps_serving(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        backend = _FailingBackend(["suspend"])
+        executor = SubstrateToolExecutor(_config(actor={"suspend": {"after_each_tool_call": True}}), backend, name="fake")
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        with caplog.at_level(logging.WARNING):
+            m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        assert "Background suspend of actor" in caplog.text
+        # The suspend failed, so the actor is still running: no wake.
+        assert m.actor_ready_sec is None and m.error is None
+
+    async def test_failed_delete_is_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+        executor, backend = _failing(["delete"])
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        with caplog.at_level(logging.WARNING):
+            await executor.end_session("s0")
+        assert ("delete", executor.actor_name("s0")) in backend.calls
+        assert "Failed to delete actor" in caplog.text
+
+    async def test_actor_that_was_never_created_is_not_deleted(self) -> None:
+        executor, backend = _failing(["create"])
+        with pytest.raises(ToolExecutionError):
+            await executor.run_gap(_ctx(GapKind.IDLE))
+        await executor.end_session("s0")
+        assert "delete" not in _ops(backend)
+
+    async def test_keep_actors_when_delete_on_session_end_is_off(self) -> None:
+        executor, backend = _executor(actor={"delete_on_session_end": False})
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        await executor.end_session("s0")
+        await executor.aclose()
+        assert "delete" not in _ops(backend)
+
+
+class TestBackgroundRelease:
+    async def test_schedule_end_session_releases_actors_in_the_background(self) -> None:
+        executor, backend = _executor()
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        executor.schedule_end_session("s0")
+        await executor.drain_background()
+        assert [name for op, name in backend.calls if op == "delete"] == [executor.actor_name("s0")]
+
+    async def test_drain_without_background_work_returns(self) -> None:
+        executor, _ = _executor()
+        await executor.drain_background()
+
+    def test_schedule_end_session_needs_a_running_loop(self) -> None:
+        executor, _ = _executor()
+        with pytest.raises(RuntimeError):
+            executor.schedule_end_session("s0")
+
+
+class TestFakeBackend:
+    async def test_lifecycle_rules(self) -> None:
+        backend = FakeSubstrateBackend(FAKE)
+        with pytest.raises(RuntimeError, match="not found"):
+            await backend.resume_actor("nope")
+        await backend.create_actor("a")
+        with pytest.raises(RuntimeError, match="already exists"):
+            await backend.create_actor("a")
+        # Suspending an already-suspended actor is a no-op.
+        await backend.suspend_actor("a", synchronous=False)
+        # Executing on a suspended actor parks the request and resumes it.
+        await backend.execute("a", "echo hi", timeout_sec=1)
+        assert [op for op, _ in backend.calls] == ["resume", "create", "create", "suspend", "execute", "resume"]
+        # Resuming a running actor reports it was not resumed.
+        assert await backend.resume_actor("a") is False
+        await backend.aclose()
+        with pytest.raises(RuntimeError, match="not found"):
+            await backend.delete_actor("a")
+
+
+class TestFactory:
+    def test_substrate_type_builds_the_ate_backend(self) -> None:
+        from inference_perf.sandbox.ate_backend import AteSubstrateBackend
+
+        cfg = SandboxConfig.model_validate(
+            {"type": "substrate", "substrate": {"atespace": "bench", "actor_template": "python-runtime"}}
+        )
+        executor = build_tool_executor(cfg)
+        assert isinstance(executor, SubstrateToolExecutor) and executor.name == "substrate"
+        assert isinstance(executor.backend, AteSubstrateBackend)
+
+    def test_unknown_type_is_rejected(self) -> None:
+        cfg = _config()
+        object.__setattr__(cfg, "type", "bogus")  # a type added to the enum but not to the factory
+        with pytest.raises(ValueError, match="Unsupported sandbox type"):
+            build_tool_executor(cfg)
 
 
 class TestOneRequestPerTool:

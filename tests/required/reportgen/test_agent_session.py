@@ -14,14 +14,17 @@
 """Agent turns, per-session sandbox activity and the agent_session summary."""
 
 from typing import List, Optional
+from unittest.mock import Mock
 
 import pytest
 
 from inference_perf.apis import ErrorResponseInfo, InferenceInfo, RequestLifecycleMetric, StreamedResponseMetrics
+from inference_perf.apis.base import SessionLifecycleMetric
 from inference_perf.apis.agent_gap import AgentGapMetrics, GapKind, ToolCallMetrics
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.agent_session import compute_agent_turns, compute_session_sandbox, summarize_agent_session
-from inference_perf.reportgen.base import summarize
+from inference_perf.config.reportgen.config import ReportConfig
+from inference_perf.reportgen.base import ReportGenerator, summarize
 
 
 def _req(
@@ -166,3 +169,61 @@ class TestSummarizeAgentSession:
         assert sb["actor_create_sec"] is not None and sb["actor_create_sec"]["mean"] == pytest.approx(0.02)
         assert sb["tool_exec_overhead_sec"] is not None and sb["tool_exec_overhead_sec"]["max"] == pytest.approx(0.03)
         assert sb["tool_error_rate"] == 0.0
+
+
+class TestTurnStartFallbacks:
+    def test_turn_starts_at_gap_end_or_request_start_without_a_wake(self) -> None:
+        # Turn 0's first gap recorded no wake: the turn starts when the gap ended.
+        no_wake = _tool(0, 10.0, [])
+        no_wake.actor_ready_start = None
+        # Turn 1's first gap recorded neither: the turn starts with the request.
+        bare = _idle(1, 20.0, 20.0, 0.0, cold=False)
+        bare.actor_ready_start = None
+        bare.gap_end = None
+        turns = compute_agent_turns([_req("e0", no_wake, 10.6, 11.0), _req("e1", bare, 21.0, 22.0)])
+        assert turns is not None
+        assert turns[0].turn_latency_sec == pytest.approx(0.5)  # 10.5 -> 11.0
+        assert turns[1].turn_latency_sec == pytest.approx(1.0)  # 21.0 -> 22.0
+        # No cold flag recorded: turn 0 counts as cold.
+        assert turns[0].cold is True and turns[1].cold is False
+
+    def test_session_without_agent_gaps_has_no_sandbox_block(self) -> None:
+        assert compute_session_sandbox([_req("e0", None, 1.0, 2.0)]) is None
+
+
+class TestReportGeneratorIntegration:
+    def _generator(self) -> ReportGenerator:
+        config = Mock()
+        config.report = ReportConfig()
+        return ReportGenerator(metrics_client=None, metrics_collector=Mock(), config=config)
+
+    def _session_metric(self) -> SessionLifecycleMetric:
+        return SessionLifecycleMetric(
+            session_id="s",
+            stage_id=0,
+            file_path="s.json",
+            start_time=100.0,
+            end_time=111.0,
+            duration_sec=11.0,
+            num_events=3,
+            num_events_completed=3,
+        )
+
+    def test_enrich_and_summarize_sessions_carry_agent_metrics(self) -> None:
+        gen = self._generator()
+        sm = self._session_metric()
+        gen._enrich_sessions([sm], _session())
+        assert sm.agent_turns is not None and [t.turn_index for t in sm.agent_turns] == [0, 1]
+        assert sm.sandbox is not None and sm.sandbox.num_wakes == 2
+        assert sm.agent_gaps is not None and len(sm.agent_gaps) == 3
+
+        summary = gen.summarize_sessions([sm], [], [50.0])
+        agent = summary["agent_session"]
+        assert agent["num_turns"] == 2 and agent["num_turns_succeeded"] == 2
+
+    def test_sessions_without_a_sandbox_get_no_agent_metrics(self) -> None:
+        gen = self._generator()
+        sm = self._session_metric()
+        gen._enrich_sessions([sm], [_req("e0", None, 100.0, 101.0)])
+        assert sm.agent_turns is None and sm.sandbox is None
+        assert "agent_session" not in gen.summarize_sessions([sm], [], [50.0])
