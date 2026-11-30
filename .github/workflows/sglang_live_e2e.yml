@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   sglang-live:
     # The Xeon image is amd64-only. This is not part of the ARM PR merge gate.
@@ -40,10 +44,10 @@ jobs:
 
       - name: Run against both SGLang stream formats
         if: steps.cpu.outputs.amx == 'true'
-        shell: bash
         env:
+          SGLANG_HF_CACHE: ${{ runner.temp }}/sglang-hf-cache
           SGLANG_LOG_DIR: ${{ runner.temp }}/sglang-live
-        run: bash e2e/sglang_cpu_server.sh
+        run: e2e/sglang_cpu_server.sh
 
       - name: Upload SGLang logs
         if: always() && steps.cpu.outputs.amx == 'true'
