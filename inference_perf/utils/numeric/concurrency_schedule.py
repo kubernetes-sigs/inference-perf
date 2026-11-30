@@ -91,19 +91,23 @@ class ConcurrencySchedule:
                 f"Concurrency {raw!r} takes values that are not whole numbers. Write 'floor({raw})' to round down,"
                 f" 'floor({raw} + 1/2)' to round to the nearest, or 'ceiling({raw})' to round up."
             )
-        lower, upper = self._line.bounds
+        _lower, upper = self._line.bounds
         if upper == float("inf"):
             raise ValueError(
                 f"Concurrency {raw!r} grows without limit as t increases; cap it, e.g. '{self._rounded(f'Min({line}, 64)')}'."
             )
-        if self._level_of(lower) < 1:
+        seg_ranges = [self._segment_level_range(segment) for segment in self._line.segments]
+        min_level = min(lo for lo, _hi in seg_ranges)
+        peak_level = max(hi for _lo, hi in seg_ranges)
+        if min_level < 1:
             below = self._first_time_below_one()
             raise ValueError(
                 f"Concurrency {raw!r} falls below 1 at t={below:g}; it must be at least 1 at every t,"
                 f" e.g. '{self._rounded(f'Max(1, {line})')}'."
             )
         self.initial = self.level_at(0.0)
-        self.peak = self._level_of(upper)
+        self.min_level = int(min_level)
+        self.peak = int(peak_level)
 
     def _rounded(self, line: str) -> str:
         return line if self._rounding is None else f"{self._rounding}({line})"
@@ -112,6 +116,44 @@ class ConcurrencySchedule:
         if self._ceiling:
             return int(math.ceil(value - _slack(value)))
         return int(math.floor(value + _slack(value)))
+
+    def _level_on_segment(self, segment: Segment, t: float) -> int:
+        """Right-continuous level at ``t`` on ``segment``."""
+        value = segment.value(t)
+        if self._ceiling:
+            # mirror image of the floor case: rising off an integer k, the level is k + 1 straight after
+            if segment.slope > 0:
+                return int(math.floor(value + _slack(value))) + 1
+            return int(math.ceil(value - _slack(value)))
+        if segment.slope < 0:
+            return int(math.ceil(value - _slack(value))) - 1
+        return int(math.floor(value + _slack(value)))
+
+    def _segment_level_range(self, segment: Segment) -> tuple[float, float]:
+        """Exact ``(min_level, max_level)`` attained by :meth:`level_at` over ``[segment.start, segment.end)``."""
+        lvl_start = float(self._level_on_segment(segment, segment.start))
+        if segment.slope == 0:
+            return lvl_start, lvl_start
+        if segment.slope > 0:
+            if segment.end == float("inf"):
+                return lvl_start, float("inf")
+            v_end = segment.value(segment.end)
+            # Approaching segment.end from below (open right endpoint): floor(v) reaches
+            # ceil(v_end) - 1, ceiling(v) reaches ceil(v_end).
+            lvl_end = float(
+                int(math.ceil(v_end - _slack(v_end))) if self._ceiling else int(math.ceil(v_end - _slack(v_end))) - 1
+            )
+            return lvl_start, max(lvl_start, lvl_end)
+        # segment.slope < 0
+        if segment.end == float("inf"):
+            return float("-inf"), lvl_start
+        v_end = segment.value(segment.end)
+        # Approaching segment.end from above (open right endpoint): floor(v) reaches
+        # floor(v_end), ceiling(v) stays strictly above v_end so reaches floor(v_end) + 1.
+        lvl_end = float(
+            int(math.floor(v_end + _slack(v_end))) + 1 if self._ceiling else int(math.floor(v_end + _slack(v_end)))
+        )
+        return min(lvl_start, lvl_end), lvl_start
 
     @property
     def is_constant(self) -> bool:
@@ -126,16 +168,7 @@ class ConcurrencySchedule:
         ``k - 1``. Taking the right-hand limit this way makes the level at a
         change time the level the change switches to.
         """
-        segment = self._line.segment_at(t)
-        value = segment.value(t)
-        if self._ceiling:
-            # mirror image of the floor case: rising off an integer k, the level is k + 1 straight after
-            if segment.slope > 0:
-                return int(math.floor(value + _slack(value))) + 1
-            return int(math.ceil(value - _slack(value)))
-        if segment.slope < 0:
-            return int(math.ceil(value - _slack(value))) - 1
-        return int(math.floor(value + _slack(value)))
+        return self._level_on_segment(self._line.segment_at(t), t)
 
     def next_change_after(self, t: float) -> Optional[float]:
         """The first time after ``t`` at which :meth:`level_at` changes, or ``None`` if it never does."""
@@ -157,11 +190,11 @@ class ConcurrencySchedule:
         # the level is below 1 once the line is below 1 (floor) or at most 0 (ceiling)
         threshold = 0.0 if self._ceiling else 1.0
         for segment in self._line.segments:
-            if self._level_of(segment.value(segment.start)) < 1:
+            if self._level_on_segment(segment, segment.start) < 1:
                 return segment.start
             if segment.slope < 0:
                 crossing = (threshold - segment.intercept) / segment.slope
-                if crossing < segment.end:
+                if segment.start <= crossing < segment.end:
                     return crossing
         return 0.0
 

@@ -141,7 +141,8 @@ class TestRejected:
         assert _shape("sqrt(4)*t") == [(0.0, math.inf, 2.0, 0.0)]
         assert PiecewiseLinear("log(8)*t").segments[0].slope == pytest.approx(math.log(8))
 
-    # Random variables, other symbols, conditions and gaps in a Piecewise are rejected.
+    # Random variables, other symbols, conditions, non-real/non-finite values,
+    # non-constant Heaviside second arguments, and gaps in a Piecewise are rejected.
     @pytest.mark.parametrize(
         "raw, message",
         [
@@ -150,11 +151,29 @@ class TestRejected:
             ("t > 5", "is a condition"),
             ("Piecewise((8, t < 60))", "give the last Piecewise branch the condition True"),
             ("Bogus(t)", "unknown function"),
+            ("I", "non-real"),
+            ("sqrt(-1)", "non-real"),
+            ("1/0", "non-real|non-finite"),
+            ("nan", "non-finite|non-real"),
+            ("oo", "non-finite"),
+            ("Heaviside(t - 5, t)", "time-varying second argument"),
         ],
     )
     def test_other_rejections(self, raw: str, message: str) -> None:
         with pytest.raises(ValueError, match=message):
             PiecewiseLinear(raw)
+
+    # is_constant is True only for a single zero-slope segment: False for a ramp and for a multi-segment step.
+    def test_is_constant_isolates_both_conditions(self) -> None:
+        assert PiecewiseLinear("10").is_constant
+        assert not PiecewiseLinear("t").is_constant
+        assert not PiecewiseLinear("Piecewise((8, t < 60), (32, True))").is_constant
+
+    # A constant zero factor annihilates a product regardless of factor ordering: on every
+    # segment where one factor is identically 0, the product is 0 even if other factors depend on t.
+    def test_product_zero_factor_is_order_independent(self) -> None:
+        assert _shape("Heaviside(30 - t) * t * Heaviside(t - 30)") == [(0.0, math.inf, 0.0, 0.0)]
+        assert _shape("t * Heaviside(30 - t) * Heaviside(t - 30)") == [(0.0, math.inf, 0.0, 0.0)]
 
 
 # Build a random nested expression from every allowed node, seeded.

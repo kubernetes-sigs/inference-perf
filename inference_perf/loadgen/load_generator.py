@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections import deque
+from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
@@ -309,7 +311,7 @@ class _ConcurrencyLimit:
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.in_use = 0
-        self._waiters: List["Future[None]"] = []
+        self._waiters: deque["Future[None]"] = deque()
 
     async def acquire(self) -> None:
         while self.in_use >= self.limit:
@@ -317,9 +319,17 @@ class _ConcurrencyLimit:
             self._waiters.append(waiter)
             try:
                 await waiter
+            except BaseException:
+                if waiter.done() and not waiter.cancelled():
+                    # Woken for an available permit, then cancelled before
+                    # taking it; pass the wakeup to the next waiter.
+                    self._wake()
+                raise
             finally:
-                if waiter in self._waiters:
+                try:
                     self._waiters.remove(waiter)
+                except ValueError:
+                    pass
         self.in_use += 1
 
     def release(self) -> None:
@@ -332,12 +342,14 @@ class _ConcurrencyLimit:
             self._wake()
 
     def _wake(self) -> None:
-        # Every waiter re-checks the count itself, so waking all of them is
-        # correct; a worker has one acquiring loop, so there is one at most.
-        for waiter in self._waiters:
+        # Wake only as many waiters as there are free permits so callers with
+        # many waiting tasks (e.g. SessionGenerator) avoid O(N) thundering herd.
+        available = max(0, self.limit - self.in_use)
+        while available > 0 and self._waiters:
+            waiter = self._waiters.popleft()
             if not waiter.done():
                 waiter.set_result(None)
-        self._waiters.clear()
+                available -= 1
 
 
 class TeardownResult(NamedTuple):
@@ -580,6 +592,12 @@ class Worker(PreloadedForkServerProcess):
 
         try:
             while not self.stop_signal.is_set():
+                # Synchronously pick up any new stage limit before entering the
+                # dispatch loop: request_phase.wait() above blocks the event loop,
+                # so relying on _follow_shared_limit would let a burst slip out
+                # under the previous stage's higher limit.
+                if self.shared_max_concurrency is not None:
+                    semaphore.set_limit(_counter_value_nolock(self.shared_max_concurrency))
                 # Process requests in loop
                 while self.request_phase.is_set() and not self.cancel_signal.is_set() and not self.stop_signal.is_set():
                     permit_preacquired = False
@@ -821,10 +839,12 @@ class Worker(PreloadedForkServerProcess):
                         while not self.request_phase.is_set() and not self.stop_signal.is_set():
                             self.request_phase.wait(timeout=0.5)
         finally:
-            if follower is not None:
-                follower.cancel()
             if datagen_executor is not None:
                 datagen_executor.shutdown(wait=False, cancel_futures=True)
+            if follower is not None:
+                follower.cancel()
+                with suppress(CancelledError):
+                    await follower
         logger.debug(f"[Worker {self.id}] stopped")
 
     async def _follow_shared_limit(self, limit: _ConcurrencyLimit) -> None:
@@ -1253,9 +1273,11 @@ class LoadGenerator:
                 active = min(active, pinned)
         return max(1, active)
 
-    def _set_worker_concurrency(self, concurrency_level: int) -> None:
+    def _set_worker_concurrency(self, concurrency_level: int, max_workers: Optional[int] = None) -> None:
         """Determines the per worker concurrency, handling cases where concurrency_level % num_workers != 0."""
         active_workers = self._active_worker_count(concurrency_level)
+        if max_workers is not None:
+            active_workers = min(active_workers, max_workers)
         # Calculate new concurrency for worker (concurrency_level will always be > 0)
         new_concurrency = concurrency_level // active_workers
         # Calculate index cutoff for workers with +1 concurrency
@@ -2161,9 +2183,8 @@ class LoadGenerator:
             if concurrency is not None and not concurrency.is_constant
             else None
         )
-
         # A concurrent stage sends as slots free up, so it has no schedule to fall behind.
-        schedule: Optional[List[float]] = [] if concurrency_level is None else None
+        schedule: Optional[List[float]] = [] if concurrency is None else None
         if schedule is not None:
             self._stage_schedule = (schedule, finished_requests_counter)
 
@@ -2193,7 +2214,6 @@ class LoadGenerator:
             # Wait until all requests are finished processing
             if progress_ctx:
                 stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
-
             while finished_requests_counter.value < num_requests or (
                 idle_until is not None and time.perf_counter() < idle_until
             ):
@@ -2232,9 +2252,10 @@ class LoadGenerator:
             # Whatever is still unsent is dropped at teardown, not sent late.
             self._stage_schedule = None
             self._stop_monitor = None
-
-        if follower is not None:
-            follower.cancel()
+            if follower is not None:
+                follower.cancel()
+                with suppress(CancelledError):
+                    await follower
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
@@ -2276,12 +2297,12 @@ class LoadGenerator:
         """How many workers preferred-worker requests are spread over.
 
         The same count _set_worker_concurrency splits a level over, so pinned
-        requests only land on workers that can hold a share of it. Taken at the
-        peak level: a varying level reaches its peak later, and counting at the
-        starting level would pin every request to the first few workers for the
-        whole stage.
+        requests only land on workers that keep at least one permit throughout
+        the stage. Taken at min_level: routing across more workers than
+        min_level would park a worker holding pinned queued requests at limit 0
+        when concurrency drops, deadlocking the stage.
         """
-        return self._active_worker_count(concurrency.peak if concurrency is not None else None)
+        return self._active_worker_count(concurrency.min_level if concurrency is not None else None)
 
     async def _follow_concurrency_schedule(self, concurrency: ConcurrencySchedule, start_time: float) -> None:
         """Move the workers' limits at each time the stage's concurrency level changes.
@@ -2291,6 +2312,7 @@ class LoadGenerator:
         instead of polling. After a late wake-up it applies the level in effect
         now, skipping any it overslept.
         """
+        pinned_workers = self._routable_workers(concurrency) if self.datagen.is_preferred_worker_requested() else None
         t = 0.0
         while True:
             change = concurrency.next_change_after(t)
@@ -2302,7 +2324,7 @@ class LoadGenerator:
             t = max(change, time.perf_counter() - start_time)
             level = concurrency.level_at(t)
             logger.debug(f"Stage concurrency -> {level} at t={t:.3f}s")
-            self._set_worker_concurrency(level)
+            self._set_worker_concurrency(level, max_workers=pinned_workers)
 
     async def preprocess(
         self,
@@ -2581,8 +2603,11 @@ class LoadGenerator:
                 # Update worker concurrency for concurrent load type
                 elif self.load_type == LoadType.CONCURRENT and isinstance(stage, ConcurrentLoadStage):
                     concurrency = stage.concurrency_schedule
+                    pinned_workers = (
+                        self._routable_workers(concurrency) if self.datagen.is_preferred_worker_requested() else None
+                    )
                     logger.debug(f"Setting worker concurrency to {concurrency.initial} for stage {stage_id}")
-                    self._set_worker_concurrency(concurrency.initial)
+                    self._set_worker_concurrency(concurrency.initial, max_workers=pinned_workers)
 
                     # Use the dynamically set rate/duration from main.py
                     rate = getattr(stage, "rate", stage.num_requests)

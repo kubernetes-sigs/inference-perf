@@ -212,7 +212,7 @@ def _check_breakpoints(row: Row) -> None:
     assert starts == [float(x) for x in row[1].split(",")], f"{expr}: breakpoints {starts}"
 
 
-# A concurrency level must start and peak at the claimed levels. Input: '`Min(1 + t/6, 64)`', '1', '64'.
+# A concurrency level must start and peak at the claimed levels. Input: '`floor(Min(1 + t/6, 64))`', '1', '64'.
 def _check_concurrency(row: Row) -> None:
     schedule = ConcurrencySchedule(_code(row[0]))
     assert (schedule.initial, schedule.peak) == (int(row[1]), int(row[2])), f"{row[0]}: {schedule.initial}, {schedule.peak}"
