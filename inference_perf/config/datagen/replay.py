@@ -142,10 +142,6 @@ class SessionReplayConfig(StrictBaseModel):
 
     # Request configuration
     default_max_tokens: int = Field(1000, gt=0, description="Default max_tokens if not specified in trace")
-    replay_request_params: List[Literal["reasoning_effort"]] = Field(
-        default_factory=list,
-        description="Recorded request parameters to replay when supported by the target API. Empty preserves default payloads.",
-    )
     override_tool_call_max_tokens: bool = Field(
         True,
         description="Add tiered headroom to recorded tool-call max_tokens",
@@ -255,6 +251,15 @@ class OTelTraceReplayConfig(SessionReplayConfig):
     attribute_to_header_map: Optional[Dict[str, str]] = Field(None, description="Map OTel span attributes to HTTP headers")
     attribute_to_label_map: Optional[Dict[str, str]] = Field(
         None, description="Map OTel span attributes to metrics reporting labels"
+    )
+    # Only OTel traces can record the effort: native spans carry
+    # gen_ai.request.reasoning_effort, and the wire captures this config
+    # replays record it as reasoning_effort, reasoning.effort or
+    # output_config.effort. The other replay sources have nothing to forward,
+    # so the knob lives here instead of on SessionReplayConfig.
+    replay_request_params: List[Literal["reasoning_effort"]] = Field(
+        default_factory=list,
+        description="Recorded request parameters to replay when supported by the target API. Empty preserves default payloads.",
     )
 
     @model_validator(mode="after")

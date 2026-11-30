@@ -22,8 +22,13 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from inference_perf.config import APIConfig, APIType, DataConfig, SessionReplayConfig
-from inference_perf.config.datagen.replay import ToolChoiceMode
+from inference_perf.config import APIConfig, APIType, DataConfig, OTelTraceReplayConfig, SessionReplayConfig
+from inference_perf.config.datagen.replay import (
+    SyntheticAgenticConfig,
+    ToolChoiceMode,
+    TraceLabTraceReplayConfig,
+    WekaTraceReplayConfig,
+)
 from inference_perf.datagen.replay.export_replay_graph_to_dot import export_to_dot
 from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
     build_graph,
@@ -107,6 +112,16 @@ def test_native_effort_graph_exports(effort: object, tmp_path: Path) -> None:
         assert "reasoning_effort=" not in dot_path.read_text(encoding="utf-8")
 
 
+# Build an OTel replay config with the effort allow-list enabled. The trace
+# source only satisfies the config validator; the graph is passed in directly.
+def _opt_in_config(*, tool_choice_mode: ToolChoiceMode = ToolChoiceMode.FORCE_RECORDED) -> OTelTraceReplayConfig:
+    return OTelTraceReplayConfig(
+        trace_files=["trace.json"],
+        replay_request_params=["reasoning_effort"],
+        tool_choice_mode=tool_choice_mode,
+    )
+
+
 # Schedule one graph-backed call, optionally marking it as a recorded tool
 # turn so the replay builder takes the tool-choice path.
 def _replay_generator(
@@ -145,30 +160,32 @@ async def _replay_body(generator: ReplayGraphSessionGeneratorBase) -> dict[str, 
     [(APIType.Chat, "reasoning_effort", "high"), (APIType.AnthropicMessages, "output_config", {"effort": "high"})],
 )
 async def test_opt_in_forwards_recorded_effort(target: APIType, key: str, value: object) -> None:
-    config = SessionReplayConfig(replay_request_params=["reasoning_effort"], tool_choice_mode=ToolChoiceMode.AS_RECORDED)
+    config = _opt_in_config(tool_choice_mode=ToolChoiceMode.AS_RECORDED)
     body = await _replay_body(_replay_generator(target, config, _native_graph("high"), tool_call=True))
     assert body[key] == value
     assert "tool_choice" not in body
 
 
 # A trace with effort replayed at defaults must serialize exactly like the
-# same trace without effort. Opt-in cannot invent a value for a missing one.
+# same trace without effort. Opt-in cannot invent a value for a missing one,
+# and a missing value must not consume the single skip warning.
 @pytest.mark.parametrize("target", [APIType.Chat, APIType.AnthropicMessages])
-async def test_default_and_missing_effort_leave_payload_unchanged(target: APIType) -> None:
-    default = SessionReplayConfig()
-    opt_in = SessionReplayConfig(replay_request_params=["reasoning_effort"])
+async def test_default_and_missing_effort_leave_payload_unchanged(target: APIType, caplog: pytest.LogCaptureFixture) -> None:
+    default = OTelTraceReplayConfig(trace_files=["trace.json"])
+    opt_in = _opt_in_config()
     baseline = await _replay_body(_replay_generator(target, default, _native_graph(None)))
     with_recorded_effort = await _replay_body(_replay_generator(target, default, _native_graph("high")))
     with_missing_effort = await _replay_body(_replay_generator(target, opt_in, _native_graph(None)))
     assert json.dumps(with_recorded_effort) == json.dumps(baseline) == json.dumps(with_missing_effort)
     assert "reasoning_effort" not in baseline
     assert "output_config" not in baseline
+    assert "Skipping recorded reasoning_effort" not in caplog.text
 
 
 # "minimal" can go to Chat but not Anthropic. Two copies of a generator
 # sharing its manager proxy must omit the Anthropic field and warn only once.
 async def test_incompatible_effort_skips_and_warns_once(caplog: pytest.LogCaptureFixture) -> None:
-    config = SessionReplayConfig(replay_request_params=["reasoning_effort"])
+    config = _opt_in_config()
     graph = _native_graph("minimal")
     chat = await _replay_body(_replay_generator(APIType.Chat, config, graph))
     assert chat["reasoning_effort"] == "minimal"
@@ -185,7 +202,7 @@ async def test_incompatible_effort_skips_and_warns_once(caplog: pytest.LogCaptur
 # Without a worker manager, repeated unsupported values still warn only once
 # and never enter the request body.
 async def test_unknown_effort_without_workers(caplog: pytest.LogCaptureFixture) -> None:
-    config = SessionReplayConfig(replay_request_params=["reasoning_effort"])
+    config = _opt_in_config()
     generator = _replay_generator(APIType.Chat, config, _native_graph("custom"))
     assert "reasoning_effort" not in await _replay_body(generator)
     assert "reasoning_effort" not in await _replay_body(generator)
@@ -196,4 +213,16 @@ async def test_unknown_effort_without_workers(caplog: pytest.LogCaptureFixture) 
 # than silently having no effect.
 def test_unknown_replay_parameter_is_rejected() -> None:
     with pytest.raises(ValidationError, match="replay_request_params"):
-        SessionReplayConfig.model_validate({"replay_request_params": ["temperature"]})
+        OTelTraceReplayConfig.model_validate({"trace_files": ["trace.json"], "replay_request_params": ["temperature"]})
+
+
+# Only OTel trace replay can record an effort, so only its config exposes the
+# allow-list; the other replay sources reject the key instead of accepting a
+# flag that could never do anything.
+@pytest.mark.parametrize(
+    "config_type",
+    [WekaTraceReplayConfig, TraceLabTraceReplayConfig, SyntheticAgenticConfig],
+)
+def test_allow_list_is_otel_only(config_type: type[SessionReplayConfig]) -> None:
+    assert "replay_request_params" not in config_type.model_fields
+    assert "replay_request_params" in OTelTraceReplayConfig.model_fields

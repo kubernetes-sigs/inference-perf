@@ -747,10 +747,13 @@ load:
 `replay_request_params: [reasoning_effort]` forwards recorded effort from native
 OTel spans or Chat Completions, Responses, and Anthropic Messages wire captures.
 Replay sends it as `reasoning_effort` for Chat Completions or
-`output_config.effort` for Anthropic Messages. It passes values unchanged and
-checks the target API's documented values even if the source API is unknown. An
-unsupported value is omitted, with one warning per run; model-specific support
-is still up to the target server. With the default `[]`, replay sends neither field.
+`output_config.effort` for Anthropic Messages. Spans do not record which API
+produced them, so the value is passed through unchanged and checked against the
+target API's documented values; a value the target does not accept is omitted,
+with one warning per run. Model-specific support is still up to the target
+server. With the default `[]`, replay sends neither field. Only
+`otel_trace_replay` exposes this option, because the other replay sources have
+no recorded effort to forward.
 
 #### Stage Configuration
 

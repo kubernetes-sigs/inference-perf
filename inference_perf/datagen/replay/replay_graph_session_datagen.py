@@ -1510,7 +1510,10 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
         # shared proxy, and only the first incompatible turn per worker uses it.
         self._warned_reasoning_effort = False
         self._shared_replay_warnings: Optional[DictProxy[str, str]] = None
-        if mp_manager is not None and replay_config is not None and "reasoning_effort" in replay_config.replay_request_params:
+        # Only OTel trace replay exposes the allow-list; the other replay
+        # configs have no recorded effort to forward, so read it defensively.
+        request_params = getattr(replay_config, "replay_request_params", []) if replay_config is not None else []
+        if mp_manager is not None and "reasoning_effort" in request_params:
             self._shared_replay_warnings = mp_manager.dict()
 
         self.sessions: List[Optional[ReplaySession]] = []
@@ -2118,7 +2121,8 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
         return self.all_events[n]
 
     def _reasoning_effort_for_target(self, effort: Optional[str], target_api: APIType) -> Optional[str]:
-        if effort is None or self.replay_config is None or "reasoning_effort" not in self.replay_config.replay_request_params:
+        request_params = getattr(self.replay_config, "replay_request_params", []) if self.replay_config is not None else []
+        if effort is None or "reasoning_effort" not in request_params:
             return None
         supported = _ANTHROPIC_REASONING_EFFORTS if target_api == APIType.AnthropicMessages else _CHAT_REASONING_EFFORTS
         if effort in supported:
