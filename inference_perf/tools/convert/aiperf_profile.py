@@ -1727,6 +1727,9 @@ def _convert_data(
         if stddev <= 0 and int(round(mean)) < 1:
             conversion.refuse(flag, f"a fixed length of {int(round(mean))}, and an inference-perf length is at least 1")
             return None, None
+        if stddev > 0 and mean < 1:
+            conversion.refuse(flag, f"mean {mean:g} is below 1, and an inference-perf length is at least 1")
+            return None, None
 
     conversion.no_equivalent(SYNTHETIC_NOTE)
     if api_type is APIType.Chat:

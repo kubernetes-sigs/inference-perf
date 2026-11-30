@@ -63,10 +63,10 @@ data:
     seed: 42
     num_conversations: 200
     shared_system_prompt_len: 8359
-    dynamic_system_prompt_len: "Min(Max(Normal(14000, 15000), 5000), 45000)"
-    turns_per_conversation: "Min(Max(Normal(38, 6), 25), 57)"
-    input_tokens_per_turn: "Min(Max(LogNormal(6.737, 1.147), 64), 24000)"    # mean ~1650, heavy right tail
-    output_tokens_per_turn: "Min(Max(LogNormal(6.183, 0.613), 62), 3600)"    # mean ~585
+    dynamic_system_prompt_len: "floor(Min(Max(Normal(14000, 15000), 5000), 45000) + 1/2)"
+    turns_per_conversation: "floor(Min(Max(Normal(38, 6), 25), 57) + 1/2)"
+    input_tokens_per_turn: "floor(Min(Max(LogNormal(6.737, 1.147), 64), 24000) + 1/2)"    # mean ~1650, heavy right tail
+    output_tokens_per_turn: "floor(Min(Max(LogNormal(6.183, 0.613), 62), 3600) + 1/2)"    # mean ~585
 ```
 
 The `concurrent` load type plus `preferred_worker_id` ensures each conversation is pinned to a
@@ -145,9 +145,9 @@ Any of these may be omitted; sensible per-field defaults are used when absent.
 ## Length expressions
 
 Each sizing field takes a bare number (a fixed value) or an [expression](./expressions.md) string drawn
-once per conversation or per turn: `"Min(Max(Normal(38, 6), 25), 57)"` is a normal clamped to `[25, 57]`,
-`"Min(LogNormal(6.7, 1.1), 24000)"` a heavy right tail capped at 24000, `"Uniform(62, 3600)"` flat over
-that range. Token counts round to whole numbers; `tool_call_latency_sec` keeps fractions. The legacy
+once per conversation or per turn: `"floor(Min(Max(Normal(38, 6), 25), 57) + 1/2)"` is a normal clamped to `[25, 57]`,
+`"floor(Min(Max(LogNormal(6.7, 1.1), 1), 24000))"` a heavy right tail capped at 24000, `"floor(Uniform(62, 3600))"` flat over
+that range. Token and turn counts must be provably whole numbers (see [Whole numbers](./expressions.md#whole-numbers)); `tool_call_latency_sec` keeps fractions. The legacy
 `{type, min, max, mean, std_dev}` block still loads with a warning that shows the expression to use
 instead, see [Legacy distribution blocks](./expressions.md#legacy-distribution-blocks).
 
@@ -168,7 +168,7 @@ remains free to serve other concurrent conversations during the wait. The sleepi
 still occupies one configured conversation slot, so server-side HTTP concurrency can be lower
 than `concurrency_level` while tools are running.
 
-Omit `tool_call_latency_sec` (or set it to a `fixed` distribution with `mean: 0`) to measure
+Omit `tool_call_latency_sec` (or set it to `0`) to measure
 pure back-to-back GPU throughput.
 
 ## Router session affinity
