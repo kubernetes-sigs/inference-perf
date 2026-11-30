@@ -371,7 +371,7 @@ Checked when the config loads:
 | `floor(Min(1 + t/6, 64))` | 1 | 64 |
 | `ceiling(Min(0.5 + t/6, 64))` | 1 | 64 |
 | `Piecewise((8, t < 60), (32, True))` | 8 | 32 |
-| `floor(Max(1, Min(t/2, 120 - t/2)))` | 1 | 60 |
+| `floor(Max(1, Min(t/2, 120 - t/2)))` | 1 | 59 |
 | `4 * (1 + Heaviside(t - 30) + Heaviside(t - 60))` | 4 | 12 |
 | `floor(Min(1 + t, 2.5))` | 1 | 2 |
 | `floor(Min(1 + t, 2.5) + 1/2)` | 1 | 3 |
@@ -390,7 +390,7 @@ How the level is applied:
 - `t = 0` is when the stage's first request is scheduled. A stage can finish before the expression reaches its peak.
 - Raising the level takes effect at once. Lowering it never cancels a request: new requests wait until enough in-flight ones finish, so how fast delivered concurrency follows a fall depends on request latency.
 - The level is split across workers as an integer level is. While the level is below `num_workers`, some workers sit idle.
-- In the stage report, `load_summary.concurrency` is the peak level and `load_summary.concurrency_expression` is the expression.
+- In the stage report, a constant concurrency stage records `load_summary.concurrency`, while a varying concurrency stage records `load_summary.peak_concurrency` and `load_summary.concurrency_expression` (and omits `load_summary.concurrency`).
 
 #### Retrying Transport Faults
 

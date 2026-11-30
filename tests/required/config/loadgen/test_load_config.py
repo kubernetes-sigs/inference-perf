@@ -19,6 +19,7 @@ type and checks the MultiLoRA traffic split.
 """
 
 import logging
+import pickle
 import warnings
 from pathlib import Path
 
@@ -147,6 +148,14 @@ def test_concurrent_expression_loads_from_yaml(tmp_path: Path) -> None:
     assert isinstance(stage, ConcurrentLoadStage)
     assert stage.concurrency_level == "floor(Min(1 + t/6, 64))"
     assert stage.peak_concurrency == 64
+
+
+# ConcurrentLoadStage drops its compiled _schedule in __getstate__ and rebuilds it lazily after unpickling.
+def test_concurrent_load_stage_pickles_cleanly() -> None:
+    stage = ConcurrentLoadStage(num_requests=100, concurrency_level="floor(Min(1 + t/6, 64))")
+    assert stage.peak_concurrency == 64
+    restored = pickle.loads(pickle.dumps(stage))
+    assert (restored.concurrency_schedule.initial, restored.peak_concurrency) == (1, 64)
 
 
 # --- TraceSessionReplayLoadStage ----------------------------------------
