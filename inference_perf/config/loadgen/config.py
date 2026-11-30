@@ -116,20 +116,6 @@ class TraceSessionReplayLoadStage(LoadStage):
         ),
     )
 
-    timeout: Optional[float] = Field(
-        None,
-        gt=0,
-        deprecated="Deprecated, use max_stage_duration instead",
-        description=(
-            "Wall-clock cap in seconds on how long the stage may run. Omit to run until "
-            "all sessions in the stage complete. If exceeded, in-flight sessions are "
-            "cancelled, any sessions that had not yet started are dropped, and the stage "
-            "exits as FAILED. Sessions left incomplete this way are counted in the stage's "
-            "session report as sessions_not_completed_active and "
-            "sessions_not_completed_pending."
-        ),
-    )
-
     max_stage_duration: Optional[float] = Field(
         None,
         gt=0,
@@ -151,7 +137,7 @@ class TraceSessionReplayLoadStage(LoadStage):
             "recorded as truncated: they are kept out of the session success/failure counts "
             "and duration percentiles, while the requests they did complete still count. "
             "In-flight requests finish within load.stage_teardown_grace_seconds and keep "
-            "their metrics. Must be shorter than timeout when both are set. "
+            "their metrics. Must be shorter than max_stage_duration when both are set. "
             "Whether the stage can fill its whole window depends on the data generator: "
             "otel_trace_replay and synthetic_agentic replay the corpus once it is used up, "
             "while weka_trace_replay builds every session up front and so ends when its "
@@ -163,6 +149,31 @@ class TraceSessionReplayLoadStage(LoadStage):
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def fold_deprecated_timeout(cls, data: object) -> object:
+        """Normalize the deprecated ``timeout`` spelling into ``max_stage_duration`` (#1123).
+
+        ``timeout`` is no longer a model field, so nothing below config/ can read or warn
+        on it: the legacy spelling is folded into the live field here, with the deprecation
+        logged once per stage at validation time. Both spellings together are rejected
+        rather than one silently winning.
+        """
+        if not isinstance(data, dict) or "timeout" not in data:
+            return data
+        data = dict(data)
+        timeout = data.pop("timeout")
+        if timeout is None:
+            return data
+        logger.warning("load.stages[].timeout is deprecated; use max_stage_duration instead.")
+        if data.get("max_stage_duration") is not None:
+            raise ValueError(
+                "timeout and max_stage_duration are two spellings of the same wall-clock cap. "
+                "Set only max_stage_duration; timeout is deprecated."
+            )
+        data["max_stage_duration"] = timeout
+        return data
+
     @model_validator(mode="after")
     def validate_trace_session_fields(self) -> "TraceSessionReplayLoadStage":
         # Validate session_rate vs concurrent_sessions
@@ -173,12 +184,6 @@ class TraceSessionReplayLoadStage(LoadStage):
                     f"concurrent_sessions ({self.concurrent_sessions}). "
                     f"You can't start sessions faster than the concurrency limit allows."
                 )
-
-        # Read raw storage rather than `self.timeout` so checking whether deprecated
-        # `timeout` was configured does not emit Pydantic's DeprecationWarning when unset.
-        timeout = self.__dict__["timeout"]
-        if timeout is not None:
-            logger.warning("load.stages[].timeout is deprecated; use max_stage_duration instead.")
 
         # Both fields stop the stage, so together they race, and a count-based win is the
         # exact outcome duration was added to rule out: the stage would report COMPLETED
@@ -197,32 +202,18 @@ class TraceSessionReplayLoadStage(LoadStage):
         # duration is the planned stop and reports COMPLETED; max_stage_duration is the
         # failure safety net and reports FAILED. If the net fires first, every
         # duration-bounded run fails and duration silently does nothing, so require a real
-        # gap rather than only documenting one. timeout is the deprecated spelling of the
-        # same cap, so compare against whichever one is in effect.
-        effective_cap_field = "max_stage_duration" if self.max_stage_duration is not None else "timeout"
-        effective_cap = self.effective_max_stage_duration()
-        if self.duration is not None and effective_cap is not None and self.duration >= effective_cap:
+        # gap rather than only documenting one. The deprecated timeout spelling was folded
+        # into max_stage_duration before field validation, so this covers it too.
+        if self.duration is not None and self.max_stage_duration is not None and self.duration >= self.max_stage_duration:
             raise ValueError(
-                f"duration ({self.duration}) must be shorter than {effective_cap_field} "
-                f"({effective_cap}). duration is the planned stop and reports success; "
-                f"{effective_cap_field} is a safety limit that reports FAILED. With "
-                f"{effective_cap_field} <= duration the stage always fails before reaching "
+                f"duration ({self.duration}) must be shorter than max_stage_duration "
+                f"({self.max_stage_duration}). duration is the planned stop and reports success; "
+                f"max_stage_duration is a safety limit that reports FAILED. With "
+                f"max_stage_duration <= duration the stage always fails before reaching "
                 f"its planned stop."
             )
 
         return self
-
-    def effective_max_stage_duration(self) -> Optional[float]:
-        """The wall-clock cap in effect: max_stage_duration, else the deprecated timeout spelling.
-
-        Reads timeout from raw storage rather than ``self.timeout`` so resolving the cap
-        does not emit Pydantic's DeprecationWarning when the deprecated field is unset
-        (#1123). Keep every read of the deprecated field behind this method.
-        """
-        if self.max_stage_duration is not None:
-            return self.max_stage_duration
-        timeout: Optional[float] = self.__dict__["timeout"]
-        return timeout
 
 
 class BatchJobConfig(StrictBaseModel):

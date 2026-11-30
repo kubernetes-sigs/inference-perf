@@ -533,7 +533,8 @@ async def test_a_count_bounded_stage_that_times_out_also_reports_its_open_sessio
     datagen = ScriptedSessionGenerator(num_sessions=8)
     datagen.never_complete("s0")
     loadgen, collector = _load_generator(datagen)
-    stage = TraceSessionReplayLoadStage(concurrent_sessions=4, num_sessions=8, timeout=0.2)
+    # the deprecated timeout spelling folds into max_stage_duration at validation (#1124)
+    stage = TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "num_sessions": 8, "timeout": 0.2})
 
     await _run_stage(loadgen, stage)
 

@@ -254,11 +254,12 @@ class TestRunSessionStage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info.status.name, "COMPLETED")
         self.assertIsNone(info.max_stage_duration)
 
-    # 3 sessions at session_rate=0.001 capped only by the deprecated timeout=0.3 spelling. Expects the
-    # legacy field to still end the stage: only s0 dispatched and the stage TIMED_OUT with limit 0.3.
+    # 3 sessions at session_rate=0.001 capped only by the deprecated timeout=0.3 spelling, which
+    # config validation folds into max_stage_duration. Expects the legacy spelling to still end the
+    # stage: only s0 dispatched and the stage TIMED_OUT with limit 0.3.
     async def test_deprecated_timeout_still_caps_the_stage(self) -> None:
         datagen = FakeSessionGenerator(num_sessions=3)
-        stage = TraceSessionReplayLoadStage(concurrent_sessions=0, session_rate=0.001, timeout=0.3)
+        stage = TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 0, "session_rate": 0.001, "timeout": 0.3})
         load_generator = _make_load_generator(datagen, [stage])
         load_generator.session_metrics_collector = self.collector
 
