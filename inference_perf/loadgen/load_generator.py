@@ -109,6 +109,9 @@ WORKER_STARTUP_TIMEOUT_SEC = 300.0
 # Upper bound on how long the run waits for workers to exit after the stop signal.
 # A worker flushes its queued metrics on exit, so they reach the collector before its sentinel.
 WORKER_EXIT_TIMEOUT_SEC = 60.0
+# How long that wait runs before it logs, once, that it is still waiting.
+# A worker can take several seconds to exit, for example while its tracer retries an unreachable OTLP endpoint.
+WORKER_EXIT_LOG_AFTER_SEC = 1.0
 
 
 # Stage-teardown tuning. The teardown protocol is bounded end to end: workers
@@ -2101,14 +2104,20 @@ class LoadGenerator:
         A metric still buffered in a live worker would then be dropped without an error (#913).
         A worker flushes its feeder threads on exit.
         """
-        deadline = time.monotonic() + WORKER_EXIT_TIMEOUT_SEC
+        start = time.monotonic()
+        deadline = start + WORKER_EXIT_TIMEOUT_SEC
+        logged_wait = False
         # Workers are checked before the deadline, so a run whose workers have already exited never warns.
         while True:
             alive = [w for w in self.workers if w.is_alive()]
             if not alive:
                 return
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 break
+            if not logged_wait and now - start >= WORKER_EXIT_LOG_AFTER_SEC:
+                logger.info(f"Waiting for {len(alive)} worker(s) to exit and flush metrics")
+                logged_wait = True
             await sleep(0.05)
         logger.warning(
             f"{len(alive)} worker(s) still running {WORKER_EXIT_TIMEOUT_SEC}s after stop; "

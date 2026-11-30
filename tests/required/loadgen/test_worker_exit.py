@@ -15,6 +15,7 @@
 
 import logging
 import time
+from types import SimpleNamespace
 from typing import List, Optional
 from unittest.mock import Mock
 
@@ -99,3 +100,87 @@ async def test_warns_when_the_deadline_has_already_passed(
     with caplog.at_level(logging.WARNING):
         await loadgen._await_workers_exit()
     assert "1 worker(s) still running" in caplog.text
+
+
+# A clock that starts at 0 s and moves only when the wait sleeps, by exactly the requested time.
+# Installed as the module's time.monotonic and sleep, so no outcome depends on the real scheduler.
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps = 0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.sleeps += 1
+
+
+# Replaces the load generator module's time source and sleep with a fake clock for one test.
+def _install_fake_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    clock = _FakeClock()
+    monkeypatch.setattr(lg_module, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(lg_module, "sleep", clock.sleep)
+    return clock
+
+
+# A worker stub that is alive until the fake clock reaches exit_at seconds, then reports it has exited.
+def _worker_exiting_at(clock: _FakeClock, exit_at: float) -> Worker:
+    worker = Mock(spec=Worker)
+    worker.is_alive.side_effect = lambda: clock.now < exit_at
+    return worker
+
+
+# A log handler that records the fake clock's time at each INFO record, to show when a line fired.
+class _ClockStampHandler(logging.Handler):
+    def __init__(self, clock: _FakeClock) -> None:
+        super().__init__(logging.INFO)
+        self.clock = clock
+        self.info_times: List[float] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno == logging.INFO:
+            self.info_times.append(self.clock.now)
+
+
+# The INFO messages the load generator logged during the test.
+def _info_messages(caplog: pytest.LogCaptureFixture) -> List[str]:
+    return [r.getMessage() for r in caplog.records if r.name == lg_module.__name__ and r.levelno == logging.INFO]
+
+
+# One exited worker and one alive until 3 s on a fake clock, polled every 0.05 s, so about 40 polls pass the 1 s threshold.
+# Exactly one INFO line names 1 worker, and nothing warns.
+async def test_logs_once_while_waiting_past_a_second(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = _install_fake_clock(monkeypatch)
+    loadgen = _loadgen_with([_worker(False), _worker_exiting_at(clock, 3.0)])
+    stamps = _ClockStampHandler(clock)
+    lg_module.logger.addHandler(stamps)
+    try:
+        with caplog.at_level(logging.INFO):
+            await loadgen._await_workers_exit()
+    finally:
+        lg_module.logger.removeHandler(stamps)
+    assert _info_messages(caplog) == ["Waiting for 1 worker(s) to exit and flush metrics"]
+    assert "still running" not in caplog.text
+    # The line fired at the first poll past 1 s on the fake clock, not before it and not much later.
+    assert len(stamps.info_times) == 1
+    assert 1.0 <= stamps.info_times[0] <= 1.0 + 0.05 + 1e-6
+    # The wait kept polling past the threshold until the worker exited at 3 s.
+    assert clock.now >= 3.0
+    assert clock.sleeps >= 60
+
+
+# A worker alive until 0.3 s on a fake clock, under the 1 s threshold: the wait logs no INFO line.
+async def test_logs_nothing_when_workers_exit_within_a_second(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = _install_fake_clock(monkeypatch)
+    loadgen = _loadgen_with([_worker_exiting_at(clock, 0.3)])
+    with caplog.at_level(logging.INFO):
+        await loadgen._await_workers_exit()
+    assert _info_messages(caplog) == []
+    # The wait polled until the worker exited, rather than returning early.
+    assert 0.3 <= clock.now < 1.0
