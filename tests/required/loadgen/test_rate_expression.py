@@ -20,6 +20,7 @@ integral's worth of requests, and the timers spread them by the rate.
 
 import os
 import pathlib
+import pickle
 import tempfile
 import unittest.mock
 
@@ -107,13 +108,16 @@ def test_random_rate_error_does_not_mention_t() -> None:
     assert "function of t" not in str(raised.value)
 
 
-# The schedule is rebuilt when the stage is mutated after construction (pydantic does not
-# re-validate on assignment): changing rate 4 -> "t" over 10s moves the expected count 40 -> 50.
+# The schedule is rebuilt when either rate or duration is mutated after construction (pydantic
+# does not re-validate on assignment): changing rate 4 -> "t" over 10s moves expected count
+# 40 -> 50, and then changing duration 10 -> 20 moves it 50 -> 200.
 def test_schedule_follows_mutation() -> None:
     stage = StandardLoadStage(rate=4, duration=10)
     assert stage.expected_requests == 40
     stage.rate = "t"
     assert stage.expected_requests == 50
+    stage.duration = 20
+    assert stage.expected_requests == 200
 
 
 # A numeric rate handed to the CONSTANT timer as a schedule produces the byte-identical
@@ -255,8 +259,7 @@ def test_poisson_timer_refuses_a_varying_rate() -> None:
 
 
 # In-process run of a ramp rate = 4*t over 1s (2 expected requests) against the mock server:
-# the stage completes, records 1 or 2 requests (the in-process loop can drop the last one at
-# the window edge, a known pre-existing issue), and reports the mean rate 2.
+# the stage completes, sends both requests, and reports the mean rate 2.
 async def test_in_process_run_reports_mean_rate() -> None:
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
@@ -267,7 +270,7 @@ async def test_in_process_run_reports_mean_rate() -> None:
     info = loadgen.stage_runtime_info[0]
     assert info.status.name == "COMPLETED"
     assert info.rate == pytest.approx(2.0)
-    assert len(collector.get_metrics()) in (1, 2)
+    assert len(collector.get_metrics()) == 2
 
 
 # The config a report saves loads again. A file with rate "t" for 10s and rate 4 for 10s and no
@@ -320,3 +323,32 @@ async def test_in_process_run_sends_the_request_at_the_end_of_the_window() -> No
     await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
     assert loadgen.stage_runtime_info[0].status.name == "COMPLETED"
     assert len(collector.get_metrics()) == 4
+
+
+# Non-finite numeric and expression rates are rejected as ValidationError at config load instead
+# of leaking OverflowError or NaN conversion failures.
+@pytest.mark.parametrize(
+    ("rate", "duration"),
+    [
+        (float("inf"), 10),
+        (float("nan"), 10),
+        ("oo", 10),
+        ("1/t", 10),
+        ("1/(t - 5)**2", 10),
+        ("2**t", 2000),
+        ("sqrt(t - 5)", 10),
+    ],
+)
+def test_non_finite_rate_rejected_at_config_load(rate: object, duration: int) -> None:
+    with pytest.raises(ValidationError):
+        StandardLoadStage(rate=rate, duration=duration)
+
+
+# A StandardLoadStage with a compiled rate_schedule pickles cleanly by dropping the SymPy-backed
+# private cache and rebuilding it lazily after unpickling.
+def test_rate_expression_stage_pickles_cleanly() -> None:
+    stage = StandardLoadStage(rate="2 + t", duration=10)
+    assert stage.expected_requests == 70
+    restored = pickle.loads(pickle.dumps(stage))
+    assert restored.expected_requests == 70
+    assert restored.mean_rate == pytest.approx(7.0)

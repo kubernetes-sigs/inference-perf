@@ -63,23 +63,48 @@ class RateSchedule:
             raise ValueError(f"duration must be positive, got {duration}.")
         self.rate = rate
         self.duration = float(duration)
-        self._constant: Union[float, None] = float(rate.evaluate(0.0)) if rate.is_constant else None
-        if self._constant is not None:
-            if self._constant < 0:
+        self._constant: Union[float, None] = None
+        if rate.is_constant:
+            try:
+                raw_constant = rate.evaluate(0.0)
+            except TypeError as exc:
+                raise ValueError(f"Rate {rate.raw!r} is not real.") from exc
+            if np.iscomplexobj(raw_constant):
+                raise ValueError(f"Rate {rate.raw!r} is not real.")
+            constant = float(raw_constant)
+            if not math.isfinite(constant):
+                raise ValueError(f"Rate {rate.raw!r} is not finite.")
+            if constant < 0:
                 raise ValueError(f"Rate {rate.raw!r} is negative.")
-            self._total = self._constant * self.duration
+            total = constant * self.duration
+            if not math.isfinite(total):
+                raise ValueError(f"Rate {rate.raw!r} overflows over {self.duration:g}s.")
+            self._constant = constant
+            self._total = total
             return
 
         points = min(max(math.ceil(self.duration / _GRID_STEP), 1) + 1, _MAX_GRID_POINTS)
         self._grid = np.linspace(0.0, self.duration, points)
-        values = rate.evaluate(self._grid)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            try:
+                values = rate.evaluate(self._grid)
+            except TypeError as exc:
+                raise ValueError(f"Rate {rate.raw!r} is not real.") from exc
+        if np.iscomplexobj(values):
+            raise ValueError(f"Rate {rate.raw!r} is not real.")
+        if not bool(np.all(np.isfinite(values))):
+            index = int(np.argmax(~np.isfinite(values)))
+            raise ValueError(f"Rate {rate.raw!r} is not finite at t={float(self._grid[index]):g}.")
         if bool(np.any(values < 0)):
             index = int(np.argmax(values < 0))
             raise ValueError(f"Rate {rate.raw!r} is negative at t={float(self._grid[index]):g}.")
-        # Cumulative trapezoid: requests expected by each grid time.
-        steps = np.diff(self._grid) * (values[1:] + values[:-1]) / 2.0
-        self._cumulative = np.concatenate(([0.0], np.cumsum(steps)))
+        with np.errstate(over="ignore"):
+            # Cumulative trapezoid: requests expected by each grid time.
+            steps = np.diff(self._grid) * (values[1:] + values[:-1]) / 2.0
+            self._cumulative = np.concatenate(([0.0], np.cumsum(steps)))
         self._total = float(self._cumulative[-1])
+        if not math.isfinite(self._total):
+            raise ValueError(f"Rate {rate.raw!r} overflows over {self.duration:g}s.")
 
     @property
     def zero_requests_reason(self) -> Union[str, None]:
@@ -157,4 +182,23 @@ class RateSchedule:
             if self._constant == 0:
                 raise ValueError("A zero rate never reaches any request count.")
             return counts / self._constant
-        return np.asarray(np.interp(counts, self._cumulative, self._grid), dtype=np.float64)
+        if self._total <= 0:
+            raise ValueError("A zero rate never reaches any request count.")
+        scalar = counts.ndim == 0
+        flat = np.atleast_1d(counts)
+        clamped = np.clip(flat, 0.0, self._total)
+        # Left inverse: the earliest grid point where cumulative >= count, so a
+        # zero-rate plateau (including a cooldown tail) fires when the count is
+        # reached rather than after the quiet interval ends.
+        idx = np.searchsorted(self._cumulative, clamped, side="left")
+        out = np.empty_like(clamped, dtype=np.float64)
+        zero_mask = idx == 0
+        out[zero_mask] = self._grid[0]
+        pos_mask = ~zero_mask
+        pos_idx = idx[pos_mask]
+        c0 = self._cumulative[pos_idx - 1]
+        c1 = self._cumulative[pos_idx]
+        t0 = self._grid[pos_idx - 1]
+        t1 = self._grid[pos_idx]
+        out[pos_mask] = t0 + (clamped[pos_mask] - c0) / (c1 - c0) * (t1 - t0)
+        return np.asarray(out[0], dtype=np.float64) if scalar else out
