@@ -40,10 +40,14 @@ api:
   slo_unit: "ms"               # Optional SLO unit (e.g., ms, s), default is ms
   slo_tpot_header: "x-slo-tpot-ms"        # Optional header name for TPOT SLO Header, default is x-slo-tpot-ms
   slo_ttft_header: "x-slo-ttft-ms"        # Optional header name for TTFT SLO Header, default is x-slo-ttft-ms
+  slo_request_latency_header: "x-slo-request-latency-ms" # Optional header name for request latency/deadline SLO, default is x-slo-request-latency-<slo_unit>
   clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
+  return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
 ```  
 
 Tool parameter schemas (from trace replay or agentic datagen) are sent to the server unchanged by default. Some servers reject valid JSON Schema that they do not support. For example, vLLM with the xgrammar backend and llm-d-inference-sim reject `default`, `title`, numeric/array constraints, `anyOf`/`oneOf`, object-valued `additionalProperties` and `type: object` without `properties`. Set `clean_tool_schemas: true` to rewrite each schema into a subset these servers accept. This applies to `chat` (`tools[].function.parameters`) and `anthropic_messages` (`tools[].input_schema`). The rewrite changes the prompt the server tokenizes, so enable it only when the server rejects the recorded schemas. This also means the token count emitted from the server is different from the client-side tokenization.
+
+Set `return_token_ids: true` to send `return_token_ids` with every request. A server that supports it (vLLM) then returns the ids of the tokens each streamed chunk generated, and the token timeline is built from those ids instead of from re-tokenized text. See [token ids from the server](metrics.md#token-ids-from-the-server). It needs `streaming: true` and `type: chat` or `completion`. The first chunk of each response also carries the prompt's ids, so responses to long prompts get larger. A server that does not know the field may reject the request.
 
 With `type: embeddings`, requests go to `/v1/embeddings`. Embeddings responses have no generated tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. Request options go under `embeddings`:
 
@@ -70,6 +74,23 @@ api:
 ```
 
 With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
+
+For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
+
+```yaml
+api:
+  type: chat
+  streaming: false
+  headers:
+    x-llm-d-async-mode: enqueue
+    x-llm-d-tenant: batch
+  async_polling:
+    poll_url_template: /v1/requests/{id}  # Relative path (joined to server.base_url) containing {id}
+    id_json_field: id                     # Dot-separated JSON field in the 202 body
+    poll_interval_sec: 0.5                # Delay between GET polls while the server returns 202
+```
+
+While the server responds `202`, the client polls `poll_url_template` until a terminal `200` (parsed as a standard response), non-`200`/`202` HTTP error (recorded without re-POSTing), or `load.request_timeout` (including one final poll at the deadline). End-to-end request latency spans from initial enqueue dispatch to the terminal poll response; because the first poll fires after `poll_interval_sec` and completions are observed on the next poll, measured latency can read up to `poll_interval_sec` higher than server completion, and polling adds roughly `pending_requests / poll_interval_sec` GET requests per second to the gateway. `api.async_polling` is experimental: its config keys may change until [#800](https://github.com/kubernetes-sigs/inference-perf/issues/800) and [#909](https://github.com/kubernetes-sigs/inference-perf/issues/909) settle where async transport and delivery options live.
 
 ### Data Generation
 
@@ -212,7 +233,7 @@ Defines the benchmarking load pattern:
 
 ```yaml
 load:
-  type: constant|poisson|concurrent|trace_session_replay # Load pattern type
+  type: constant|poisson|concurrent|trace_session_replay|batch # Load pattern type
   interval: 1.0                     # Seconds between request batches
   stages:                           # Load progression stages
     - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS)
@@ -233,7 +254,7 @@ load:
       split: 0.5
 ```
 
-**Note:** `trace_session_replay` load type has different stage parameters. See [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) for configuration details.
+**Note:** `trace_session_replay` load type has different stage parameters. See [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) for configuration details. So does `batch`; see [Batch Load](#batch-load).
 
 #### Retrying Transport Faults
 
@@ -288,6 +309,51 @@ load:
     stage_duration: 180         # Duration of each generated stage
     saturation_percentile: 95   # Percentile of sampled rates to select as saturation point
 ```
+
+#### Batch Load
+
+`load.type: batch` sends records through the OpenAI Batch API (`/v1/files` and `/v1/batches`), as
+llm-d-batch-gateway serves it, instead of one HTTP request per record. A stage lists batch jobs, which are
+submitted together. Stages run in order, and each stage starts the data over, as request stages do. The batch
+load type is experimental: its config keys may change until
+[#800](https://github.com/kubernetes-sigs/inference-perf/issues/800) settles where delivery modes are configured.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: batch
+  stages:
+    - batches:                    # Batch jobs submitted together
+        - batch_size: 1000        # Records in the batch, one input line each
+          completion_window: 30m  # Sent to /v1/batches as given. Default 24h, the only window OpenAI accepts
+        - batch_size: 1000
+      poll_interval_sec: 5        # Seconds between status checks of each batch. Default 5
+```
+
+For each job, the run writes one input line per record, uploads the file, creates the batch, and polls it
+until it is completed, failed, expired or cancelled. It then downloads the output and error files and logs
+how many lines got status 200, how many failed, and how many got no answer, along with any errors the batch
+reports. The line is a warning when any line failed or got no answer. A stage whose batches do not all
+complete is marked failed. The run writes no request lifecycle reports, because a batch gives its lines no
+timings of their own.
+
+- `api.type` must be `completion`, `chat` or `embeddings`, and `api.streaming` must be `false`.
+- A line's body is the one the HTTP path would send for the record, `api.response_format` and
+  `api.clean_tool_schemas` included.
+- `server.type` must be an OpenAI-compatible type (`vllm`, `sglang` or `tgi`). The run sends to its base URL
+  with its API key, `api.headers` and TLS files, and each line names the model a request would. A server with
+  no `/v1/models`, such as llm-d-batch-gateway, needs `server.model_name` and
+  `tokenizer.pretrained_model_name_or_path` set. `load.request_timeout` applies to each Batch API call,
+  uploads and downloads included. Unset, aiohttp's default of 5 minutes per call applies, so raise it for
+  large files.
+- The Batch API calls are made from the main process, so `num_workers` and `worker_max_concurrency` do not
+  apply. `sweep` and `lora_traffic_split` are not supported.
+- A job that fails, for example on a refused call or a dropped connection, fails its stage, and the other
+  jobs and stages go on. Polls are not retried, so one failed poll ends its job. Each batch's id is logged
+  when it is created, so a batch left running can be found on the server.
+- After Ctrl-C no batch is created: a job whose file is still uploading finishes the upload and stops there.
+  The run stops waiting for batches already created after the next poll, and they keep running on the
+  server.
 
 ### Model Server
 
@@ -469,7 +535,8 @@ successful entry with `request_latency`, `normalized_time_per_output_token`,
 `time_to_first_token`, `time_per_output_token`, `inter_token_latency` (mean),
 `inter_token_latencies` (per-token deltas), `input_tokens`, `output_tokens`,
 `output_len`, `tpot_output_tokens`, and the request's
-`ttft_slo_sec`/`tpot_slo_sec` SLOs — the same values (and the same
+`ttft_slo_sec`/`tpot_slo_sec` SLOs (plus `request_latency_slo_sec` when a
+request-latency/deadline SLO header is set) — the same values (and the same
 tokenizer-based correction from raw streaming chunks) used to compute the
 `summary_lifecycle_metrics.json` / `stage_*_lifecycle_metrics.json`
 aggregates. Token counts keep the summary's provenance: `output_tokens` is the
@@ -710,6 +777,9 @@ data:
       - "path/to/trace1.json"
       - "path/to/trace2.json"
     trace_directory: "path/to/traces/"            # OR: all .json files in directory
+    # Either may be s3:// (e.g. "s3://bucket/runs/*/*-calls.jsonl.zst"); credentials come from AWS_* env vars or a profile
+    remote_cache_dir: "/scratch/trace-cache"      # Cache for s3:// traces (default: <temp dir>/inference-perf-<user>/trace-cache)
+    remote_cache_max_gb: 10                       # Cache disk budget; 0 keeps only running sessions' traces
 
     # Model configuration
     use_static_model: true                        # Override recorded model names

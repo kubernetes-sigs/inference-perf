@@ -107,6 +107,33 @@ class RerankConfig(StrictBaseModel):
         return self
 
 
+class AsyncPollingConfig(StrictBaseModel):
+    """Experimental polling options for asynchronous 202-Accepted enqueue endpoints."""
+
+    poll_url_template: str = Field(
+        default="/v1/requests/{id}",
+        description="Relative URL path (joined to server.base_url) polled after a 202 response, with '{id}' replaced by the request ID.",
+    )
+    id_json_field: str = Field(
+        default="id",
+        min_length=1,
+        description="Dot-separated JSON field in the 202 response body carrying the request ID.",
+    )
+    poll_interval_sec: float = Field(
+        default=0.5,
+        gt=0.0,
+        description="Seconds between GET status polls while the server answers 202.",
+    )
+
+    @model_validator(mode="after")
+    def validate_config(self) -> "AsyncPollingConfig":
+        if "{id}" not in self.poll_url_template:
+            raise ValueError("poll_url_template must contain '{id}'")
+        if not self.poll_url_template.startswith("/"):
+            raise ValueError("poll_url_template must start with '/'")
+        return self
+
+
 # API types that return a single JSON body with no generated text, and so can
 # neither stream nor constrain output to a schema.
 _NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank)
@@ -132,6 +159,14 @@ class APIConfig(StrictBaseModel):
         default=None,
         description="Request header carrying the per-request TTFT SLO threshold. Defaults to 'x-slo-ttft-<slo_unit>'.",
     )
+    slo_request_latency_header: Optional[str] = Field(
+        default=None,
+        description="Request header carrying the per-request end-to-end latency or deadline SLO threshold. Defaults to 'x-slo-request-latency-<slo_unit>'.",
+    )
+    async_polling: Optional[AsyncPollingConfig] = Field(
+        default=None,
+        description="Experimental: async 202-Accepted enqueue and GET status polling options (config keys may change until #800 and #909 settle).",
+    )
     response_format: Optional[ResponseFormat] = Field(
         default=None, description="Structured output settings sent as the 'response_format' request parameter."
     )
@@ -147,6 +182,10 @@ class APIConfig(StrictBaseModel):
     clean_tool_schemas: bool = Field(
         default=False,
         description="Rewrite tool parameter schemas into the subset strict servers accept (e.g. vLLM with xgrammar): drop keys such as 'default' and 'title', collapse anyOf/oneOf, coerce object-valued additionalProperties to false. Changes the prompt; use only when the server rejects the recorded schemas.",
+    )
+    return_token_ids: bool = Field(
+        default=False,
+        description="Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. Streaming chat and completion only. A server that does not know the field may reject the request.",
     )
     # Response header carrying a server-assigned session token (e.g. x-session-token
     # from the llm-d-router session affinity plugin). When set, the token received in
@@ -167,6 +206,14 @@ class APIConfig(StrictBaseModel):
         # /generate takes structured output inside sampling_params, not as response_format.
         if self.type == APIType.SGLangGenerate and self.response_format is not None:
             raise ValueError("response_format is not supported for the sglang_generate API")
+        if self.return_token_ids:
+            if self.type not in (APIType.Chat, APIType.Completion):
+                raise ValueError(f"return_token_ids is not supported for the {self.type.value} API")
+            # a unary response has no token timeline to build
+            if not self.streaming:
+                raise ValueError("return_token_ids requires streaming")
+        if self.async_polling is not None and self.streaming:
+            raise ValueError("streaming is not supported when async_polling is configured")
         if self.type != APIType.Embeddings and self.embeddings is not None:
             raise ValueError("embeddings options are only valid when type is 'embeddings'")
         if self.type != APIType.Rerank and self.rerank is not None:

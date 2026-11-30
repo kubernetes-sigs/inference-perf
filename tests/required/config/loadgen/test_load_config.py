@@ -25,6 +25,8 @@ import pytest
 from pydantic import ValidationError
 
 from inference_perf.config import (
+    BatchJobConfig,
+    BatchLoadStage,
     ConcurrentLoadStage,
     LoadConfig,
     LoadType,
@@ -174,10 +176,11 @@ def test_trace_session_replay_stage_duration_checked_against_deprecated_timeout(
 
     #786 renamed the field and kept `timeout` working, so a config written before that
     rename must still be rejected for leaving no gap -- otherwise the safety net fires
-    first and every duration-bounded run reports FAILED.
+    first and every duration-bounded run reports FAILED. `timeout` folds into
+    `max_stage_duration` before field validation, so the error names the live field.
     """
-    with pytest.raises(ValueError, match="must be shorter than timeout"):
-        TraceSessionReplayLoadStage(concurrent_sessions=4, duration=2100, timeout=1800)
+    with pytest.raises(ValueError, match="must be shorter than max_stage_duration"):
+        TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "duration": 2100, "timeout": 1800})
 
 
 # Inputs: session replay stages with concurrent_sessions=4 (and optional max_stage_duration/duration), no timeout.
@@ -194,15 +197,36 @@ def test_trace_session_replay_stage_without_timeout_does_not_warn(caplog: pytest
     assert caplog.records == []
 
 
-# Input: TraceSessionReplayLoadStage(concurrent_sessions=4, timeout=30.0) using the deprecated field name.
-# Expected: validation logs a deprecation warning and reading stage.timeout raises DeprecationWarning.
+# Input: a legacy dict with {"timeout": 30.0}, the deprecated spelling of the cap.
+# Expected: validation logs the deprecation exactly once, folds the value into
+# max_stage_duration, and the model no longer carries a timeout field to read or warn on.
 def test_trace_session_replay_stage_with_timeout_warns(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.loadgen.config"):
-        stage = TraceSessionReplayLoadStage(concurrent_sessions=4, timeout=30.0)
+        stage = TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "timeout": 30.0})
 
-    assert any("load.stages[].timeout is deprecated; use max_stage_duration instead." in r.message for r in caplog.records)
-    with pytest.warns(DeprecationWarning, match="max_stage_duration"):
-        assert stage.timeout == 30.0
+    deprecations = [r for r in caplog.records if "load.stages[].timeout is deprecated" in r.message]
+    assert len(deprecations) == 1
+    assert stage.max_stage_duration == 30.0
+    assert "timeout" not in type(stage).model_fields
+
+
+# Input: a legacy dict setting both spellings of the cap, timeout=30.0 and max_stage_duration=45.0.
+# Expected: validation rejects the pair instead of silently preferring one; before #1124 the
+# new field won and timeout was ignored.
+def test_trace_session_replay_stage_rejects_both_cap_spellings() -> None:
+    with pytest.raises(ValueError, match="two spellings of the same wall-clock cap"):
+        TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "max_stage_duration": 45.0, "timeout": 30.0})
+
+
+# Input: a legacy dict with an explicit {"timeout": None}, as a dumped config can hold.
+# Expected: the key is dropped before extra="forbid" sees it, no deprecation is logged, and
+# no cap is set.
+def test_trace_session_replay_stage_ignores_a_null_timeout(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="inference_perf.config.loadgen.config"):
+        stage = TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "timeout": None})
+
+    assert caplog.records == []
+    assert stage.max_stage_duration is None
 
 
 # --- LoadConfig cross-stage validation -----------------------------------
@@ -273,3 +297,54 @@ def test_multilora_traffic_split_summing_to_one_is_ok() -> None:
     )
     assert cfg.lora_traffic_split is not None
     assert len(cfg.lora_traffic_split) == 2
+
+
+# --- BatchLoadStage and the batch load type --------------------------------
+
+
+# Input: load type batch with one stage of two jobs, {batch_size: 1, completion_window: 30m} and {batch_size: 3}.
+# Expected: the stage is a BatchLoadStage, the second job's window defaults to 24h, and the stage polls every 5 s.
+def test_batch_load_type_reads_its_jobs() -> None:
+    config = LoadConfig.model_validate(
+        {"type": "batch", "stages": [{"batches": [{"batch_size": 1, "completion_window": "30m"}, {"batch_size": 3}]}]}
+    )
+
+    (stage,) = config.stages
+    assert isinstance(stage, BatchLoadStage)
+    assert [(job.batch_size, job.completion_window) for job in stage.batches] == [(1, "30m"), (3, "24h")]
+    assert stage.poll_interval_sec == 5.0
+
+
+# Input: a batch stage with an empty batches list. Expected: ValidationError, since the stage would submit nothing.
+def test_batch_stage_needs_at_least_one_job() -> None:
+    with pytest.raises(ValidationError):
+        BatchLoadStage(batches=[])
+
+
+# Input: a job with batch_size 0. Expected: ValidationError, since a batch needs at least one line.
+def test_batch_job_size_must_be_positive() -> None:
+    with pytest.raises(ValidationError):
+        BatchJobConfig(batch_size=0)
+
+
+# Input: a batch stage with poll_interval_sec 0. Expected: ValidationError, since 0 would poll the server in a busy loop.
+def test_batch_stage_poll_interval_must_be_positive() -> None:
+    with pytest.raises(ValidationError):
+        BatchLoadStage(batches=[BatchJobConfig(batch_size=1)], poll_interval_sec=0)
+
+
+# Input: load type batch with a constant-rate stage. Expected: ValueError naming the stage type batch needs.
+def test_batch_load_type_requires_batch_stage() -> None:
+    with pytest.raises(ValueError, match="BATCH load type requires BatchLoadStage"):
+        LoadConfig(type=LoadType.BATCH, stages=[StandardLoadStage(rate=10, duration=60)])
+
+
+# Input: load type batch with a geometric sweep. Expected: ValueError, since a sweep probes a request rate,
+# which a batch run does not have.
+def test_sweep_with_batch_is_error() -> None:
+    with pytest.raises(ValueError, match="Cannot have sweep config with BATCH"):
+        LoadConfig(
+            type=LoadType.BATCH,
+            sweep=SweepConfig(type=StageGenType.GEOM),
+            stages=[BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])],
+        )

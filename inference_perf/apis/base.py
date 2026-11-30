@@ -68,6 +68,9 @@ class StreamedResponseMetrics(ResponseMetrics):
     tool_chunks: List[str] = []
     tool_chunk_times: List[float] = []
     has_tool_calls: bool = False
+    # True when the server returned token ids: output_token_times then holds one
+    # arrival time per id and is not re-tokenized from the chunk text.
+    token_ids_returned: bool = False
 
 
 class InferenceInfo(BaseModel):
@@ -167,6 +170,7 @@ class RequestLifecycleMetric(BaseModel):
 
     ttft_slo_sec: Optional[float] = None
     tpot_slo_sec: Optional[float] = None
+    request_latency_slo_sec: Optional[float] = None
 
 
 class SessionLifecycleMetric(BaseModel):
@@ -276,7 +280,11 @@ class InferenceAPIData(BaseModel):
         raise NotImplementedError
 
     def on_completion(self, info: InferenceInfo) -> None:
-        """Called after every request completes (real or mock). Override to add post-completion side effects."""
+        """Called by the mock client when a request completes. Override to add post-completion side effects.
+
+        The real clients do not call this: data that needs the same side effects on a real
+        response calls it from its own ``process_response``.
+        """
         pass
 
     def on_request_finished(self) -> None:
@@ -287,7 +295,7 @@ class InferenceAPIData(BaseModel):
         self,
         response: Optional[ClientResponse],
         config: APIConfig,
-        tokenizer: CustomTokenizer,
+        tokenizer: Optional[CustomTokenizer],
         exception: Exception,
         lora_adapter: Optional[str] = None,
     ) -> Optional[InferenceInfo]:
@@ -324,7 +332,7 @@ class LazyLoadInferenceAPIData(InferenceAPIData):
         self,
         response: Optional[ClientResponse],
         config: APIConfig,
-        tokenizer: CustomTokenizer,
+        tokenizer: Optional[CustomTokenizer],
         exception: Exception,
         lora_adapter: Optional[str] = None,
     ) -> Optional[InferenceInfo]:
