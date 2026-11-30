@@ -18,7 +18,9 @@ stage still lasts its duration or stop condition, in process and across worker
 processes. A rate that is negative anywhere is still rejected.
 """
 
+import asyncio
 import logging
+import pathlib
 import time
 
 import pytest
@@ -33,6 +35,8 @@ from inference_perf.config import (
     LoadConfig,
     LoadType,
     StandardLoadStage,
+    TraceConfig,
+    TraceFormat,
 )
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
 from inference_perf.loadgen.load_generator import LoadGenerator
@@ -184,8 +188,7 @@ async def test_in_process_zero_rate_stage_ends_on_its_stop_condition() -> None:
 
 
 # In-process run of three stages, rate 4 for 1s, rate 0 for 1s, rate 4 for 1s: all three complete,
-# the middle one sends nothing, and the stages on either side still send (3 or 4 each, since the
-# in-process loop can drop the last request at the window edge).
+# the middle one sends nothing, and the stages on either side each send all 4 requests.
 @pytest.mark.timeout(60)
 async def test_in_process_zero_rate_stage_between_two_normal_stages() -> None:
     stages = [
@@ -196,8 +199,7 @@ async def test_in_process_zero_rate_stage_between_two_normal_stages() -> None:
     loadgen, collector = await _run(LoadConfig(interval=0, stages=stages, num_workers=0, worker_max_concurrency=4))
     assert [loadgen.stage_runtime_info[stage].status.name for stage in range(3)] == ["COMPLETED"] * 3
     per_stage = [sum(1 for metric in collector.get_metrics() if metric.stage_id == stage) for stage in range(3)]
-    assert per_stage[1] == 0
-    assert per_stage[0] in (3, 4) and per_stage[2] in (3, 4)
+    assert per_stage == [4, 0, 4]
 
 
 # Worker-process run of the same three stages on one worker: all three complete with nothing
@@ -266,3 +268,85 @@ async def test_worker_run_stage_that_rounds_down_to_zero_between_two_normal_stag
     assert [info.dropped_requests for info in infos] == [0, 0, 0]
     assert 2.0 <= infos[1].end_time - infos[1].start_time < 6.0
     assert "Stage 1 sends zero requests: its rate 0.1 adds up to 0.1 requests over 1s" in caplog.text
+
+
+# In-process POISSON stages whose rate adds up to less than one request (including 1e-9, where
+# PoissonLoadTimer would otherwise spin indefinitely) skip timer dispatch, send zero requests,
+# and hold their 1s window cleanly.
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("rate", [0.1, 1e-9])
+async def test_in_process_poisson_sub_one_request_stage_sends_nothing(rate: float) -> None:
+    load_config = LoadConfig(
+        type=LoadType.POISSON,
+        stages=[StandardLoadStage(rate=rate, duration=1)],
+        num_workers=0,
+        worker_max_concurrency=4,
+    )
+    loadgen, collector = await _run(load_config)
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert collector.get_metrics() == []
+    assert 1.0 <= info.end_time - info.start_time < 5.0
+
+
+# TRACE_REPLAY gets its send schedule from the trace file rather than stage.rate, so a stage
+# with rate=0 neither logs a zero-request warning nor skips trace dispatch in process.
+@pytest.mark.timeout(30)
+async def test_in_process_trace_replay_with_zero_rate_dispatches_trace(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    trace_file = tmp_path / "trace.csv"
+    trace_file.write_text(
+        "TIMESTAMP,ContextTokens,GeneratedTokens\n2024-01-01 00:00:00.000000,10,5\n2024-01-01 00:00:00.050000,10,5\n"
+    )
+    load_config = LoadConfig(
+        type=LoadType.TRACE_REPLAY,
+        trace=TraceConfig(file=str(trace_file), format=TraceFormat.AZURE_PUBLIC_DATASET),
+        stages=[StandardLoadStage(rate=0, duration=2)],
+        num_workers=0,
+        worker_max_concurrency=4,
+    )
+    with caplog.at_level(logging.WARNING, logger="inference_perf.loadgen.load_generator"):
+        loadgen, collector = await _run(load_config)
+    assert loadgen.stage_runtime_info[0].status.name == "COMPLETED"
+    assert len(collector.get_metrics()) == 2
+    assert "sends zero requests" not in caplog.text
+
+
+# An in-process zero-rate stage exits immediately as INTERRUPTED when interrupt_sig is raised
+# during its idle window, rather than waiting out the full duration.
+@pytest.mark.timeout(30)
+async def test_in_process_zero_rate_stage_exits_on_interrupt() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    loadgen = LoadGenerator(
+        datagen, LoadConfig(stages=[StandardLoadStage(rate=0, duration=30)], num_workers=0, worker_max_concurrency=4)
+    )
+    collector = LocalRequestMetricCollector()
+
+    async def trigger_interrupt() -> None:
+        await asyncio.sleep(0.2)
+        loadgen.interrupt_sig = True
+
+    task = asyncio.create_task(trigger_interrupt())
+    try:
+        await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    finally:
+        await task
+        await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "INTERRUPTED"
+    assert info.end_time - info.start_time < 5.0
+
+
+# A zero-rate stage with a measured stop condition that already holds (errors <= 0) stops on
+# its first tick rather than waiting out the full 30s deadline.
+@pytest.mark.timeout(30)
+async def test_in_process_zero_rate_stage_stops_on_measured_condition() -> None:
+    stage = StandardLoadStage(rate=0, stop_condition="(t >= 30) | (errors <= 0)")
+    loadgen, collector = await _run(LoadConfig(stages=[stage], num_workers=0, worker_max_concurrency=4))
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert collector.get_metrics() == []
+    assert info.stop_condition_met_at is not None
+    assert info.end_time - info.start_time < 5.0

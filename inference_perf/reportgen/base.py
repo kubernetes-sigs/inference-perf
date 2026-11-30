@@ -46,6 +46,7 @@ from inference_perf.client.server_metrics.prometheus_client import PrometheusMet
 from inference_perf.metrics.request_collector import RequestMetricCollector
 from inference_perf.config import (
     Config,
+    LoadType,
     PrometheusMetricsReportConfig,
     ReportConfig,
     SessionLifecycleReportConfig,
@@ -1354,15 +1355,17 @@ class ReportGenerator:
 
         return CustomTokenizer(self.config.tokenizer)
 
-    @staticmethod
-    def _rate_stage_ids(runtime_parameters: PerfRuntimeParameters) -> List[int]:
+    def _rate_stage_ids(self, runtime_parameters: PerfRuntimeParameters) -> List[int]:
         """Stages that report even when they sent nothing, in stage order.
 
         A stage that sent zero requests is still a stage: its rate was zero,
         or too low to reach one request, or it ended before its first send.
-        Only a rate stage records no concurrency level. The sweep's probe is
-        stage -1 and never reports.
+        Only CONSTANT and POISSON runs have rate stages; batch, concurrent,
+        trace-replay and session stages are excluded, as is stage -1 (the
+        sweep's probe).
         """
+        if self.config.load.type not in (LoadType.CONSTANT, LoadType.POISSON):
+            return []
         return [
             stage_id
             for stage_id, info in sorted(runtime_parameters.stages.items())

@@ -69,7 +69,7 @@ class StandardLoadStage(LoadStage):
     stage early on what it observes.
     """
 
-    rate: Union[Annotated[float, Field(ge=0)], str] = Field(
+    rate: Union[Annotated[float, Field(ge=0, allow_inf_nan=False)], str] = Field(
         ...,
         description=(
             "Request rate (QPS): a nonnegative number, or an expression over stage time t (seconds) such as "
@@ -100,13 +100,15 @@ class StandardLoadStage(LoadStage):
     _rate_schedule: Optional[RateSchedule] = PrivateAttr(default=None)
 
     def __getstate__(self) -> dict[str, object]:
-        # Predicate holds SymPy AST nodes and a lambdify closure that cannot be
-        # pickled and would clutter startup yaml.dump logs; .predicate rebuilds
-        # it lazily on demand.
+        # Predicate and RateSchedule hold SymPy AST nodes and lambdify closures
+        # that cannot be pickled and would clutter startup yaml.dump logs; the
+        # properties rebuild both lazily on demand.
         state = dict(super().__getstate__())
         private = state.get("__pydantic_private__")
         if isinstance(private, dict):
-            state["__pydantic_private__"] = {k: (None if k == "_predicate" else v) for k, v in private.items()}
+            state["__pydantic_private__"] = {
+                k: (None if k in ("_predicate", "_rate_schedule") else v) for k, v in private.items()
+            }
         return state
 
     @model_validator(mode="after")

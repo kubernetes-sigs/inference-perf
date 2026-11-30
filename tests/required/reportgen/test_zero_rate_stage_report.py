@@ -19,9 +19,12 @@ recorded about the stage, and the summary has to hold with no request in it.
 
 from unittest.mock import Mock
 
+import pytest
+
 from inference_perf.apis.base import InferenceInfo, RequestLifecycleMetric
 from inference_perf.client.modelserver.metrics import BaseMetrics
 from inference_perf.client.server_metrics.base import PerfRuntimeParameters, StageRuntimeInfo, StageStatus
+from inference_perf.config import Config, LoadConfig, LoadType, StandardLoadStage
 from inference_perf.config.reportgen.config import ReportConfig
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import ReportGenerator, summarize_requests
@@ -54,13 +57,25 @@ def _stage_info(stage_id: int, rate: float, concurrency_level: int | None = None
     )
 
 
-# Generates the default report set for the given stages, with two requests one second apart
-# in each stage listed in `stages_with_requests`, and returns the reports by name.
-async def _reports(stages: dict[int, StageRuntimeInfo], stages_with_requests: list[int]) -> dict[str, ReportFile]:
+# Generates the default report set for the given stages under the given load type, with two
+# requests one second apart in each stage listed in `stages_with_requests`, and returns the
+# reports by name.
+async def _reports(
+    stages: dict[int, StageRuntimeInfo],
+    stages_with_requests: list[int],
+    load_type: LoadType = LoadType.CONSTANT,
+) -> dict[str, ReportFile]:
     metrics = [_request_metric(stage, start) for stage in stages_with_requests for start in (0.0, 1.0)]
-    config = Mock()
-    config.tokenizer = None
-    config.model_dump = Mock(return_value={})
+    configured_stages = (
+        [
+            StandardLoadStage(rate=info.rate, duration=3)
+            for stage_id, info in sorted(stages.items())
+            if stage_id >= 0 and info.concurrency_level is None
+        ]
+        if load_type in (LoadType.CONSTANT, LoadType.POISSON)
+        else []
+    )
+    config = Config(load=LoadConfig(type=load_type, stages=configured_stages))
     generator = ReportGenerator(
         metrics_client=None, metrics_collector=Mock(get_metrics=Mock(return_value=metrics)), config=config
     )
@@ -171,3 +186,16 @@ async def test_run_of_only_a_zero_rate_stage() -> None:
     assert reports["stage_0_lifecycle_metrics"].get_contents()["load_summary"]["count"] == 0
     assert "summary_lifecycle_metrics" not in reports
     assert reports["inference-perf.partial.stage_0"].get_contents()["results"] == {}
+
+
+# Non-rate load types (BATCH, TRACE_REPLAY, TRACE_SESSION_REPLAY, CONCURRENT) must not get
+# synthetic empty per-stage lifecycle reports or BR0.2 partials even when their StageRuntimeInfo
+# records concurrency_level=None (as batch stages and trace replay stages do).
+@pytest.mark.parametrize(
+    "load_type",
+    [LoadType.BATCH, LoadType.TRACE_REPLAY, LoadType.TRACE_SESSION_REPLAY, LoadType.CONCURRENT],
+)
+async def test_non_rate_load_types_do_not_synthesize_empty_stage_reports(load_type: LoadType) -> None:
+    reports = await _reports({0: _stage_info(0, 0.0)}, [], load_type=load_type)
+    assert not any(name.startswith("stage_") for name in reports)
+    assert not any(name.startswith("inference-perf.partial") for name in reports)

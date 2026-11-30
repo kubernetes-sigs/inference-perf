@@ -109,3 +109,47 @@ def test_send_times_stay_inside_the_window() -> None:
 def test_is_expression_reads_how_the_rate_was_written() -> None:
     assert _schedule("4", 10).is_expression
     assert not RateSchedule(Expression(4, allow_random=False, minimum=0, duration=10), 10).is_expression
+
+
+# A rate that decays to zero and stays zero for the rest of the stage fires its last request
+# when the ramp hits zero, not at the end of the quiet tail: Max(0, 20 - t/3) over 90s ends at
+# 60s and Max(0, 8 - t) over 60s ends at 8s. A mid-stage zero plateau also fires the request
+# that completes before the pause at the start of the pause rather than at the end of it.
+def test_inverse_and_send_times_place_requests_at_start_of_zero_plateau() -> None:
+    cooldown = _schedule("Max(0, 20 - t/3)", 90)
+    assert cooldown.expected_requests == 600
+    assert float(cooldown.send_times()[-1]) == pytest.approx(60.0)
+
+    short_decay = _schedule("Max(0, 8 - t)", 60)
+    assert short_decay.expected_requests == 32
+    assert float(short_decay.send_times()[-1]) == pytest.approx(8.0)
+
+    mid_pause = _schedule("Piecewise((10, t <= 5), (0, t < 15), (10, True))", 20)
+    assert float(mid_pause.inverse(float(mid_pause.cumulative(5.0)))) == pytest.approx(5.0)
+    assert float(mid_pause.inverse(0.0)) == 0.0
+
+
+# Both a constant zero rate and a time-varying zero rate refuse inverse().
+def test_zero_schedule_inverse_raises() -> None:
+    for rate in ("0", "0*t", "Max(0, -t)"):
+        with pytest.raises(ValueError, match="zero rate"):
+            _schedule(rate, 10).inverse(1.0)
+
+
+# Non-finite, complex, or overflowing rate expressions raise ValueError at schedule construction
+# instead of leaking OverflowError or NaN conversion errors.
+@pytest.mark.parametrize(
+    ("rate", "duration", "match"),
+    [
+        ("oo", 10, "not finite"),
+        ("1/t", 10, "not finite"),
+        ("1/(t - 5)**2", 10, "not finite"),
+        ("2**t", 2000, "not finite|overflows"),
+        ("sqrt(t - 5)", 10, "not finite"),
+        ("sqrt(-1)", 10, "not real"),
+        ("1e308", 10, "overflows"),
+    ],
+)
+def test_non_finite_or_complex_rate_rejected(rate: str, duration: float, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        RateSchedule(Expression(rate, allow_random=False), duration)

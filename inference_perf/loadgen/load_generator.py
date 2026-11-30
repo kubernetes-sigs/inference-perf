@@ -2434,7 +2434,8 @@ class LoadGenerator:
             self._local_stop_event = stop_event
         stage_status = StageStatus.RUNNING
         logger.info("Stage %d - run started", stage_id)
-        if stage.zero_requests_reason is not None:
+        is_zero_request_stage = self.load_type != LoadType.TRACE_REPLAY and stage.zero_requests_reason is not None
+        if is_zero_request_stage:
             logger.warning("Stage %d sends zero requests: %s.", stage_id, stage.zero_requests_reason)
 
         # This path has no worker processes to sample, so it counts its
@@ -2453,76 +2454,94 @@ class LoadGenerator:
             if not isinstance(self.datagen, DataGenerator):
                 raise TypeError("Non-multiprocessing run() requires DataGenerator")
 
-            async with TaskGroup() as tg:
-                time_generator = timer.start_timer(start_time)
-                for data, time_index in zip(self.datagen.get_data(), time_generator, strict=False):
+            if is_zero_request_stage:
+                # A stage that sends nothing skips timer dispatch altogether (a
+                # Poisson timer with sub-1-request rate could otherwise draw a
+                # send or spin on tiny rates) and holds its window open until
+                # its duration, stop condition, circuit breaker, or signal.
+                while time.perf_counter() < end_time:
                     if self.interrupt_sig:
                         logger.info("Loadgen interrupted by a signal")
                         stage_status = StageStatus.INTERRUPTED
                         break
-                    progress.refresh()
                     if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
                         logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.')
                         stage_status = StageStatus.FAILED
                         break
                     if self._stop_condition_held(stage_id, stop_monitor):
                         break
-                    if time_index < end_time + _STAGE_END_TOLERANCE:
-                        if stop_event is not None:
-                            stopped = False
-                            while time_index > time.perf_counter():
-                                if self.interrupt_sig:
-                                    logger.info("Loadgen interrupted by a signal")
-                                    stage_status = StageStatus.INTERRUPTED
-                                    stopped = True
-                                    break
-                                if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
-                                    logger.warning(
-                                        f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.'
-                                    )
-                                    stage_status = StageStatus.FAILED
-                                    stopped = True
-                                    break
-                                if self._stop_condition_held(stage_id, stop_monitor):
-                                    stopped = True
-                                    break
-                                remaining = time_index - time.perf_counter()
-                                if remaining <= 0:
-                                    break
-                                timeout = min(math.ceil(remaining * 1000.0) / 1000.0, TICK_SECONDS)
-                                try:
-                                    await wait_for(stop_event.wait(), timeout=timeout)
-                                except (AsyncioTimeoutError, TimeoutError):
-                                    pass
-                            if stopped or self._stop_condition_held(stage_id, stop_monitor):
-                                break
-                        else:
-                            await _wait_until(time_index)
-                        data.stage_id = stage_id
-                        request_data = _apply_traffic_class(
-                            LazyLoadDataMixin.get_request(self.datagen, data),
-                            self._get_traffic_class(),
-                        )
-                        lora_adapter = self._get_lora_adapter()
-                        if stop_monitor is not None:
-                            stop_monitor.dispatched(time_index)
-                        tg.create_task(
-                            self._track_in_flight(client.process_request(request_data, stage_id, time_index, lora_adapter))
-                        )
-                        continue
-                    else:
+                    remaining = end_time - time.perf_counter()
+                    if remaining <= 0:
                         break
-
-            # A stage that sends nothing has no request to wait on, so it holds its
-            # window open instead and still ends at its duration or stop condition.
-            while stage.zero_requests_reason is not None and time.perf_counter() < end_time:
-                if self.interrupt_sig:
-                    logger.info("Loadgen interrupted by a signal")
-                    stage_status = StageStatus.INTERRUPTED
-                    break
-                if self._stop_condition_held(stage_id, stop_monitor):
-                    break
-                await sleep(min(1.0, max(end_time - time.perf_counter(), 0.0)))
+                    if stop_event is not None:
+                        try:
+                            await wait_for(stop_event.wait(), timeout=min(remaining, TICK_SECONDS))
+                        except AsyncioTimeoutError:
+                            pass
+                    else:
+                        await sleep(min(TICK_SECONDS, remaining))
+            else:
+                async with TaskGroup() as tg:
+                    time_generator = timer.start_timer(start_time)
+                    for data, time_index in zip(self.datagen.get_data(), time_generator, strict=False):
+                        if self.interrupt_sig:
+                            logger.info("Loadgen interrupted by a signal")
+                            stage_status = StageStatus.INTERRUPTED
+                            break
+                        progress.refresh()
+                        if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
+                            logger.warning(
+                                f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.'
+                            )
+                            stage_status = StageStatus.FAILED
+                            break
+                        if self._stop_condition_held(stage_id, stop_monitor):
+                            break
+                        if time_index < end_time + _STAGE_END_TOLERANCE:
+                            if stop_event is not None:
+                                stopped = False
+                                while time_index > time.perf_counter():
+                                    if self.interrupt_sig:
+                                        logger.info("Loadgen interrupted by a signal")
+                                        stage_status = StageStatus.INTERRUPTED
+                                        stopped = True
+                                        break
+                                    if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
+                                        logger.warning(
+                                            f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.'
+                                        )
+                                        stage_status = StageStatus.FAILED
+                                        stopped = True
+                                        break
+                                    if self._stop_condition_held(stage_id, stop_monitor):
+                                        stopped = True
+                                        break
+                                    remaining = time_index - time.perf_counter()
+                                    if remaining <= 0:
+                                        break
+                                    timeout = min(math.ceil(remaining * 1000.0) / 1000.0, TICK_SECONDS)
+                                    try:
+                                        await wait_for(stop_event.wait(), timeout=timeout)
+                                    except (AsyncioTimeoutError, TimeoutError):
+                                        pass
+                                if stopped or self._stop_condition_held(stage_id, stop_monitor):
+                                    break
+                            else:
+                                await _wait_until(time_index)
+                            data.stage_id = stage_id
+                            request_data = _apply_traffic_class(
+                                LazyLoadDataMixin.get_request(self.datagen, data),
+                                self._get_traffic_class(),
+                            )
+                            lora_adapter = self._get_lora_adapter()
+                            if stop_monitor is not None:
+                                stop_monitor.dispatched(time_index)
+                            tg.create_task(
+                                self._track_in_flight(client.process_request(request_data, stage_id, time_index, lora_adapter))
+                            )
+                            continue
+                        else:
+                            break
         finally:
             progress.refresh(force=True)
             stage_task.close()  # Clean up after completion

@@ -24,7 +24,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 
 | Element | Examples | Notes |
 | --- | --- | --- |
-| Numbers | `512`, `0.25`, `1/300` | A bare YAML number and the same number as a string mean the same thing. |
+| Numbers | `512`, `0.25`, `1/300` | A bare YAML number and the same number as a string mean the same thing everywhere except `load.stages[].rate`, where a bare number keeps the jittered timer and a string sends at exact times. |
 | Stage time | `t` | Seconds since the current stage started. Restarts at 0 in every stage. Only fields that vary over a stage allow it. |
 | Arithmetic | `+ - * / **` | `2**(t/10)` is exponential growth. |
 | Constants | `pi`, `E` | |

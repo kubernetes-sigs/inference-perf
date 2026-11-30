@@ -30,10 +30,10 @@ import pytest
 from utils.benchmark import run_benchmark_minimal
 from utils.llm_d_inference_sim import LLMDInferenceSimRunner
 from utils.net import get_free_port
-from utils.testdata import extract_tarball
+from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
 TEST_MODEL_NAME = "google/gemma-3-270m"
-TEST_MODEL_TARBALL = "e2e/testdata/models/google_gemma-3-270m.tar.gz"
+TEST_MODEL_TARBALL = TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz"
 
 RATE = 5
 DURATION = 4
