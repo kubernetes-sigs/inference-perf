@@ -1100,10 +1100,6 @@ class LoadGenerator:
         max_stage_duration = stage.max_stage_duration
         # The stop condition's deadline: duration itself, or when stop_condition holds on time alone.
         duration = stage.effective_duration
-        stop_monitor = self._stop_monitor_for(stage_id, stage)
-        if stop_monitor is not None:
-            stop_monitor.start(start_time)
-            self._stop_monitor = stop_monitor
 
         # A duration-bounded stage draws sessions without limit: indices past the corpus
         # resolve to further plays, so it fills its window instead of ending with the corpus.
@@ -1129,6 +1125,11 @@ class LoadGenerator:
             self._stage_started(skipped_stage)
             self._stage_ended(skipped_stage)
             return
+
+        stop_monitor = self._stop_monitor_for(stage_id, stage)
+        if stop_monitor is not None:
+            stop_monitor.start(start_time)
+            self._stop_monitor = stop_monitor
         effective_num_sessions = (
             0
             if cycle_corpus

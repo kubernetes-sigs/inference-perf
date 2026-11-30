@@ -288,6 +288,21 @@ def test_trace_session_replay_stage_rejects_over_sent_terms() -> None:
         TraceSessionReplayLoadStage(concurrent_sessions=4, stop_condition="(t >= 600) | (avg_over_sent(ttft, 0, 10) > 2)")
 
 
+# _over_time and _over_last window terms (whose sent_stop is None) are accepted on a session stage,
+# populate predicate.terms, and pickle cleanly.
+def test_trace_session_replay_stage_accepts_window_terms() -> None:
+    import pickle
+
+    stage = TraceSessionReplayLoadStage(
+        concurrent_sessions=4,
+        stop_condition="(t >= 600) | (quantile_over_time(0.99, ttft[30s]) > 2) | (avg_over_last(error, 10) >= 1)",
+    )
+    assert stage.predicate is not None and len(stage.predicate.terms) == 2
+    restored = pickle.loads(pickle.dumps(stage))
+    assert isinstance(restored, TraceSessionReplayLoadStage)
+    assert restored.effective_duration == 600.0
+
+
 # A deadline of 1800s against max_stage_duration=1800 (or timeout=1200) is rejected, since the safety limit would
 # fail every run before the condition could end it. 1799s against 1800 is accepted.
 def test_trace_session_replay_stage_stop_condition_deadline_shorter_than_cap() -> None:

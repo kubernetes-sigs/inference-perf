@@ -929,3 +929,19 @@ async def test_time_only_stop_condition_runs_like_duration() -> None:
         assert datagen.activated == ["s0", "s1", "s2", "s3"]
         info = loadgen.stage_runtime_info[0]
         assert (info.status, info.duration, info.stop_condition_met_at) == (StageStatus.COMPLETED, 0.2, None)
+
+
+# When a non-cycling corpus is already exhausted and a later session stage with a measured stop_condition
+# skips via early return, self._stop_monitor must remain None rather than leaking the skipped stage's monitor.
+@pytest.mark.asyncio
+async def test_skipped_session_stage_with_measured_stop_condition_does_not_leak_monitor() -> None:
+    datagen = ScriptedSessionGenerator(num_sessions=2, cycling=False)
+    loadgen, _ = _load_generator(datagen)
+
+    await _run_stage(loadgen, TraceSessionReplayLoadStage(concurrent_sessions=2, num_sessions=2), stage_id=0)
+    await _run_stage(
+        loadgen,
+        TraceSessionReplayLoadStage(concurrent_sessions=2, stop_condition="(t >= 60) | (errors >= 1)"),
+        stage_id=1,
+    )
+    assert loadgen._stop_monitor is None

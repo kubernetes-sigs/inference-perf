@@ -253,6 +253,16 @@ class TraceSessionReplayLoadStage(LoadStage):
 
     _predicate: Optional[Predicate] = PrivateAttr(default=None)
 
+    def __getstate__(self) -> dict[str, object]:
+        # Predicate holds SymPy AST nodes and a lambdify closure that cannot be
+        # pickled and would clutter startup yaml.dump logs; .predicate rebuilds
+        # it lazily on demand.
+        state = dict(super().__getstate__())
+        private = state.get("__pydantic_private__")
+        if isinstance(private, dict):
+            state["__pydantic_private__"] = {k: (None if k == "_predicate" else v) for k, v in private.items()}
+        return state
+
     @model_validator(mode="before")
     @classmethod
     def fold_deprecated_timeout(cls, data: object) -> object:
