@@ -37,7 +37,7 @@ data:
   output_distribution: 1024        # every request asks for exactly this many tokens
 ```
 
-A bare number is a fixed length. An expression such as `"Normal(1024, 200)"` is a distribution,
+A bare number is a fixed length. An expression such as `"floor(Max(Normal(1024, 200), 1))"` is a distribution,
 so a config written that way is sending a distribution, not a length.
 
 ## Input length and the range-ratio footgun

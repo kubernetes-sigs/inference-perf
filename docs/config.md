@@ -115,7 +115,7 @@ data:
     num_groups: 10            # Number of shared prefix groups
     num_prompts_per_group: 10 # Unique questions per group
     system_prompt_len: 100    # Shared prefix length (tokens)
-    question_len: "Min(Max(Normal(50, 5), 10), 1024)"  # Question length: a number or an expression
+    question_len: "floor(Min(Max(Normal(50, 5), 10), 1024) + 1/2)"  # Question length: a number or an expression
     output_len: 50            # Output length: a number or an expression
     max_model_len: 225000     # Optional multi-turn context ceiling; defaults to 225000, matching conversation_replay
 ```
@@ -170,11 +170,11 @@ For VLMs, the `synthetic` and `shared_prefix` data types accept an optional `mul
 ```yaml
 data:
   type: synthetic
-  input_distribution: { ... }
-  output_distribution: { ... }
+  input_distribution: "floor(Min(Max(Normal(512, 100), 10), 1024) + 1/2)"
+  output_distribution: "floor(Min(Max(Normal(128, 32), 10), 512) + 1/2)"
   multimodal:
     image:
-      count: "Uniform(1, 2)"                                # items per request: a number or an expression
+      count: "floor(Uniform(1, 3))"                         # items per request: a number or a whole-number expression
       insertion_point: 0.0                                  # 0=prefix, 1=suffix, or an expression within [0, 1]
       resolutions:                                          # AnyResolution or list of weighted resolutions
         - resolution: "1080p"
@@ -199,7 +199,7 @@ data:
 `insertion_point` expression samples a position as a fraction of the prompt and must be provably within
 `[0, 1]` (see [Value ranges](./expressions.md#value-ranges)): `"Uniform(0, 1)"` places media anywhere,
 `"Beta(2, 5)"` favours the start, and one that can leave the range is bounded with `Min(Max(..., 0), 1)`.
-Media counts round to whole items.
+Media counts must be whole numbers (see [Whole numbers](./expressions.md#whole-numbers)).
 
 <!-- checked-example -->
 ```yaml

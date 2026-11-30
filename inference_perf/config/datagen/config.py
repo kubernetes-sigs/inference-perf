@@ -18,7 +18,7 @@ from typing import Optional, Union
 
 from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
 
-from inference_perf.config.common import IOLengthValue, LengthValue, StrictBaseModel, check_whole_number
+from inference_perf.config.common import Distribution, IOLengthValue, LengthValue, StrictBaseModel, check_whole_number
 from inference_perf.config.datagen.multimodal import SyntheticMultimodalDatagenConfig
 from inference_perf.config.datagen.replay import (
     ConversationReplayConfig,
@@ -129,30 +129,52 @@ class SharedPrefix(StrictBaseModel):
         check_whole_number(value, 1)
         return value
 
-    @model_validator(mode="after")
-    def fold_legacy_distribution_aliases(self) -> "SharedPrefix":
-        # A plain int is the only question_len/output_len form the legacy
-        # fields may accompany; an expression string would silently lose to
-        # them otherwise. The alias then replaces the int and is cleared, so
-        # the datagen reads one field.
+    @model_validator(mode="before")
+    @classmethod
+    def fold_legacy_distribution_aliases_before(cls, data: object) -> object:
+        # Check conflicts before field-level legacy block rewriting turns an inline
+        # block (such as {type: fixed, mean: 50}) into a bare int, and fold any
+        # legacy alias directly into its target field so users get one warning
+        # pointing at question_len/output_len rather than two contradictory ones.
+        if not isinstance(data, dict):
+            return data
+        from inference_perf.utils.numeric.distribution import compile_legacy_distribution
+
+        updated: Optional[dict[object, object]] = None
         for alias, field in (("question_distribution", "question_len"), ("output_distribution", "output_len")):
-            # through __dict__: getattr on a deprecated field raises our own DeprecationWarning
-            value = self.__dict__[alias]
-            if value is None:
+            raw_alias = data.get(alias)
+            if raw_alias is None:
                 continue
-            if not isinstance(getattr(self, field), int):
+            raw_field = data.get(field)
+            if raw_field is not None and not (isinstance(raw_field, int) and not isinstance(raw_field, bool)):
                 raise ValueError(
                     f"Cannot specify both inline distribution on '{field}' and legacy '{alias}'. Use one or the other."
                 )
-            shown = f'"{value}"' if isinstance(value, str) else str(value)
+            if isinstance(raw_alias, (dict, Distribution)):
+                block = raw_alias if isinstance(raw_alias, Distribution) else Distribution.model_validate(raw_alias)
+                replacement: object = compile_legacy_distribution(block, integer=True, io=False)
+                if block.total_count is not None:
+                    logger.warning(
+                        "%s.total_count is ignored: the number of values to pre-generate is derived from the load stages.",
+                        alias,
+                    )
+            else:
+                replacement = raw_alias
+            shown = f'"{replacement}"' if isinstance(replacement, str) else str(replacement)
             logger.warning(
                 "shared_prefix.%s is deprecated and will be removed in a future release. Set `%s: %s` instead.",
                 alias,
                 field,
                 shown,
             )
-            setattr(self, field, value)
-            setattr(self, alias, None)
+            if updated is None:
+                updated = dict(data)
+            updated[field] = replacement
+            updated[alias] = None
+        return data if updated is None else updated
+
+    @model_validator(mode="after")
+    def fold_legacy_distribution_aliases(self) -> "SharedPrefix":
         return self
 
 
@@ -232,6 +254,45 @@ class DataConfig(StrictBaseModel):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def rewrite_dataset_legacy_filter_blocks(cls, data: object) -> object:
+        # Dataset generators only ever used a legacy IO block's [min, max] as
+        # token filter bounds, ignoring its type/mean/std_dev. Compile those
+        # blocks to an expression preserving [min, max] before IOLengthValue's
+        # field validator runs (which enforces generate_distribution's mean-in-
+        # bounds rule for synthetic/random and collapses fixed/zero-spread blocks
+        # to a single number).
+        if not isinstance(data, dict):
+            return data
+        raw_type = data.get("type", DataGenType.Mock)
+        if raw_type in (DataGenType.Synthetic, DataGenType.Random, DataGenType.Synthetic.value, DataGenType.Random.value):
+            return data
+
+        updated: Optional[dict[object, object]] = None
+        for name in ("input_distribution", "output_distribution"):
+            raw = data.get(name)
+            if not isinstance(raw, (dict, Distribution)):
+                continue
+            block = raw if isinstance(raw, Distribution) else Distribution.model_validate(raw)
+            replacement: Union[int, str] = block.min if block.min == block.max else f"floor(Uniform({block.min}, {block.max}))"
+            shown = f'"{replacement}"' if isinstance(replacement, str) else str(replacement)
+            logger.warning(
+                "%s: the distribution block is deprecated and will be removed in a future release. Replace it with `%s: %s`.",
+                name,
+                name,
+                shown,
+            )
+            if block.total_count is not None:
+                logger.warning(
+                    "%s.total_count is ignored: the number of values to pre-generate is derived from the load stages.",
+                    name,
+                )
+            if updated is None:
+                updated = dict(data)
+            updated[name] = replacement
+        return data if updated is None else updated
+
     @field_validator("input_distribution", "output_distribution", mode="after")
     @classmethod
     def validate_distribution_expressions(cls, value: Optional[Union[int, str]]) -> Optional[Union[int, str]]:
@@ -256,7 +317,7 @@ class DataConfig(StrictBaseModel):
             if math.isinf(low) or math.isinf(high):
                 raise ValueError(
                     f"{name} {value!r} is used by the '{self.type.value}' data generator as token filter bounds, so it"
-                    f" must be provably bounded on both sides, e.g. 'Uniform(10, 1024)' or 'Min(Max({value}, 10), 1024)'."
+                    f" must be provably bounded on both sides, e.g. 'floor(Uniform(10, 1024))' or 'Min(Max({value}, 10), 1024)'."
                 )
         return self
 

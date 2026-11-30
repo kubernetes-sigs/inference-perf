@@ -459,7 +459,7 @@ def _render_system_head(
 # Fallbacks for optional knobs (used when the config leaves them unset).
 _FB_STEPS = 2
 _FB_TOOL_DEFS = 8
-# the legacy uniform(2, 4) block's exact compilation: 2 and 4 keep their half-weight edges
+# the legacy uniform(2, 4) block's exact compilation: draws from [2, 5) clipped to 4 then rounded
 _FB_SUB_AGENTS = "floor(Min(Uniform(2, 5), 4) + 1/2)"
 _FB_PARALLEL = 1
 # Wait-time fallbacks (seconds), each set to a realistic value for what it models:

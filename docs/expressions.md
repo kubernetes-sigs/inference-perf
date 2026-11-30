@@ -24,7 +24,7 @@ gives the two ends half the weight of the middle.
 
 ## Legacy distribution blocks
 
-Every field above except `rate` and `stop_condition` used to take a `{type, min, max, mean, std_dev}`
+Every field above used to take a `{type, min, max, mean, std_dev}`
 block. The block is deprecated: it still loads, rewritten to the expression it stood for, and the log
 shows that expression so the config can be updated. The block's `min` and `max` become a `Min`/`Max`
 clamp, `variance` becomes the `std_dev` it implies, and `total_count` is ignored because the number of

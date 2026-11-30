@@ -16,11 +16,13 @@ import pytest
 
 from inference_perf.config import Distribution, DistributionType
 from inference_perf.utils.numeric.distribution import (
+    compile_legacy_distribution,
     distribution_to_expression,
     generate_distribution,
     sample_from_distribution,
     sample_lengths,
     sample_values,
+    value_bounds,
     value_ceiling,
 )
 from inference_perf.utils.numeric.distribution import utils as dist_utils
@@ -208,21 +210,53 @@ def test_compiled_expression_cache_reuses_expression_across_draws() -> None:
 # invalid Uniform(x, x) expression, and a fixed Distribution preserves its fractional mean when integer=False.
 def test_degenerate_uniform_and_fixed_fractional_compile_cleanly() -> None:
     point_uniform = Distribution(type=DistributionType.UNIFORM, min=1, max=1, mean=1.0, std_dev=0.0)
-    assert distribution_to_expression(point_uniform, integer=False) == "1.0"
+    assert distribution_to_expression(point_uniform, integer=False) == "1"
+    assert compile_legacy_distribution(point_uniform, integer=False) == 1.0
     draws = sample_from_distribution(point_uniform, 5, np.random.default_rng(0), integer=False)
     np.testing.assert_array_equal(draws, np.full(5, 1.0))
 
     fixed = Distribution(type=DistributionType.FIXED, mean=0.5, min=0, max=1)
     assert distribution_to_expression(fixed, integer=False) == "0.5"
     assert distribution_to_expression(fixed, integer=True) == "0"
+    assert compile_legacy_distribution(fixed, integer=False) == 0.5
+    assert compile_legacy_distribution(fixed, integer=True) == 0
 
 
-# A fixed Distribution with a fractional mean truncates to int(mean) in integer mode (matching sample_from_distribution),
-# rather than returning the unrounded float as fractional mode does.
-def test_sample_values_fixed_fractional_mean_truncates_in_integer_mode() -> None:
-    fixed = Distribution(type=DistributionType.FIXED, mean=99.9, min=10, max=200)
-    np.testing.assert_array_equal(sample_values(fixed, 3, np.random.default_rng(0), integer=True), np.full(3, 99.0))
-    np.testing.assert_array_equal(sample_values(fixed, 3, np.random.default_rng(0), integer=False), np.full(3, 99.9))
+# compile_legacy_distribution covers Poisson without floor, dropping redundant Min/Max wrappers,
+# io lognormal min-shift and degenerate uniform, variance folding, std_dev=0 collapse, and io normal rejection.
+def test_compile_legacy_distribution_branches() -> None:
+    # Poisson is already whole-numbered and non-negative, so min=0 needs no Max or floor wrapper.
+    assert (
+        compile_legacy_distribution(Distribution(type=DistributionType.POISSON, min=0, max=10, mean=3))
+        == "Min(Poisson(3), 10)"
+    )
+    # Uniform on io=True with min == max collapses to the integer constant.
+    assert compile_legacy_distribution(Distribution(type=DistributionType.UNIFORM, min=16, max=16), io=True) == 16
+    # Variance folds into std_dev during Distribution validation (variance=100 -> std_dev=10).
+    assert (
+        compile_legacy_distribution(
+            Distribution(type=DistributionType.NORMAL, min=10, max=100, mean=50, std_dev=0, variance=100)
+        )
+        == "floor(Min(Max(Normal(50, 10), 10), 100) + 1/2)"
+    )
+    # std_dev=0 collapses to clamped constant.
+    assert compile_legacy_distribution(Distribution(type=DistributionType.NORMAL, min=10, max=100, mean=50, std_dev=0)) == 50
+    # io=True lognormal shifts by min.
+    compiled_ln = compile_legacy_distribution(
+        Distribution(type=DistributionType.LOGNORMAL, min=10, max=500, mean=100, std_dev=20), io=True
+    )
+    assert isinstance(compiled_ln, str) and "10 + LogNormal(" in compiled_ln
+    # io=True normal with mean outside [min, max] raises ValueError.
+    with pytest.raises(ValueError, match="Mean cannot be outside"):
+        compile_legacy_distribution(Distribution(type=DistributionType.NORMAL, min=10, max=100, mean=512, std_dev=50), io=True)
+
+
+# value_bounds returns exact (low, high) for numbers, bounded expressions, half-bounded expressions, and Piecewise.
+def test_value_bounds_forms() -> None:
+    assert value_bounds(42) == (42.0, 42.0)
+    assert value_bounds("floor(Uniform(10, 100))") == (10.0, 100.0)
+    assert value_bounds("Poisson(3)") == (0.0, float("inf"))
+    assert value_bounds("Piecewise((1, Normal(0, 1) > 0), (2, True))") == (float("-inf"), float("inf"))
 
 
 # Tiny std_dev / mean ratios stay accurate via log1p (instead of rounding log(1 + x) to 0.0), and ratios
@@ -233,7 +267,7 @@ def test_lognormal_tiny_std_dev_ratio_falls_back_to_constant() -> None:
     np.testing.assert_array_equal(mild_draws, np.full(4, 1_000_000))
 
     extreme = Distribution(type=DistributionType.LOGNORMAL, mean=1e6, std_dev=1e-160, min=1, max=2_000_000)
-    assert distribution_to_expression(extreme) == repr(1e6)
+    assert distribution_to_expression(extreme) == "1000000"
     draws = sample_from_distribution(extreme, 4, np.random.default_rng(0))
     np.testing.assert_array_equal(draws, np.full(4, 1_000_000))
     io_draws = generate_distribution(

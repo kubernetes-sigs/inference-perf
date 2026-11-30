@@ -1242,7 +1242,7 @@ def test_theme_mix_weight_block_rejects_negative() -> None:
             {
                 "max_model_len": 131_072,
                 "input_tokens_per_turn": 100,
-                "output_tokens_per_turn": "Min(Uniform(5, 200001), 200000)",
+                "output_tokens_per_turn": "floor(Min(Uniform(5, 200001), 200000) + 1/2)",
                 "tool_loop_depth": 0,
             },
             True,
@@ -1301,7 +1301,7 @@ def test_max_model_len_fail_fast(kwargs: Any, should_raise: bool) -> None:
     from pydantic import ValidationError
 
     if should_raise:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match="max_model_len"):
             _cfg(**kwargs)
     else:
         cfg = _cfg(**kwargs)

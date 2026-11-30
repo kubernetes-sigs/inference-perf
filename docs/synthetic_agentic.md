@@ -64,8 +64,8 @@ data:
   type: synthetic_agentic
   synthetic_agentic:
     num_sessions: 100
-    input_tokens_per_turn: "Min(Max(LogNormal(6.21, 0.6), 10), 1024)"   # mean ~600, heavy right tail
-    output_tokens_per_turn: "Uniform(40, 200)"
+    input_tokens_per_turn: "floor(Min(Max(LogNormal(6.21, 0.6), 10), 1024) + 1/2)"   # mean ~600, heavy right tail
+    output_tokens_per_turn: "floor(Uniform(40, 201))"
 load:
   type: trace_session_replay
   stages: [{concurrent_sessions: 8}]
@@ -80,7 +80,7 @@ server:
 ## Configuration knobs
 
 All live under `data.synthetic_agentic`. Most sizing knobs take a **number or an
-[expression](./expressions.md) string** (`"Uniform(3, 8)"`, `"Min(LogNormal(7.6, 0.4), 4000)"`), sampled once
+[expression](./expressions.md) string** (`"floor(Uniform(3, 9))"`, `"floor(Min(Max(LogNormal(7.6, 0.4), 1), 4000))"`), sampled once
 per session (or per agent) so different sessions vary. The legacy `{type, min, max, mean, std_dev}` block
 still loads with a warning naming the expression to use instead. Vocabulary: a *session* is one root agent; a *turn* is one user message to the root; within a
 turn the agent runs a *tool loop* (call a tool, read the result, repeat) then answers, or spawns
@@ -140,11 +140,11 @@ data:
   type: synthetic_agentic
   synthetic_agentic:
     num_sessions: 100
-    turns_per_session: "Uniform(3, 8)"
+    turns_per_session: "floor(Uniform(3, 9))"
     theme_mix: {code_change_task: {weight: 1.0}}
-    tool_loop_depth: "Uniform(0, 4)"                     # some turns answer directly, some loop deep
+    tool_loop_depth: "floor(Uniform(0, 5))"               # some turns answer directly, some loop deep
     tool_catalog_size_per_agent: 20
-    input_tokens_per_turn: "Min(LogNormal(7.526, 0.385), 8000)"   # mean ~2000, std ~800
+    input_tokens_per_turn: "floor(Min(Max(LogNormal(7.526, 0.385), 1), 8000))"   # mean ~2000, std ~800
     output_tokens_per_turn: 150
     context_compaction:
       trigger_tokens: 8500
