@@ -16,7 +16,7 @@
 # the 360 minute job maximum as the ceiling after the #796 replay in #881 ran
 # 5.5 hours on a hosted runner without finishing).
 #
-# The previous night's survivor count comes from this workflow's most recent
+# The previous night's results come from this workflow's most recent
 # successful run artifact, not a committed file, so the job needs only
 # actions: read and never writes to the repository. A rise on main does not
 # open an issue: the delta line in the summary is the trend, and filing can
@@ -74,52 +74,29 @@ jobs:
           key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-dev-analysis-otel-${{ hashFiles('pdm.lock') }}
       - name: Install dependencies
         run: pdm sync -d -G analysis -G otel
-      # The most recent successful run of this workflow holds the last count.
-      # Missing on the first run and after artifact expiry, which the summary
-      # step says outright instead of failing over it.
-      - name: Fetch the previous run's survivor count
-        id: previous
+      # The most recent successful run of this workflow on main holds the
+      # previous night's mutation.json. Missing on the first run and after
+      # artifact expiry, which the script's report says outright instead of
+      # failing over it. --branch main keeps a workflow_dispatch run on
+      # another branch from becoming main's baseline, and || true keeps a
+      # transient gh API error from aborting the job under set -eo pipefail.
+      - name: Fetch the previous run's results
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          run_id="$(gh run list --workflow nightly_mutation.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          run_id="$(gh run list --workflow nightly_mutation.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)"
           if [ -n "${run_id}" ]; then
             gh run download "${run_id}" --name nightly-mutation-results --dir previous-results || true
-          fi
-          if [ -f previous-results/survivors.txt ]; then
-            echo "count=$(cat previous-results/survivors.txt)" >> "$GITHUB_OUTPUT"
-          else
-            echo "count=" >> "$GITHUB_OUTPUT"
           fi
       # The budget sits under the step timeout, which sits under the job's
       # timeout-minutes, the same ladder as the PR mutation job: a slow run
       # fails with a partial report instead of being cancelled without one.
+      # The script writes the per-module table, the totals and the delta
+      # against previous-results/mutation.json to the step summary itself.
       - name: Mutation-test the whole package
         timeout-minutes: 350
-        run: pdm run test:mutation --budget-minutes 345 2>&1 | tee mutation-all.log
-      # whole_package prints the per-module table and the final count last;
-      # everything from the table header on is the summary. survivors.txt is
-      # what the next run reads for its delta.
-      - name: Write the step summary
-        if: always()
-        env:
-          PREVIOUS: ${{ steps.previous.outputs.count }}
-        run: |
-          [ -f mutation-all.log ] || touch mutation-all.log
-          sed -n '/^| Module | Mutants | Surviving |$/,$p' mutation-all.log >> "$GITHUB_STEP_SUMMARY"
-          current="$(sed -n 's/^[0-9][0-9]* mutants, \([0-9][0-9]*\) surviving\.$/\1/p' mutation-all.log | tail -n 1)"
-          if [ -z "${current}" ]; then
-            echo "The run ended before printing a survivor table; see the job log and any error reported above." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          echo "${current}" > survivors.txt
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "${PREVIOUS}" ]; then
-            printf 'Surviving mutants: %s (previous run: %s, delta %+d).\n' "${current}" "${PREVIOUS}" "$((current - PREVIOUS))" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Surviving mutants: ${current}. No previous run artifact to compare against." >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: pdm run test:mutation --budget-minutes 345 --previous-results previous-results/mutation.json 2>&1 | tee mutation-all.log
       - name: Upload mutation results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -128,5 +105,4 @@ jobs:
           path: |
             mutation.json
             mutation-all.log
-            survivors.txt
           if-no-files-found: warn

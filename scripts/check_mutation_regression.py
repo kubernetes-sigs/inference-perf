@@ -2120,20 +2120,84 @@ def load_config(merge_base: str) -> dict[str, Any]:
     return fallback
 
 
+def surviving_count(results: dict[str, str]) -> int:
+    """Survivors in a results map: the statuses the per-module table counts as surviving."""
+    return sum(1 for status in results.values() if status in SURVIVED)
+
+
+def previous_surviving(path: str | None) -> int | None:
+    """Survivor count in a previous run's `--output` file, or None with nothing to compare against.
+
+    The file is missing on the first night, after artifact expiry and when the fetch failed, and a
+    night must not fail over a bad artifact, so a file that does not hold a results map counts the same.
+    """
+    if path is None:
+        return None
+    try:
+        loaded = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict) or not all(isinstance(status, str) for status in loaded.values()):
+        return None
+    return sum(1 for status in loaded.values() if status in SURVIVED)
+
+
+def whole_package_report(results: dict[str, str], budget_note: str, previous: int | None) -> str:
+    """The per-module survivor table with the totals and the delta against the previous run's results.
+
+    `budget_note` marks a run the budget stopped: its counts are a floor, mutants the run never
+    reached stay `not checked`, and comparing a floor against a full night would read as a drop,
+    so the partial report carries the note instead of a delta.
+    """
+    totals: dict[str, Counter[str]] = {}
+    for mutant, status in results.items():
+        module = mutant.partition("__mutmut_")[0].rpartition(".")[0]
+        totals.setdefault(module, Counter())["survived" if status in SURVIVED else "other"] += 1
+    lines = [budget_note, ""] if budget_note else []
+    lines += ["| Module | Mutants | Surviving |", "|---|---|---|"]
+    for module, counts in sorted(totals.items(), key=lambda kv: -kv[1]["survived"]):
+        lines.append(f"| `{module}` | {sum(counts.values())} | {counts['survived']} |")
+    surviving = surviving_count(results)
+    if budget_note:
+        not_reached = sum(1 for status in results.values() if status == "not checked")
+        floor = "The counts are a floor, so there is no delta against the previous run."
+        lines += ["", f"{len(results)} mutants, {surviving} surviving, {not_reached} not reached. {floor}"]
+    elif previous is None:
+        lines += ["", f"{len(results)} mutants, {surviving} surviving. No previous run to compare against."]
+    else:
+        delta = f"(previous run: {previous}, delta {surviving - previous:+d})"
+        lines += ["", f"{len(results)} mutants, {surviving} surviving {delta}."]
+    return "\n".join(lines) + "\n"
+
+
 def whole_package(args: argparse.Namespace) -> None:
-    """Mutate every source file against the full unit suite and print survivors per module. Takes hours."""
+    """Mutate every source file against the full unit suite and report survivors per module. Takes hours.
+
+    A run the budget stops still reads what settled, reports it as a partial table, writes `--output`
+    and exits 1, so the workflow's step summary and artifact carry what the night reached.
+    """
     config: dict[str, Any] = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["mutmut"]
     workdir = Path(tempfile.mkdtemp(prefix="mutation-all-"))
-    global HARNESS_DIR
+    global HARNESS_DIR, BUDGET
     HARNESS_DIR = workdir.parent / (workdir.name + "-harness")
+    budget_note = ""
+    results: dict[str, str] = {}
     try:
         export_working_tree(workdir)
         side = Side(tree=workdir, tests=unit_suite(workdir), pragmas_stripped=strip_no_mutate_pragmas(workdir))
         files = sorted(str(p.relative_to(workdir)) for p in (workdir / SOURCE_PREFIX).rglob("*.py"))
         write_config(workdir, config, [f for f in files if mutable(f, config.get("do_not_mutate", []))], side.tests)
-        run_mutmut(side, [], args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
-        results: dict[str, str] = {}
-        for line in mutmut(workdir, "results", "--all", "true").stdout.splitlines():
+        PROGRESS.stage = "mutating the whole package"
+        try:
+            run_mutmut(side, [], args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
+            PROGRESS.stage = "reading the results"
+            raw = mutmut(workdir, "results", "--all", "true").stdout
+        except BudgetExhausted:
+            # the budget is spent, so reading what the run settled must not go back through it
+            BUDGET = Budget(None)
+            budget_note = f"Ran out of the {args.budget_minutes:g} minute budget while {PROGRESS.stage}."
+            raw = mutmut(workdir, "results", "--all", "true").stdout
+        for line in raw.splitlines():
             mutant, sep, status = line.strip().rpartition(": ")
             if sep and "__mutmut_" in mutant:
                 results[mutant] = status
@@ -2147,16 +2211,16 @@ def whole_package(args: argparse.Namespace) -> None:
         else:
             shutil.rmtree(workdir, ignore_errors=True)
             shutil.rmtree(harness_dir(), ignore_errors=True)
-    totals: dict[str, Counter[str]] = {}
-    for mutant, status in results.items():
-        module = mutant.partition("__mutmut_")[0].rpartition(".")[0]
-        totals.setdefault(module, Counter())["survived" if status in SURVIVED else "other"] += 1
-    print("| Module | Mutants | Surviving |\n|---|---|---|")
-    for module, counts in sorted(totals.items(), key=lambda kv: -kv[1]["survived"]):
-        print(f"| `{module}` | {sum(counts.values())} | {counts['survived']} |")
-    surviving = sum(c["survived"] for c in totals.values())
-    print(f"\n{len(results)} mutants, {surviving} surviving.")
+    summary = whole_package_report(results, budget_note, previous_surviving(args.previous_results))
+    print(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary)
     Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
+    if budget_note:
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Nightly mutation::{budget_note}")
+        sys.exit(1)
 
 
 def red_base(base_ref: str, merge_base: str, failure: SetupFailure) -> MutationRunError:
@@ -2174,6 +2238,10 @@ def main() -> None:
     parser.add_argument("--max-children", type=int, default=os.cpu_count() or 4, help="Parallel mutmut workers")
     parser.add_argument("--keep", action="store_true", help="Keep the mutation trees for debugging")
     parser.add_argument("--output", default="mutation.json", help="Where to write the full results")
+    parser.add_argument(
+        "--previous-results",
+        help="With --all: a previous run's --output file, for the night over night delta in the report",
+    )
     parser.add_argument(
         "--budget-minutes",
         type=float,
