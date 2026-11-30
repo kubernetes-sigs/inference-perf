@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
+from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.client.modelserver.mock_client import MockModelServerClient
 from inference_perf.config import APIConfig, APIType
 
@@ -62,12 +63,14 @@ async def test_successful_request_records_request_labels() -> None:
 
 
 # A labelled mock request with 60s latency, cancelled 50ms in.
-# Expects the StageTeardownCancelled metric to carry the labels {"tenant": "a"}.
+# Expects the StageTeardownCancelled metric to carry the labels {"tenant": "a"} and the
+# request body {"prompt": "x"} as its request_data.
 @pytest.mark.asyncio
 async def test_cancelled_request_records_request_labels() -> None:
     collector = MagicMock()
     client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), mock_latency=60)
     data = MagicMock()
+    data.to_request_body = AsyncMock(return_value={"prompt": "x"})
     data.labels = {"tenant": "a"}
 
     task = asyncio.create_task(client.process_request(data, stage_id=0, scheduled_time=0.0))
@@ -79,6 +82,7 @@ async def test_cancelled_request_records_request_labels() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error.error_type == STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
     assert metric.info.labels == {"tenant": "a"}
+    assert metric.request_data == str({"prompt": "x"})
 
 
 # A labelled mock request with 1s latency under a 10ms timeout.
@@ -90,6 +94,7 @@ async def test_timed_out_request_records_request_labels_and_body() -> None:
     client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), timeout=0.01, mock_latency=1)
     data = MagicMock()
     data.to_request_body = AsyncMock(return_value={"prompt": "x"})
+    data.process_failure = AsyncMock(return_value=None)
     data.labels = {"tenant": "a"}
 
     await client.process_request(data, stage_id=0, scheduled_time=0.0)
@@ -112,3 +117,78 @@ async def test_request_without_labels_records_empty_labels() -> None:
     await client.process_request(data, stage_id=0, scheduled_time=0.0)
 
     assert collector.record_metric.call_args[0][0].info.labels == {}
+
+
+# `count` consecutive turns of one user session, "s", with prompts q0, q1, ...
+def _session_turns(count: int) -> list[UserSessionCompletionAPIData]:
+    return [UserSessionCompletionAPIData(prompt=f"q{i}", user_session_id="s", target_round=i) for i in range(count)]
+
+
+# Two turns of one user session, sent one after the other under a 10ms timeout.
+# Expects both to record a TimeoutError with their session and chat round: the first
+# turn's failure releases the session's turn, so the second turn does not wait on it.
+@pytest.mark.asyncio
+async def test_timed_out_session_turn_releases_the_session_for_the_next_turn() -> None:
+    LocalUserSession.clear_instances()
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), timeout=0.01, mock_latency=1)
+
+    try:
+        for turn in _session_turns(2):
+            await asyncio.wait_for(client.process_request(turn, stage_id=0, scheduled_time=0.0), timeout=5)
+    finally:
+        LocalUserSession.clear_instances()
+
+    metrics = [call.args[0] for call in collector.record_metric.call_args_list]
+    assert [metric.error.error_type for metric in metrics] == ["TimeoutError"] * 2
+    assert [metric.info.extra_info for metric in metrics] == [
+        {"user_session": "s", "chat_round": 1},
+        {"user_session": "s", "chat_round": 2},
+    ]
+
+
+# Two turns of one user session, sent one after the other with no latency.
+# Expects both to succeed with their session and chat round recorded, and the second
+# turn's prompt to continue from the first: completing a turn releases the session and
+# carries its prompt into the context.
+@pytest.mark.asyncio
+async def test_completed_session_turn_releases_the_session_for_the_next_turn() -> None:
+    LocalUserSession.clear_instances()
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), mock_latency=0)
+    turns = _session_turns(2)
+
+    try:
+        for turn in turns:
+            await asyncio.wait_for(client.process_request(turn, stage_id=0, scheduled_time=0.0), timeout=5)
+    finally:
+        LocalUserSession.clear_instances()
+
+    metrics = [call.args[0] for call in collector.record_metric.call_args_list]
+    assert [metric.error for metric in metrics] == [None, None]
+    assert [metric.info.extra_info for metric in metrics] == [
+        {"user_session": "s", "chat_round": 1},
+        {"user_session": "s", "chat_round": 2},
+    ]
+    assert turns[1].prompt.split() == ["q0", "q1"]
+
+
+# Two turns of one user session sent together, each with 100ms latency.
+# Expects the second turn's recorded start to be no earlier than the first turn's end:
+# the turns do not overlap, and the wait for the session is not counted as latency.
+@pytest.mark.asyncio
+async def test_concurrent_session_turns_run_one_at_a_time() -> None:
+    LocalUserSession.clear_instances()
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), mock_latency=0.1)
+
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(client.process_request(turn, stage_id=0, scheduled_time=0.0) for turn in _session_turns(2))),
+            timeout=5,
+        )
+    finally:
+        LocalUserSession.clear_instances()
+
+    first, second = (call.args[0] for call in collector.record_metric.call_args_list)
+    assert second.start_time >= first.end_time
