@@ -314,6 +314,21 @@ def test_zero_osl_refuses() -> None:
     assert any(refusal.startswith("--osl: a fixed length of 0") for refusal in conversion.refusals)
 
 
+# --osl 0 or -10 with positive stddev refuses cleanly (mean < 1 is outside the [1, upper] normal bounds),
+# while --osl 1 with positive stddev converts cleanly.
+def test_below_one_mean_with_positive_stddev_refuses_cleanly() -> None:
+    for mean in ("0", "-10"):
+        conversion = convert(
+            ["--model", "m", "--endpoint-type", "completions", "--isl", "128", "--osl", mean, "--osl-stddev", "5"]
+        )
+        assert conversion.config is None
+        assert any(refusal.startswith("--osl:") and "below 1" in refusal for refusal in conversion.refusals)
+
+    ok = convert(["--model", "m", "--endpoint-type", "completions", "--isl", "128", "--osl", "1", "--osl-stddev", "5"])
+    assert ok.refusals == []
+    assert ok.config is not None
+
+
 CHAT_SIZING = "chat path: aiperf sends each synthetic prompt as a single user message"
 
 
