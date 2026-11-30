@@ -89,6 +89,12 @@ TRACE_FILE_SUFFIXES = (".jsonl", ".jsonl.gz", ".json", ".json.gz")
 INPUT_EVENT_TYPES = frozenset({"user_message", "tool_result"})
 OUTPUT_EVENT_TYPES = frozenset({"reasoning", "text", "tool_call"})
 
+# Tools whose result is a person's answer (a question, a plan approval) rather
+# than work the harness did: Claude Code's AskUserQuestion and ExitPlanMode,
+# Codex's request_user_input. Waiting on them is the user's think time, so for a
+# sandbox they are not executed: a gap that waits only on them is idle (a new turn).
+HUMAN_INPUT_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode", "request_user_input"})
+
 # How many tokens the shared prefix may be trimmed by when decode→encode does
 # not reproduce it. Keeps prefix reuse O(1) re-encodes instead of O(prefix_len).
 _MAX_SHARED_PREFIX_TRIM = 8
@@ -791,11 +797,14 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
         ``result_at``. A tool that finished while the response was still being
         generated gets zero duration (it still costs one dispatch). Every result
         therefore lands when the trace recorded it. Tools without timestamps start
-        at the gap start and run for their recorded latency.
+        at the gap start and run for their recorded latency. Tools that wait for
+        a person (HUMAN_INPUT_TOOLS) are left out.
         """
         _, prev_end = _round_time_bounds(prev)
         tools: List[Dict[str, object]] = []
         for t in prev.tools or []:
+            if t.tool_name in HUMAN_INPUT_TOOLS:
+                continue
             emitted = _parse_ts(t.emitted_at)
             result = _parse_ts(t.result_at)
             if prev_end is not None and emitted is not None and result is not None and result >= emitted:
@@ -816,7 +825,9 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
         gap was tool execution, ``user_message`` means the user was idle (a new
         turn). Without input events, tool calls emitted by ``prev`` still mark a
         tool gap; otherwise the gap is left unclassified (the recorded wait, which
-        is then zero, is replayed as is).
+        is then zero, is replayed as is). A tool gap that waits only on a person
+        (HUMAN_INPUT_TOOLS, e.g. answering AskUserQuestion) is idle too: the answer
+        is the user's next input, so it starts a new turn.
         """
         inputs = [
             (_parse_ts(e.timestamp), e.event_type) for e in curr.timing_events or [] if e.event_type in INPUT_EVENT_TYPES
@@ -828,6 +839,8 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
             kind = "tool"
         else:
             return {}
+        if kind == "tool" and prev.tools and all(t.tool_name in HUMAN_INPUT_TOOLS for t in prev.tools):
+            kind = "idle"
         attributes: Dict[str, object] = {GAP_KIND_ATTRIBUTE: kind}
         if kind == "tool":
             attributes[GAP_TOOLS_ATTRIBUTE] = cls._gap_tools(prev)

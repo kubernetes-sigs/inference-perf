@@ -32,8 +32,14 @@ the trace; LLM latency is measured live.
    |---|---|---|
    | `tool_result` (last input event) | tool | Wake the actor if suspended, then run each tool the previous round emitted, concurrently, at its recorded offset |
    | `user_message` (last input event) | idle | Suspend the actor (`actor.suspend.between_turns`), wait out the recorded idle time, wake it. Starts the next turn |
-   | no input events, previous round emitted tools | tool | As above |
+   | `tool_result` of a tool that waits for a person, and no other tool | idle | As for `user_message`: the answer is the user's next input |
+   | no input events, previous round emitted tools | tool | As for `tool_result` |
    | no input events, no tools | none | Plain wait (the recorded gap is zero) |
+
+   Tools that wait for a person are Claude Code's `AskUserQuestion` (a question)
+   and `ExitPlanMode` (plan approval), and Codex's `request_user_input`. They are
+   never executed in the actor: a gap that waits only on them is idle, and in a
+   tool gap that also runs other tools only the other tools run.
 
 4. **Session end**: delete the actor (`actor.delete_on_session_end`).
 
@@ -200,7 +206,7 @@ actors through `atenet-router`, so inference-perf runs as a Pod in the cluster:
 
 - Tools are replayed as `sleep`: no CPU or I/O load, so real command cost under gVisor and node contention are not measured.
 - The recorded tool latency already includes the original machine's dispatch overhead; the sandbox overhead is added on top, so turn latency is an upper bound.
-- Tool latency may include human approval time (permission prompts), which the trace does not separate.
+- Tool latency may include human approval time (permission prompts), which the trace does not separate. Only the tools that exist to ask the user (see the gap table) are told apart.
 - Tools start only after the LLM call ends (see above).
 - The LLM call does not traverse the actor's egress gateway (inference-perf is the harness, outside the actor).
 - `grpcio` and `protobuf` must be importable for `type: substrate` (install the `sandbox` extra: `pdm install -G sandbox`, or build the image with `--build-arg PDM_GROUPS=sandbox`).

@@ -1463,6 +1463,51 @@ def test_tracelab_without_sandbox_attaches_no_gap_attributes(tmp_path: Path) -> 
     assert all(e.call.attributes is None for e in session.graph.events.values())
 
 
+def _answered(tool: str, end: float) -> List[Dict[str, str]]:
+    """A round fed by the result of ``tool`` arriving at ``end``, then generating for 1s."""
+    return [{"event_type": "tool_result", "timestamp": _ts(end)}, {"event_type": "text", "timestamp": _ts(end + 1.0)}]
+
+
+@pytest.mark.parametrize("tool", ["AskUserQuestion", "ExitPlanMode", "request_user_input"])
+def test_tracelab_waiting_on_a_person_is_an_idle_gap(tmp_path: Path, tool: str) -> None:
+    """The answer to a question or plan approval is the user's next input: idle, a new turn, nothing executed."""
+    rows = [
+        _row(
+            "s",
+            0,
+            100,
+            10,
+            tools=[{"tool_name": tool, "emitted_at": _ts(2.0), "result_at": _ts(30.0)}],
+            timing_events=_turn(0.0, 2.0),
+        ),
+        _row("s", 1, 120, 10, timing_events=_answered(tool, 30.0)),
+    ]
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", rows))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
+    session = next(s for s in gen.sessions if s is not None)
+    events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
+    assert events[1].call.attributes == {"agent.gap.kind": "idle"}
+    # The recorded think time is still replayed (under the default idle-gap cap).
+    assert _waits(gen)[1] == 28_000
+
+
+def test_tracelab_gap_with_a_question_and_other_tools_runs_only_the_other_tools(tmp_path: Path) -> None:
+    tools = [
+        {"tool_name": "Bash", "emitted_at": _ts(2.0), "result_at": _ts(5.0)},
+        {"tool_name": "AskUserQuestion", "emitted_at": _ts(2.0), "result_at": _ts(60.0)},
+    ]
+    rows = [
+        _row("s", 0, 100, 10, tools=tools, timing_events=_turn(0.0, 2.0)),
+        _row("s", 1, 120, 10, timing_events=_answered("AskUserQuestion", 60.0)),
+    ]
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", rows))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
+    session = next(s for s in gen.sessions if s is not None)
+    events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
+    assert events[1].call.attributes == {
+        "agent.gap.kind": "tool",
+        "agent.gap.tools": [{"name": "Bash", "start_sec": 0.0, "duration_sec": 3.0}],
+    }
+
+
 _FAST_FAKE = FakeSubstrateConfig(
     create_latency_ms=0,
     cold_resume_latency_ms=0,
