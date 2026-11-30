@@ -940,9 +940,9 @@ class LoadGenerator:
         concurrent_sessions = stage.concurrent_sessions
         session_rate = stage.session_rate
 
-        max_stage_duration = (
-            stage.max_stage_duration if stage.max_stage_duration else stage.timeout
-        )  # timeout is deprecated, kept for legacy
+        # The deprecated timeout spelling is folded into max_stage_duration at config
+        # validation (#1123), so runtime code reads only the live field.
+        max_stage_duration = stage.max_stage_duration
         duration = stage.duration
 
         # A duration-bounded stage draws sessions without limit: indices past the corpus
