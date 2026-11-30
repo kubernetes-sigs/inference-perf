@@ -107,6 +107,33 @@ class RerankConfig(StrictBaseModel):
         return self
 
 
+class AsyncPollingConfig(StrictBaseModel):
+    """Experimental polling options for asynchronous 202-Accepted enqueue endpoints."""
+
+    poll_url_template: str = Field(
+        default="/v1/requests/{id}",
+        description="Relative URL path (joined to server.base_url) polled after a 202 response, with '{id}' replaced by the request ID.",
+    )
+    id_json_field: str = Field(
+        default="id",
+        min_length=1,
+        description="Dot-separated JSON field in the 202 response body carrying the request ID.",
+    )
+    poll_interval_sec: float = Field(
+        default=0.5,
+        gt=0.0,
+        description="Seconds between GET status polls while the server answers 202.",
+    )
+
+    @model_validator(mode="after")
+    def validate_config(self) -> "AsyncPollingConfig":
+        if "{id}" not in self.poll_url_template:
+            raise ValueError("poll_url_template must contain '{id}'")
+        if not self.poll_url_template.startswith("/"):
+            raise ValueError("poll_url_template must start with '/'")
+        return self
+
+
 # API types that return a single JSON body with no generated text, and so can
 # neither stream nor constrain output to a schema.
 _NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank)
@@ -135,6 +162,10 @@ class APIConfig(StrictBaseModel):
     slo_request_latency_header: Optional[str] = Field(
         default=None,
         description="Request header carrying the per-request end-to-end latency or deadline SLO threshold. Defaults to 'x-slo-request-latency-<slo_unit>'.",
+    )
+    async_polling: Optional[AsyncPollingConfig] = Field(
+        default=None,
+        description="Experimental: async 202-Accepted enqueue and GET status polling options (config keys may change until #800 and #909 settle).",
     )
     response_format: Optional[ResponseFormat] = Field(
         default=None, description="Structured output settings sent as the 'response_format' request parameter."
@@ -181,6 +212,8 @@ class APIConfig(StrictBaseModel):
             # a unary response has no token timeline to build
             if not self.streaming:
                 raise ValueError("return_token_ids requires streaming")
+        if self.async_polling is not None and self.streaming:
+            raise ValueError("streaming is not supported when async_polling is configured")
         if self.type != APIType.Embeddings and self.embeddings is not None:
             raise ValueError("embeddings options are only valid when type is 'embeddings'")
         if self.type != APIType.Rerank and self.rerank is not None:
