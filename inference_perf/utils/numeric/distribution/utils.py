@@ -203,17 +203,11 @@ def compile_legacy_distribution(config: "Distribution", *, integer: bool = True,
 
     core: Optional[str] = None
     if io and config.type in (DistributionType.NORMAL, DistributionType.LOGNORMAL, DistributionType.UNIFORM):
-        try:
-            core = _io_distribution_core(config.min, config.max, config.mean, config.std_dev, config.type.value)
-        except ValueError:
-            # A normal whose mean sits outside [min, max]: generate_distribution
-            # refused it, but a dataset type only ever read the bounds, so it
-            # has to keep loading. The clamped form keeps those bounds.
-            core = None
+        core = _io_distribution_core(config.min, config.max, config.mean, config.std_dev, config.type.value)
     if core is None:
         core = distribution_to_expression(config, integer=integer)
 
-    expression = Expression(core, allow_time=False)
+    expression = _compile_expression(core)
     if expression.is_constant:
         return constant(min(max(float(expression.sample()), config.min), config.max))
 
@@ -223,7 +217,7 @@ def compile_legacy_distribution(config: "Distribution", *, integer: bool = True,
         core = f"Max({core}, {_num(config.min)})"
     if hi > config.max:
         core = f"Min({core}, {_num(config.max)})"
-    if integer and not Expression(core, allow_time=False).is_integer_valued:
+    if integer and not _is_integer_valued(core):
         core = f"floor({core} + 1/2)"
     return core
 

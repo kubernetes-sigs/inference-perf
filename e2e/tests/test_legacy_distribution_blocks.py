@@ -31,9 +31,7 @@ from transformers import AutoTokenizer
 from utils.absorber import AbsorbedRequest, AbsorberServer
 from utils.benchmark import run_benchmark_minimal
 from utils.net import get_free_port
-from utils.testdata import extract_tarball
-
-MODEL_PATH = str(extract_tarball("e2e/testdata/models/google_gemma-3-270m.tar.gz"))
+from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
 RATE = 20
 DURATION = 2
@@ -50,16 +48,21 @@ OUTPUT_REPLACEMENT = 'Replace it with `output_distribution: "floor(Uniform(8, 24
 MIN_DISTINCT = 5
 
 
+# Extract the vendored tiny tokenizer tarball inside the test instead of at import time.
+def _model_path() -> str:
+    return str(extract_tarball(TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz"))
+
+
 # 40 synthetic completion requests at 20 per second for 2 seconds, one worker,
 # both length fields written as legacy blocks. Only base_url is filled in,
 # since the port belongs to the test.
-def _config(base_url: str) -> Dict[str, Any]:
+def _config(base_url: str, model_path: str) -> Dict[str, Any]:
     return {
         "api": {"type": "completion"},
         "data": {"type": "synthetic", "input_distribution": INPUT_BLOCK, "output_distribution": OUTPUT_BLOCK},
         "load": {"type": "constant", "stages": [{"rate": RATE, "duration": DURATION}], "num_workers": 1},
-        "server": {"type": "vllm", "model_name": MODEL_PATH, "base_url": base_url},
-        "tokenizer": {"pretrained_model_name_or_path": MODEL_PATH},
+        "server": {"type": "vllm", "model_name": model_path, "base_url": base_url},
+        "tokenizer": {"pretrained_model_name_or_path": model_path},
         "report": {"request_lifecycle": {"summary": True, "per_stage": False, "per_request": False}},
     }
 
@@ -67,8 +70,8 @@ def _config(base_url: str) -> Dict[str, Any]:
 # Token count of each recorded prompt, e.g. three requests with 41, 77 and 58
 # token prompts give [41, 77, 58]. Counted the way a server counts a prompt,
 # with the tokenizer's leading special token, which is the length the config sets.
-def _prompt_token_counts(requests: List[AbsorbedRequest]) -> List[int]:
-    oracle = AutoTokenizer.from_pretrained(MODEL_PATH)
+def _prompt_token_counts(requests: List[AbsorbedRequest], model_path: str) -> List[int]:
+    oracle = AutoTokenizer.from_pretrained(model_path)
     counts = []
     for request in requests:
         text = request.prompt_text
@@ -81,8 +84,9 @@ def _prompt_token_counts(requests: List[AbsorbedRequest]) -> List[int]:
 # expression for each block, all 40 requests arrive, every max_tokens is in
 # [8, 24], every prompt is 30 to 90 tokens long, and both vary across requests.
 async def test_a_legacy_block_runs_and_names_its_replacement() -> None:
-    async with AbsorberServer(port=get_free_port(), model=MODEL_PATH) as absorber:
-        result = await run_benchmark_minimal(_config(absorber.base_url), timeout_sec=180)
+    model_path = _model_path()
+    async with AbsorberServer(port=get_free_port(), model=model_path) as absorber:
+        result = await run_benchmark_minimal(_config(absorber.base_url, model_path), timeout_sec=180)
 
     assert result.success, f"run failed (rc={result.return_code}):\n{result.stdout[-4000:]}"
     assert INPUT_REPLACEMENT in result.stdout, "the log does not name the replacement for input_distribution"
@@ -98,7 +102,7 @@ async def test_a_legacy_block_runs_and_names_its_replacement() -> None:
     )
     assert len(set(outputs)) >= MIN_DISTINCT, f"max_tokens barely varies: {sorted(set(outputs), key=str)}"
 
-    inputs = _prompt_token_counts(requests)
+    inputs = _prompt_token_counts(requests, model_path)
     low, high = INPUT_BLOCK["min"], INPUT_BLOCK["max"]
     assert all(low <= value <= high for value in inputs), f"prompt length outside [{low}, {high}] tokens: {inputs}"
     assert len(set(inputs)) >= MIN_DISTINCT, f"prompt length barely varies: {sorted(set(inputs))}"

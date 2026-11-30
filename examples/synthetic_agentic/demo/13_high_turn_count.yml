@@ -1,6 +1,6 @@
 # DEMO 13 — High turn count (turns_per_session fixed at 32, > 30).
 # Motivated by real-world usage data: Baumann et al., "SWE-chat: Coding Agent Interactions From
-# Real Users in the Wild" (arXiv:2604.208), Figure 4(a) shows turns-per-session is heavily
+# Real Users in the Wild" (arXiv:2604.20779), Figure 4(a) shows turns-per-session is heavily
 # right-skewed with a distinct 30+ bucket that alone accounts for ~5-6% of sessions. This demo
 # pins every session AT that tail value (fixed, not sampled) so the long-conversation shape is
 # reproducible and unmissable: context accumulates across 32 human turns, each with its own

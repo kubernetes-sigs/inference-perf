@@ -19,6 +19,7 @@ use the IO distribution's min/max as filter bounds, so strings there are a
 config error rather than a runtime crash.
 """
 
+import logging
 import pickle
 
 import pytest
@@ -37,6 +38,7 @@ from inference_perf.config import (
     SyntheticMultimodalDatagenConfig,
 )
 from inference_perf.config.common import check_seconds
+from inference_perf.utils.numeric.distribution import value_bounds
 
 
 class TestSharedPrefixLengthExpressions:
@@ -158,15 +160,58 @@ class TestWholeNumberExpressions:
         with pytest.raises(ValueError, match="below 0"):
             check_seconds(Distribution(type=DistributionType.NORMAL, mean=1.0, min=-1, max=5, std_dev=0.5))
 
-        with pytest.raises(ValidationError, match="below 0"):
+        with pytest.raises(ValidationError, match="cannot be negative"):
             ConversationReplayConfig(tool_call_latency_sec=Distribution(type=DistributionType.FIXED, mean=-1.0))
-        with pytest.raises(ValidationError, match="below 0"):
+        with pytest.raises(ValidationError, match="cannot be negative"):
             SyntheticAgenticConfig(
                 num_sessions=1,
                 input_tokens_per_turn="100",
                 output_tokens_per_turn="50",
                 user_think_time_sec=Distribution(type=DistributionType.NORMAL, min=-2, max=5, mean=1.0, std_dev=0.5),
             )
+
+    # An inline legacy block on question_len (even one compiling to int like {type: fixed, mean: 50})
+    # still conflicts with legacy question_distribution instead of being silently overwritten.
+    def test_inline_fixed_block_conflicts_with_legacy_alias(self) -> None:
+        with pytest.raises(ValidationError, match="one or the other"):
+            SharedPrefix(
+                question_len={"type": "fixed", "mean": 50},
+                question_distribution={"min": 10, "max": 100, "mean": 50, "std_dev": 10},
+            )
+
+    # Setting a legacy block on question_distribution logs a single deprecation warning pointing at
+    # question_len (not a contradictory warning recommending question_distribution first) and warns
+    # when total_count is ignored.
+    def test_legacy_alias_and_total_count_warnings(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.WARNING):
+            sp = SharedPrefix(
+                question_distribution={"min": 10, "max": 100, "mean": 50, "std_dev": 10, "total_count": 500},
+            )
+        assert isinstance(sp.question_len, str)
+        warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+        assert any("shared_prefix.question_distribution is deprecated" in w and "question_len:" in w for w in warnings)
+        assert not any("Replace it with `question_distribution:" in w for w in warnings)
+        assert any("total_count is ignored" in w for w in warnings)
+
+    # On synthetic/random, a legacy normal block whose mean sits outside [min, max] is rejected at load
+    # (preserving generate_distribution's check); on dataset types, fixed/zero-spread blocks preserve
+    # their [min, max] token filter bounds instead of collapsing to a point bound.
+    def test_io_legacy_blocks_mean_bounds_and_dataset_filter_bounds(self) -> None:
+        with pytest.raises(ValidationError, match="Mean cannot be outside"):
+            DataConfig(type=DataGenType.Synthetic, input_distribution={"min": 10, "max": 100})
+
+        cfg_fixed = DataConfig(
+            type=DataGenType.ShareGPT,
+            input_distribution={"type": "fixed", "min": 10, "max": 100, "mean": 50},
+            output_distribution={"min": 10, "max": 100, "mean": 50, "std_dev": 0},
+        )
+        assert cfg_fixed.input_distribution is not None and cfg_fixed.output_distribution is not None
+        assert value_bounds(cfg_fixed.input_distribution) == (10.0, 100.0)
+        assert value_bounds(cfg_fixed.output_distribution) == (10.0, 100.0)
+
+        # Error hint for unbounded dataset filter suggests a valid integer expression.
+        with pytest.raises(ValidationError, match=r"floor\(Uniform\(10, 1024\)\)"):
+            DataConfig(type=DataGenType.ShareGPT, input_distribution="floor(Max(Normal(512, 200), 10))")
 
 
 # A Config carrying expression strings survives both JSON dump/validate and pickle round-trips
