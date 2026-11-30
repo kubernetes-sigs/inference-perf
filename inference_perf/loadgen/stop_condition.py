@@ -107,6 +107,11 @@ class StopConditionMonitor:
         assert self._started_at is not None
         self._last_evaluation = now
         t = now - self._started_at
+        # The stage is already bounded by predicate.boundary; once t reaches the
+        # deadline, only a time clause would fire on tail completions and cut
+        # them short. A monitor only ends a stage before its deadline.
+        if t >= self.predicate.boundary:
+            return
         if not self.predicate.holds(t, self.state.values(t, phases=phases)):
             self._consecutive = 0
             return

@@ -29,6 +29,7 @@ import pytest
 
 from utils.benchmark import BenchmarkResult, run_benchmark_minimal
 from utils.llm_d_inference_sim import LLMDInferenceSimRunner
+from utils.net import get_free_port
 from utils.testdata import extract_tarball
 
 TEST_MODEL_NAME = "google/gemma-3-270m"
@@ -87,7 +88,7 @@ def _assert_reports_valid(result: BenchmarkResult) -> None:
 # Stage 0 `duration: 3` and stage 1 `stop_condition: "t >= 3"` both send exactly 30.
 # Stage 2 `(t >= 120) | (completed >= 20)` ends on the 20th response, about 2s in, not at 120s.
 async def test_stop_condition_ends_a_stage_on_time_and_on_a_request_count() -> None:
-    async with LLMDInferenceSimRunner(TEST_MODEL_NAME, "--time-to-first-token", "20ms") as sim:
+    async with LLMDInferenceSimRunner(TEST_MODEL_NAME, "--time-to-first-token", "20ms", port=get_free_port()) as sim:
         result = await run_benchmark_minimal(
             _config(
                 sim,
@@ -125,7 +126,7 @@ async def test_stop_condition_ends_a_stage_on_time_and_on_a_request_count() -> N
 # ends on the tenth failure, about 1s in, with no success. Stage 1 `duration: 2` still runs its 20 requests.
 async def test_stop_condition_ends_a_stage_when_every_request_fails() -> None:
     async with LLMDInferenceSimRunner(
-        TEST_MODEL_NAME, "--failure-injection-rate", "100", "--failure-types", "invalid_api_key"
+        TEST_MODEL_NAME, "--failure-injection-rate", "100", "--failure-types", "invalid_api_key", port=get_free_port()
     ) as sim:
         result = await run_benchmark_minimal(
             _config(

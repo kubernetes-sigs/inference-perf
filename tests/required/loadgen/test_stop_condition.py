@@ -24,6 +24,7 @@ import unittest.mock
 from typing import Optional
 
 import numpy as np
+import pytest
 
 from inference_perf.apis import InferenceInfo, RequestLifecycleMetric
 from inference_perf.client.modelserver import MockModelServerClient
@@ -95,15 +96,12 @@ async def _run_in_process(stage: StandardLoadStage) -> tuple[str, int]:
     return loadgen.stage_runtime_info[0].status.name, len(collector.get_metrics())
 
 
-# In-process run at rate 4: duration=1 and stop_condition 't >= 1' both COMPLETE and each records 3 or 4 requests.
-# The count is not pinned to 4 because the in-process loop already drops the last scheduled request whenever its
-# dispatch time rounds up to the stage end (the timer normalises intervals to sum to exactly the duration, and the
-# loop requires dispatch time < end time); that is pre-existing and independent of which field bounds the window.
+# In-process run at rate 4: duration=1 and stop_condition 't >= 1' both COMPLETE and record all 4 requests.
 async def test_in_process_run_dispatches_same_count() -> None:
     for stage in (StandardLoadStage(rate=4, duration=1), StandardLoadStage(rate=4, stop_condition="t >= 1")):
         status, count = await _run_in_process(stage)
         assert status == "COMPLETED"
-        assert count in (3, 4), f"{stage}: dispatched {count}"
+        assert count == 4, f"{stage}: dispatched {count}"
 
 
 # Multiprocess run with two workers: a duration=1 stage followed by a stop_condition 't >= 1' stage, both at rate 4;
@@ -232,12 +230,12 @@ async def test_in_process_run_ends_a_stall_on_tick() -> None:
 
 
 # A time-only stage (duration=1 at rate 4, every request failing) runs to its deadline: COMPLETED with
-# stop_condition_met_at None.
+# stop_condition_met_at None and all 4 requests recorded.
 async def test_time_only_stage_records_no_measured_stop() -> None:
     info, count = await _run_in_process_with_errors(StandardLoadStage(rate=4, duration=1))
     assert info.status.name == "COMPLETED"
     assert info.stop_condition_met_at is None
-    assert count in (3, 4), count
+    assert count == 4, count
 
 
 # Multiprocess run, two workers at rate 20 with '(t >= 10) | (count_over_sent(error, 0, 5) >= 5)', every request
@@ -319,3 +317,56 @@ async def test_mp_run_ends_on_a_request_count_before_its_time_bound() -> None:
     assert info.status.name == "COMPLETED"
     assert info.stop_condition_met_at is not None and info.stop_condition_met_at < 5
     assert 10 <= results < 200, results
+
+
+# A measured stop_condition whose measured clause never holds runs cleanly to its deadline even when tail
+# requests finish after t >= boundary: stop_condition_met_at stays None and zero requests are dropped.
+async def test_mp_measured_stage_reaching_deadline_keeps_met_at_none_and_drops_nothing() -> None:
+    stage = StandardLoadStage(rate=10, stop_condition="(t >= 1) | (errors >= 100)")
+    info, results = await _run_multiprocess(stage, mock_latency=0.25)
+    assert info.status.name == "COMPLETED"
+    assert info.stop_condition_met_at is None
+    assert info.dropped_requests == 0
+    assert results == 10
+
+
+# Low-rate in-process stage with requests scheduled at 0.05s and 8.0s: when request 0 fails right
+# away, the loop wakes during its 8s inter-arrival sleep and exits without dispatching request 1.
+async def test_in_process_low_rate_wakes_during_sleep_and_does_not_dispatch_extra(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FixedTimer:
+        def start_timer(self, initial: float) -> object:
+            return iter([initial + 0.05, initial + 8.0])
+
+    monkeypatch.setattr(LoadGenerator, "get_timer", lambda self, rate, duration: _FixedTimer())
+    stage = StandardLoadStage(rate=0.5, stop_condition="(t >= 10) | (errors >= 1)")
+    started = time.perf_counter()
+    info, count = await _run_in_process_with_errors(stage, timeout=0.001, mock_latency=0.01)
+    elapsed = time.perf_counter() - started
+    assert info.status.name == "COMPLETED"
+    assert info.stop_condition_met_at is not None
+    assert count == 1, f"expected 1 request before stop, got {count}"
+    assert elapsed < 2.0, f"loop slept through the stop condition ({elapsed:.2f}s)"
+
+
+# In-process (num_workers=0) observe_result sees the finishing request already removed from in_flight:
+# with 1 request at a time, '(t >= 1) | (in_flight >= 1)' does not falsely trigger on completion, while
+# '(t >= 10) | ((completed >= 1) & (in_flight <= 0))' triggers right on the first completion.
+async def test_in_process_observe_result_does_not_overcount_finishing_request_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _SpacedTimer:
+        def start_timer(self, initial: float) -> object:
+            return iter([initial + 0.05, initial + 0.5])
+
+    monkeypatch.setattr(LoadGenerator, "get_timer", lambda self, rate, duration: _SpacedTimer())
+    no_trigger = StandardLoadStage(rate=2, stop_condition="(t >= 1) | (in_flight >= 1)")
+    info_none, count_none = await _run_in_process_with_errors(no_trigger, timeout=None, mock_latency=0.01)
+    assert info_none.stop_condition_met_at is None
+    assert count_none == 2
+
+    triggers = StandardLoadStage(rate=2, stop_condition="(t >= 10) | ((completed >= 1) & (in_flight <= 0))")
+    info_met, count_met = await _run_in_process_with_errors(triggers, timeout=None, mock_latency=0.01)
+    assert info_met.stop_condition_met_at is not None
+    assert count_met == 1

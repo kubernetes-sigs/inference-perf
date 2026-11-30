@@ -328,3 +328,14 @@ def test_level_without_phases_has_no_value() -> None:
     monitor = _monitor("(t >= 300) | (queued >= 0)")
     monitor.tick(101.0)
     assert monitor.met_at is None
+
+
+# Tail completions or ticks arriving at or after predicate.boundary must NOT set met_at: the monitor only
+# ends a stage *before* its time deadline when a measured clause triggers.
+def test_tail_completion_or_tick_at_or_after_boundary_does_not_trigger_met_at() -> None:
+    monitor = _monitor("(t >= 2) | (errors >= 100)")
+    monitor.observe(_result(0.1), now=102.0)
+    monitor.observe(_result(0.1), now=102.2)
+    monitor.tick(103.5)
+    assert monitor.met_at is None
+    assert monitor.values_when_met == {}

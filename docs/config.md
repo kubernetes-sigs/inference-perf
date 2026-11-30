@@ -335,9 +335,13 @@ load:
       hold: 3                                                                              # on 3 consecutive evaluations
   - rate: 10
     stop_condition: "(t >= 600) | ((in_flight > 0) & (since_last_completion > 30))"   # nothing has finished for 30s
+  - rate: 20
+    stop_condition: "(t >= 300) | (avg_over_last(error, 20) >= 1)"   # fail fast once 20 straight requests fail
 ```
 
-A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and the requests it had scheduled after that point are reported as dropped.
+The last example is useful for catching misconfigurations such as wrong credentials early; when running against a cold-starting server with `server.wait_for: reachable` or `none`, guard it with a warmup window (for example `(t >= 60) & (avg_over_last(error, 20) >= 1)`) so startup 503s do not abort the stage.
+
+A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
 
 Under `load.type: trace_replay` the trace sets when each request is sent, so `stop_condition` is rejected there.
 

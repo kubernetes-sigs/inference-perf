@@ -709,3 +709,34 @@ def test_read_config_stop_condition_object_form() -> None:
         assert stage.effective_duration == 300.0
     finally:
         os.remove(tmp_path)
+
+
+# Config with both string and object stop_condition round-trips through pickle and model_dump(mode="json") ->
+# model_validate without failing on cached SymPy Predicate internals.
+def test_stop_condition_config_pickles_and_json_round_trips() -> None:
+    import pickle
+
+    from inference_perf.config import Config, LoadConfig, LoadType, StopConditionConfig
+
+    cfg = Config(
+        load=LoadConfig(
+            type=LoadType.CONSTANT,
+            stages=[
+                StandardLoadStage(rate=2, stop_condition="t >= 30"),
+                StandardLoadStage(rate=5, stop_condition=StopConditionConfig(condition="(t >= 60) | (errors >= 3)", hold=2)),
+            ],
+        )
+    )
+    restored_pickle = pickle.loads(pickle.dumps(cfg))
+    assert isinstance(restored_pickle, Config)
+    p0, p1 = restored_pickle.load.stages
+    assert isinstance(p0, StandardLoadStage) and isinstance(p1, StandardLoadStage)
+    assert p0.effective_duration == 30.0
+    assert p1.stop_settings.hold == 2
+
+    dumped = cfg.model_dump(mode="json")
+    restored_json = Config.model_validate(dumped)
+    j0, j1 = restored_json.load.stages
+    assert isinstance(j0, StandardLoadStage) and isinstance(j1, StandardLoadStage)
+    assert j0.stop_condition == "t >= 30"
+    assert j1.stop_settings == StopConditionConfig(condition="(t >= 60) | (errors >= 3)", hold=2)
