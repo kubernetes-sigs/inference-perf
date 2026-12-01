@@ -176,6 +176,7 @@ async def test_completed_session_turn_releases_the_session_for_the_next_turn() -
 # Two turns of one user session sent together, each with 100ms latency.
 # Expects the second turn's recorded start to be no earlier than the first turn's end:
 # the turns do not overlap, and the wait for the session is not counted as latency.
+# Expects each turn to last the 100ms too, so the second did wait on the first.
 @pytest.mark.asyncio
 async def test_concurrent_session_turns_run_one_at_a_time() -> None:
     LocalUserSession.clear_instances()
@@ -192,3 +193,31 @@ async def test_concurrent_session_turns_run_one_at_a_time() -> None:
 
     first, second = (call.args[0] for call in collector.record_metric.call_args_list)
     assert second.start_time >= first.end_time
+    # 10ms under the latency, for the resolution of the event loop's clock.
+    assert min(first.end_time - first.start_time, second.end_time - second.start_time) >= 0.09
+
+
+# Turn 0 of a session is in flight with 60s latency and turn 1 waits for the session.
+# Both are cancelled. Expects one StageTeardownCancelled metric, for turn 0 with its
+# request body: the turn cancelled while it waited sent nothing and is not recorded.
+@pytest.mark.asyncio
+async def test_session_turn_cancelled_while_waiting_is_not_recorded() -> None:
+    LocalUserSession.clear_instances()
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), mock_latency=60)
+
+    try:
+        tasks = [
+            asyncio.create_task(client.process_request(turn, stage_id=0, scheduled_time=0.0)) for turn in _session_turns(2)
+        ]
+        await asyncio.sleep(0.05)
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        LocalUserSession.clear_instances()
+
+    assert all(isinstance(result, asyncio.CancelledError) for result in results)
+    (metric,) = (call.args[0] for call in collector.record_metric.call_args_list)
+    assert metric.error.error_type == STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
+    assert "q0" in metric.request_data

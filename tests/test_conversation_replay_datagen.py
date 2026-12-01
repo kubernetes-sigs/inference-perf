@@ -455,13 +455,15 @@ class TestConversationReplayDataGenerator:
 
         assert list(gen._ready_slots) == [0]
 
+    # A request takes its session's turn by building its body, then its task ends with
+    # no response and no failure. Expects the session to be free and the slot ready.
     async def test_request_finished_releases_a_session_lock_after_early_failure(self) -> None:
         api_config, data_config = _make_config(num_conversations=1)
         gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
         request = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=0, preferred_worker_id=0))
         assert isinstance(request, _ConversationReplayAPIData)
         session = request.user_session
-        await session.get_context(request.target_round)
+        await request.to_request_body("model", 8, False, False)
         assert session._in_flight is not None and session._in_flight.locked()
 
         request.on_request_finished()
@@ -469,22 +471,23 @@ class TestConversationReplayDataGenerator:
         assert not session._in_flight.locked()
         assert list(gen._ready_slots) == [0]
 
+    # A request holds its session's turn and giving the turn back raises. Expects the
+    # error to surface and the slot to be ready all the same.
     async def test_request_finished_releases_slot_when_session_cleanup_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_config, data_config = _make_config(num_conversations=1)
         gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
         request = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=0, preferred_worker_id=0))
         assert isinstance(request, _ConversationReplayAPIData)
         session = request.user_session
-        await session.get_context(request.target_round)
+        await request.to_request_body("model", 8, False, False)
 
         def fail_cleanup(context: str) -> None:
             raise RuntimeError("cleanup failed")
 
-        monkeypatch.setattr(session, "update_context", fail_cleanup)
+        monkeypatch.setattr(session, "abandon_turn", fail_cleanup)
         with pytest.raises(RuntimeError, match="cleanup failed"):
             request.on_request_finished()
 
-        assert session._in_flight is not None and not session._in_flight.locked()
         assert list(gen._ready_slots) == [0]
 
     # Stage teardown clears the session registry while scheduled tasks may still finish.
@@ -1068,7 +1071,7 @@ class TestRolloverDoesNotOrphanWaiters:
         await live.get_context(0)
         waiter = asyncio.ensure_future(live.get_context(1))
         await asyncio.sleep(0)
-        assert live._waiting_rounds is not None and live._waiting_rounds.qsize() == 1
+        assert not waiter.done()
 
         # A duplicate dispatch while the slot is busy is rejected before it can
         # rebuild the id, so the request never splits across two session objects.

@@ -90,36 +90,26 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
     """
 
     tool_call_latency_sec: float = 0.0
-    _bound_session: Optional[LocalUserSession] = PrivateAttr(default=None)
     _request_finished_callback: Optional[Callable[[], None]] = PrivateAttr(default=None)
 
-    def bind_request_finished(self, session: LocalUserSession, callback: Callable[[], None]) -> None:
-        self._bound_session = session
+    def bind_request_finished(self, callback: Callable[[], None]) -> None:
         self._request_finished_callback = callback
 
     def on_request_finished(self) -> None:
-        callback = self._request_finished_callback
-        if callback is None:
-            return
-        session = self._bound_session
-        self._request_finished_callback = None
-        self._bound_session = None
         try:
-            # Clean up the session this request was created against, not whatever the
-            # registry holds for its id now. Never look the id up here: a later stage
-            # re-primes the same id with a new object, so an id lookup would find that
-            # new session and release the lock a current request holds on it. A session
-            # whose stage was torn down needs no cleanup either, and resolving through
-            # the user_session property would resurrect the cleared id and make the next
-            # stage skip its re-prime.
-            if session is not None and session._in_flight is not None and session._in_flight.locked():
-                try:
-                    session.update_context(getattr(self, "_session_context", session.context))
-                finally:
-                    if session._in_flight.locked():
-                        session._in_flight.release()
+            # Gives back a turn this request still holds, to the session object it was
+            # taken from. Never look the id up here: a later stage re-primes the same id
+            # with a new object, so an id lookup would find that new session and release
+            # the lock a current request holds on it. A request that holds no turn needs
+            # no cleanup either, and resolving through the user_session property would
+            # resurrect an id that stage teardown cleared and make the next stage skip
+            # its re-prime.
+            super().on_request_finished()
         finally:
-            callback()
+            callback = self._request_finished_callback
+            self._request_finished_callback = None
+            if callback is not None:
+                callback()
 
     async def process_response(
         self,
@@ -142,7 +132,7 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
             await asyncio.sleep(self.tool_call_latency_sec)
 
         # Release the session lock by updating context (allows next turn).
-        self.user_session.update_context(self.prompt + self.model_response)
+        self._end_turn(self.prompt + self.model_response)
         return inference_info
 
     async def process_failure(
@@ -156,7 +146,7 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
         # On failure, release the lock without sleeping (no tool was called).
         inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
         self.update_inference_info(inference_info)
-        self.user_session.update_context(self._session_context)
+        self._end_turn()
         return inference_info
 
 
@@ -389,7 +379,7 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
                 target_round=round_num,
                 tool_call_latency_sec=latency,
             )
-            request.bind_request_finished(session, lambda: self._release_slot(conv_idx, data.stage_id))
+            request.bind_request_finished(lambda: self._release_slot(conv_idx, data.stage_id))
             # Hand the slot over only once the request exists: a failed
             # materialization must not consume a blueprint or skip a turn.
             if blueprint_index in self._available_blueprints:
