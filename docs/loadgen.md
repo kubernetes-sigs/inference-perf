@@ -120,6 +120,31 @@ sustain is limited, and a rate above `num_workers` times that limit shows up as
 a growing schedule delay. Give the load generator enough workers, and cores for
 them, for the highest rate in the sweep.
 
+### Ending rate stages at their planned end: hard stop
+
+By default a `constant` or `poisson` stage lasts until every scheduled request
+has finished, and `stage_teardown_grace_seconds` applies when a stage ends early
+(e.g., on a timeout, circuit breaker, or `stop_condition`/`stop_conditions`).
+With `hard_stop: true`, a stage ends at its planned end (`start + duration`, or
+`effective_duration` when `stop_condition`/`stop_conditions` is set), or
+immediately when a measured `stop_condition`/`stop_conditions` fires early:
+nothing more is sent and every request still in flight is cancelled at once with
+no teardown grace. Cancelled requests are reported under `cancelled` with error
+type `StageTeardownCancelled` (and in `requests.incomplete` of the benchmark
+report) and are kept out of latency statistics and the throughput window.
+
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 50
+    duration: 120
+  hard_stop: true
+```
+
+With `hard_stop`, workers check for the end of a stage at least every 20 ms, so
+requests in flight at the end are cancelled within about 20 ms of the deadline.
+
 ### Run with specific concurrency instead of QPS (Legacy approach)
 
 **Note: This approach is deprecated. Use the `concurrent` load type instead for better concurrency control.**
