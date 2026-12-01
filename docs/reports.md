@@ -17,6 +17,12 @@ adds `request_session_id` for the wire identity sent through
 `api.session_id_header_key`. Parent requests omit `request_session_id` because their
 wire identity is already the enclosing `session_id`.
 
+A request that carried a per-request SLO (see [Goodput](goodput.md#2-per-request-via-headers))
+has `ttft_slo_sec`, `tpot_slo_sec` or `request_latency_slo_sec` at the top level of its
+per-request entry, in seconds. They are written whatever `per_request_fields` is set to, and for
+failed and cancelled requests too, so goodput can be recomputed from this file, as
+[grouping by request label](analysis.md#grouping-by-request-label) does.
+
 ## Understanding the Report Structure
 
 Here is an example snippet from a `summary_lifecycle_metrics.json` report:

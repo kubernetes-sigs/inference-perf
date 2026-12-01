@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -44,6 +46,8 @@ async def test_simple_mock_client_benchmark():
 # OTel replay of the two sample chains (6 requests) against the mock server, with one span
 # attribute the traces carry and one they lack mapped to labels. Every per-request entry
 # records provider=openai and the missing attribute's fallback, tier=default.
+# `--analyze <report-dir> --analyze-group-by-labels provider` then writes label_slices.json with one
+# group, provider=openai, whose summary equals the run's summary_lifecycle_metrics.json.
 @pytest.mark.asyncio
 async def test_otel_replay_records_request_labels() -> None:
     config = {
@@ -78,6 +82,14 @@ async def test_otel_replay_records_request_labels() -> None:
     assert len(entries) == 6
     for entry in entries:
         assert entry["info"]["labels"] == {"provider": "openai", "tier": "default"}
+
+    analyze = await asyncio.create_subprocess_exec(
+        "inference-perf", "--analyze", str(result.work_dir), "--analyze-group-by-labels", "provider"
+    )
+    assert await analyze.wait() == 0
+    (group,) = json.loads((result.work_dir / "label_slices.json").read_text())
+    assert group.pop("labels") == {"provider": "openai"}
+    assert group == result.reports["summary_lifecycle_metrics.json"]
 
 
 # Two shared-prefix users in multi-turn chat against the mock server, three turns each
