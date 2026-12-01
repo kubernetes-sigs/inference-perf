@@ -509,7 +509,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--load.sweep.stage_duration` | int | Duration of each generated stage in seconds. |
 | `--load.sweep.saturation_percentile` | float | Percentile of observed request rates taken as the saturation point. |
 | `--load.num_workers` | int | Number of worker processes sending requests. Defaults to the cgroup-aware CPU count. |
-| `--load.worker_max_concurrency` | int | Maximum concurrent in-flight requests per worker. |
+| `--load.worker_max_concurrency` | int | Maximum concurrent in-flight requests per worker. Set to 0 for unlimited concurrency (open-loop dispatch) on constant, poisson, and trace_replay loads; ignored for concurrent loads (which size concurrency per stage), and not valid for trace_session_replay or batch loads. |
 | `--load.worker_max_tcp_connections` | int | Maximum TCP connections per worker. |
 | `--load.trace.file` | str | Path to the trace file to replay. |
 | `--load.trace.format` | Enum (AzurePublicDataset) | Format of the trace file. |
