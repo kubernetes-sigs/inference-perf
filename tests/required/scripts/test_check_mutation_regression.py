@@ -1313,6 +1313,229 @@ def test_main_reports_what_the_budget_did_not_reach(
     assert failure in capsys.readouterr().out
 
 
+# Writes a one-module project with a [tool.mutmut] table, commits it, and chdirs in: what a
+# whole-package run needs before run_mutmut, whose tests stub run_mutmut and the results read.
+def whole_package_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    repo = tmp_path / "repo"
+    write_tree(
+        repo,
+        {
+            "pyproject.toml": '[tool.mutmut]\nsource_paths = ["inference_perf"]\n',
+            "inference_perf/__init__.py": "",
+            "inference_perf/m.py": GT,
+            "tests/test_m.py": "from inference_perf.m import f\n\n\ndef test_f():\n    assert f(2)\n",
+        },
+    )
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    monkeypatch.chdir(repo)
+    return repo
+
+
+# None marks nothing to compare against: no path, a missing file, bytes that do not decode, unparseable
+# JSON, valid JSON that is not a map, an empty map, and a map holding more than statuses, like a PR
+# run's record. A results map counts survived, no tests and suspicious.
+def test_previous_surviving_reads_only_a_results_map(cmr: ModuleType, tmp_path: Path) -> None:
+    assert cmr.previous_surviving(None) is None
+    assert cmr.previous_surviving(str(tmp_path / "missing.json")) is None
+    (tmp_path / "binary.json").write_bytes(b"\xff")
+    assert cmr.previous_surviving(str(tmp_path / "binary.json")) is None
+    (tmp_path / "corrupt.json").write_text("{not json")
+    assert cmr.previous_surviving(str(tmp_path / "corrupt.json")) is None
+    (tmp_path / "list.json").write_text(json.dumps(["survived"]))
+    assert cmr.previous_surviving(str(tmp_path / "list.json")) is None
+    (tmp_path / "empty.json").write_text("{}")
+    assert cmr.previous_surviving(str(tmp_path / "empty.json")) is None
+    (tmp_path / "record.json").write_text(json.dumps({"failures": ["a rise"], "base": "origin/main"}))
+    assert cmr.previous_surviving(str(tmp_path / "record.json")) is None
+    statuses = {"m.x_f__mutmut_1": "survived", "m.x_f__mutmut_2": "no tests", "m.x_g__mutmut_1": "suspicious"}
+    (tmp_path / "results.json").write_text(json.dumps({**statuses, "m.x_g__mutmut_2": "killed"}))
+    assert cmr.previous_surviving(str(tmp_path / "results.json")) == 3
+
+
+# The budget runs out while mutating the whole package. The run still reads the partial results,
+# writes them to --output and the step summary as a floor with the not-reached count, withholds the
+# delta although a previous run is on disk, and exits 1 with an ::error naming the budget. The
+# exhausted stub spends BUDGET and the results stub goes back through it, so the read works only
+# because whole_package swaps the spent budget for an unlimited one first.
+def test_whole_package_reports_partial_results_when_the_budget_runs_out(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"inference_perf.m.x_f__mutmut_9": "survived"}))
+    output, summary = tmp_path / "mutation.json", tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["check", "--all", "--budget-minutes", "1", "--output", str(output), "--previous-results", str(previous)],
+    )
+
+    def exhausted(*a: object) -> tuple[str, bool]:
+        assert cmr.BUDGET.deadline is not None
+        cmr.BUDGET.deadline = time.monotonic()
+        raise cmr.BudgetExhausted()
+
+    monkeypatch.setattr(cmr, "run_mutmut", exhausted)
+    results = (
+        "inference_perf.m.x_f__mutmut_1: killed\n"
+        "inference_perf.m.x_f__mutmut_2: survived\n"
+        "inference_perf.m.x_g__mutmut_1: not checked\n"
+    )
+
+    def partial_results(*a: object) -> subprocess.CompletedProcess[str]:
+        cmr.BUDGET.limit(None)
+        return subprocess.CompletedProcess([""], 0, results, "")
+
+    monkeypatch.setattr(cmr, "mutmut", partial_results)
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert json.loads(output.read_text()) == {
+        "inference_perf.m.x_f__mutmut_1": "killed",
+        "inference_perf.m.x_f__mutmut_2": "survived",
+        "inference_perf.m.x_g__mutmut_1": "not checked",
+    }
+    report = summary.read_text()
+    assert "Ran out of the 1 minute budget while mutating the whole package." in report
+    assert "| `inference_perf.m` | 3 | 1 |" in report
+    assert "3 mutants, 1 surviving, 1 not reached." in report
+    assert "(previous run:" not in report
+    out = capsys.readouterr().out
+    assert "3 mutants, 1 surviving, 1 not reached." in out
+    assert "::error title=Nightly mutation::Ran out of the 1 minute budget" in out
+
+
+# The budget stop killed mutmut mid-write, so `mutmut results` exits 2 with a line of stderr and a
+# one-line table. The report keeps what stdout still held, the budget note names the failed read so
+# the short table cannot pass as everything the night settled, and the stderr tail lands in the log.
+def test_whole_package_notes_when_the_partial_results_read_fails(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    output, summary = tmp_path / "mutation.json", tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--budget-minutes", "1", "--output", str(output)])
+
+    def exhausted(*a: object) -> tuple[str, bool]:
+        raise cmr.BudgetExhausted()
+
+    monkeypatch.setattr(cmr, "run_mutmut", exhausted)
+    partial = "inference_perf.m.x_f__mutmut_1: killed\n"
+    monkeypatch.setattr(cmr, "mutmut", lambda *a: subprocess.CompletedProcess([""], 2, partial, "truncated meta"))
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert json.loads(output.read_text()) == {"inference_perf.m.x_f__mutmut_1": "killed"}
+    assert "Reading the partial results failed, so the table may be missing mutants." in summary.read_text()
+    assert "mutmut results failed after the budget stop (exit 2):\ntruncated meta" in capsys.readouterr().out
+
+
+# A full run with the previous night's results on disk: two survivors now against three before, so
+# the totals line carries the delta, and mutation.json holds every status for the next night.
+def test_whole_package_compares_against_the_previous_run(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    previous = tmp_path / "previous.json"
+    previous.write_text(
+        json.dumps(
+            {
+                "inference_perf.m.x_f__mutmut_1": "survived",
+                "inference_perf.m.x_f__mutmut_2": "no tests",
+                "inference_perf.m.x_g__mutmut_1": "suspicious",
+                "inference_perf.m.x_g__mutmut_2": "killed",
+            }
+        )
+    )
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--output", str(output), "--previous-results", str(previous)])
+    monkeypatch.setattr(cmr, "run_mutmut", lambda *a: ("", False))
+    results = (
+        "inference_perf.m.x_f__mutmut_1: survived\n"
+        "inference_perf.m.x_f__mutmut_2: survived\n"
+        "inference_perf.m.x_g__mutmut_1: killed\n"
+    )
+    monkeypatch.setattr(cmr, "mutmut", lambda *a: subprocess.CompletedProcess([""], 0, results, ""))
+
+    cmr.main()
+
+    out = capsys.readouterr().out
+    assert "| `inference_perf.m` | 3 | 2 |" in out
+    assert "3 mutants, 2 surviving (previous run: 3, delta -1)." in out
+    assert json.loads(output.read_text())["inference_perf.m.x_g__mutmut_1"] == "killed"
+
+
+# A full run with no previous artifact, as on the first night or after expiry: the totals line says
+# there is nothing to compare against instead of failing or showing a delta.
+def test_whole_package_says_when_there_is_no_previous_run(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    output = tmp_path / "mutation.json"
+    missing = tmp_path / "previous-results" / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--output", str(output), "--previous-results", str(missing)])
+    monkeypatch.setattr(cmr, "run_mutmut", lambda *a: ("", False))
+    results = "inference_perf.m.x_f__mutmut_1: survived\n"
+    monkeypatch.setattr(cmr, "mutmut", lambda *a: subprocess.CompletedProcess([""], 0, results, ""))
+
+    cmr.main()
+
+    assert "1 mutants, 1 surviving. No previous run to compare against." in capsys.readouterr().out
+
+
+# `mutmut run` finishes but `mutmut results` exits 2, as over a corrupted mutants directory. The run
+# fails like any MutationRunError, with the exit code and the stderr in the error output and no
+# mutation.json, instead of reporting an empty table as a clean night.
+def test_whole_package_fails_when_the_results_read_fails(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--output", str(output)])
+    monkeypatch.setattr(cmr, "run_mutmut", lambda *a: ("", False))
+    monkeypatch.setattr(cmr, "mutmut", lambda *a: subprocess.CompletedProcess([""], 2, "", "no state"))
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert not output.exists()
+    out = capsys.readouterr().out
+    assert "mutmut results failed in" in out
+    assert "(exit 2):\nno state" in out
+
+
+# One whole-package run with nothing stubbed: the pinned mutmut really mutates the one-function repo,
+# where one mutant survives f(2) and the other is killed, the delta reads previous.json, and
+# mutation.json carries the statuses a following night would compare against.
+def test_whole_package_runs_real_mutmut_end_to_end(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"inference_perf.m.x_f__mutmut_9": "survived"}))
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--output", str(output), "--previous-results", str(previous)])
+
+    cmr.main()
+
+    assert json.loads(output.read_text()) == {
+        "inference_perf.m.x_f__mutmut_1": "survived",
+        "inference_perf.m.x_f__mutmut_2": "killed",
+    }
+    out = capsys.readouterr().out
+    assert "| `inference_perf.m` | 2 | 1 |" in out
+    assert "2 mutants, 1 surviving (previous run: 1, delta +0)." in out
+
+
 # A test that reads the active mutant id and fails whenever one is set, except the id ending in
 # 999999999 that a fixed canary would use. It would kill every real mutant and still pass that
 # canary. A canary id picked at random each run fails it.
