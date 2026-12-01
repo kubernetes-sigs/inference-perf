@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union, cast
+from typing import Any, Dict, List, Literal, Optional, Union, cast
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -251,6 +251,15 @@ class OTelTraceReplayConfig(SessionReplayConfig):
     attribute_to_header_map: Optional[Dict[str, str]] = Field(None, description="Map OTel span attributes to HTTP headers")
     attribute_to_label_map: Optional[Dict[str, str]] = Field(
         None, description="Map OTel span attributes to metrics reporting labels"
+    )
+    # Only OTel traces can record the effort: native spans carry
+    # gen_ai.request.reasoning_effort, and the wire captures this config
+    # replays record it as reasoning_effort, reasoning.effort or
+    # output_config.effort. The other replay sources have nothing to forward,
+    # so the knob lives here instead of on SessionReplayConfig.
+    replay_request_params: List[Literal["reasoning_effort"]] = Field(
+        default_factory=list,
+        description="Recorded request parameters to replay when supported by the target API. Empty preserves default payloads.",
     )
     remote_cache_dir: Optional[str] = Field(
         None,
