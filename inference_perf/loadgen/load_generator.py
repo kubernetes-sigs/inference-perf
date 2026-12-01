@@ -19,6 +19,7 @@ from inference_perf.utils.request_queue import RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
 from inference_perf.apis import InferenceAPIData
+from inference_perf.apis.request_phase import watch_first_token
 from inference_perf.apis.user_session import LocalUserSession
 from inference_perf.client.batch.client import END_STATES, BatchClient
 from inference_perf.client.batch.job import run_batch_job
@@ -68,6 +69,7 @@ from types import FrameType
 import ctypes
 from itertools import islice
 import time
+from bisect import bisect_right
 import traceback
 import multiprocessing as mp
 from queue import Empty
@@ -296,8 +298,12 @@ class Worker(PreloadedForkServerProcess):
         teardown_grace_seconds: float = 120.0,
         crash_queue: Optional["mp.SimpleQueue[WorkerCrash]"] = None,
         ready_event: Optional[SyncEvent] = None,
+        streaming_requests_counter: Optional["Synchronized[int]"] = None,
     ):
         super().__init__(daemon=True)  # kill worker process if main process exit unexpected
+        # Requests in flight that have received their first token, shared like
+        # active_requests_counter. None leaves the phase untracked.
+        self.streaming_requests_counter = streaming_requests_counter
         self.id = id
         self.client = client
         self.request_queue = request_queue
@@ -416,6 +422,16 @@ class Worker(PreloadedForkServerProcess):
                     permit_acquired: bool,
                 ) -> None:
                     inflight = False
+                    streaming = False
+
+                    def first_token() -> None:
+                        nonlocal streaming
+                        if streaming or self.streaming_requests_counter is None:
+                            return
+                        with self.streaming_requests_counter.get_lock():
+                            self.streaming_requests_counter.value += 1
+                        streaming = True
+
                     try:
                         current_time = time.perf_counter()
                         sleep_time = request_time - current_time
@@ -483,6 +499,7 @@ class Worker(PreloadedForkServerProcess):
                             self.active_requests_counter.value += 1
                             inflight = True
 
+                        watch_first_token(first_token)
                         await self.client.process_request(request_data, stage_id, request_time, lora_adapter)
                     except CancelledError:
                         pass
@@ -493,6 +510,9 @@ class Worker(PreloadedForkServerProcess):
                         with self.active_requests_counter.get_lock():
                             if inflight:
                                 self.active_requests_counter.value -= 1
+                        if streaming and self.streaming_requests_counter is not None:
+                            with self.streaming_requests_counter.get_lock():
+                                self.streaming_requests_counter.value -= 1
                         try:
                             request_data.on_request_finished()
                         except Exception:
@@ -730,6 +750,12 @@ class LoadGenerator:
         # counter the workers maintain; the in-process run() path counts locally.
         self._active_requests_counter: Optional["Synchronized[int]"] = None
         self._local_in_flight = 0
+        # Of those, the ones that have received their first token.
+        self._streaming_requests_counter: Optional["Synchronized[int]"] = None
+        self._local_streaming = 0
+        # The running rate stage's scheduled send times, in order, and its finished counter:
+        # what queued is derived from. None between stages and for stages with no send schedule.
+        self._stage_schedule: Optional[Tuple[List[float], "Synchronized[int]"]] = None
         # The in-process run() path has no worker counters to sample, so it
         # keeps its own. Reset per stage, like the shared ones.
         self._local_finished = 0
@@ -804,16 +830,51 @@ class LoadGenerator:
             return int(self._active_requests_counter.value)
         return self._local_in_flight
 
+    def requests_by_phase(self) -> Dict[str, int]:
+        """Requests this run is holding, sampled live, by phase.
+
+        ``waiting`` and ``streaming`` split the requests in flight on whether the
+        first token has arrived. ``queued`` is the requests of the running stage
+        that are due by their schedule and not yet sent: those due, less those
+        finished or in flight. It is 0 where there is no send schedule to be
+        behind: concurrent and session stages, and the in-process path.
+        """
+        in_flight = self.in_flight_requests()
+        if self._streaming_requests_counter is not None:
+            streaming = int(self._streaming_requests_counter.value)
+        else:
+            streaming = self._local_streaming
+        # the two counters are read one after the other, so clamp rather than report a negative phase
+        streaming = max(0, min(streaming, in_flight))
+        queued = 0
+        stage_schedule = self._stage_schedule
+        if stage_schedule is not None:
+            schedule, finished = stage_schedule
+            due = bisect_right(schedule, time.perf_counter())
+            queued = max(0, due - int(finished.value) - in_flight)
+        return {"queued": queued, "waiting": in_flight - streaming, "streaming": streaming}
+
     def stage_count(self) -> int:
         """Stages this run executes, sampled live: a sweep replaces them after preprocess."""
         return len(self.stages)
 
     async def _track_in_flight(self, request: Awaitable[None]) -> None:
         self._local_in_flight += 1
+        streaming = False
+
+        def first_token() -> None:
+            nonlocal streaming
+            if not streaming:
+                streaming = True
+                self._local_streaming += 1
+
+        watch_first_token(first_token)
         try:
             await request
         finally:
             self._local_in_flight -= 1
+            if streaming:
+                self._local_streaming -= 1
             self._local_finished += 1
 
     def _stage_started(self, context: StageContext) -> None:
@@ -1635,6 +1696,7 @@ class LoadGenerator:
             teardown_grace_seconds=dead.teardown_grace_seconds,
             crash_queue=dead.crash_queue,
             ready_event=MP_CONTEXT.Event(),
+            streaming_requests_counter=dead.streaming_requests_counter,
         )
 
     async def run_stage(
@@ -1700,52 +1762,63 @@ class LoadGenerator:
         # requests only ever land on workers that hold a share of it.
         active_workers = self._active_worker_count(concurrency_level)
 
-        for _ in range(num_requests):
-            request_data = next(data_generator)
-            request_data.stage_id = stage_id
-            lora_adapter = self._get_lora_adapter()
-            worker_id = request_data.preferred_worker_id
-            if worker_id >= 0:
-                worker_id = worker_id % active_workers
-            request_queue.put(
-                RequestQueueData(stage_id, request_data, next(time_generator), lora_adapter),
-                worker_id,
-            )
+        # A concurrent stage sends as slots free up, so it has no schedule to fall behind.
+        schedule: Optional[List[float]] = [] if concurrency_level is None else None
+        if schedule is not None:
+            self._stage_schedule = (schedule, finished_requests_counter)
 
-        # Wait until all requests are finished processing
         stage_task = None
-        if progress_ctx:
-            stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
-
         stage_status = StageStatus.RUNNING
-        while finished_requests_counter.value < num_requests:
-            if timeout and start_time + timeout < time.perf_counter():
-                logger.info(f"Loadgen timed out after {timeout:0.2f}s")
-                stage_status = StageStatus.TIMED_OUT
-                break
-            if self.interrupt_sig:
-                logger.info("Loadgen interrupted by a signal")
-                stage_status = StageStatus.INTERRUPTED
-                break
-            if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
-                logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, exit the stage.')
-                stage_status = StageStatus.FAILED
-                break
-            if self.workers and len([w for w in self.workers if w.is_alive()]) < self.num_workers:
-                failures = collect_worker_failures(self.workers, self.worker_crash_queue)
-                for failure in failures:
-                    logger.error("%s", failure.describe())
-                self.worker_failures.extend(failures)
-                if not failures:
-                    logger.error("A worker process died unexpectedly and left no exit status behind!")
-                stage_status = StageStatus.FAILED  # Trigger cleanup
-                break
-            await sleep(1)
-            if progress_ctx:
-                progress_ctx.refresh()
+        try:
+            for _ in range(num_requests):
+                request_data = next(data_generator)
+                request_data.stage_id = stage_id
+                lora_adapter = self._get_lora_adapter()
+                worker_id = request_data.preferred_worker_id
+                if worker_id >= 0:
+                    worker_id = worker_id % active_workers
+                scheduled_time = next(time_generator)
+                if schedule is not None:
+                    schedule.append(scheduled_time)
+                request_queue.put(
+                    RequestQueueData(stage_id, request_data, scheduled_time, lora_adapter),
+                    worker_id,
+                )
 
-        if stage_task:
-            stage_task.close()
+            # Wait until all requests are finished processing
+            if progress_ctx:
+                stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
+
+            while finished_requests_counter.value < num_requests:
+                if timeout and start_time + timeout < time.perf_counter():
+                    logger.info(f"Loadgen timed out after {timeout:0.2f}s")
+                    stage_status = StageStatus.TIMED_OUT
+                    break
+                if self.interrupt_sig:
+                    logger.info("Loadgen interrupted by a signal")
+                    stage_status = StageStatus.INTERRUPTED
+                    break
+                if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
+                    logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, exit the stage.')
+                    stage_status = StageStatus.FAILED
+                    break
+                if self.workers and len([w for w in self.workers if w.is_alive()]) < self.num_workers:
+                    failures = collect_worker_failures(self.workers, self.worker_crash_queue)
+                    for failure in failures:
+                        logger.error("%s", failure.describe())
+                    self.worker_failures.extend(failures)
+                    if not failures:
+                        logger.error("A worker process died unexpectedly and left no exit status behind!")
+                    stage_status = StageStatus.FAILED  # Trigger cleanup
+                    break
+                await sleep(1)
+                if progress_ctx:
+                    progress_ctx.refresh()
+        finally:
+            if stage_task:
+                stage_task.close()
+            # Whatever is still unsent is dropped at teardown, not sent late.
+            self._stage_schedule = None
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
@@ -1915,6 +1988,8 @@ class LoadGenerator:
         active_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
         skipped_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
         self._active_requests_counter = active_requests_counter
+        streaming_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
+        self._streaming_requests_counter = streaming_requests_counter
         request_phase: SyncEvent = MP_CONTEXT.Event()
         stop_signal: SyncEvent = MP_CONTEXT.Event()
         cancel_signal: SyncEvent = MP_CONTEXT.Event()
@@ -1966,6 +2041,7 @@ class LoadGenerator:
                     teardown_grace_seconds=self.teardown_grace_seconds,
                     crash_queue=self.worker_crash_queue,
                     ready_event=MP_CONTEXT.Event(),
+                    streaming_requests_counter=streaming_requests_counter,
                 )
             )
             self.workers[-1].start()

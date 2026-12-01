@@ -118,6 +118,7 @@ def _wired_loadgen(load_config: LoadConfig, datagen: BaseGenerator) -> Tuple[Loa
         RunContext(
             config=Config(load=load_config),
             in_flight_requests=loadgen.in_flight_requests,
+            requests_by_phase=loadgen.requests_by_phase,
             stage_count=loadgen.stage_count,
         )
     )
