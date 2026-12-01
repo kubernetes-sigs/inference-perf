@@ -55,8 +55,11 @@ server that recorded arrivals independently would be strictly stronger and
 this test can be retargeted at one later without changing its assertions.
 """
 
+import json
 import re
 import statistics
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -67,6 +70,8 @@ from utils.load_shape import (
     arrival_bin_counts,
     assert_arrivals_spread,
     assert_delivered_concurrency,
+    assert_session_events_run_in_order,
+    assert_session_starts_follow_rate,
     fraction_at_level,
     inflight_segments,
     max_inflight,
@@ -74,6 +79,7 @@ from utils.load_shape import (
     observed_send_rate,
     plateau_window,
     rate_tolerance,
+    session_intervals,
     spread_tolerance,
 )
 from utils.net import get_free_port
@@ -716,6 +722,238 @@ async def test_conversation_replay_covers_the_pool_below_concurrency():
     assert by_worker[0].isdisjoint(by_worker[1]), "a blueprint was dispatched by both workers"
 
 
+# --- Session replay (#824). --------------------------------------------------
+# trace_session_replay is the load type every shipped agentic config uses, and
+# the pool that holds `concurrent_sessions` in flight was only unit-tested
+# against a client double. These run it against the sim.
+#
+# The corpus is written per test: identical sessions, each a chain of events
+# with no recorded wait between them, so a session is on the wire from its
+# first request to its last and how long it lasts is known.
+
+# Events in each session's chain.
+EVENTS_PER_SESSION = 3
+
+# Taken off each session's end before sessions in flight are counted: the pool
+# frees a slot just before the client stamps the last request's end_time (see
+# session_intervals). Measured handoffs against the sim are 1ms to 2ms.
+SESSION_RELEASE_LEAD = 0.01
+
+
+# Writes `sessions` OTel trace files into `directory`, one session each: a chat
+# of `EVENTS_PER_SESSION` turns where each span starts the moment the previous
+# one ends, so the replay graph is a chain with no wait between events.
+def _write_chain_traces(directory: Path, sessions: int) -> None:
+    recorded_at = datetime(2026, 1, 1, 10, 0, 0)
+    for session in range(sessions):
+        trace_id = f"chain_{session:03d}"
+        messages: list[dict[str, str]] = []
+        spans = []
+        for event in range(EVENTS_PER_SESSION):
+            messages = [*messages, {"role": "user", "content": f"Question {event} of session {session}."}]
+            answer = f"Answer {event}."
+            spans.append(
+                {
+                    "trace_id": trace_id,
+                    "span_id": f"event_{event}",
+                    "parent_span_id": None,
+                    "name": "chat gpt-4",
+                    "kind": "SPAN_KIND_INTERNAL",
+                    "start_time": (recorded_at + timedelta(seconds=event)).isoformat(timespec="microseconds"),
+                    "end_time": (recorded_at + timedelta(seconds=event + 1)).isoformat(timespec="microseconds"),
+                    "attributes": {
+                        "gen_ai.operation.name": "chat",
+                        "gen_ai.provider.name": "openai",
+                        "gen_ai.request.model": "gpt-4",
+                        # Replay sizes the request from the recorded usage, so this is what
+                        # pins every response at OUTPUT_TOKENS and every request at about 375ms.
+                        "gen_ai.usage.output_tokens": OUTPUT_TOKENS,
+                        "gen_ai.input.messages": json.dumps(messages),
+                        "gen_ai.output.text": answer,
+                    },
+                    "resource_attributes": {"service.name": "test-service"},
+                    "status": {"code": 1, "message": ""},
+                }
+            )
+            messages = [*messages, {"role": "assistant", "content": answer}]
+        trace = {
+            "trace_id": trace_id,
+            "span_count": EVENTS_PER_SESSION,
+            "collected_at": recorded_at.isoformat(),
+            "spans": spans,
+        }
+        (directory / f"{trace_id}.json").write_text(json.dumps(trace))
+
+
+# One trace_session_replay stage over the traces in `trace_directory`, with the
+# given `stage` block, worker count and per-worker request permits.
+def _session_stage_config(
+    sim: LLMDInferenceSimRunner,
+    model_name: str,
+    model_path: str,
+    trace_directory: Path,
+    stage: dict,
+    num_workers: int,
+    worker_max_concurrency: int,
+) -> dict:
+    return {
+        "data": {
+            "type": "otel_trace_replay",
+            "otel_trace_replay": {
+                "trace_directory": str(trace_directory),
+                "use_static_model": True,
+                "static_model_name": model_name,
+            },
+        },
+        "load": {
+            "type": "trace_session_replay",
+            "stages": [stage],
+            "num_workers": num_workers,
+            "worker_max_concurrency": worker_max_concurrency,
+        },
+        "api": {"type": "chat", "streaming": True},
+        "server": _server_block(sim, model_name),
+        "tokenizer": {"pretrained_model_name_or_path": str(model_path)},
+        "report": {
+            "request_lifecycle": {
+                "summary": True,
+                "per_stage": True,
+                "per_request": True,
+            },
+        },
+    }
+
+
+# 40 sessions of 3 chained events, concurrent_sessions 4, 2 workers with ample permits.
+# Pins all 120 requests succeeding, sessions in flight never above 4 and within half a
+# slot of 4 on the plateau, and each session's events sent in chain order, one at a time.
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+async def test_session_replay_holds_concurrent_sessions(tmp_path: Path):
+    """A session stage must hold `concurrent_sessions` sessions in flight and honor each session's chain.
+
+    Sessions in flight are reconstructed from the per-request timestamps
+    grouped by session id (`session_intervals`), not read from the session
+    report, so the pool is checked from the wire.
+    """
+    model_name = TEST_MODEL_NAME
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+    sessions, concurrent_sessions = 40, 4
+    _write_chain_traces(tmp_path, sessions)
+
+    async with LLMDInferenceSimRunner(model_name, *_pinned_latency_sim_args(), port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(
+            _session_stage_config(
+                sim,
+                model_name,
+                model_path,
+                tmp_path,
+                {"concurrent_sessions": concurrent_sessions},
+                num_workers=2,
+                worker_max_concurrency=100,
+            ),
+            timeout_sec=180,
+        )
+
+    entries = assert_successful_run(result, sessions * EVENTS_PER_SESSION)
+    # The fixture pins the response length, and with it how long a session lasts.
+    assert {request_body(entry)["max_tokens"] for entry in entries} == {OUTPUT_TOKENS}
+    intervals = session_intervals(entries, release_lead=SESSION_RELEASE_LEAD)
+    assert len(intervals) == sessions
+
+    assert_delivered_concurrency(intervals, concurrent_sessions)
+    assert_session_events_run_in_order(entries, EVENTS_PER_SESSION)
+
+
+# 24 sessions of 3 chained events, concurrent_sessions 4, one worker with 2 request permits.
+# Pins all 72 requests succeeding, requests in flight never above 2 and within half a slot
+# of 2, and sessions in flight peaking at exactly 4 and averaging above 2.5.
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+async def test_session_replay_request_permits_cap_requests_not_sessions(tmp_path: Path):
+    """`worker_max_concurrency` below `concurrent_sessions` caps requests, and the pool still admits its sessions.
+
+    Since #901 an event takes a permit only when it is ready to send, so a
+    session that is waiting holds none. With 2 permits and 4 sessions the pool
+    admits 4, two of them send at a time, and the other two wait their turn.
+
+    Sessions in flight are not held to `concurrent_sessions` on average.
+    Measured from the wire, a session whose first request is still queued for a
+    permit has not started, so the average comes out near 3.3 of 4 here, and
+    how far below the configured value it falls depends on the ratio of permits
+    to sessions. What is pinned is that the pool admits more sessions than
+    there are permits: the peak reaches 4 and the average stays above
+    permits + 0.5. A pool held back to the permits would sit at 2.
+    """
+    model_name = TEST_MODEL_NAME
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+    sessions, concurrent_sessions, permits = 24, 4, 2
+    _write_chain_traces(tmp_path, sessions)
+
+    async with LLMDInferenceSimRunner(model_name, *_pinned_latency_sim_args(), port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(
+            _session_stage_config(
+                sim,
+                model_name,
+                model_path,
+                tmp_path,
+                {"concurrent_sessions": concurrent_sessions},
+                num_workers=1,
+                worker_max_concurrency=permits,
+            ),
+            timeout_sec=180,
+        )
+
+    entries = assert_successful_run(result, sessions * EVENTS_PER_SESSION)
+
+    assert_delivered_concurrency(entries, permits)
+
+    intervals = session_intervals(entries, release_lead=SESSION_RELEASE_LEAD)
+    segments = inflight_segments(intervals)
+    peak_sessions = max_inflight(segments)
+    assert peak_sessions == concurrent_sessions, (
+        f"sessions in flight peaked at {peak_sessions}, the pool should admit concurrent_sessions={concurrent_sessions}"
+    )
+    mean_sessions = mean_inflight(segments, plateau_window(intervals, concurrent_sessions))
+    assert mean_sessions > permits + 0.5, (
+        f"sessions in flight averaged {mean_sessions:.3f}, no more than the {permits} request permits allow: "
+        f"waiting sessions are being held out of the pool"
+    )
+    assert_session_events_run_in_order(entries, EVENTS_PER_SESSION)
+
+
+# 12 sessions of 3 chained events at session_rate 4 per second, concurrent_sessions 16
+# so the pool never holds one back. Pins all 36 requests succeeding and every session
+# starting within a 100ms band of its slot on a 4 per second schedule.
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+async def test_session_replay_respects_session_rate(tmp_path: Path):
+    """`session_rate` must bound how fast sessions start when the pool has room for all of them."""
+    model_name = TEST_MODEL_NAME
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+    sessions, session_rate = 12, 4.0
+    _write_chain_traces(tmp_path, sessions)
+
+    async with LLMDInferenceSimRunner(model_name, *_pinned_latency_sim_args(), port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(
+            _session_stage_config(
+                sim,
+                model_name,
+                model_path,
+                tmp_path,
+                {"concurrent_sessions": 16, "session_rate": session_rate},
+                num_workers=2,
+                worker_max_concurrency=100,
+            ),
+            timeout_sec=180,
+        )
+
+    entries = assert_successful_run(result, sessions * EVENTS_PER_SESSION)
+    assert len(session_intervals(entries)) == sessions
+
+    assert_session_starts_follow_rate(entries, session_rate)
+
+
 # --- Helper self-tests: prove the assertions can actually fail. -------------
 # Same guard as the golden accuracy suite: a load-shape assertion that cannot
 # go red is worse than no assertion, because it reads as coverage. These run
@@ -1057,3 +1295,109 @@ def test_blueprint_check_rejects_a_missing_stage() -> None:
 def test_conversation_slot_rejects_invalid_ids(session_id: str) -> None:
     with pytest.raises(AssertionError, match="unexpected conversation"):
         _conversation_slot(session_id)
+
+
+# --- Helper self-tests for the session replay assertions. --------------------
+
+
+# `sessions` sessions named s0, s1, ... Session k starts `spacing` seconds after
+# session k-1 and sends `events` requests of 1s each, back to back, in chain order.
+def _session_entries(sessions: int, events: int, spacing: float) -> list[dict]:
+    return [
+        {
+            "session_id": f"s{session}",
+            "start_time": session * spacing + event,
+            "end_time": session * spacing + event + 1.0,
+            "info": {"graph_event_id": f"event_{event:03d}_turn"},
+        }
+        for session in range(sessions)
+        for event in range(events)
+    ]
+
+
+# Two sessions of 3 back-to-back 1s requests, the second starting 10s after the
+# first. Pins one interval per session, from its first start to its last end.
+def test_session_intervals_span_first_start_to_last_end():
+    intervals = session_intervals(_session_entries(2, 3, spacing=10.0))
+    assert intervals == [{"start_time": 0.0, "end_time": 3.0}, {"start_time": 10.0, "end_time": 13.0}]
+
+
+# Two 1s sessions, the second starting exactly when the first ends, counted with
+# a 0.25s release lead. Pins each end moved 0.25s earlier, and never before the start.
+def test_session_intervals_take_the_release_lead_off_the_end():
+    entries = _session_entries(2, 1, spacing=1.0)
+    assert session_intervals(entries, release_lead=0.25) == [
+        {"start_time": 0.0, "end_time": 0.75},
+        {"start_time": 1.0, "end_time": 1.75},
+    ]
+    assert session_intervals(entries, release_lead=5.0)[0] == {"start_time": 0.0, "end_time": 0.0}
+
+
+# A run with no entries, and an entry with no session_id: every session helper
+# refuses both rather than passing on nothing or grouping under a made-up session.
+@pytest.mark.parametrize(
+    "entries, error", [([], "no request entries"), ([{"start_time": 0.0, "end_time": 1.0}], "no session_id")]
+)
+def test_session_helpers_refuse_a_run_they_cannot_group(entries: list[dict], error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        session_intervals(entries)
+    with pytest.raises(ValueError, match=error):
+        assert_session_events_run_in_order(entries, 3)
+    with pytest.raises(ValueError, match=error):
+        assert_session_starts_follow_rate(entries, 4.0)
+
+
+# Back-to-back events pass. An event that starts 0.5s before its predecessor
+# ends, and a session with 2 events of a 3-event chain, are both rejected.
+def test_session_event_order_check_rejects_overlap_and_a_short_session():
+    entries = _session_entries(1, 3, spacing=0.0)
+    assert_session_events_run_in_order(entries, 3)
+
+    overlapping = [dict(entry) for entry in entries]
+    overlapping[1]["start_time"] -= 0.5
+    with pytest.raises(AssertionError, match="before its predecessor ended"):
+        assert_session_events_run_in_order(overlapping, 3)
+
+    with pytest.raises(AssertionError, match="sent 2 requests"):
+        assert_session_events_run_in_order(entries[:2], 3)
+
+
+# A session that sends its 3 events one at a time but as event 2, 0, 1. Pins
+# that it is rejected: no two requests overlap, and the chain order is still wrong.
+def test_session_event_order_check_rejects_events_sent_out_of_chain_order():
+    entries = _session_entries(1, 3, spacing=0.0)
+    for entry, event in zip(entries, (2, 0, 1), strict=True):
+        entry["info"] = {"graph_event_id": f"event_{event:03d}_turn"}
+
+    with pytest.raises(AssertionError, match="out of chain order"):
+        assert_session_events_run_in_order(entries, 3)
+
+
+# 8 sessions against a 4/s check. Started 0.25s apart they pass. Started 0.1s
+# apart (too fast), 0.3s apart (3.3/s, too slow) and 1s apart they are rejected.
+@pytest.mark.parametrize("spacing, follows", [(0.25, True), (0.1, False), (0.3, False), (1.0, False)])
+def test_session_rate_check_rejects_a_rate_that_is_too_fast_or_too_slow(spacing: float, follows: bool) -> None:
+    entries = _session_entries(8, 1, spacing=spacing)
+    if follows:
+        assert_session_starts_follow_rate(entries, 4.0)
+        return
+    with pytest.raises(AssertionError, match="do not follow"):
+        assert_session_starts_follow_rate(entries, 4.0)
+
+
+# 12 sessions: the first at 0s and the other 11 together at 2.75s, the slot of
+# the last one at 4/s. Pins that the burst is rejected although no session is early.
+def test_session_rate_check_rejects_a_burst_that_ends_on_schedule():
+    entries = _session_entries(1, 1, spacing=0.0)
+    entries += [
+        {**entry, "session_id": f"late{k}", "start_time": 2.75, "end_time": 3.75} for k, entry in enumerate(entries * 11)
+    ]
+
+    with pytest.raises(AssertionError, match="do not follow"):
+        assert_session_starts_follow_rate(entries, 4.0)
+
+
+# One session cannot show a rate: the check refuses it rather than passing.
+def test_session_rate_check_refuses_a_single_session():
+    with pytest.raises(ValueError, match="at least 2 sessions"):
+        assert_session_starts_follow_rate(_session_entries(1, 3, spacing=0.0), 4.0)

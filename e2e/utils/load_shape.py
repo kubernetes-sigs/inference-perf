@@ -34,6 +34,7 @@ Limits, stated once so callers do not overclaim:
 """
 
 import math
+from itertools import pairwise
 from typing import Any, Dict, List, Sequence, Tuple
 
 # Piecewise-constant in-flight count: (segment start, segment end, in-flight).
@@ -271,4 +272,100 @@ def assert_delivered_concurrency(entries: Sequence[Dict[str, Any]], concurrency:
     assert mean >= concurrency - slack, (
         f"delivered concurrency averaged {mean:.3f} over the plateau, below the configured {concurrency} "
         f"by more than {slack} (only {held:.1%} of plateau time was spent at exactly {concurrency})"
+    )
+
+
+def _requests_by_session(entries: Sequence[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Each session's requests in start order. Refuses a run with no requests or a request with no session."""
+    if not entries:
+        raise ValueError("no request entries")
+    by_session: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in entries:
+        session_id = entry.get("session_id")
+        if session_id is None:
+            raise ValueError("request entry has no session_id")
+        by_session.setdefault(str(session_id), []).append(entry)
+    for requests in by_session.values():
+        requests.sort(key=lambda e: float(e["start_time"]))
+    return by_session
+
+
+def session_intervals(entries: Sequence[Dict[str, Any]], *, release_lead: float = 0.0) -> List[Dict[str, float]]:
+    """One start/end pair per session: its first request start to its last request end.
+
+    The pairs have the shape of per-request entries, so ``inflight_segments``,
+    ``plateau_window`` and ``assert_delivered_concurrency`` read them as they
+    read requests and report sessions in flight.
+
+    A session counts as in flight between its requests too. For a session
+    whose events follow each other with no recorded wait that gap is the
+    handoff from one event to the next. A session whose requests queue for a
+    worker permit still counts while it queues: this is the pool's view of an
+    active session, seen from the wire.
+
+    ``release_lead`` is taken off each session's end. The pool frees a
+    session's slot when the last response has been processed, and the client
+    stamps that request's ``end_time`` just after. The next session can
+    therefore reach the wire on another worker a moment before that stamp, and
+    without the allowance an exact upper bound on sessions in flight would
+    count the handoff as one session too many.
+    """
+    intervals = []
+    for requests in _requests_by_session(entries).values():
+        start = float(requests[0]["start_time"])
+        end = max(float(request["end_time"]) for request in requests)
+        intervals.append({"start_time": start, "end_time": max(start, end - release_lead)})
+    return intervals
+
+
+def assert_session_events_run_in_order(entries: Sequence[Dict[str, Any]], events_per_session: int) -> None:
+    """Every session sends its ``events_per_session`` events in chain order, each after the one before it ended.
+
+    For sessions that are a chain of events, where each event depends on the
+    previous one. Checked on the wire: a successor that starts before its
+    predecessor's response is complete could not have used that response.
+
+    The chain order is read from ``info.graph_event_id``, which replay numbers
+    by position in the session (``event_000_...``, ``event_001_...``). Without
+    it, events sent one at a time in the wrong order would pass.
+    """
+    for session_id, requests in _requests_by_session(entries).items():
+        assert len(requests) == events_per_session, (
+            f"session {session_id} sent {len(requests)} requests, its chain has {events_per_session}"
+        )
+        event_ids = [str(request["info"]["graph_event_id"]) for request in requests]
+        assert event_ids == sorted(event_ids), f"session {session_id} sent its events out of chain order: {event_ids}"
+        for earlier, later in pairwise(requests):
+            assert float(later["start_time"]) >= float(earlier["end_time"]), (
+                f"session {session_id}: a request started at {later['start_time']}, "
+                f"before its predecessor ended at {earlier['end_time']}"
+            )
+
+
+def assert_session_starts_follow_rate(entries: Sequence[Dict[str, Any]], session_rate: float, *, band: float = 0.1) -> None:
+    """Sessions start on a schedule of ``session_rate`` per second, each within ``band`` seconds of its slot.
+
+    Session k (from 0, in start order) has the slot ``k / session_rate``. Each
+    start is compared with its slot, and the largest and smallest difference
+    may be no more than ``band`` apart. One number bounds every way the rate
+    can be missed: sessions started too fast or in a burst fall behind their
+    slots less and less, and a rate that is too slow falls behind more and more.
+
+    No session is the reference. Anchoring on session 0 would read a slow first
+    request, which is the first one its worker sends, as every later session
+    being early.
+
+    The band covers the time between the load generator releasing a session
+    and its first request reaching the wire, which differs from session to
+    session by about 20ms against the sim. Over n sessions it lets through a
+    rate off by ``band * session_rate / (n - 1)``, about 4% for 12 sessions at 4/s.
+    """
+    starts = sorted(interval["start_time"] for interval in session_intervals(entries))
+    if len(starts) < 2:
+        raise ValueError(f"need at least 2 sessions to check a rate, got {len(starts)}")
+    lateness = [start - k / session_rate for k, start in enumerate(starts)]
+    spread = max(lateness) - min(lateness)
+    assert spread <= band, (
+        f"session starts do not follow {session_rate}/s: against their slots they are spread over {spread:.3f}s, "
+        f"more than the {band}s band (start offsets {[round(start - starts[0], 3) for start in starts]})"
     )
