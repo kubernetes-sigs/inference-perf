@@ -66,7 +66,6 @@ class LocalUserSession:
         self.history = []
         self._current_round = 0
         self._in_flight: Optional[asyncio.Lock] = None
-        self._waiting_rounds: Optional[asyncio.Queue[asyncio.Future[bool]]] = None
         # Truncation warnings fire once per session; a per-request log would flood a full run.
         self._warned_empty_budget: bool = False
         self._warned_system_prompt_dropped: bool = False
@@ -81,28 +80,23 @@ class LocalUserSession:
     def clear_instances(cls) -> None:
         cls._instances.clear()
 
+    @property
+    def _derives_context_from_history(self) -> bool:
+        # Such a session rebuilds its context from its history each time a response is
+        # stored. Any other session's context is the last response, verbatim.
+        return bool(self._accumulates_history and self.tokenizer and self.max_model_len)
+
     def _ensure_initialized(self) -> None:
         if self._in_flight is None:
             self._in_flight = asyncio.Lock()
-        if self._waiting_rounds is None:
-            self._waiting_rounds = asyncio.Queue()
 
     async def get_context(self, round: int) -> str:
+        """Wait for the session's turn, take it, and return the conversation so far."""
         self._ensure_initialized()
-        assert self._waiting_rounds is not None
         assert self._in_flight is not None
-
-        if not self._waiting_rounds.empty() or self._in_flight.locked():
-            future: asyncio.Future[bool] = asyncio.Future()
-            self._waiting_rounds.put_nowait(future)
-            try:
-                await future
-            except asyncio.CancelledError:
-                # Woken, then cancelled before it could take the turn: pass the wake-up
-                # on, or the turns queued behind this one are never woken.
-                if future.done() and not future.cancelled():
-                    self._wake_next_turn()
-                raise
+        # The lock is the queue: asyncio.Lock hands the turn over in arrival order, skips
+        # a waiter that was cancelled, and passes the turn on when a waiter is cancelled
+        # after it was woken.
         await self._in_flight.acquire()
         self._current_round += 1
         return self.context
@@ -117,7 +111,9 @@ class LocalUserSession:
             self.release_turn()
 
     def _store_response(self, response: str) -> None:
-        if self._accumulates_history and self.tokenizer and self.max_model_len:
+        # The tokenizer and max_model_len checks repeat what the property already
+        # established; they are here to narrow the Optional types for the body.
+        if self._derives_context_from_history and self.tokenizer and self.max_model_len:
             if self._preserves_initial_prompt_boundary:
                 prefix = self.system_prompt + "".join(self.history)
                 turn_content = response[len(prefix) :]
@@ -165,29 +161,18 @@ class LocalUserSession:
         nothing to restore; replaying ``context`` through update_context would append its
         tail to the history as if it were a new turn.
         """
-        if not (self._accumulates_history and self.tokenizer and self.max_model_len):
+        if not self._derives_context_from_history:
             self.context = context
         self.release_turn()
 
     def release_turn(self) -> None:
-        """Give the turn back and wake the next waiting turn."""
+        """Give the turn back, which hands it to the next waiting turn."""
         self._ensure_initialized()
         assert self._in_flight is not None
-        self._wake_next_turn()
         # Release defensively: release() on a lock that is not held raises
         # RuntimeError("Lock is not acquired."). Skip if already released.
         if self._in_flight.locked():
             self._in_flight.release()
-
-    def _wake_next_turn(self) -> None:
-        assert self._waiting_rounds is not None
-        # A waiter cancelled in get_context leaves a finished future in the queue; it
-        # cannot be woken and must not use up the wake-up.
-        while not self._waiting_rounds.empty():
-            future = self._waiting_rounds.get_nowait()
-            if not future.done():
-                future.set_result(True)
-                break
 
 
 class UserSessionCompletionAPIData(CompletionAPIData):
