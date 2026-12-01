@@ -80,7 +80,6 @@ class LocalUserSession:
     def clear_instances(cls) -> None:
         cls._instances.clear()
 
-    @property
     def _derives_context_from_history(self) -> bool:
         # Such a session rebuilds its context from its history each time a response is
         # stored. Any other session's context is the last response, verbatim.
@@ -111,9 +110,9 @@ class LocalUserSession:
             self.release_turn()
 
     def _store_response(self, response: str) -> None:
-        # The tokenizer and max_model_len checks repeat what the property already
+        # The tokenizer and max_model_len checks repeat what the method already
         # established; they are here to narrow the Optional types for the body.
-        if self._derives_context_from_history and self.tokenizer and self.max_model_len:
+        if self._derives_context_from_history() and self.tokenizer and self.max_model_len:
             if self._preserves_initial_prompt_boundary:
                 prefix = self.system_prompt + "".join(self.history)
                 turn_content = response[len(prefix) :]
@@ -161,7 +160,7 @@ class LocalUserSession:
         nothing to restore; replaying ``context`` through update_context would append its
         tail to the history as if it were a new turn.
         """
-        if not self._derives_context_from_history:
+        if not self._derives_context_from_history():
             self.context = context
         self.release_turn()
 

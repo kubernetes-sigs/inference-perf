@@ -732,6 +732,37 @@ class TestUserSessionTurnRelease:
         assert old_session._in_flight is not None and not old_session._in_flight.locked()
         assert new_session._in_flight is not None and new_session._in_flight.locked()
 
+    # Turn 0 holds session "s", on its first round, when a later stage re-primes the id
+    # with a new session that has served no round. Then turn 0 fails. Expects the
+    # failure to report round 1: the round of the session the turn was taken from.
+    async def test_chat_round_is_read_from_the_session_the_turn_was_taken_from(self) -> None:
+        _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        new_session = _new_session("s")
+
+        info = await first.process_failure(None, APIConfig(type=APIType.Completion), None, RuntimeError("boom"))
+
+        assert info is not None
+        assert info.extra_info["chat_round"] == 1
+        assert new_session._current_round == 0
+
+    # Turn 0 holds session "s", on its first round, when stage teardown clears the
+    # session registry. Then turn 0 fails. Expects the failure to report round 1 and the
+    # registry to stay empty: reporting the round does not look the id up, which would
+    # register a new session and make the next stage skip its re-prime.
+    async def test_reporting_a_turn_does_not_resurrect_a_cleared_session(self) -> None:
+        _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        LocalUserSession.clear_instances()
+
+        info = await first.process_failure(None, APIConfig(type=APIType.Completion), None, RuntimeError("boom"))
+
+        assert info is not None
+        assert info.extra_info["chat_round"] == 1
+        assert LocalUserSession._instances == {}
+
     # Turn 0 holds the session, turn 1 is cancelled while waiting for it, and turn 2
     # waits behind turn 1. Then turn 0's task ends. Expects turn 2 to start: the
     # cancelled waiter neither breaks the release nor uses up the wake-up.
