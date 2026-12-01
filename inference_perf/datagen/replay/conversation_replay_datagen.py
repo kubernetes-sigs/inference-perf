@@ -149,7 +149,7 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
         self,
         response: Optional[ClientResponse],
         config: APIConfig,
-        tokenizer: CustomTokenizer,
+        tokenizer: Optional[CustomTokenizer],
         exception: Exception,
         lora_adapter: Optional[str] = None,
     ) -> Optional[InferenceInfo]:

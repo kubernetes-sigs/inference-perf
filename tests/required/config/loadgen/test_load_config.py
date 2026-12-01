@@ -176,10 +176,11 @@ def test_trace_session_replay_stage_duration_checked_against_deprecated_timeout(
 
     #786 renamed the field and kept `timeout` working, so a config written before that
     rename must still be rejected for leaving no gap -- otherwise the safety net fires
-    first and every duration-bounded run reports FAILED.
+    first and every duration-bounded run reports FAILED. `timeout` folds into
+    `max_stage_duration` before field validation, so the error names the live field.
     """
-    with pytest.raises(ValueError, match="must be shorter than timeout"):
-        TraceSessionReplayLoadStage(concurrent_sessions=4, duration=2100, timeout=1800)
+    with pytest.raises(ValueError, match="must be shorter than max_stage_duration"):
+        TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "duration": 2100, "timeout": 1800})
 
 
 # Inputs: session replay stages with concurrent_sessions=4 (and optional max_stage_duration/duration), no timeout.
@@ -196,15 +197,36 @@ def test_trace_session_replay_stage_without_timeout_does_not_warn(caplog: pytest
     assert caplog.records == []
 
 
-# Input: TraceSessionReplayLoadStage(concurrent_sessions=4, timeout=30.0) using the deprecated field name.
-# Expected: validation logs a deprecation warning and reading stage.timeout raises DeprecationWarning.
+# Input: a legacy dict with {"timeout": 30.0}, the deprecated spelling of the cap.
+# Expected: validation logs the deprecation exactly once, folds the value into
+# max_stage_duration, and the model no longer carries a timeout field to read or warn on.
 def test_trace_session_replay_stage_with_timeout_warns(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.loadgen.config"):
-        stage = TraceSessionReplayLoadStage(concurrent_sessions=4, timeout=30.0)
+        stage = TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "timeout": 30.0})
 
-    assert any("load.stages[].timeout is deprecated; use max_stage_duration instead." in r.message for r in caplog.records)
-    with pytest.warns(DeprecationWarning, match="max_stage_duration"):
-        assert stage.timeout == 30.0
+    deprecations = [r for r in caplog.records if "load.stages[].timeout is deprecated" in r.message]
+    assert len(deprecations) == 1
+    assert stage.max_stage_duration == 30.0
+    assert "timeout" not in type(stage).model_fields
+
+
+# Input: a legacy dict setting both spellings of the cap, timeout=30.0 and max_stage_duration=45.0.
+# Expected: validation rejects the pair instead of silently preferring one; before #1124 the
+# new field won and timeout was ignored.
+def test_trace_session_replay_stage_rejects_both_cap_spellings() -> None:
+    with pytest.raises(ValueError, match="two spellings of the same wall-clock cap"):
+        TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "max_stage_duration": 45.0, "timeout": 30.0})
+
+
+# Input: a legacy dict with an explicit {"timeout": None}, as a dumped config can hold.
+# Expected: the key is dropped before extra="forbid" sees it, no deprecation is logged, and
+# no cap is set.
+def test_trace_session_replay_stage_ignores_a_null_timeout(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="inference_perf.config.loadgen.config"):
+        stage = TraceSessionReplayLoadStage.model_validate({"concurrent_sessions": 4, "timeout": None})
+
+    assert caplog.records == []
+    assert stage.max_stage_duration is None
 
 
 # --- LoadConfig cross-stage validation -----------------------------------
