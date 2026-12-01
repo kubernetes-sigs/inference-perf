@@ -252,3 +252,114 @@ def test_waits_are_shaped_and_sessions_ordered_by_seed(tmp_path: Path) -> None:
     assert [s.records for s in capped] == [s.records for s in sessions]
     assert session_ids(in_seeded_order(sessions, 1)) == session_ids(in_seeded_order(list(reversed(sessions)), 1))
     assert session_ids(in_seeded_order(sessions, 1)) == ["b", "c", "a"]
+
+
+# read_json_rows handles JSON arrays, single JSON objects, gzipped JSON, empty
+# files, blank JSONL lines, and rejects malformed or non-object rows.
+def test_read_json_rows_handles_json_arrays_objects_gzip_and_errors(tmp_path: Path) -> None:
+    import gzip
+    import json
+    from inference_perf.workload.format import read_json_rows
+
+    arr = tmp_path / "arr.json"
+    arr.write_text(json.dumps([{"a": 1}, "ignored", {"a": 2}]))
+    assert list(read_json_rows(arr)) == [(0, {"a": 1}), (0, {"a": 2})]
+
+    single = tmp_path / "one.json.gz"
+    with gzip.open(single, "wt", encoding="utf-8") as f:
+        f.write(json.dumps({"a": 3}))
+    assert list(read_json_rows(single)) == [(0, {"a": 3})]
+
+    empty = tmp_path / "empty.json"
+    empty.write_text("   \n")
+    assert list(read_json_rows(empty)) == []
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{bad")
+    with pytest.raises(ValueError, match="not JSON"):
+        list(read_json_rows(bad_json))
+
+    blanks = tmp_path / "blanks.jsonl"
+    blanks.write_text('\n{"a": 1}\n\n')
+    assert list(read_json_rows(blanks)) == [(2, {"a": 1})]
+
+    non_dict = tmp_path / "list.jsonl"
+    non_dict.write_text("[1, 2]\n")
+    with pytest.raises(ValueError, match="expected an object"):
+        list(read_json_rows(non_dict))
+
+
+# Hugging Face datasets stream rows from a split mapping, validate row types,
+# and join format side tables onto kept sessions only.
+def test_hf_dataset_loading_and_side_table_joins(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from typing import ClassVar, Mapping, Optional, Sequence
+    from inference_perf.workload import Delivery, Message, Record, Row, Schedule, Session, TextPart, TraceFormat
+    from inference_perf.workload.reader import starting_at_zero
+
+    class SideTableFormat(TraceFormat):
+        name: ClassVar[str] = "unit-side"
+        session_key: ClassVar[str] = "s"
+        side_tables: ClassVar[Mapping[str, str]] = {"extra": "details"}
+        join_key: ClassVar[Optional[str]] = "rid"
+
+        def session(self, key: str, rows: Sequence[Row]) -> Session:
+            records = [
+                Record(id=f"{key}:{i}", messages=[Message(role="user", parts=[TextPart(text=str(r.get("extra", "")))])])
+                for i, r in enumerate(rows)
+            ]
+            schedules = {r.id: Schedule(start_ms=0 if i == 0 else None) for i, r in enumerate(records)}
+            return Session(id=key, records=records, delivery=Delivery(schedules=schedules))
+
+    class NoJoinKeyFormat(SideTableFormat):
+        name: ClassVar[str] = "unit-no-join"
+        join_key: ClassVar[Optional[str]] = None
+
+    def fake_load_dataset(path: str, streaming: bool = True, **kwargs: object) -> object:
+        if path == "fail-main":
+            raise RuntimeError("offline")
+        if path == "bad-type":
+            return 123
+        if kwargs.get("name") == "details":
+            if path == "fail-side":
+                raise RuntimeError("missing table")
+            return [{"rid": "r1", "note": "ok"}, {"rid": "r_other", "note": "skip"}]
+        if path == "bad-row":
+            return {"val": ["not-a-dict", {"s": "a", "rid": "r1"}]}
+        return {"train": [{"s": "a", "rid": "r1"}, {"s": "a", "rid": "r2"}]}
+
+    fake_mod = types.ModuleType("datasets")
+    monkeypatch.setattr(fake_mod, "load_dataset", fake_load_dataset, raising=False)
+    monkeypatch.setitem(sys.modules, "datasets", fake_mod)
+
+    sessions = read_sessions(SideTableFormat(), TraceLocation(hf_dataset={"path": "demo", "split": "train"}))
+    assert len(sessions) == 1
+    assert "ok" in str(sessions[0].records[0].messages[0].parts[0])
+    # origin == 0 and start_ms=None paths in starting_at_zero
+    assert starting_at_zero(sessions) == sessions
+    shifted = [
+        Session(
+            id="x",
+            records=sessions[0].records,
+            delivery=Delivery(schedules={"a:0": Schedule(start_ms=50), "a:1": Schedule(start_ms=None)}),
+        )
+    ]
+    res = starting_at_zero(shifted)
+    assert res[0].delivery.of("a:0").start_ms == 0
+    assert res[0].delivery.of("a:1").start_ms is None
+
+    with pytest.raises(ValueError, match="Failed to load Hugging Face dataset"):
+        read_sessions(SideTableFormat(), TraceLocation(hf_dataset="fail-main"))
+    with pytest.raises(ValueError, match="Expected a dataset"):
+        read_sessions(SideTableFormat(), TraceLocation(hf_dataset="bad-type"))
+    with pytest.raises(ValueError, match="Unexpected row type"):
+        read_sessions(SideTableFormat(), TraceLocation(hf_dataset="bad-row"))
+    kept = read_sessions(SideTableFormat(), TraceLocation(hf_dataset="bad-row"), Selection(skip_invalid=True))
+    assert len(kept) == 1
+    with pytest.raises(ValueError, match="no join_key"):
+        read_sessions(NoJoinKeyFormat(), TraceLocation(hf_dataset="demo"))
+    with pytest.raises(ValueError, match="Could not load 'details'"):
+        read_sessions(SideTableFormat(), TraceLocation(hf_dataset="fail-side"))
+    skipped = read_sessions(SideTableFormat(), TraceLocation(hf_dataset="fail-side"), Selection(skip_invalid=True))
+    assert len(skipped) == 1

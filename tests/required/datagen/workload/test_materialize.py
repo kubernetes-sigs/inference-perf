@@ -136,3 +136,57 @@ def test_tool_parts_are_sent_as_text_and_media_is_refused(tmp_path: Path) -> Non
     for refused in ([image], [ToolResultPart(content=[TextPart(text="w1"), image])], [thought]):
         with pytest.raises(NotImplementedError, match="parts are not sent"):
             prompter.prompt(Record(id="r", messages=[Message(role="user", parts=refused)]), "s")
+
+
+# Missing or empty corpora fail loudly, and a tokenizer that never reaches the
+# target count extends its tail before failing after the attempt limit.
+def test_corpus_validation_and_unlandable_target(tmp_path: Path) -> None:
+    tokenizer = new_word_tokenizer().get_tokenizer()
+    with pytest.raises(FileNotFoundError, match="Prompt corpus file not found"):
+        BlockTextMaterializer(tokenizer, base_seed=1, corpus_path=tmp_path / "missing.txt")
+    empty = tmp_path / "empty.txt"
+    empty.write_text("")
+    with pytest.raises(ValueError, match="tokenized to nothing"):
+        BlockTextMaterializer(tokenizer, base_seed=1, corpus_path=empty)
+
+    class ShrinkingTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            words = text.split()
+            if not add_special_tokens:
+                return list(range(len(words)))
+            return list(range(max(0, len(words) - 2)))
+
+        def decode(self, tokens: list[int], skip_special_tokens: bool = True) -> str:
+            return " ".join(f"w{t}" for t in tokens)
+
+    corpus = write_corpus(tmp_path)
+    shrinking = BlockTextMaterializer(ShrinkingTokenizer(), base_seed=1, corpus_path=corpus)
+    landed = shrinking.materialize(TextSpec(num_tokens=10, block_size=8), "t", "r")
+    assert len(landed.token_ids) == 12
+
+    class StuckTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return [0, 1, 2] if not add_special_tokens else [0]
+
+        def decode(self, tokens: list[int], skip_special_tokens: bool = True) -> str:
+            return "w0"
+
+    stuck = BlockTextMaterializer(StuckTokenizer(), base_seed=1, corpus_path=corpus)
+    with pytest.raises(ValueError, match="Could not build a prompt"):
+        stuck.materialize(TextSpec(num_tokens=5, block_size=4), "t", "r")
+
+
+# Prompter materializes TextSpec parts with declared_tokens, reusing identical
+# text for block-aligned trace-scoped specs across records.
+def test_prompter_materializes_text_specs(tmp_path: Path) -> None:
+    tokenizer = new_word_tokenizer().get_tokenizer()
+    prompter = Prompter("trace-1", BlockTextMaterializer(tokenizer, base_seed=1, corpus_path=write_corpus(tmp_path)))
+    exact = TextSpec(num_tokens=8, block_ids=(1,), block_size=8, scope="trace")
+    tailed = TextSpec(num_tokens=10, block_ids=(1,), block_size=8, scope="session")
+    r1 = Record(id="r1", messages=[Message(role="user", parts=[TextPart(spec=exact)])])
+    r2 = Record(id="r2", messages=[Message(role="user", parts=[TextPart(spec=exact), TextPart(spec=tailed)])])
+    (m1,) = prompter.prompt(r1, "s1")
+    (m2,) = prompter.prompt(r2, "s2")
+    assert m1.declared_tokens == 8
+    assert m2.declared_tokens == 18
+    assert m2.text.startswith(m1.text + "\n")
