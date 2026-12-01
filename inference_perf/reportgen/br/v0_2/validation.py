@@ -208,8 +208,9 @@ class BrPartialValidator(ReportSetValidator):
         ``benchmark_time_seconds``. The two are different windows: ``run.time``
         is the stage's offered-load window from ``StageRuntimeInfo``, which
         closes before teardown, while ``benchmark_time_seconds`` runs from the
-        earliest request start to the latest request end and so includes the
-        requests that drain during teardown. They differ by the dispatch lead
+        earliest start to the latest end of non-cancelled requests (successful
+        and failed) and so includes the requests that finish draining during
+        teardown. They differ by the dispatch lead
         at the front and the teardown overhang at the back, routinely by far
         more than the serialization tolerance, so equality is not an invariant
         and asserting it would fail ordinary runs. Comparing the two windows
