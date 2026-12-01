@@ -50,6 +50,7 @@ data:
     disable_output_substitution: locked
     attribute_to_header_map: open
     attribute_to_label_map: open
+    replay_request_params: locked
     # Where a trace read from s3:// is cached locally depends on the machine, not the workload.
     remote_cache_dir: open
     remote_cache_max_gb: open
