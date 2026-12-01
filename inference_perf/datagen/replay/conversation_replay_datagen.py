@@ -431,6 +431,8 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
             system_prompt=system_prompt,
             tokenizer=self.tokenizer,
             max_model_len=self.max_model_len,
+            # Every turn carries the conversation so far, also when the system prompt is empty.
+            accumulate_history=True,
         )
         LocalUserSession._instances[user_session_id] = session
         return session
