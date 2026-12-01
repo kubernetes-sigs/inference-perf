@@ -751,3 +751,22 @@ def test_stop_condition_stage_gets_the_corpus_cycling_checks() -> None:
         Config.model_validate(_replay_config({"duplicate_sessions_target": 100}, stage))
     with pytest.raises(ValueError, match="concurrent_sessions: 0 cannot be combined with"):
         Config.model_validate(_replay_config({}, {**stage, "concurrent_sessions": 0}))
+
+
+# load.type batch with audio_transcription or audio_translation -> rejected: the Batch API has no audio endpoint.
+@pytest.mark.parametrize("api_type", ["audio_transcription", "audio_translation"])
+def test_batch_load_rejects_audio_api_types(api_type: str) -> None:
+    with pytest.raises(ValueError, match=f"load.type 'batch' does not support api.type '{api_type}'"):
+        Config.model_validate({"api": {"type": api_type}, "load": _BATCH_LOAD})
+
+
+# examples/audio/config.yml loads cleanly via read_config with audio_transcription and synthetic audio durations.
+def test_audio_example_config_loads() -> None:
+    from pathlib import Path
+
+    example_path = Path(__file__).resolve().parents[3] / "examples" / "audio" / "config.yml"
+    config = read_config(str(example_path))
+    assert config.api.type.value == "audio_transcription"
+    assert config.data.multimodal is not None
+    assert config.data.multimodal.audio is not None
+    assert config.data.multimodal.audio.durations == 5.0

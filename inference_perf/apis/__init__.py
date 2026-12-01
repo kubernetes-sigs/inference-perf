@@ -14,6 +14,7 @@
 from .base import (
     InferenceAPIData,
     InferenceInfo,
+    MultipartFile,
     RequestLifecycleMetric,
     ErrorResponseInfo,
     LazyLoadInferenceAPIData,
@@ -22,6 +23,7 @@ from .base import (
     UnaryResponseMetrics,
     StreamedResponseMetrics,
 )
+from .audio import AudioTranscriptionAPIData, AudioTranslationAPIData
 from .chat import ChatCompletionAPIData, ChatMessage
 from .completion import CompletionAPIData
 from .anthropic_messages import AnthropicMessagesAPIData
@@ -34,9 +36,12 @@ __all__ = [
     "InferenceAPIData",
     "LazyLoadInferenceAPIData",
     "InferenceInfo",
+    "MultipartFile",
     "RequestLifecycleMetric",
     "ErrorResponseInfo",
     "SessionLifecycleMetric",
+    "AudioTranscriptionAPIData",
+    "AudioTranslationAPIData",
     "ChatCompletionAPIData",
     "ChatMessage",
     "CompletionAPIData",
