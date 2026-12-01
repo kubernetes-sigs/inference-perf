@@ -21,8 +21,10 @@ import pytest
 
 from inference_perf.apis.agent_gap import GapKind
 from inference_perf.config.sandbox import FakeSubstrateConfig, SandboxConfig, SandboxType
+from inference_perf.apis.agent_gap import AgentLlmMetrics
 from inference_perf.sandbox import (
     GapContext,
+    LlmCallContext,
     PlannedTool,
     ToolExecutionError,
     build_tool_executor,
@@ -73,6 +75,21 @@ def _ctx(
     tools: Sequence[PlannedTool] = (),
 ) -> GapContext:
     return GapContext(session_id=session, event_id=event, wait_sec=wait_sec, gap_kind=kind, tools=tools)
+
+
+async def _llm(
+    executor: SubstrateToolExecutor,
+    duration: float,
+    predicted: Optional[float] = None,
+    followed_by_tools: bool = True,
+    session: str = "s0",
+    event: str = "llm",
+) -> Optional[AgentLlmMetrics]:
+    """One LLM call of ``duration`` seconds, as the request hooks report it."""
+    ctx = LlmCallContext(session_id=session, event_id=event, predicted_sec=predicted, followed_by_tools=followed_by_tools)
+    executor.on_llm_start(ctx)
+    await asyncio.sleep(duration)
+    return executor.on_llm_end(ctx)
 
 
 def _ops(backend: FakeSubstrateBackend) -> List[str]:
@@ -185,12 +202,18 @@ class TestSubstrateExecutor:
         assert "suspend" not in _ops(backend)
         assert m.actor_ready_sec is None and m.actor_ready_start is not None
 
-    async def test_suspend_after_each_tool_call_makes_next_tool_gap_wake(self) -> None:
-        executor, backend = _executor(actor={"suspend": {"after_each_tool_call": True}})
+    async def test_suspend_during_every_llm_call_makes_the_next_tool_gap_wake(self) -> None:
+        executor, backend = _executor(actor={"suspend": {"during_llm": {"mode": "always", "prewarm": False}}})
         await executor.run_gap(_ctx(GapKind.IDLE))
-        await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        # LLM-time suspends: the actor is not woken at turn start but by its first tools.
+        assert _ops(backend) == ["create"]
+        await _llm(executor, duration=0.05, predicted=0.05, followed_by_tools=True)
+        first = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        assert first.cold is True and _ops(backend)[-2:] == ["resume", "execute"]
+        llm = await _llm(executor, duration=0.05, predicted=0.05, followed_by_tools=True)
         m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
         assert _ops(backend)[-4:] == ["execute", "suspend", "resume", "execute"]
+        assert llm is not None and llm.suspend_requested and llm.suspend_sec is not None and llm.prewarm_sec is None
         assert m.cold is False
         assert m.actor_ready_sec is not None and m.actor_ready_sec >= WARM_MS / 1000 * 0.9
 
@@ -203,14 +226,20 @@ class TestSubstrateExecutor:
         assert expected_ms / 1000 * 0.9 <= m.suspend_sec < (expected_ms + SUSPEND_MS) / 1000
 
     async def test_actor_ready_includes_waiting_for_background_sync_suspend(self) -> None:
-        # Back-to-back tool gaps: the second finds the sync suspend still uploading
-        # and waits for it before resuming.
-        executor, _ = _executor(actor={"suspend": {"after_each_tool_call": True, "snapshot_durability": "sync"}})
+        # A very short LLM call: its tools find the sync suspend still uploading and
+        # wait for it before resuming.
+        executor, _ = _executor(
+            actor={"suspend": {"during_llm": {"mode": "always", "prewarm": False}, "snapshot_durability": "sync"}}
+        )
         await executor.run_gap(_ctx(GapKind.IDLE))
+        await _llm(executor, duration=0.0)
         await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        await _llm(executor, duration=0.0)
         m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
         assert m.actor_ready_sec is not None
         assert m.actor_ready_sec >= (SUSPEND_MS + UPLOAD_MS + WARM_MS) / 1000 * 0.9
+        # resume_sec is the ResumeActor call alone, without the wait for the suspend.
+        assert m.resume_sec is not None and WARM_MS / 1000 * 0.9 <= m.resume_sec < (SUSPEND_MS + UPLOAD_MS) / 1000
 
     async def test_none_gap_touches_no_actor(self) -> None:
         executor, backend = _executor()
@@ -325,9 +354,12 @@ class TestFailurePaths:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         backend = _FailingBackend(["suspend"])
-        executor = SubstrateToolExecutor(_config(actor={"suspend": {"after_each_tool_call": True}}), backend, name="fake")
+        executor = SubstrateToolExecutor(
+            _config(actor={"suspend": {"during_llm": {"mode": "always", "prewarm": False}}}), backend, name="fake"
+        )
         await executor.run_gap(_ctx(GapKind.IDLE))
         await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        await _llm(executor, duration=0.0)
         with caplog.at_level(logging.WARNING):
             m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
         assert "Background suspend of actor" in caplog.text
@@ -413,6 +445,84 @@ class TestFactory:
             build_tool_executor(cfg)
 
 
+class TestSuspendDuringLlm:
+    """during_llm: suspend while LLM calls run, prewarm before their predicted end."""
+
+    @staticmethod
+    def _predicted(**overrides: object) -> Tuple[SubstrateToolExecutor, FakeSubstrateBackend]:
+        return _executor(actor={"suspend": {"during_llm": {"mode": "predicted", "min_llm_sec": 0.1, **overrides}}})
+
+    async def _first_turn(self, executor: SubstrateToolExecutor) -> None:
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        await _llm(executor, duration=0.0, predicted=0.0)
+        await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+
+    async def test_never_leaves_llm_calls_alone(self) -> None:
+        executor, backend = _executor()
+        await self._first_turn(executor)
+        assert await _llm(executor, duration=0.0, predicted=10.0) is None
+        assert "suspend" not in _ops(backend)
+
+    async def test_short_predicted_call_keeps_the_actor_up(self) -> None:
+        executor, backend = self._predicted(min_llm_sec=5)
+        await self._first_turn(executor)
+        llm = await _llm(executor, duration=0.02, predicted=1.0)
+        assert llm is not None and not llm.suspend_requested and llm.predicted_sec == 1.0
+        assert "suspend" not in _ops(backend)
+
+    async def test_prewarm_has_the_actor_up_when_the_tools_arrive(self) -> None:
+        executor, backend = self._predicted(prewarm_lead_sec=0.15)
+        await self._first_turn(executor)
+        llm = await _llm(executor, duration=0.3, predicted=0.3)
+        m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        assert llm is not None and llm.suspend_sec is not None
+        assert llm.prewarm_sec is not None and llm.prewarm_cold is False
+        assert llm.actual_sec is not None and llm.actual_sec >= 0.3
+        # The resume was done during the call: the tools did not wait.
+        assert m.prewarmed is True and m.actor_ready_sec is None
+        assert m.early_wake_sec is not None and m.early_wake_sec >= 0
+        assert _ops(backend)[-3:] == ["suspend", "resume", "execute"]
+
+    async def test_prewarm_not_yet_started_is_cancelled_when_the_call_ends_early(self) -> None:
+        executor, backend = self._predicted()
+        await self._first_turn(executor)
+        llm = await _llm(executor, duration=0.05, predicted=5.0)
+        m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        assert llm is not None and llm.prewarm_start is None
+        assert m.prewarmed is None and m.actor_ready_sec is not None
+        assert _ops(backend).count("resume") == 2  # the first turn's wake and this one, no prewarm
+
+    async def test_no_prewarm_when_the_response_leads_to_no_tools(self) -> None:
+        executor, backend = self._predicted(prewarm_lead_sec=0.1)
+        await self._first_turn(executor)
+        llm = await _llm(executor, duration=0.2, predicted=0.2, followed_by_tools=False)
+        assert llm is not None and llm.suspend_sec is not None and llm.prewarm_start is None
+        assert _ops(backend)[-1] == "suspend"
+
+    async def test_first_wake_of_a_session_can_be_prewarmed_cold(self) -> None:
+        executor, _ = self._predicted(prewarm_lead_sec=0.1)
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        llm = await _llm(executor, duration=0.4, predicted=0.4)
+        assert llm is not None and llm.prewarm_cold is True
+
+    async def test_prediction_error_perturbs_only_the_prediction(self) -> None:
+        executor, _ = self._predicted(prediction_error=0.5)
+        await self._first_turn(executor)
+        llm = await _llm(executor, duration=0.0, predicted=10.0)
+        assert llm is not None and llm.predicted_sec is not None
+        assert 5.0 <= llm.predicted_sec <= 15.0 and llm.predicted_sec != 10.0
+
+    async def test_actor_state_changes_are_reported_on_gaps_and_calls(self) -> None:
+        executor, _ = self._predicted(prewarm_lead_sec=0.1)
+        await self._first_turn(executor)
+        first_wake = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        llm = await _llm(executor, duration=0.3, predicted=0.3)
+        assert first_wake.actor_transitions == []  # already running
+        assert llm is not None and [t.running for t in llm.actor_transitions] == [False, True]
+        idle = await executor.run_gap(_ctx(GapKind.IDLE, wait_sec=0.01))
+        assert [t.running for t in idle.actor_transitions] == [False]
+
+
 class TestOneRequestPerTool:
     async def test_a_long_tool_is_one_execute_call(self) -> None:
         executor, backend = _executor()
@@ -436,14 +546,24 @@ class TestConfig:
             {
                 "actor": {
                     "name_prefix": "bench",
-                    "suspend": {"between_turns": False, "after_each_tool_call": True, "snapshot_durability": "sync"},
+                    "suspend": {
+                        "between_turns": False,
+                        "during_llm": {"mode": "predicted", "min_llm_sec": 2, "prewarm_lead_sec": 0.3},
+                        "snapshot_durability": "sync",
+                    },
                     "tool_call": {"timeout_sec": 5},
                     "delete_on_session_end": False,
                 }
             }
         )
-        assert cfg.actor.suspend.after_each_tool_call and not cfg.actor.suspend.between_turns
+        llm = cfg.actor.suspend.during_llm
+        assert llm.mode.value == "predicted" and llm.min_llm_sec == 2 and llm.prewarm and llm.prewarm_lead_sec == 0.3
+        assert not cfg.actor.suspend.between_turns
         assert cfg.actor.suspend.snapshot_durability.value == "sync"
+
+    def test_after_each_tool_call_is_replaced_by_during_llm(self) -> None:
+        with pytest.raises(ValueError):
+            SandboxConfig.model_validate({"actor": {"suspend": {"after_each_tool_call": True}}})
 
     def test_command_template_is_gone(self) -> None:
         with pytest.raises(ValueError):

@@ -76,6 +76,10 @@ class MockModelServerClient(ModelServerClient):
         info.lora_adapter = lora_adapter
         if data.labels:
             info.labels = data.labels
+        if data.agent_gap is not None:
+            info.agent_gap = data.agent_gap
+        if data.agent_llm is not None:
+            info.agent_llm = data.agent_llm
         return info
 
     async def process_request(
@@ -103,6 +107,8 @@ class MockModelServerClient(ModelServerClient):
 
             info = self._recorded_info(data, lora_adapter, self.response_metrics.model_copy(deep=True))
             data.on_completion(info)
+            if data.agent_llm is not None:
+                info.agent_llm = data.agent_llm
             self.metrics_collector.record_metric(
                 RequestLifecycleMetric(
                     stage_id=stage_id,

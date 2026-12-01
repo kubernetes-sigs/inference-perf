@@ -40,6 +40,20 @@ class SandboxType(str, Enum):
 # previous LLM call's end).
 GAP_KIND_ATTRIBUTE = "agent.gap.kind"
 GAP_TOOLS_ATTRIBUTE = "agent.gap.tools"
+# The recorded LLM call itself: its duration and time to first token in seconds
+# (from the trace's timing events), its prompt size, and whether its response led
+# to a tool gap. They predict the call's duration for ActorSuspendConfig.during_llm
+# and, with SandboxConfig.send_recorded_llm_timing, tell a fake model server how
+# long to take.
+LLM_RECORDED_SEC_ATTRIBUTE = "agent.llm.recorded_sec"
+LLM_RECORDED_TTFT_SEC_ATTRIBUTE = "agent.llm.recorded_ttft_sec"
+LLM_PROMPT_TOKENS_ATTRIBUTE = "agent.llm.prompt_tokens"
+LLM_FOLLOWED_BY_TOOLS_ATTRIBUTE = "agent.llm.followed_by_tools"
+
+# Request headers carrying the recorded LLM timing (send_recorded_llm_timing).
+RECORDED_DURATION_HEADER = "X-Replay-Duration-Ms"
+RECORDED_TTFT_HEADER = "X-Replay-Ttft-Ms"
+RECORDED_PROMPT_TOKENS_HEADER = "X-Replay-Prompt-Tokens"
 
 
 class SnapshotDurability(str, Enum):
@@ -49,15 +63,53 @@ class SnapshotDurability(str, Enum):
     SYNC = "sync"
 
 
+class LlmSuspendMode(str, Enum):
+    # The actor stays up through the LLM calls of a turn.
+    NEVER = "never"
+    # Suspend during every LLM call of a turn.
+    ALWAYS = "always"
+    # Suspend during an LLM call whose predicted duration exceeds min_llm_sec.
+    PREDICTED = "predicted"
+
+
+class LlmSuspendConfig(StrictBaseModel):
+    """Suspending the actor while an LLM call runs (the agent loop runs outside the actor).
+
+    The prediction is the call's recorded duration from the trace. With any mode
+    but ``never`` the actor is no longer woken when a turn starts: it wakes when
+    its first tool needs it, or ahead of time with ``prewarm``.
+    """
+
+    mode: LlmSuspendMode = Field(LlmSuspendMode.NEVER, description="Which LLM calls the actor is suspended during.")
+    min_llm_sec: float = Field(
+        0.5,
+        ge=0,
+        description="predicted: suspend only during calls predicted to last longer than this (suspend + resume cost).",
+    )
+    prewarm: bool = Field(
+        True,
+        description=(
+            "Start resuming the actor prewarm_lead_sec before the predicted end of an LLM call whose response leads to "
+            "tools, so the actor is up when they arrive. Off: the tools wait for the resume."
+        ),
+    )
+    prewarm_lead_sec: float = Field(0.2, ge=0, description="How long before the predicted end of the call the resume starts.")
+    prediction_error: float = Field(
+        0.0,
+        ge=0,
+        lt=1,
+        description="Scale each prediction by a uniform random factor in [1 - e, 1 + e], to study imperfect prediction.",
+    )
+
+
 class ActorSuspendConfig(StrictBaseModel):
-    """When the actor is suspended and how. The two moments are independent."""
+    """When the actor is suspended and how."""
 
     between_turns: bool = Field(
         True, description="Suspend during user idle time between turns; the next turn wakes the actor."
     )
-    after_each_tool_call: bool = Field(
-        False,
-        description="Suspend after every tool gap, while the next LLM call runs; the next tool gap wakes the actor.",
+    during_llm: LlmSuspendConfig = Field(
+        default_factory=LlmSuspendConfig, description="Suspend while LLM calls run, within a turn."
     )
     snapshot_durability: SnapshotDurability = Field(
         SnapshotDurability.ASYNC, description="When SuspendActor returns relative to its snapshot reaching durable storage."
@@ -156,6 +208,14 @@ class SandboxConfig(StrictBaseModel):
     actor: ActorConfig = Field(default_factory=ActorConfig, description="Backend-independent actor behavior.")
     substrate: Optional[SubstrateConfig] = Field(None, description="Substrate settings (required for type=substrate).")
     fake: FakeSubstrateConfig = Field(default_factory=FakeSubstrateConfig, description="Fake backend latency model.")
+    send_recorded_llm_timing: bool = Field(
+        False,
+        description=(
+            "Send each LLM call's recorded duration, time to first token and prompt size as request headers "
+            "(X-Replay-Duration-Ms, X-Replay-Ttft-Ms, X-Replay-Prompt-Tokens), for a fake model server that answers "
+            "in the recorded time."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_backend(self) -> "SandboxConfig":

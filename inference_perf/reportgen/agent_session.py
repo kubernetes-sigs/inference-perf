@@ -24,7 +24,7 @@ Built from the per-request ``agent_gap`` records:
 """
 
 from collections import defaultdict
-from typing import Callable, Dict, List, Optional, Sequence, TypedDict
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypedDict
 
 from inference_perf.apis import RequestLifecycleMetric
 from inference_perf.apis.agent_gap import (
@@ -44,8 +44,72 @@ def _tool_failed(tool: ToolCallMetrics) -> bool:
     return tool.error is not None or (tool.exit_code is not None and tool.exit_code != 0)
 
 
+def _prewarm_hit(gap: AgentGapMetrics) -> bool:
+    """The gap's tools found the actor already up from a prewarm and waited for nothing."""
+    return bool(gap.prewarmed) and not gap.actor_ready_sec
+
+
 def _gaps(requests: Sequence[RequestLifecycleMetric]) -> List[AgentGapMetrics]:
     return [r.info.agent_gap for r in requests if r.info.agent_gap is not None]
+
+
+Interval = Tuple[float, float]
+
+
+def actor_live_intervals(requests: Sequence[RequestLifecycleMetric]) -> Optional[List[Interval]]:
+    """When the session's actor was running, from the recorded state changes.
+
+    A running stretch starts when a resume begins and ends when a suspend
+    finishes. One still open at the session's last request is closed there (the
+    actor is deleted right after). None when no state change was recorded.
+    """
+    transitions = []
+    for r in requests:
+        for record in (r.info.agent_gap, r.info.agent_llm):
+            if record is not None:
+                transitions.extend(record.actor_transitions)
+    if not transitions:
+        return None
+    transitions.sort(key=lambda t: t.t)
+    intervals: List[Interval] = []
+    since: Optional[float] = None
+    for t in transitions:
+        if t.running and since is None:
+            since = t.t
+        elif not t.running and since is not None:
+            intervals.append((since, t.t))
+            since = None
+    if since is not None:
+        end = max((r.end_time for r in requests), default=since)
+        intervals.append((since, max(end, since)))
+    return intervals
+
+
+def _merge(intervals: Sequence[Interval]) -> List[Interval]:
+    merged: List[Interval] = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _length(intervals: Sequence[Interval]) -> float:
+    return sum(end - start for start, end in _merge(intervals))
+
+
+def _overlap(intervals: Sequence[Interval], lo: float, hi: float) -> float:
+    return sum(max(min(end, hi) - max(start, lo), 0.0) for start, end in _merge(intervals))
+
+
+def _tool_intervals(gaps: Sequence[AgentGapMetrics]) -> List[Interval]:
+    return [
+        (t.exec_start, t.exec_start + t.tool_exec_sec)
+        for g in gaps
+        for t in g.tools
+        if t.exec_start is not None and t.tool_exec_sec is not None
+    ]
 
 
 def compute_agent_turns(requests: Sequence[RequestLifecycleMetric]) -> Optional[List[AgentTurnMetric]]:
@@ -56,6 +120,7 @@ def compute_agent_turns(requests: Sequence[RequestLifecycleMetric]) -> Optional[
             by_turn[r.info.agent_gap.turn_index].append(r)
     if not by_turn:
         return None
+    live = actor_live_intervals(requests)
     turns: List[AgentTurnMetric] = []
     for turn_index in sorted(by_turn):
         group = by_turn[turn_index]
@@ -70,12 +135,18 @@ def compute_agent_turns(requests: Sequence[RequestLifecycleMetric]) -> Optional[
         else:
             start = first.start_time
         end = max(r.end_time for r in group)
+        gaps = [r.info.agent_gap for r in group if r.info.agent_gap is not None]
         turns.append(
             AgentTurnMetric(
                 turn_index=turn_index,
                 cold=bool(first_gap.cold) if first_gap.cold is not None else turn_index == 0,
                 turn_latency_sec=max(end - start, 0.0),
                 success=all(r.error is None for r in group),
+                actor_live_sec=_overlap(live, start, end) if live is not None else None,
+                tool_busy_sec=_length(_tool_intervals(gaps)) if live is not None else None,
+                exposed_wake_sec=sum(g.actor_ready_sec for g in gaps if g.actor_ready_sec is not None)
+                if live is not None
+                else None,
             )
         )
     return turns
@@ -97,6 +168,10 @@ def compute_session_sandbox(requests: Sequence[RequestLifecycleMetric]) -> Optio
     suspends = [g.suspend_sec for g in gaps if g.suspend_sec is not None]
     tools = [t for g in gaps for t in g.tools]
     overheads = [t.tool_exec_overhead_sec for t in tools if t.error is None and t.tool_exec_overhead_sec is not None]
+    live = actor_live_intervals(requests)
+    live_sec = _length(live) if live is not None else None
+    busy_sec = _length(_tool_intervals(gaps)) if live is not None else None
+    llm = [r.info.agent_llm for r in requests if r.info.agent_llm is not None]
     return SessionSandboxMetrics(
         actors=actors,
         actor_create_sec=_mean(creates),
@@ -108,6 +183,12 @@ def compute_session_sandbox(requests: Sequence[RequestLifecycleMetric]) -> Optio
         tool_exec_overhead_sec_mean=_mean(overheads),
         tool_exec_overhead_sec_max=max(overheads) if overheads else None,
         num_tool_errors=sum(1 for t in tools if _tool_failed(t)),
+        actor_live_sec=live_sec,
+        tool_busy_sec=busy_sec,
+        live_to_tool_ratio=(live_sec / busy_sec) if live_sec is not None and busy_sec else None,
+        num_llm_suspends=sum(1 for m in llm if m.suspend_sec is not None),
+        num_prewarms=sum(1 for m in llm if m.prewarm_sec is not None),
+        num_prewarm_hits=sum(1 for g in gaps if _prewarm_hit(g)),
     )
 
 
@@ -128,6 +209,12 @@ class SandboxSummary(TypedDict):
     actor_create_sec: Stats
     tool_exec_overhead_sec: Stats
     tool_error_rate: Optional[float]
+    # Per turn with tools: actor live time / tool busy time; and its run-wide ratio.
+    turn_live_to_tool_ratio: Stats
+    live_to_tool_ratio: Optional[float]
+    # Per turn: time tools (or the turn start) waited for the actor to wake.
+    turn_exposed_wake_sec: Stats
+    prewarm_hit_rate: Optional[float]
 
 
 class AgentSessionSummary(TypedDict):
@@ -152,6 +239,11 @@ def summarize_agent_session(
 
     tools = [t for g in gaps for t in g.tools]
     overheads = [t.tool_exec_overhead_sec for t in tools if t.error is None and t.tool_exec_overhead_sec is not None]
+    with_tools = [t for t in turns if t.tool_busy_sec]
+    live_total = sum(t.actor_live_sec or 0.0 for t in with_tools)
+    busy_total = sum(t.tool_busy_sec or 0.0 for t in with_tools)
+    # Tool gaps that found the actor down or prewarmed; a hit waited for nothing.
+    prewarmable = [g for g in gaps if g.tools and (g.prewarmed or g.actor_ready_sec is not None)]
     return {
         "num_turns": len(turns),
         "num_turns_succeeded": len(ok),
@@ -170,5 +262,14 @@ def summarize_agent_session(
             "actor_create_sec": summarize([g.actor_create_sec for g in gaps if g.actor_create_sec is not None], percentiles),
             "tool_exec_overhead_sec": summarize(overheads, percentiles),
             "tool_error_rate": (sum(1 for t in tools if _tool_failed(t)) / len(tools)) if tools else None,
+            "turn_live_to_tool_ratio": summarize(
+                [t.actor_live_sec / t.tool_busy_sec for t in with_tools if t.actor_live_sec is not None and t.tool_busy_sec],
+                percentiles,
+            ),
+            "live_to_tool_ratio": (live_total / busy_total) if busy_total else None,
+            "turn_exposed_wake_sec": summarize(
+                [t.exposed_wake_sec for t in turns if t.exposed_wake_sec is not None], percentiles
+            ),
+            "prewarm_hit_rate": (sum(1 for g in prewarmable if _prewarm_hit(g)) / len(prewarmable)) if prewarmable else None,
         },
     }

@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, SerializeAsAny, SerializerFunctionWrapHan
 from inference_perf.payloads import Audios, Images, RequestBody, RequestMetrics, Videos
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig, APIType
-from inference_perf.apis.agent_gap import AgentGapMetrics, AgentTurnMetric, SessionSandboxMetrics
+from inference_perf.apis.agent_gap import AgentGapMetrics, AgentLlmMetrics, AgentTurnMetric, SessionSandboxMetrics
 
 
 # Undecorated so mutation testing reaches it: mutmut skips the body of the
@@ -97,6 +97,9 @@ class InferenceInfo(BaseModel):
     # Config.sandbox). None, and omitted from the serialized info, for every
     # request of a run without a sandbox.
     agent_gap: Optional[AgentGapMetrics] = None
+    # What the sandbox did while this request's LLM call ran (during_llm suspend,
+    # prewarm). None, and omitted, unless a sandbox ran it.
+    agent_llm: Optional[AgentLlmMetrics] = None
 
     @model_serializer(mode="wrap")
     def _omit_retry_fields_when_absent(self, handler: Any) -> dict[str, Any]:
@@ -109,8 +112,9 @@ class InferenceInfo(BaseModel):
         fields describe.
         """
         dumped: dict[str, Any] = handler(self)
-        if dumped.get("agent_gap") is None:
-            dumped.pop("agent_gap", None)
+        for key in ("agent_gap", "agent_llm"):
+            if dumped.get(key) is None:
+                dumped.pop(key, None)
         if not dumped.get("retries_attempted"):
             for key in ("retries_attempted", "retries_recovered", "retry_wasted_sec"):
                 dumped.pop(key, None)
@@ -276,6 +280,8 @@ class InferenceAPIData(BaseModel):
     labels: dict[str, str] = {}
     # Set by session replay when a sandbox ran the gap before this request.
     agent_gap: Optional[AgentGapMetrics] = None
+    # Set by session replay when a sandbox acted while this request's LLM call ran.
+    agent_llm: Optional[AgentLlmMetrics] = None
 
     @abstractmethod
     def get_api_type(self) -> APIType:

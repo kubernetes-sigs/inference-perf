@@ -34,7 +34,8 @@ sandbox:
   actor:
     suspend:
       between_turns: true
-      after_each_tool_call: false
+      during_llm:
+        mode: never                # never | always | predicted (see docs/sandbox.md)
       snapshot_durability: async   # sync also pays fake.snapshot_upload_latency_ms
   fake: {}                         # defaults are rounded from a real Substrate run
 report:

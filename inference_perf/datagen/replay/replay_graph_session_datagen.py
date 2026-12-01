@@ -65,11 +65,23 @@ from inference_perf.payloads import Image, Images, RequestMetrics, Text
 from inference_perf.apis.streaming_parser import parse_sse_stream
 from inference_perf.config import APIConfig, APIType, DataConfig, SessionReplayConfig
 from inference_perf.config.datagen.replay import BadToolCallHandling, ToolChoiceMode
-from inference_perf.config.sandbox import GAP_KIND_ATTRIBUTE, GAP_TOOLS_ATTRIBUTE, SandboxConfig
+from inference_perf.config.sandbox import (
+    GAP_KIND_ATTRIBUTE,
+    GAP_TOOLS_ATTRIBUTE,
+    LLM_FOLLOWED_BY_TOOLS_ATTRIBUTE,
+    LLM_PROMPT_TOKENS_ATTRIBUTE,
+    LLM_RECORDED_SEC_ATTRIBUTE,
+    LLM_RECORDED_TTFT_SEC_ATTRIBUTE,
+    RECORDED_DURATION_HEADER,
+    RECORDED_PROMPT_TOKENS_HEADER,
+    RECORDED_TTFT_HEADER,
+    SandboxConfig,
+)
 from inference_perf.datagen.base import LazyLoadDataMixin, SessionGenerator
 from inference_perf.datagen.replay.replay_graph_types import InputSegment, ReplayGraph
 from inference_perf.sandbox import (
     GapContext,
+    LlmCallContext,
     ToolExecutionError,
     ToolExecutor,
     build_tool_executor,
@@ -499,10 +511,13 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
     # generic fallback.
     _substitution_failure_reason: Optional[str] = None
     _substitution_failure_cause: Optional[SessionFailureCause] = None
+    # Set between the sandbox's on_llm_start and on_llm_end for this request.
+    _llm_started: bool = False
 
     async def to_request_body(
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
     ) -> Dict[str, Any]:
+        self._on_llm_start()
         payload = await super().to_request_body(effective_model_name, max_tokens, ignore_eos, streaming)
 
         if self.expected_output_is_tool_call and self.tool_definitions:
@@ -1066,7 +1081,53 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
 
         return result
 
+    def _llm_context(self) -> LlmCallContext:
+        attributes = self.call_attributes or {}
+        recorded = attributes.get(LLM_RECORDED_SEC_ATTRIBUTE)
+        return LlmCallContext(
+            session_id=self._extract_session_id(),
+            event_id=self.event_id,
+            predicted_sec=float(recorded) if isinstance(recorded, (int, float)) else None,
+            followed_by_tools=attributes.get(LLM_FOLLOWED_BY_TOOLS_ATTRIBUTE) is True,
+        )
+
+    def _on_llm_start(self) -> None:
+        """The request is about to be sent: let the sandbox policy act on the LLM call.
+
+        Called from to_request_body, which the clients call once, right before sending.
+        """
+        if self._llm_started or self.generator is None:
+            return
+        executor = self.generator.get_tool_executor()
+        config = self.generator.get_tool_executor_config()
+        if executor is None or config is None:
+            return
+        self._llm_started = True
+        executor.on_llm_start(self._llm_context())
+        if config.send_recorded_llm_timing:
+            attributes = self.call_attributes or {}
+            headers = dict(self.headers or {})
+            for key, header, scale in (
+                (LLM_RECORDED_SEC_ATTRIBUTE, RECORDED_DURATION_HEADER, 1000.0),
+                (LLM_RECORDED_TTFT_SEC_ATTRIBUTE, RECORDED_TTFT_HEADER, 1000.0),
+                (LLM_PROMPT_TOKENS_ATTRIBUTE, RECORDED_PROMPT_TOKENS_HEADER, 1.0),
+            ):
+                value = attributes.get(key)
+                if isinstance(value, (int, float)):
+                    headers[header] = str(int(round(value * scale)))
+            self.headers = headers
+
+    def _on_llm_end(self) -> None:
+        """The response finished or failed: record what the sandbox did while it ran."""
+        if not self._llm_started or self.generator is None:
+            return
+        self._llm_started = False
+        executor = self.generator.get_tool_executor()
+        if executor is not None:
+            self.agent_llm = executor.on_llm_end(self._llm_context())
+
     def on_completion(self, info: InferenceInfo) -> None:
+        self._on_llm_end()
         output_text = info.output_text if isinstance(info, SessionInferenceInfo) else ""
         output_text = output_text or ""
         output_message = info.output_message if isinstance(info, SessionInferenceInfo) else None
@@ -1284,6 +1345,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
         lora_adapter: Optional[str] = None,
     ) -> InferenceInfo:
         logger.error(f"Request failed for event {self.event_id}: {type(exception).__name__}: {str(exception)}")
+        self._on_llm_end()
 
         session_id = self._extract_session_id()
         was_already_failed = self.worker_tracker.is_session_failed(session_id)
@@ -1339,6 +1401,7 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
     async def to_request_body(
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
     ) -> Dict[str, Any]:
+        self._on_llm_start()
         if self.max_tokens == 0:
             self.max_tokens = max_tokens
 

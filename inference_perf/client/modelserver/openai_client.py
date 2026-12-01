@@ -1020,6 +1020,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
             info.graph_event_id = data.graph_event_id
         if data.agent_gap is not None:
             info.agent_gap = data.agent_gap
+        if data.agent_llm is not None:
+            info.agent_llm = data.agent_llm
 
         # Only a successful body is stripped. A failed one is kept whole because it
         # carries the server's error message, including a 200 recorded as a failure.

@@ -63,7 +63,15 @@ from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 from pydantic import BaseModel, Field
 
 from inference_perf.config import APIConfig, DataConfig, TraceLabTraceReplayConfig
-from inference_perf.config.sandbox import GAP_KIND_ATTRIBUTE, GAP_TOOLS_ATTRIBUTE, SandboxConfig
+from inference_perf.config.sandbox import (
+    GAP_KIND_ATTRIBUTE,
+    GAP_TOOLS_ATTRIBUTE,
+    LLM_FOLLOWED_BY_TOOLS_ATTRIBUTE,
+    LLM_PROMPT_TOKENS_ATTRIBUTE,
+    LLM_RECORDED_SEC_ATTRIBUTE,
+    LLM_RECORDED_TTFT_SEC_ATTRIBUTE,
+    SandboxConfig,
+)
 from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
     DEPENDENCY_TYPE,
     RawCall,
@@ -186,6 +194,26 @@ def _round_time_bounds(rnd: TraceLabRound) -> Tuple[Optional[float], Optional[fl
     start = max(inputs) if inputs else min(outputs)
     end = max(outputs) if outputs else max(inputs)
     return (start, end)
+
+
+def _recorded_llm_timing(rnd: TraceLabRound) -> Optional[Tuple[float, float]]:
+    """The round's recorded LLM call as ``(ttft_sec, duration_sec)``, None when unknown.
+
+    It runs from the last input event (the request was sent) to the last
+    model-output event (see _round_time_bounds); the first model-output event
+    marks its first token. Rounds missing either kind of event, or whose output
+    precedes their input, have no usable timing.
+    """
+    events = [(e.event_type or "", _parse_ts(e.timestamp)) for e in rnd.timing_events or []]
+    inputs = [stamp for event_type, stamp in events if stamp is not None and event_type in INPUT_EVENT_TYPES]
+    outputs = [stamp for event_type, stamp in events if stamp is not None and event_type in OUTPUT_EVENT_TYPES]
+    if not inputs or not outputs:
+        return None
+    start = max(inputs)
+    later = [stamp for stamp in outputs if stamp >= start]
+    if not later:
+        return None
+    return (min(later) - start, max(later) - start)
 
 
 def _iter_text_lines(path: Path) -> Iterator[str]:
@@ -874,6 +902,13 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
                 t_ms += gap if cap_ms is None else min(gap, cap_ms)
                 if self.sandbox_config is not None:
                     gap_attributes = self._gap_attributes(rounds[i - 1], rnd)
+                    if gap_attributes.get(GAP_KIND_ATTRIBUTE) == "tool":
+                        calls[-1].extra_attributes[LLM_FOLLOWED_BY_TOOLS_ATTRIBUTE] = True
+            if self.sandbox_config is not None:
+                timing = _recorded_llm_timing(rnd)
+                if timing is not None:
+                    gap_attributes[LLM_RECORDED_TTFT_SEC_ATTRIBUTE], gap_attributes[LLM_RECORDED_SEC_ATTRIBUTE] = timing
+                gap_attributes[LLM_PROMPT_TOKENS_ATTRIBUTE] = in_tokens
 
             prompt_text, prompt_ids, shared = self._build_prompt(
                 session_id=session_id,

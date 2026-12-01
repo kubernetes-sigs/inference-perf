@@ -63,19 +63,43 @@ for their recorded latency.
 response (`result_at − emitted_at`), so the trace cannot tell whether a tool
 started while the response was streaming or only after it. Replaying from
 `prev_end` keeps the gap faithful either way; it does not model actor occupancy
-during the LLM output, and with `after_each_tool_call` the wake sits on the
-critical path instead of overlapping the output (pessimistic for the sandbox).
+during the LLM output.
 
 ### Actors
 
 - Each session runs all its gaps on one actor, created at session start and
   deleted when the session ends.
-- Suspend points are independent: `actor.suspend.between_turns` (default on) and
-  `actor.suspend.after_each_tool_call` (default off; the next tool gap then wakes
-  the actor). `actor.suspend.snapshot_durability` picks Substrate's
-  `DurabilityMode`: `async` returns once the snapshot is on the node, `sync` once
-  it is in durable storage.
+- `actor.suspend.between_turns` (default on) suspends the actor while the user is
+  idle; the next turn wakes it before its first LLM call.
+- `actor.suspend.snapshot_durability` picks Substrate's `DurabilityMode`: `async`
+  returns once the snapshot is on the node, `sync` once it is in durable storage.
 - A suspended actor is always woken by inference-perf calling `ResumeActor`.
+
+### Suspending while LLM calls run
+
+The agent loop (inference-perf) runs outside the actor, so the actor is not
+needed while an LLM call runs. `actor.suspend.during_llm` suspends it then:
+
+| `mode` | Suspends during |
+|---|---|
+| `never` (default) | no LLM call: the actor stays up for the whole turn |
+| `always` | every LLM call |
+| `predicted` | LLM calls predicted to last longer than `min_llm_sec` (default 0.5 s, about one suspend plus one resume) |
+
+- The prediction is the call's recorded duration (last input event to last
+  model-output event of the round). `prediction_error` scales it by a random
+  factor in [1 − e, 1 + e] to study imperfect predictions.
+- The suspend runs in the background while the call streams. With any mode but
+  `never` the actor is no longer woken when a turn starts; its first tools wake it.
+- `prewarm` (default on) starts the resume `prewarm_lead_sec` (default 0.2 s)
+  before the predicted end of a call whose response leads to tools, so the actor
+  is up when they arrive. A call that ends before the prewarm began cancels it,
+  and its tools wake the actor. Without prewarm every such tool gap waits for a
+  resume.
+- `send_recorded_llm_timing` sends each call's recorded duration, time to first
+  token and prompt size as request headers (`X-Replay-Duration-Ms`,
+  `X-Replay-Ttft-Ms`, `X-Replay-Prompt-Tokens`), for a fake model server that
+  answers in the recorded time; the prediction is then exact.
 
 ## Metrics
 
@@ -99,15 +123,34 @@ before the request:
 ```
 
 - `actor_ready_sec`: from the moment the gap needs the actor until it serves,
-  including waiting out a background suspend still in flight. `null` when the
-  actor was already running.
+  including waiting out a background suspend or a prewarm still in flight. `null`
+  when the actor was already running.
+- `resume_sec`: the ResumeActor call alone, when the gap resumed the actor.
+- `prewarmed` / `early_wake_sec`: the tools found the actor up from a prewarm, and
+  how long it had been up before they needed it (live time spent waiting).
+- `actor_transitions`: actor state changes during the gap (`running: true` when a
+  resume began, `false` when a suspend finished); `tools[].exec_start` is when
+  each execution was sent.
+
+With `during_llm`, `info.agent_llm` describes the request's LLM call:
+`predicted_sec` / `actual_sec`, `suspend_requested`, the suspend
+(`suspend_start`, `suspend_sec`), the prewarm (`prewarm_start`, `prewarm_sec`,
+`prewarm_cold`) and its `actor_transitions`.
 - `tool_exec_overhead_sec` = `tool_exec_sec − duration_sec`: router and sandbox
   overhead per tool call.
 
 **`per_session_lifecycle_metrics.json`**: per session, `agent_turns` (one entry
-per turn: `turn_index`, `cold`, `turn_latency_sec`, `success`) and `sandbox`
-(counts and simple aggregates: actors, create time, wakes and their cold / warm
-latency, suspends, tool calls and their overhead, tool errors).
+per turn: `turn_index`, `cold`, `turn_latency_sec`, `success`, and
+`actor_live_sec` (actor running within the turn), `tool_busy_sec` (union of the
+turn's tool executions), `exposed_wake_sec` (time the turn waited for the actor
+to wake)) and `sandbox` (counts and simple aggregates: actors, create time, wakes
+and their cold / warm latency, suspends, tool calls and their overhead, tool
+errors, and the session's `actor_live_sec`, `tool_busy_sec`,
+`live_to_tool_ratio`, `num_llm_suspends`, `num_prewarms`, `num_prewarm_hits`).
+
+Actor live time comes from the recorded state changes: running from the start of
+a resume to the end of the next suspend, and until the session's last request
+when it is never suspended again.
 
 `turn_latency_sec` runs from the moment the turn needs the actor (session start,
 or the end of the user's idle time) to the end of the turn's last LLM call.
@@ -123,6 +166,10 @@ all sessions:
 | `sandbox.actor_create_sec` | CreateActor latency |
 | `sandbox.tool_exec_overhead_sec` | Router + sandbox overhead per tool call |
 | `sandbox.tool_error_rate` | Tool calls that errored or exited non-zero |
+| `sandbox.turn_live_to_tool_ratio` | Per turn with tools: actor live time / tool busy time |
+| `sandbox.live_to_tool_ratio` | The same over all turns: Σ live / Σ tool busy |
+| `sandbox.turn_exposed_wake_sec` | Per turn: time spent waiting for the actor to wake |
+| `sandbox.prewarm_hit_rate` | Tool gaps that found the actor prewarmed and waited for nothing, among those that found it down or prewarmed |
 
 Turns are pooled, so sessions with many turns weigh more; cold samples number
 one per session.
@@ -136,7 +183,12 @@ sandbox:
     name_prefix: ip
     suspend:
       between_turns: true
-      after_each_tool_call: false
+      during_llm:
+        mode: never                # never | always | predicted
+        min_llm_sec: 0.5           # predicted: only calls predicted to last longer
+        prewarm: true              # resume before the predicted end of the call
+        prewarm_lead_sec: 0.2
+        prediction_error: 0.0
       snapshot_durability: async   # async | sync
     tool_call:
       timeout_sec: 3600            # one request per tool: longer than the longest tool

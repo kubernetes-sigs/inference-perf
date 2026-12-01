@@ -22,10 +22,10 @@ def build_tool_executor(config: SandboxConfig, seed: Optional[int] = None) -> To
     if config.type == SandboxType.FAKE_SUBSTRATE:
         from inference_perf.sandbox.fake_backend import FakeSubstrateBackend
 
-        return SubstrateToolExecutor(config, FakeSubstrateBackend(config.fake, seed=seed), name="fake_substrate")
+        return SubstrateToolExecutor(config, FakeSubstrateBackend(config.fake, seed=seed), name="fake_substrate", seed=seed)
     if config.type == SandboxType.SUBSTRATE:
         from inference_perf.sandbox.ate_backend import AteSubstrateBackend
 
         assert config.substrate is not None  # enforced by SandboxConfig
-        return SubstrateToolExecutor(config, AteSubstrateBackend(config.substrate), name="substrate")
+        return SubstrateToolExecutor(config, AteSubstrateBackend(config.substrate), name="substrate", seed=seed)
     raise ValueError(f"Unsupported sandbox type: {config.type}")

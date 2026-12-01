@@ -21,6 +21,7 @@ wake, tool execution and suspend timings as an AgentGapMetrics record.
 
 from inference_perf.sandbox.base import (
     GapContext,
+    LlmCallContext,
     PlannedTool,
     ToolExecutionError,
     ToolExecutor,
@@ -31,6 +32,7 @@ from inference_perf.sandbox.factory import build_tool_executor
 
 __all__ = [
     "GapContext",
+    "LlmCallContext",
     "PlannedTool",
     "ToolExecutionError",
     "ToolExecutor",

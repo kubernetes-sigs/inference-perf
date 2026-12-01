@@ -20,7 +20,7 @@ import pytest
 
 from inference_perf.apis import ErrorResponseInfo, InferenceInfo, RequestLifecycleMetric, StreamedResponseMetrics
 from inference_perf.apis.base import SessionLifecycleMetric
-from inference_perf.apis.agent_gap import AgentGapMetrics, GapKind, ToolCallMetrics
+from inference_perf.apis.agent_gap import ActorTransition, AgentGapMetrics, AgentLlmMetrics, GapKind, ToolCallMetrics
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.agent_session import compute_agent_turns, compute_session_sandbox, summarize_agent_session
 from inference_perf.config.reportgen.config import ReportConfig
@@ -121,7 +121,15 @@ class TestComputeAgentTurns:
     def test_serialized_turn_has_only_the_agreed_fields(self) -> None:
         turns = compute_agent_turns(_session())
         assert turns is not None
-        assert set(turns[0].model_dump()) == {"turn_index", "cold", "turn_latency_sec", "success"}
+        assert set(turns[0].model_dump()) == {
+            "turn_index",
+            "cold",
+            "turn_latency_sec",
+            "success",
+            "actor_live_sec",
+            "tool_busy_sec",
+            "exposed_wake_sec",
+        }
 
 
 class TestComputeSessionSandbox:
@@ -227,3 +235,81 @@ class TestReportGeneratorIntegration:
         gen._enrich_sessions([sm], [_req("e0", None, 100.0, 101.0)])
         assert sm.agent_turns is None and sm.sandbox is None
         assert "agent_session" not in gen.summarize_sessions([sm], [], [50.0])
+
+
+class TestActorLiveAccounting:
+    """Actor live time vs tool busy time, from the recorded actor state changes."""
+
+    @staticmethod
+    def _session() -> List[RequestLifecycleMetric]:
+        # Turn 0 (from 100.0): first LLM call 100.0-102.0 with the actor down; the
+        # tools need it at 102.0, it wakes 102.0-102.2, tools run 102.2-103.2; the
+        # actor is suspended during the next call (103.2-103.4 suspend), which ends at 106.0.
+        idle = AgentGapMetrics(
+            turn_index=0, gap_kind=GapKind.IDLE, executor="fake", trace_wait_sec=0.0, gap_start=99.0, gap_end=100.0
+        )
+        tool = AgentGapMetrics(
+            turn_index=0,
+            gap_kind=GapKind.TOOL,
+            executor="fake",
+            trace_wait_sec=1.2,
+            gap_start=102.0,
+            gap_end=103.2,
+            actor_ready_start=102.0,
+            actor_ready_sec=0.2,
+            tools=[
+                ToolCallMetrics(name="Bash", start_sec=0.0, duration_sec=1.0, exec_start=102.2, tool_exec_sec=1.0),
+                ToolCallMetrics(name="Read", start_sec=0.0, duration_sec=0.5, exec_start=102.2, tool_exec_sec=0.5),
+            ],
+            actor_transitions=[ActorTransition(t=102.0, running=True)],
+        )
+        llm = AgentLlmMetrics(
+            predicted_sec=2.8,
+            actual_sec=2.8,
+            suspend_requested=True,
+            suspend_start=103.2,
+            suspend_sec=0.2,
+            actor_transitions=[ActorTransition(t=103.4, running=False)],
+        )
+        first = _req("e0", idle, 100.0, 102.0)
+        second = _req("e1", tool, 103.2, 106.0)
+        second.info.agent_llm = llm
+        return [first, second]
+
+    def test_turn_live_tool_busy_and_exposed_wake(self) -> None:
+        turns = compute_agent_turns(self._session())
+        assert turns is not None and len(turns) == 1
+        turn = turns[0]
+        assert turn.turn_latency_sec == pytest.approx(6.0)  # 100.0 -> 106.0
+        assert turn.actor_live_sec == pytest.approx(1.4)  # 102.0 -> 103.4
+        assert turn.tool_busy_sec == pytest.approx(1.0)  # union of 102.2-103.2 and 102.2-102.7
+        assert turn.exposed_wake_sec == pytest.approx(0.2)
+
+    def test_session_ratio_and_llm_suspend_counts(self) -> None:
+        s = compute_session_sandbox(self._session())
+        assert s is not None
+        assert s.actor_live_sec == pytest.approx(1.4) and s.tool_busy_sec == pytest.approx(1.0)
+        assert s.live_to_tool_ratio == pytest.approx(1.4)
+        assert s.num_llm_suspends == 1 and s.num_prewarms == 0 and s.num_prewarm_hits == 0
+
+    def test_running_actor_at_the_end_is_closed_at_the_last_request(self) -> None:
+        reqs = self._session()
+        assert reqs[1].info.agent_llm is not None
+        reqs[1].info.agent_llm.actor_transitions = []  # never suspended again
+        s = compute_session_sandbox(reqs)
+        assert s is not None and s.actor_live_sec == pytest.approx(4.0)  # 102.0 -> 106.0
+
+    def test_without_state_changes_live_time_is_unknown(self) -> None:
+        turns = compute_agent_turns(_session())
+        assert turns is not None and turns[0].actor_live_sec is None and turns[0].tool_busy_sec is None
+
+    def test_summary_reports_live_to_tool_and_prewarm_hits(self) -> None:
+        reqs = self._session()
+        turns = compute_agent_turns(reqs)
+        assert turns is not None
+        gaps = [r.info.agent_gap for r in reqs if r.info.agent_gap is not None]
+        sb = summarize_agent_session(turns, gaps, [50], summarize)["sandbox"]
+        assert sb["live_to_tool_ratio"] == pytest.approx(1.4)
+        assert sb["turn_live_to_tool_ratio"] is not None and sb["turn_live_to_tool_ratio"]["mean"] == pytest.approx(1.4)
+        assert sb["turn_exposed_wake_sec"] is not None and sb["turn_exposed_wake_sec"]["mean"] == pytest.approx(0.2)
+        assert sb["prewarm_hit_rate"] == 0.0

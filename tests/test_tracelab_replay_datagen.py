@@ -36,6 +36,7 @@ from inference_perf.datagen.replay.replay_graph_session_datagen import (
     EventOutputRegistry,
     SessionChatCompletionAPIData,
     SessionFailureCause,
+    SessionInferenceInfo,
     WorkerSessionTracker,
 )
 from inference_perf.sandbox import GapContext, ToolExecutionError, ToolExecutor
@@ -1404,6 +1405,11 @@ def _sandbox_gen(trace_files: List[str], sandbox: Optional[SandboxConfig]) -> Tr
     return TraceLabTraceReplayDataGenerator(api_config=api_cfg, config=data_cfg, tokenizer=_mock_tokenizer(), sandbox=sandbox)
 
 
+def _gap_only(attributes: Optional[Dict[str, object]]) -> Dict[str, object]:
+    """The gap-describing call attributes (agent.gap.*)."""
+    return {k: v for k, v in (attributes or {}).items() if k.startswith("agent.gap.")}
+
+
 def _gap_rows() -> List[Dict[str, object]]:
     tools_r0 = [
         # Read finished while round 0 was still generating (before its end at 2.0).
@@ -1445,16 +1451,35 @@ def test_tracelab_describes_each_gap_for_the_sandbox(tmp_path: Path) -> None:
     gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], sandbox)
     session = next(s for s in gen.sessions if s is not None)
     events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
-    attrs = [e.call.attributes or {} for e in events]
+    attrs = [_gap_only(e.call.attributes) for e in events]
     assert attrs[0] == {}
     assert attrs[1]["agent.gap.kind"] == "tool"
     tools = attrs[1]["agent.gap.tools"]
+    assert isinstance(tools, list)
     assert [t["name"] for t in tools] == ["Read", "Grep", "Bash"]
     assert [t["start_sec"] for t in tools] == pytest.approx([0.0, 0.0, 0.0])
     assert [t["duration_sec"] for t in tools] == pytest.approx([0.0, 0.5, 2.0])
     assert attrs[2] == {"agent.gap.kind": "idle"}
     assert attrs[3] == {"agent.gap.kind": "tool", "agent.gap.tools": [{"name": "Edit", "start_sec": 0.0, "duration_sec": 0.3}]}
     assert attrs[4] == {}
+
+
+def test_tracelab_records_each_llm_call_for_the_sandbox(tmp_path: Path) -> None:
+    """Each round carries its recorded LLM timing, prompt size, and whether tools followed it."""
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
+    session = next(s for s in gen.sessions if s is not None)
+    attrs = [e.call.attributes or {} for e in sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)]
+    # Round 0: user_message at 0.0, text at 2.0 -> first token and end at 2.0.
+    assert attrs[0]["agent.llm.recorded_ttft_sec"] == pytest.approx(2.0)
+    assert attrs[0]["agent.llm.recorded_sec"] == pytest.approx(2.0)
+    assert attrs[0]["agent.llm.prompt_tokens"] == 100
+    # Round 0 led to a tool gap, round 1 to an idle one.
+    assert attrs[0]["agent.llm.followed_by_tools"] is True
+    assert "agent.llm.followed_by_tools" not in attrs[1]
+    # Round 1: last tool_result at 4.0, text at 5.0.
+    assert attrs[1]["agent.llm.recorded_sec"] == pytest.approx(1.0)
+    # Round 3 has no timing events: no recorded timing, prompt size only.
+    assert "agent.llm.recorded_sec" not in attrs[3] and attrs[3]["agent.llm.prompt_tokens"] == 160
 
 
 def test_tracelab_without_sandbox_attaches_no_gap_attributes(tmp_path: Path) -> None:
@@ -1485,7 +1510,7 @@ def test_tracelab_waiting_on_a_person_is_an_idle_gap(tmp_path: Path, tool: str) 
     gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", rows))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
     session = next(s for s in gen.sessions if s is not None)
     events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
-    assert events[1].call.attributes == {"agent.gap.kind": "idle"}
+    assert _gap_only(events[1].call.attributes) == {"agent.gap.kind": "idle"}
     # The recorded think time is still replayed (under the default idle-gap cap).
     assert _waits(gen)[1] == 28_000
 
@@ -1502,7 +1527,7 @@ def test_tracelab_gap_with_a_question_and_other_tools_runs_only_the_other_tools(
     gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", rows))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
     session = next(s for s in gen.sessions if s is not None)
     events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
-    assert events[1].call.attributes == {
+    assert _gap_only(events[1].call.attributes) == {
         "agent.gap.kind": "tool",
         "agent.gap.tools": [{"name": "Bash", "start_sec": 0.0, "duration_sec": 3.0}],
     }
@@ -1621,3 +1646,46 @@ def test_tracelab_evict_without_a_running_loop_only_warns(tmp_path: Path, caplog
 def test_tracelab_without_sandbox_has_no_tool_executor(tmp_path: Path) -> None:
     gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], None)
     assert gen.has_tool_executor() is False and gen.get_tool_executor() is None
+
+
+async def test_tracelab_llm_call_hooks_drive_the_sandbox_and_send_recorded_timing(tmp_path: Path) -> None:
+    """Sending a request starts the sandbox's LLM-call policy; its completion records what it did."""
+    sandbox = SandboxConfig.model_validate(
+        {
+            "type": "fake_substrate",
+            "fake": _FAST_FAKE.model_dump(),
+            "send_recorded_llm_timing": True,
+            "actor": {"suspend": {"during_llm": {"mode": "predicted", "min_llm_sec": 0.5, "prewarm": False}}},
+        }
+    )
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], sandbox)
+    registry, tracker = EventOutputRegistry(), WorkerSessionTracker()
+    attributes: Dict[str, object] = {
+        "agent.llm.recorded_sec": 2.5,
+        "agent.llm.recorded_ttft_sec": 0.4,
+        "agent.llm.prompt_tokens": 1234,
+        "agent.llm.followed_by_tools": True,
+    }
+    event = _hook_event(gen, "s:e0", registry, tracker, attributes=attributes)
+    await event.wait_for_predecessors_and_substitute()  # creates the actor (session start)
+    await event.to_request_body("m", 16, True, True)
+    assert event.headers == {"X-Replay-Duration-Ms": "2500", "X-Replay-Ttft-Ms": "400", "X-Replay-Prompt-Tokens": "1234"}
+    event.on_completion(SessionInferenceInfo(output_text="a"))
+    assert event.agent_llm is not None
+    assert event.agent_llm.predicted_sec == pytest.approx(2.5) and event.agent_llm.suspend_requested
+    assert event.agent_llm.actual_sec is not None
+    await gen.aclose_tool_executor()
+
+
+async def test_tracelab_llm_hooks_are_inert_without_timing_headers_or_policy(tmp_path: Path) -> None:
+    gen = _sandbox_gen(
+        [str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE, fake=_FAST_FAKE)
+    )
+    event = _hook_event(gen, "s:e0", EventOutputRegistry(), WorkerSessionTracker(), attributes={"agent.llm.recorded_sec": 2.5})
+    await event.wait_for_predecessors_and_substitute()
+    await event.to_request_body("m", 16, True, True)
+    assert event.headers is None
+    event.on_completion(SessionInferenceInfo(output_text="a"))
+    # during_llm is off by default: nothing was done during the call.
+    assert event.agent_llm is None
+    await gen.aclose_tool_executor()

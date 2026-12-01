@@ -469,7 +469,11 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--sandbox.type` | Enum (substrate, fake_substrate) | Sandbox backend. |
 | `--sandbox.actor.name_prefix` | str | Prefix for generated actor names. |
 | `--sandbox.actor.suspend.between_turns` | boolean | Suspend during user idle time between turns; the next turn wakes the actor. |
-| `--sandbox.actor.suspend.after_each_tool_call` | boolean | Suspend after every tool gap, while the next LLM call runs; the next tool gap wakes the actor. |
+| `--sandbox.actor.suspend.during_llm.mode` | Enum (never, always, predicted) | Which LLM calls the actor is suspended during. |
+| `--sandbox.actor.suspend.during_llm.min_llm_sec` | float | predicted: suspend only during calls predicted to last longer than this (suspend + resume cost). |
+| `--sandbox.actor.suspend.during_llm.prewarm` | boolean | Start resuming the actor prewarm_lead_sec before the predicted end of an LLM call whose response leads to tools, so the actor is up when they arrive. Off: the tools wait for the resume. |
+| `--sandbox.actor.suspend.during_llm.prewarm_lead_sec` | float | How long before the predicted end of the call the resume starts. |
+| `--sandbox.actor.suspend.during_llm.prediction_error` | float | Scale each prediction by a uniform random factor in [1 - e, 1 + e], to study imperfect prediction. |
 | `--sandbox.actor.suspend.snapshot_durability` | Enum (async, sync) | When SuspendActor returns relative to its snapshot reaching durable storage. |
 | `--sandbox.actor.tool_call.timeout_sec` | float | Client timeout for one tool execution (one request held open for the tool's whole replayed duration). Must exceed the longest tool in the trace; so must atenet-router's --route-timeout (default 5m). |
 | `--sandbox.actor.delete_on_session_end` | boolean | Delete a session's actors once it drains. |
@@ -493,3 +497,4 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--sandbox.fake.delete_latency_ms` | float | Latency of DeleteActor. |
 | `--sandbox.fake.exec_overhead_ms` | float | Router and sandbox overhead added to every tool execution. |
 | `--sandbox.fake.jitter_fraction` | float | Uniform +/- jitter applied to every simulated latency. |
+| `--sandbox.send_recorded_llm_timing` | boolean | Send each LLM call's recorded duration, time to first token and prompt size as request headers (X-Replay-Duration-Ms, X-Replay-Ttft-Ms, X-Replay-Prompt-Tokens), for a fake model server that answers in the recorded time. |

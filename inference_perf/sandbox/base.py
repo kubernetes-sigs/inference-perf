@@ -16,7 +16,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Set
 
-from inference_perf.apis.agent_gap import AgentGapMetrics, GapKind
+from inference_perf.apis.agent_gap import AgentGapMetrics, AgentLlmMetrics, GapKind
 
 
 class ToolExecutionError(Exception):
@@ -46,6 +46,18 @@ class GapContext:
     gap_kind: GapKind
     # Tool calls to execute in a tool gap.
     tools: Sequence[PlannedTool] = ()
+
+
+@dataclass(frozen=True)
+class LlmCallContext:
+    """One LLM call of a session, as the sandbox policy sees it."""
+
+    session_id: str
+    event_id: str
+    # The call's predicted duration (its recorded duration), None when unknown.
+    predicted_sec: Optional[float] = None
+    # Whether the call's response leads to a tool gap (as recorded).
+    followed_by_tools: bool = False
 
 
 def parse_planned_tools(value: object) -> List[PlannedTool]:
@@ -105,6 +117,13 @@ class ToolExecutor(ABC):
     @abstractmethod
     async def run_gap(self, ctx: GapContext) -> AgentGapMetrics:
         """Execute the gap and return its metrics. Raises ToolExecutionError on failure."""
+
+    def on_llm_start(self, ctx: LlmCallContext) -> None:  # noqa: B027 - optional hook, no-op by default
+        """An LLM call of the session is being sent (called on the event loop)."""
+
+    def on_llm_end(self, ctx: LlmCallContext) -> Optional[AgentLlmMetrics]:
+        """The LLM call finished or failed; returns what the sandbox did while it ran."""
+        return None
 
     @abstractmethod
     async def end_session(self, session_id: str) -> None:

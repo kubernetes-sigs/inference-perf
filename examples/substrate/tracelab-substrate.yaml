@@ -34,7 +34,8 @@ sandbox:
     name_prefix: ip
     suspend:
       between_turns: true
-      after_each_tool_call: false
+      during_llm:
+        mode: never                # never | always | predicted (see docs/sandbox.md)
       snapshot_durability: async
     tool_call:
       timeout_sec: 3600            # longer than the longest tool (see docs/sandbox.md for the server-side limits)

@@ -13,7 +13,8 @@
 # limitations under the License.
 """Records of the sandbox's work during session replay.
 
-``AgentGapMetrics`` describes the gap that preceded one request, ``AgentTurnMetric``
+``AgentGapMetrics`` describes the gap that preceded one request, ``AgentLlmMetrics`` what
+the sandbox did while its LLM call ran, ``AgentTurnMetric``
 one agent turn and ``SessionSandboxMetrics`` one session's sandbox activity.
 
 All timestamps are ``time.perf_counter()`` values, the same monotonic clock as
@@ -36,6 +37,13 @@ class GapKind(str, Enum):
     IDLE = "idle"
 
 
+class ActorTransition(BaseModel):
+    """The actor started running (a resume began) or stopped (a suspend finished) at ``t``."""
+
+    t: float
+    running: bool
+
+
 class ToolCallMetrics(BaseModel):
     """One replayed tool call, executed in the actor as ``sleep duration_sec``."""
 
@@ -44,7 +52,9 @@ class ToolCallMetrics(BaseModel):
     start_sec: float
     # Part of the recorded tool window that falls after the previous LLM call ended.
     duration_sec: float
-    # Round trip of the execution through the router, including the in-actor sleep.
+    # When the execution request was sent, and its round trip through the router,
+    # including the in-actor sleep.
+    exec_start: Optional[float] = None
     tool_exec_sec: Optional[float] = None
     # tool_exec_sec - duration_sec: router and sandbox overhead.
     tool_exec_overhead_sec: Optional[float] = None
@@ -74,8 +84,36 @@ class AgentGapMetrics(BaseModel):
     actor_ready_sec: Optional[float] = None
     # Whether the wake restored from the template's golden snapshot (first resume). None without a wake.
     cold: Optional[bool] = None
+    # The ResumeActor call alone (no waiting for a suspend or prewarm), when this gap resumed the actor.
+    resume_sec: Optional[float] = None
     tools: List[ToolCallMetrics] = []
+    # The tools found the actor already up from a prewarm, and how long it had been
+    # up before they needed it.
+    prewarmed: Optional[bool] = None
+    early_wake_sec: Optional[float] = None
+    # Actor state changes during this gap (resumes started, suspends finished).
+    actor_transitions: List[ActorTransition] = []
     error: Optional[str] = None
+
+
+class AgentLlmMetrics(BaseModel):
+    """The sandbox's work while one LLM call ran (ActorSuspendConfig.during_llm)."""
+
+    # The duration the policy predicted for the call (the recorded one, perturbed by
+    # prediction_error), and the call's actual duration.
+    predicted_sec: Optional[float] = None
+    actual_sec: Optional[float] = None
+    # Whether the policy chose to suspend during this call, and the suspend it ran.
+    suspend_requested: bool = False
+    suspend_start: Optional[float] = None
+    suspend_sec: Optional[float] = None
+    # The resume started ahead of the call's predicted end, and whether it restored
+    # the template's golden snapshot.
+    prewarm_start: Optional[float] = None
+    prewarm_sec: Optional[float] = None
+    prewarm_cold: Optional[bool] = None
+    # Actor state changes while the call ran.
+    actor_transitions: List[ActorTransition] = []
 
 
 class AgentTurnMetric(BaseModel):
@@ -90,6 +128,11 @@ class AgentTurnMetric(BaseModel):
     cold: bool
     turn_latency_sec: float
     success: bool
+    # Time the actor was running within the turn, the union of its tool executions,
+    # and the time tools (or the turn's start) waited for the actor to wake.
+    actor_live_sec: Optional[float] = None
+    tool_busy_sec: Optional[float] = None
+    exposed_wake_sec: Optional[float] = None
 
 
 class ActorReadySummary(BaseModel):
@@ -111,3 +154,12 @@ class SessionSandboxMetrics(BaseModel):
     tool_exec_overhead_sec_mean: Optional[float] = None
     tool_exec_overhead_sec_max: Optional[float] = None
     num_tool_errors: int
+    # Time the actor was running over the whole session, the union of its tool
+    # executions, and their ratio.
+    actor_live_sec: Optional[float] = None
+    tool_busy_sec: Optional[float] = None
+    live_to_tool_ratio: Optional[float] = None
+    # Suspends during LLM calls, prewarms, and tool gaps that found the actor prewarmed.
+    num_llm_suspends: int = 0
+    num_prewarms: int = 0
+    num_prewarm_hits: int = 0
