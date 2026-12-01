@@ -282,7 +282,7 @@ def _requests_by_session(entries: Sequence[Dict[str, Any]]) -> Dict[str, List[Di
     by_session: Dict[str, List[Dict[str, Any]]] = {}
     for entry in entries:
         session_id = entry.get("session_id")
-        if session_id is None:
+        if session_id is None or str(session_id) == "":
             raise ValueError("request entry has no session_id")
         by_session.setdefault(str(session_id), []).append(entry)
     for requests in by_session.values():
@@ -310,8 +310,15 @@ def session_intervals(entries: Sequence[Dict[str, Any]], *, release_lead: float 
     without the allowance an exact upper bound on sessions in flight would
     count the handoff as one session too many.
     """
+    if release_lead < 0:
+        raise ValueError(f"release_lead must be non-negative, got {release_lead}")
     intervals = []
     for requests in _requests_by_session(entries).values():
+        for request in requests:
+            req_start = float(request["start_time"])
+            req_end = float(request["end_time"])
+            if req_end < req_start:
+                raise ValueError(f"request ends before it starts: {req_start} -> {req_end}")
         start = float(requests[0]["start_time"])
         end = max(float(request["end_time"]) for request in requests)
         intervals.append({"start_time": start, "end_time": max(start, end - release_lead)})
@@ -333,8 +340,17 @@ def assert_session_events_run_in_order(entries: Sequence[Dict[str, Any]], events
         assert len(requests) == events_per_session, (
             f"session {session_id} sent {len(requests)} requests, its chain has {events_per_session}"
         )
-        event_ids = [str(request["info"]["graph_event_id"]) for request in requests]
-        assert event_ids == sorted(event_ids), f"session {session_id} sent its events out of chain order: {event_ids}"
+        event_ids: List[str] = []
+        for request in requests:
+            info = request.get("info")
+            event_id = info.get("graph_event_id") if isinstance(info, dict) else None
+            assert isinstance(event_id, str) and event_id, (
+                f"session {session_id} has a request with missing graph_event_id: {event_id!r}"
+            )
+            event_ids.append(event_id)
+        assert all(earlier < later for earlier, later in pairwise(event_ids)), (
+            f"session {session_id} sent its events out of chain order or with duplicates: {event_ids}"
+        )
         for earlier, later in pairwise(requests):
             assert float(later["start_time"]) >= float(earlier["end_time"]), (
                 f"session {session_id}: a request started at {later['start_time']}, "
@@ -351,15 +367,19 @@ def assert_session_starts_follow_rate(entries: Sequence[Dict[str, Any]], session
     can be missed: sessions started too fast or in a burst fall behind their
     slots less and less, and a rate that is too slow falls behind more and more.
 
-    No session is the reference. Anchoring on session 0 would read a slow first
-    request, which is the first one its worker sends, as every later session
-    being early.
+    No session is the reference. Anchoring a one-sided "no session early" check
+    on session 0 would read even a slightly slow first request, which is the
+    first one its worker sends, as every later session being early.
 
     The band covers the time between the load generator releasing a session
     and its first request reaching the wire, which differs from session to
     session by about 20ms against the sim. Over n sessions it lets through a
     rate off by ``band * session_rate / (n - 1)``, about 4% for 12 sessions at 4/s.
     """
+    if session_rate <= 0:
+        raise ValueError(f"session_rate must be positive, got {session_rate}")
+    if band < 0:
+        raise ValueError(f"band must be non-negative, got {band}")
     starts = sorted(interval["start_time"] for interval in session_intervals(entries))
     if len(starts) < 2:
         raise ValueError(f"need at least 2 sessions to check a rate, got {len(starts)}")

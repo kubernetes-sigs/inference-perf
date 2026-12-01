@@ -1333,10 +1333,15 @@ def test_session_intervals_take_the_release_lead_off_the_end():
     assert session_intervals(entries, release_lead=5.0)[0] == {"start_time": 0.0, "end_time": 0.0}
 
 
-# A run with no entries, and an entry with no session_id: every session helper
-# refuses both rather than passing on nothing or grouping under a made-up session.
+# A run with no entries, an entry with no session_id, and an entry with an empty
+# session_id: every session helper refuses all three rather than grouping under a placeholder.
 @pytest.mark.parametrize(
-    "entries, error", [([], "no request entries"), ([{"start_time": 0.0, "end_time": 1.0}], "no session_id")]
+    "entries, error",
+    [
+        ([], "no request entries"),
+        ([{"start_time": 0.0, "end_time": 1.0}], "no session_id"),
+        ([{"session_id": "", "start_time": 0.0, "end_time": 1.0}], "no session_id"),
+    ],
 )
 def test_session_helpers_refuse_a_run_they_cannot_group(entries: list[dict], error: str) -> None:
     with pytest.raises(ValueError, match=error):
@@ -1345,6 +1350,18 @@ def test_session_helpers_refuse_a_run_they_cannot_group(entries: list[dict], err
         assert_session_events_run_in_order(entries, 3)
     with pytest.raises(ValueError, match=error):
         assert_session_starts_follow_rate(entries, 4.0)
+
+
+# Negative release_lead and an entry whose end_time precedes start_time are both
+# rejected rather than silently stretching or clamping the session interval.
+def test_session_intervals_refuse_negative_release_lead_and_inverted_timestamps():
+    entries = _session_entries(1, 1, spacing=0.0)
+    with pytest.raises(ValueError, match="release_lead must be non-negative"):
+        session_intervals(entries, release_lead=-0.1)
+
+    inverted = [{"session_id": "s0", "start_time": 2.0, "end_time": 1.0}]
+    with pytest.raises(ValueError, match="ends before it starts"):
+        session_intervals(inverted)
 
 
 # Back-to-back events pass. An event that starts 0.5s before its predecessor
@@ -1373,16 +1390,40 @@ def test_session_event_order_check_rejects_events_sent_out_of_chain_order():
         assert_session_events_run_in_order(entries, 3)
 
 
-# 8 sessions against a 4/s check. Started 0.25s apart they pass. Started 0.1s
-# apart (too fast), 0.3s apart (3.3/s, too slow) and 1s apart they are rejected.
-@pytest.mark.parametrize("spacing, follows", [(0.25, True), (0.1, False), (0.3, False), (1.0, False)])
-def test_session_rate_check_rejects_a_rate_that_is_too_fast_or_too_slow(spacing: float, follows: bool) -> None:
-    entries = _session_entries(8, 1, spacing=spacing)
-    if follows:
-        assert_session_starts_follow_rate(entries, 4.0)
-        return
+# Missing/null graph_event_id and duplicate graph_event_ids are both rejected so
+# the order check cannot pass vacuously when event ids are unset or repeated.
+@pytest.mark.parametrize("bad_id", [None, ""])
+def test_session_event_order_check_rejects_missing_graph_event_id(bad_id: str | None) -> None:
+    entries = _session_entries(1, 3, spacing=0.0)
+    for entry in entries:
+        entry["info"] = {"graph_event_id": bad_id}
+
+    with pytest.raises(AssertionError, match="missing graph_event_id"):
+        assert_session_events_run_in_order(entries, 3)
+
+
+# Three back-to-back requests carrying the same graph_event_id fail rather than
+# passing a non-strict sorted comparison.
+def test_session_event_order_check_rejects_duplicate_graph_event_ids():
+    entries = _session_entries(1, 3, spacing=0.0)
+    for entry in entries:
+        entry["info"] = {"graph_event_id": "event_000_turn"}
+
+    with pytest.raises(AssertionError, match="out of chain order or with duplicates"):
+        assert_session_events_run_in_order(entries, 3)
+
+
+# 8 sessions started 0.25s apart pass a 4/s check.
+def test_session_rate_check_accepts_sessions_on_schedule():
+    assert_session_starts_follow_rate(_session_entries(8, 1, spacing=0.25), 4.0)
+
+
+# 8 sessions against a 4/s check. Started 0.1s apart (too fast), 0.3s apart
+# (3.3/s, too slow) and 1s apart they are rejected.
+@pytest.mark.parametrize("spacing", [0.1, 0.3, 1.0])
+def test_session_rate_check_rejects_a_rate_that_is_too_fast_or_too_slow(spacing: float) -> None:
     with pytest.raises(AssertionError, match="do not follow"):
-        assert_session_starts_follow_rate(entries, 4.0)
+        assert_session_starts_follow_rate(_session_entries(8, 1, spacing=spacing), 4.0)
 
 
 # 12 sessions: the first at 0s and the other 11 together at 2.75s, the slot of
@@ -1397,7 +1438,15 @@ def test_session_rate_check_rejects_a_burst_that_ends_on_schedule():
         assert_session_starts_follow_rate(entries, 4.0)
 
 
-# One session cannot show a rate: the check refuses it rather than passing.
-def test_session_rate_check_refuses_a_single_session():
+# Invalid rate parameters (non-positive session_rate, negative band) and a
+# single-session run are refused with ValueError.
+def test_session_rate_check_refuses_invalid_inputs():
+    entries = _session_entries(2, 1, spacing=0.25)
+    with pytest.raises(ValueError, match="session_rate must be positive"):
+        assert_session_starts_follow_rate(entries, 0.0)
+    with pytest.raises(ValueError, match="session_rate must be positive"):
+        assert_session_starts_follow_rate(entries, -1.0)
+    with pytest.raises(ValueError, match="band must be non-negative"):
+        assert_session_starts_follow_rate(entries, 4.0, band=-0.01)
     with pytest.raises(ValueError, match="at least 2 sessions"):
         assert_session_starts_follow_rate(_session_entries(1, 3, spacing=0.0), 4.0)
