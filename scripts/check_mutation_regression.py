@@ -2129,17 +2129,18 @@ def previous_surviving(path: str | None) -> int | None:
     """Survivor count in a previous run's `--output` file, or None with nothing to compare against.
 
     The file is missing on the first night, after artifact expiry and when the fetch failed, and a
-    night must not fail over a bad artifact, so a file that does not hold a results map counts the same.
+    night must not fail over a bad artifact, so a file that does not hold a non-empty results map
+    counts the same.
     """
     if path is None:
         return None
     try:
         loaded = json.loads(Path(path).read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(loaded, dict) or not all(isinstance(status, str) for status in loaded.values()):
+    if not isinstance(loaded, dict) or not loaded or not all(isinstance(status, str) for status in loaded.values()):
         return None
-    return sum(1 for status in loaded.values() if status in SURVIVED)
+    return surviving_count(loaded)
 
 
 def whole_package_report(results: dict[str, str], budget_note: str, previous: int | None) -> str:
@@ -2191,13 +2192,20 @@ def whole_package(args: argparse.Namespace) -> None:
         try:
             run_mutmut(side, [], args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
             PROGRESS.stage = "reading the results"
-            raw = mutmut(workdir, "results", "--all", "true").stdout
+            read = mutmut(workdir, "results", "--all", "true")
+            if read.returncode != 0:
+                raise MutationRunError(f"mutmut results failed in {workdir} (exit {read.returncode}):\n{read.stderr[-3000:]}")
         except BudgetExhausted:
             # the budget is spent, so reading what the run settled must not go back through it
             BUDGET = Budget(None)
             budget_note = f"Ran out of the {args.budget_minutes:g} minute budget while {PROGRESS.stage}."
-            raw = mutmut(workdir, "results", "--all", "true").stdout
-        for line in raw.splitlines():
+            read = mutmut(workdir, "results", "--all", "true")
+            if read.returncode != 0:
+                # the kill can land mid-write and leave mutant state `mutmut results` refuses, so say
+                # what broke instead of passing a short table off as everything the night settled
+                print(f"mutmut results failed after the budget stop (exit {read.returncode}):\n{read.stderr[-3000:]}")
+                budget_note += " Reading the partial results failed, so the table may be missing mutants."
+        for line in read.stdout.splitlines():
             mutant, sep, status = line.strip().rpartition(": ")
             if sep and "__mutmut_" in mutant:
                 results[mutant] = status

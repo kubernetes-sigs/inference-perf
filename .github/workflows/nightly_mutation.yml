@@ -33,8 +33,8 @@ on:
 
 permissions:
   contents: read
-  # Lists this workflow's previous runs and downloads the survivor-count
-  # artifact for the day over day delta.
+  # Lists this workflow's previous runs and downloads the results artifact
+  # for the day over day delta.
   actions: read
 
 # explicit bash runs every step with -eo pipefail, so a pipe can't swallow a
