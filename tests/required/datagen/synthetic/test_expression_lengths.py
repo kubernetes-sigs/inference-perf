@@ -19,8 +19,22 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from inference_perf.apis import LazyLoadInferenceAPIData
-from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, Distribution, SharedPrefix
+from inference_perf.apis import (
+    ChatCompletionAPIData,
+    EmbeddingsAPIData,
+    LazyLoadInferenceAPIData,
+    RerankAPIData,
+)
+from inference_perf.config import (
+    APIConfig,
+    APIType,
+    DataConfig,
+    DataGenType,
+    Distribution,
+    EmbeddingsConfig,
+    RerankConfig,
+    SharedPrefix,
+)
 from inference_perf.datagen.datagen_utils import effective_sample_count, pregenerate_lengths
 from inference_perf.datagen.synthetic.random_datagen import RandomDataGenerator
 from inference_perf.datagen.synthetic.shared_prefix_datagen import SharedPrefixDataGenerator
@@ -232,3 +246,71 @@ def test_synthetic_and_random_wrap_data_index_past_total_count() -> None:
     )
     assert syn.load_lazy_data(LazyLoadInferenceAPIData(data_index=5)) is not None
     assert rnd.load_lazy_data(LazyLoadInferenceAPIData(data_index=5)) is not None
+
+
+# SyntheticDataGenerator handles Embeddings (batch_size=3) and Rerank (document_count=2) with an
+# expression input_distribution, no output_distribution, and data_index wrapping past total_count.
+def test_synthetic_embeddings_and_rerank_expressions_wrap_batches() -> None:
+    emb_cfg = DataConfig(type=DataGenType.Synthetic, input_distribution="floor(Uniform(10, 20))")
+    emb = SyntheticDataGenerator(
+        APIConfig(type=APIType.Embeddings, embeddings=EmbeddingsConfig(batch_size=3)),
+        emb_cfg,
+        DummyCustomTokenizer(),
+        seed=42,
+        total_count=2,
+    )
+    assert len(emb.input_lengths) == 6
+    assert len(emb.output_lengths) == 0
+    emb_item = emb.load_lazy_data(LazyLoadInferenceAPIData(data_index=5))
+    assert isinstance(emb_item, EmbeddingsAPIData)
+    assert isinstance(emb_item.input, list) and len(emb_item.input) == 3
+
+    rerank_cfg = DataConfig(type=DataGenType.Synthetic, input_distribution="floor(Uniform(10, 20))")
+    rerank = SyntheticDataGenerator(
+        APIConfig(type=APIType.Rerank, rerank=RerankConfig(document_count=2)),
+        rerank_cfg,
+        DummyCustomTokenizer(),
+        seed=42,
+        total_count=2,
+    )
+    assert len(rerank.input_lengths) == 6
+    assert len(rerank.output_lengths) == 0
+    rerank_item = rerank.load_lazy_data(LazyLoadInferenceAPIData(data_index=5))
+    assert isinstance(rerank_item, RerankAPIData)
+    assert len(rerank_item.documents) == 2
+
+
+# RandomDataGenerator supports Chat API with expression IO lengths and wraps data_index cleanly.
+def test_random_chat_api_with_expressions_and_wrap() -> None:
+    rnd = RandomDataGenerator(
+        APIConfig(type=APIType.Chat),
+        _expression_data_config(DataGenType.Random),
+        DummyCustomTokenizer(),
+        seed=42,
+        total_count=3,
+    )
+    item = rnd.load_lazy_data(LazyLoadInferenceAPIData(data_index=5))
+    assert isinstance(item, ChatCompletionAPIData)
+    assert item.max_tokens is not None and 5 <= item.max_tokens <= 10
+
+
+# SharedPrefixDataGenerator accepts system_prompt_len expressions that evaluate to 0
+# (both constant '0' and a random expression over [0, 3]) without failing prompt construction.
+@pytest.mark.parametrize("system_prompt_len", ["0", "floor(Uniform(0, 4))"])
+def test_shared_prefix_system_prompt_len_expression_allows_zero(system_prompt_len: str) -> None:
+    sp = SharedPrefix(
+        num_groups=4,
+        num_prompts_per_group=2,
+        system_prompt_len=system_prompt_len,
+        question_len="floor(Uniform(5, 10))",
+        output_len="floor(Uniform(5, 10))",
+        seed=42,
+    )
+    gen = SharedPrefixDataGenerator(
+        APIConfig(type=APIType.Completion),
+        DataConfig(type=DataGenType.SharedPrefix, shared_prefix=sp),
+        _make_mock_tokenizer(),
+    )
+    assert len(gen.system_prompt_lens_per_group) == 4
+    assert all(0 <= length <= 3 for length in gen.system_prompt_lens_per_group)
+    assert len(gen.prompts) == 8

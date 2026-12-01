@@ -82,9 +82,13 @@ def check_whole_number(value: object, minimum: int) -> None:
 
 
 def check_seconds(value: object) -> None:
-    """Check a duration field's value, a number or an expression string: never negative."""
+    """Check a duration field's value, a number, a Distribution, or an expression string: never negative."""
     if isinstance(value, str):
         validate_seconds_expression(value)
+    elif isinstance(value, Distribution):
+        floor_val = value.mean if value.type == DistributionType.FIXED else value.min
+        if floor_val < 0:
+            raise ValueError(f"{floor_val} is below 0, and a duration cannot be negative.")
     elif isinstance(value, (int, float)) and not isinstance(value, bool) and value < 0:
         raise ValueError(f"{value} is below 0, and a duration cannot be negative.")
 

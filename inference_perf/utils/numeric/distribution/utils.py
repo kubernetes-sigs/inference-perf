@@ -258,7 +258,10 @@ def sample_values(
         expression = _compile_expression(value)
         if integer and not _is_integer_valued(value):
             raise ValueError(f"{value!r} can take values that are not whole numbers; wrap it in floor().")
-        return np.atleast_1d(np.asarray(expression.sample(rng=rng, size=count), dtype=np.float64))
+        draws = np.atleast_1d(np.asarray(expression.sample(rng=rng, size=count), dtype=np.float64))
+        if not np.all(np.isfinite(draws)):
+            raise ValueError(f"{value!r} produced a non-finite sample; bound it with Min(..., max_value).")
+        return draws
 
     if not integer and value.type == DistributionType.FIXED:
         return np.full(count, float(value.mean), dtype=np.float64)
@@ -273,7 +276,10 @@ def sample_lengths(
     rng: Optional[np.random.Generator] = None,
 ) -> NDArray[np.int_]:
     """Sample integer lengths from any length-field config value; see :func:`sample_values`."""
-    return sample_values(value, count, rng, integer=True).astype(np.int_)
+    draws = sample_values(value, count, rng, integer=True)
+    if np.any(np.abs(draws) >= float(1 << 63)):
+        raise ValueError(f"{value!r} produced a length outside 64-bit integer range; bound it with Min(..., max_value).")
+    return draws.astype(np.int_)
 
 
 def value_ceiling(value: Union[int, float, "Distribution", str]) -> Optional[float]:

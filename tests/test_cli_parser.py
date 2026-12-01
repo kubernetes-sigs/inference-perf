@@ -258,3 +258,66 @@ def test_whole_value_and_field_flags_conflict() -> None:
     ):
         with pytest.raises(ValueError, match="set the whole value or its fields, not both"):
             unflatten_dict(flat)
+
+
+# End-to-end read_config with CLI overrides over YAML: an expression CLI flag replaces a YAML
+# Distribution block, a nested Distribution CLI flag replaces a YAML expression string, and numeric
+# CLI strings on union-typed length/insertion_point fields load cleanly and sample their exact values.
+def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path) -> None:
+    import numpy as np
+
+    from inference_perf.config import Distribution, read_config
+    from inference_perf.datagen.multimodal_sampling import sample_insertion_point
+    from inference_perf.utils.cli_parser import unflatten_dict
+    from inference_perf.utils.numeric.distribution import sample_lengths
+
+    parser = argparse.ArgumentParser()
+    add_pydantic_args(parser, Config)
+
+    yaml_block = tmp_path / "block.yml"
+    yaml_block.write_text(
+        "data:\n"
+        "  type: synthetic\n"
+        "  input_distribution:\n"
+        "    min: 10\n"
+        "    max: 100\n"
+        "    mean: 50\n"
+        "  output_distribution: 'floor(Uniform(5, 10))'\n"
+    )
+    expr_override = unflatten_dict(vars(parser.parse_args(["--data.input_distribution", "floor(Uniform(30, 40))"])))
+    cfg_expr = read_config(str(yaml_block), cli_overrides=expr_override)
+    assert cfg_expr.data.input_distribution == "floor(Uniform(30, 40))"
+
+    yaml_expr = tmp_path / "expr.yml"
+    yaml_expr.write_text(
+        "data:\n"
+        "  type: synthetic\n"
+        "  input_distribution: 'floor(Uniform(10, 20))'\n"
+        "  output_distribution: 'floor(Uniform(5, 10))'\n"
+    )
+    nested_override = unflatten_dict(vars(parser.parse_args(["--data.input_distribution.mean", "600"])))
+    cfg_nested = read_config(str(yaml_expr), cli_overrides=nested_override)
+    assert isinstance(cfg_nested.data.input_distribution, Distribution)
+    assert cfg_nested.data.input_distribution.mean == 600.0
+
+    numeric_cli = unflatten_dict(
+        vars(
+            parser.parse_args(
+                [
+                    "--data.type",
+                    "shared_prefix",
+                    "--data.shared_prefix.question_len",
+                    "50",
+                    "--data.multimodal.image.insertion_point",
+                    "0.5",
+                ]
+            )
+        )
+    )
+    cfg_num = read_config(cli_overrides=numeric_cli)
+    assert cfg_num.data.shared_prefix is not None
+    assert cfg_num.data.shared_prefix.question_len == "50"
+    assert sample_lengths(cfg_num.data.shared_prefix.question_len, 3, np.random.default_rng(0)).tolist() == [50, 50, 50]
+    assert cfg_num.data.multimodal is not None and cfg_num.data.multimodal.image is not None
+    assert cfg_num.data.multimodal.image.insertion_point == "0.5"
+    assert sample_insertion_point(cfg_num.data.multimodal.image.insertion_point, np.random.default_rng(0)) == 0.5

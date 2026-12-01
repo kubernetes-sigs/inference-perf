@@ -245,3 +245,28 @@ def test_lognormal_tiny_std_dev_ratio_falls_back_to_constant() -> None:
         min=1, max=2_000_000, mean=1e6, std_dev=1e-160, total_count=4, dist_type="lognormal", rng=np.random.default_rng(0)
     )
     np.testing.assert_array_equal(io_draws, np.full(4, 1_000_000))
+
+
+# Expressions that overflow float64 to inf at sample time raise ValueError instead of returning inf
+# or silently wrapping to negative int64 inside sample_lengths, even when only some draws overflow.
+def test_non_finite_expression_samples_rejected() -> None:
+    with pytest.raises(ValueError, match="non-finite"):
+        sample_values("exp(1000)", 4, np.random.default_rng(0), integer=False)
+    # Mixed finite (0.0) and non-finite (inf) batch in one call catches any-vs-all mistakes.
+    with pytest.raises(ValueError, match="non-finite"):
+        sample_values("exp(Normal(0, 1000))", 50, np.random.default_rng(0), integer=False)
+    with pytest.raises(ValueError, match="non-finite"):
+        sample_lengths("Max(floor(LogNormal(1000, 10)), 1)", 10, np.random.default_rng(0))
+
+
+# Finite float64 whole-number expressions outside signed 64-bit integer range (+/- 2**63) raise
+# ValueError in sample_lengths (including mixed in-range/overflow batches), while 2**63 - 1024 passes.
+def test_sample_lengths_rejects_int64_overflow_and_accepts_in_range() -> None:
+    with pytest.raises(ValueError, match="64-bit integer range"):
+        sample_lengths("2**63", 2, np.random.default_rng(0))
+    with pytest.raises(ValueError, match="64-bit integer range"):
+        sample_lengths("-2**63", 2, np.random.default_rng(0))
+    with pytest.raises(ValueError, match="64-bit integer range"):
+        sample_lengths("10**19 * Binomial(1, 1/2)", 20, np.random.default_rng(0))
+    max_safe = sample_lengths("2**63 - 1024", 2, np.random.default_rng(0))
+    np.testing.assert_array_equal(max_safe, np.full(2, (1 << 63) - 1024, dtype=np.int_))

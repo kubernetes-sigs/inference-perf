@@ -59,7 +59,7 @@ def _model_path() -> str:
 # 40 synthetic completion requests at 20 per second for 2 seconds, one worker,
 # both length fields set to expression strings. Only base_url is filled in,
 # since the port belongs to the test.
-def _config(base_url: str, model_path: str) -> Dict[str, Any]:
+def _config(base_url: str, model_path: str, num_workers: int = 1) -> Dict[str, Any]:
     return {
         "api": {"type": "completion"},
         "data": {
@@ -67,7 +67,7 @@ def _config(base_url: str, model_path: str) -> Dict[str, Any]:
             "input_distribution": INPUT_EXPRESSION,
             "output_distribution": OUTPUT_EXPRESSION,
         },
-        "load": {"type": "constant", "stages": [{"rate": RATE, "duration": DURATION}], "num_workers": 1},
+        "load": {"type": "constant", "stages": [{"rate": RATE, "duration": DURATION}], "num_workers": num_workers},
         "server": {"type": "vllm", "model_name": model_path, "base_url": base_url},
         "tokenizer": {"pretrained_model_name_or_path": model_path},
         "report": {"request_lifecycle": {"summary": True, "per_stage": False, "per_request": False}},
@@ -125,3 +125,23 @@ async def test_continuous_length_expression_is_refused_with_the_fix() -> None:
     assert not result.success, "a continuous length expression was accepted"
     assert "floor(Uniform(8, 24))" in result.stdout, result.stdout[-4000:]
     assert absorber.requests == []
+
+
+# Same expression-length benchmark across two worker processes: verifies config pickling,
+# per-worker expression caching, and wire-level prompt/output bounds under multiprocessing.
+async def test_expression_lengths_reach_the_wire_multiworker() -> None:
+    model_path = _model_path()
+    async with AbsorberServer(port=get_free_port(), model=model_path) as absorber:
+        result = await run_benchmark_minimal(_config(absorber.base_url, model_path, num_workers=2), timeout_sec=None)
+
+    assert result.success, f"multi-worker run failed (rc={result.return_code}):\n{result.stdout[-4000:]}"
+    requests = absorber.requests
+    assert len(requests) == EXPECTED_REQUESTS
+
+    outputs = [request.max_tokens for request in requests]
+    assert all(isinstance(value, int) and OUTPUT_BOUNDS[0] <= value <= OUTPUT_BOUNDS[1] for value in outputs)
+    assert len(set(outputs)) >= MIN_DISTINCT
+
+    inputs = _prompt_token_counts(requests, model_path)
+    assert all(INPUT_BOUNDS[0] <= value <= INPUT_BOUNDS[1] for value in inputs)
+    assert len(set(inputs)) >= MIN_DISTINCT

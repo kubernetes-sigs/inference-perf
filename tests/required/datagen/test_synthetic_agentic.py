@@ -4654,3 +4654,39 @@ def test_compaction_accepts_expressions() -> None:
     assert cfg.trigger_tokens == "floor(Uniform(600, 700))"
     with pytest.raises(ValidationError, match="unknown function"):
         ContextCompactionConfig(trigger_tokens="foo(3)", target_tokens="100")
+
+
+# Exercises the remaining synthetic_agentic expression knobs at runtime: fanout sub_agents_per_spawn,
+# tool_catalog_size_per_agent, parallel_tool_calls_per_step, and context_compaction trigger/target tokens.
+def test_remaining_expression_knobs_exercise_fanout_tools_and_compaction() -> None:
+    fanout_cfg = _cfg(
+        turns_per_session="1",
+        fanout_probability=1.0,
+        max_depth=1,
+        tool_loop_depth="1",
+        sub_agents_per_spawn="floor(Uniform(2, 4))",
+        tool_catalog_size_per_agent="floor(Uniform(4, 7))",
+        parallel_tool_calls_per_step="floor(Uniform(2, 4))",
+        input_tokens_per_turn="25",
+        output_tokens_per_turn="10",
+    )
+    g_fanout = build_graph_for_session(fanout_cfg, GENERIC_THEME, _word_tok(), 0)
+    sub_principals = [eid for eid in g_fanout.events if ":sub" in eid and eid.endswith(":principal")]
+    assert 2 <= len(sub_principals) <= 3
+    root_principal = g_fanout.events["synthN0:r0:principal"]
+    assert root_principal.call.tool_definitions is not None
+    # Catalog size stays inside floor(Uniform(4, 7)) = {4, 5, 6}.
+    assert 4 <= len(root_principal.call.tool_definitions) <= 6
+    tool_call_counts = [
+        len(ev.call.expected_output_tool_names) for ev in g_fanout.events.values() if ev.call.expected_output_tool_names
+    ]
+    assert any(2 <= c <= 3 for c in tool_call_counts)
+
+    compact_cfg = _compaction_cfg(
+        turns_per_session="8",
+        context_compaction=ContextCompactionConfig(trigger_tokens="655", target_tokens="12"),
+    )
+    g_compact = build_graph_for_session(compact_cfg, GENERIC_THEME, _word_tok(), 0)
+    seg_map = dict(_principal_segments(g_compact))
+    compacted = [eid for eid, types in seg_map.items() if eid != "synthN0:r0:principal" and types == []]
+    assert compacted, f"expected expression-configured compaction to fire mid-session, got {seg_map}"

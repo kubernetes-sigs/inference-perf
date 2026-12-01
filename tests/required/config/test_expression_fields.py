@@ -19,10 +19,23 @@ use the IO distribution's min/max as filter bounds, so strings there are a
 config error rather than a runtime crash.
 """
 
+import pickle
+
 import pytest
 from pydantic import ValidationError
 
-from inference_perf.config import DataConfig, DataGenType, Distribution, SharedPrefix
+from inference_perf.config import (
+    Config,
+    ConversationReplayConfig,
+    DataConfig,
+    DataGenType,
+    Distribution,
+    DistributionType,
+    ImageDatagenConfig,
+    SharedPrefix,
+    SyntheticAgenticConfig,
+    SyntheticMultimodalDatagenConfig,
+)
 from inference_perf.config.common import check_seconds
 
 
@@ -130,3 +143,42 @@ class TestWholeNumberExpressions:
         check_seconds(0.5)
         with pytest.raises(ValueError, match="below 0"):
             check_seconds(-0.5)
+
+    # check_seconds also rejects legacy Distribution durations that can go negative: FIXED checks
+    # mean (ignoring min), while all other types check min. Zero boundaries pass on both models.
+    def test_check_seconds_rejects_negative_distribution_durations(self) -> None:
+        check_seconds(Distribution(type=DistributionType.FIXED, mean=0.0, min=-5, max=10))
+        check_seconds(Distribution(type=DistributionType.NORMAL, mean=1.0, min=0, max=5, std_dev=0.5))
+        with pytest.raises(ValueError, match="below 0"):
+            check_seconds(Distribution(type=DistributionType.FIXED, mean=-0.5, min=0, max=5))
+        with pytest.raises(ValueError, match="below 0"):
+            check_seconds(Distribution(type=DistributionType.NORMAL, mean=1.0, min=-1, max=5, std_dev=0.5))
+
+        with pytest.raises(ValidationError, match="below 0"):
+            ConversationReplayConfig(tool_call_latency_sec=Distribution(type=DistributionType.FIXED, mean=-1.0))
+        with pytest.raises(ValidationError, match="below 0"):
+            SyntheticAgenticConfig(
+                num_sessions=1,
+                input_tokens_per_turn="100",
+                output_tokens_per_turn="50",
+                user_think_time_sec=Distribution(type=DistributionType.NORMAL, min=-2, max=5, mean=1.0, std_dev=0.5),
+            )
+
+
+# A Config carrying expression strings survives both JSON dump/validate and pickle round-trips
+# unchanged, which multi-worker spawn/forkserver hand-off and report metadata rely on.
+def test_expression_config_json_and_pickle_roundtrip() -> None:
+    cfg = Config(
+        data=DataConfig(
+            type=DataGenType.Synthetic,
+            input_distribution="Max(floor(Min(LogNormal(6, 0.5), 4096)), 1)",
+            output_distribution="floor(Uniform(8, 25))",
+            multimodal=SyntheticMultimodalDatagenConfig(
+                image=ImageDatagenConfig(count="Poisson(2)", insertion_point="Beta(2, 5)")
+            ),
+        )
+    )
+    via_json = Config.model_validate(cfg.model_dump(mode="json"))
+    via_pickle = pickle.loads(pickle.dumps(cfg))
+    assert via_json == cfg
+    assert via_pickle == cfg
