@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from abc import abstractmethod
+from dataclasses import dataclass
 from typing import Any, List, Optional
 from aiohttp import ClientResponse
 from pydantic import BaseModel, Field, SerializeAsAny, SerializerFunctionWrapHandler, computed_field, model_serializer
@@ -244,6 +245,20 @@ class SessionLifecycleMetric(BaseModel):
         return dumped
 
 
+@dataclass(frozen=True)
+class MultipartFile:
+    """One file part of a multipart/form-data request, independent of HTTP transport.
+
+    Used by endpoints that upload binary files (#960); #909 replaces this hook
+    with ``Request.files``.
+    """
+
+    field: str
+    filename: str
+    content: bytes
+    content_type: str
+
+
 class InferenceAPIData(BaseModel):
     # loadgen should assign this request to preferred worker if possible
     preferred_worker_id: int = -1  # no preferred worker by default
@@ -270,6 +285,14 @@ class InferenceAPIData(BaseModel):
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
     ) -> RequestBody:
         raise NotImplementedError
+
+    def to_multipart_files(self) -> Optional[List[MultipartFile]]:
+        """Return file parts for multipart/form-data endpoints, or None for JSON endpoints.
+
+        Kept free of ``aiohttp`` types so the transport can rebuild ``FormData`` per
+        retry attempt and #909 can move this directly onto ``Request.files``.
+        """
+        return None
 
     @abstractmethod
     async def process_response(
@@ -319,6 +342,9 @@ class LazyLoadInferenceAPIData(InferenceAPIData):
     async def to_request_body(
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
     ) -> RequestBody:
+        raise NotImplementedError("LazyLoadInferenceAPIData doesn't support this operation")
+
+    def to_multipart_files(self) -> Optional[List[MultipartFile]]:
         raise NotImplementedError("LazyLoadInferenceAPIData doesn't support this operation")
 
     async def process_response(
