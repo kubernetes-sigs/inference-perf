@@ -17,6 +17,7 @@ api:
   clean_tool_schemas: open
   session_token_header_key: open
   return_token_ids: open
+  async_polling: open
 data:
   type: locked
   path: locked
@@ -88,6 +89,7 @@ server:
   cert_path: open
   key_path: open
   wait_for: open
+  wait_timeout: open
 tokenizer: open
 circuit_breakers: open
 observability: open
