@@ -142,9 +142,16 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         initial_slice_len = min(target_len, len(self.token_ids))
         initial_tokens = self.token_ids[start_idx : start_idx + initial_slice_len]
 
-        def adjust_tokens(current_tokens: List[int], current_len: int, target_len: int) -> List[int]:
-            nonlocal current_slice_len
-            if current_len < target_len:
+        def adjust_tokens(current_tokens: List[int], current_len: int, target_len: int) -> Optional[List[int]]:
+            nonlocal current_slice_len, start_idx
+            if current_len == target_len:
+                # Only called here for a text that ends in U+FFFD: the slice stops inside a
+                # multi-byte character. Move the window one token along the corpus, or give
+                # up when it already ends at the last token.
+                if start_idx + min(current_slice_len, len(self.token_ids)) >= len(self.token_ids):
+                    return None
+                start_idx += 1
+            elif current_len < target_len:
                 diff = target_len - current_len
                 current_slice_len += diff
             else:

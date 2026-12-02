@@ -24,6 +24,7 @@ from inference_perf.datagen.datagen_utils import (
     random_token_ids,
 )
 from inference_perf.datagen.synthetic.shared_prefix_datagen import SharedPrefixDataGenerator
+from inference_perf.datagen.synthetic.synthetic_datagen import SyntheticDataGenerator
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 
@@ -371,24 +372,28 @@ def test_build_word_start_token_ids_gpt2_retokenizes_in_one_batch(monkeypatch: p
 
 # Fake tokenizer: ids are counted one per token and decode to their number, except ids in
 # `partial_ids`, which decode to "<id>\ufffd", like a gpt2 or Qwen id that holds only part
-# of a multi-byte character.
+# of a multi-byte character. `decode_calls` counts the decode calls.
 class PartialCharTokenizer(SplittingTokenizer):
     def __init__(self, partial_ids: frozenset[int]) -> None:
         super().__init__(split_ids=frozenset(), word_start=False)
         self.partial_ids = partial_ids
+        self.decode_calls = 0
 
     def decode(self, tokens: list[int], **kwargs: object) -> str:
+        self.decode_calls += 1
         return " ".join(f"{t}\ufffd" if t in self.partial_ids else str(t) for t in tokens)
 
 
 class PartialCharCustomTokenizer(SplittingCustomTokenizer):
     def __init__(self, partial_ids: frozenset[int]) -> None:
-        self.hf_tokenizer = PartialCharTokenizer(partial_ids)
+        self.partial_char_tokenizer = PartialCharTokenizer(partial_ids)
+        self.hf_tokenizer = self.partial_char_tokenizer
 
 
 # Seed 0, valid ids 10..499, target_len=8, and the id first sampled for the last position marked
 # as a partial character: before the fix the text is returned ending in U+FFFD. After it the
-# text still counts 8 tokens, does not end in U+FFFD, and keeps the first 7 sampled ids.
+# text still counts 8 tokens, does not end in U+FFFD, and keeps the first 7 sampled ids. The
+# tail is resampled on the first hit, so the tokenizer decodes twice, not three times.
 def test_generate_random_exact_length_text_resamples_tail_ending_in_replacement_char() -> None:
     valid_token_ids = np.arange(10, 500)
     target_len = 8
@@ -398,9 +403,10 @@ def test_generate_random_exact_length_text_resamples_tail_ending_in_replacement_
     text, ids = generate_random_exact_length_text(np.random.default_rng(0), valid_token_ids, tokenizer, target_len)
 
     assert tokenizer.count_tokens(text) == target_len
-    assert not text.endswith("�")
+    assert not text.endswith("\ufffd")
     assert ids[:-1] == initial[:-1]
     assert ids[-1] != initial[-1]
+    assert tokenizer.partial_char_tokenizer.decode_calls == 2
 
 
 # Valid ids [10, 11] that both decode to a partial character, target_len=3: no tail can end
@@ -413,7 +419,7 @@ def test_generate_random_exact_length_text_returns_exact_length_when_every_tail_
 
     assert tokenizer.count_tokens(text) == 3
     assert len(ids) == 3
-    assert text.endswith("�")
+    assert text.endswith("\ufffd")
 
 
 # Shared-prefix suffix sampler, seed 0, target_len=8, the id first sampled for the last position
@@ -437,7 +443,7 @@ def test_sample_suffix_ids_resamples_tail_ending_in_replacement_char() -> None:
 
     text = tokenizer.get_tokenizer().decode(ids)
     assert tokenizer.count_tokens(text) == target_len
-    assert not text.endswith("�")
+    assert not text.endswith("\ufffd")
     assert ids[:-1] == initial[:-1]
 
 
@@ -452,4 +458,93 @@ def test_generate_random_exact_length_text_gpt2_does_not_end_in_replacement_char
     text, _ = generate_random_exact_length_text(np.random.default_rng(seed), valid_token_ids, tokenizer, 16)
 
     assert tokenizer.count_tokens(text) == 16
-    assert not text.endswith("�")
+    assert not text.endswith("\ufffd")
+
+
+# initial_tokens [10, 11] where 11 is a partial character, target_len=2, and a callback that
+# returns None: the text "10 11\ufffd" is returned after one decode instead of 20, and the
+# callback was called once with current_len == target_len.
+def test_converge_to_exact_length_text_stops_when_callback_has_no_other_candidate() -> None:
+    tokenizer = PartialCharCustomTokenizer(frozenset({11}))
+    calls: List[tuple[int, int]] = []
+
+    def adjust(current: List[int], current_len: int, target_len: int) -> None:
+        calls.append((current_len, target_len))
+
+    text, ids = converge_to_exact_length_text(
+        tokenizer=tokenizer, target_len=2, initial_tokens=[10, 11], adjust_tokens_fn=adjust
+    )
+
+    assert text == "10 11\ufffd"
+    assert ids == [10, 11]
+    assert calls == [(2, 2)]
+    assert tokenizer.partial_char_tokenizer.decode_calls == 1
+
+
+# initial_tokens [10, 11, 12] with no partial character, target_len=3: the text has the right
+# length and a clean tail, so it is returned without calling the callback at all.
+def test_converge_to_exact_length_text_does_not_call_callback_for_clean_exact_text() -> None:
+    tokenizer = PartialCharCustomTokenizer(frozenset())
+
+    def adjust(current: List[int], current_len: int, target_len: int) -> List[int]:
+        raise AssertionError("callback called for a clean text of the right length")
+
+    text, ids = converge_to_exact_length_text(
+        tokenizer=tokenizer, target_len=3, initial_tokens=[10, 11, 12], adjust_tokens_fn=adjust
+    )
+
+    assert text == "10 11 12"
+    assert ids == [10, 11, 12]
+
+
+# Length-1 suffix whose only word-start id (10) decodes to a partial character: the first id is
+# never dropped, so there is no other candidate. The sampler returns [10] after one decode
+# instead of repeating the same text 20 times.
+def test_sample_suffix_ids_length_one_partial_word_start_returns_without_spinning() -> None:
+    tokenizer = PartialCharCustomTokenizer(frozenset({10}))
+    generator = object.__new__(SharedPrefixDataGenerator)
+    generator.rng = np.random.default_rng(0)
+    generator.tokenizer = tokenizer
+    generator.valid_token_ids = np.arange(20, 500)
+    generator.word_start_token_ids = np.array([10])
+
+    ids = generator._sample_suffix_ids(1)
+
+    assert ids == [10]
+    assert tokenizer.partial_char_tokenizer.decode_calls == 1
+
+
+# Corpus ids 10..29, target_len=4, and the last id of the first window marked as a partial
+# character: the text "<a> <b> <c> <d>\ufffd" is not returned. The window moves one token
+# along the corpus, so the partial id is third of four and the text ends in a whole id, after
+# two decodes.
+def test_synthetic_exact_length_text_moves_window_off_partial_character() -> None:
+    corpus = list(range(10, 30))
+    start = int(np.random.default_rng(0).integers(0, len(corpus) - 4))
+    tokenizer = PartialCharCustomTokenizer(frozenset({corpus[start + 3]}))
+    generator = object.__new__(SyntheticDataGenerator)
+    generator.rng = np.random.default_rng(0)
+    generator.tokenizer = tokenizer
+    generator.token_ids = corpus
+
+    text = generator._generate_exact_length_text(4)
+
+    moved = corpus[start + 1 : start + 5]
+    assert text == f"{moved[0]} {moved[1]} {moved[2]}\ufffd {moved[3]}"
+    assert tokenizer.partial_char_tokenizer.decode_calls == 2
+
+
+# Corpus ids [10, 11, 12, 13] with 13 a partial character and target_len=4: the window already
+# ends at the last corpus token, so it cannot move. The text "10 11 12 13\ufffd" is returned
+# after one decode instead of repeating the same slice 20 times.
+def test_synthetic_exact_length_text_returns_when_window_cannot_move() -> None:
+    tokenizer = PartialCharCustomTokenizer(frozenset({13}))
+    generator = object.__new__(SyntheticDataGenerator)
+    generator.rng = np.random.default_rng(0)
+    generator.tokenizer = tokenizer
+    generator.token_ids = [10, 11, 12, 13]
+
+    text = generator._generate_exact_length_text(4)
+
+    assert text == "10 11 12 13\ufffd"
+    assert tokenizer.partial_char_tokenizer.decode_calls == 1

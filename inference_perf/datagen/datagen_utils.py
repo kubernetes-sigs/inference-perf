@@ -69,6 +69,7 @@ def effective_sample_count(run_count: Optional[int], distribution: Distribution)
         raise ValueError("IODistribution requires total_count to be set")
     return max(candidates)
 
+
 # What a decoder writes for bytes that do not form a complete UTF-8 character.
 _REPLACEMENT_CHAR = "\ufffd"
 
@@ -180,7 +181,7 @@ def converge_to_exact_length_text(
     tokenizer: CustomTokenizer,
     target_len: int,
     initial_tokens: List[int],
-    adjust_tokens_fn: Callable[[List[int], int, int], List[int]],
+    adjust_tokens_fn: Callable[[List[int], int, int], Optional[List[int]]],
     wrap_fn: Optional[Callable[[str], str]] = None,
     add_special_tokens: bool = True,
 ) -> Tuple[str, List[int]]:
@@ -205,12 +206,16 @@ def converge_to_exact_length_text(
 
     A text of the right length that ends in U+FFFD is not accepted while
     attempts remain. Byte-level BPE vocabularies (gpt2, Qwen) hold ids for part
-    of a multi-byte character, and a random tail id of that kind decodes to
-    U+FFFD. vLLM streams the whole prompt back in the first chunk of a
-    completion for such a prompt (vllm-project/vllm#48853), which the report
-    then counts as output. The candidate goes back to ``adjust_tokens_fn``,
-    which sees a repeated length and resamples the tail. If no other candidate
-    of the right length turns up, the last one is returned as before.
+    of a multi-byte character, and a tail id of that kind decodes to U+FFFD.
+    vLLM streams the whole prompt back in the first chunk of a completion for
+    such a prompt (vllm-project/vllm#48853), which the report then counts as
+    output.
+
+    So ``adjust_tokens_fn`` is also called with ``current_len == target_len``,
+    and only then for a text that ends in U+FFFD. It must return tokens with a
+    different tail, or ``None`` when it has no other candidate. On ``None``, or
+    when the attempts run out, the last text of the right length is returned
+    as before.
     """
     if target_len <= 0:
         return "", []
@@ -239,7 +244,10 @@ def converge_to_exact_length_text(
             exact_fallback = (text, list(current_tokens))
 
         last_len = current_len
-        current_tokens = adjust_tokens_fn(current_tokens, current_len, target_len)
+        next_tokens = adjust_tokens_fn(current_tokens, current_len, target_len)
+        if next_tokens is None:
+            break
+        current_tokens = next_tokens
 
     if exact_fallback is not None:
         return exact_fallback
@@ -275,8 +283,10 @@ def generate_random_exact_length_text(
         # trimming n tokens may move the count by n+1 and the loop can bounce
         # between target-1 and target+1 forever. When a length repeats, the
         # tail is the problem: drop it and resample fresh tokens in its place
-        # instead of appending to / trimming the same tail again.
-        stuck = current_len in seen_lens
+        # instead of appending to / trimming the same tail again. A call at
+        # the target length means the text ends in U+FFFD, which is the same
+        # case: the tail has to go.
+        stuck = current_len == target_len or current_len in seen_lens
         seen_lens.append(current_len)
         if stuck and current_tokens:
             current_tokens = current_tokens[:-1]
