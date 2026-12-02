@@ -40,6 +40,14 @@ def cmr() -> ModuleType:
     return module
 
 
+# GitHub sets both for every step, and main() writes to the job summary and prints annotations when
+# they are set. Clear them so a test only writes where it points them, never to the real job summary.
+@pytest.fixture(autouse=True)
+def no_github_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+
 # Runs git in `repo` with a fixed identity, so commits work on a bare CI runner.
 def git(repo: Path, *args: str) -> None:
     subprocess.run(
@@ -1314,7 +1322,7 @@ def test_main_reports_what_the_budget_did_not_reach(
 
 
 # Writes a one-module project with a [tool.mutmut] table, commits it, and chdirs in: what a
-# whole-package run needs before run_mutmut, whose tests stub run_mutmut and the results read.
+# whole-package run needs before run_mutmut.
 def whole_package_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     repo = tmp_path / "repo"
     write_tree(
@@ -1405,6 +1413,7 @@ def test_whole_package_reports_partial_results_when_the_budget_runs_out(
     assert "| `inference_perf.m` | 3 | 1 |" in report
     assert "3 mutants, 1 surviving, 1 not reached." in report
     assert "(previous run:" not in report
+    assert "Reading the partial results failed" not in report
     out = capsys.readouterr().out
     assert "3 mutants, 1 surviving, 1 not reached." in out
     assert "::error title=Nightly mutation::Ran out of the 1 minute budget" in out
@@ -2064,7 +2073,6 @@ def test_main_runs_only_undecided_mutants_in_full(
     monkeypatch.setattr("sys.argv", ["check", "--base", "HEAD", "--output", str(output)])
     monkeypatch.setattr(cmr, "static_checks", lambda *a: cmr.Checks())
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     calls: list[tuple[str, list[str], list[str], bool]] = []
     changed_tests = {"base": {f"{F}1": "killed", f"{F}2": "killed"}, "head": {f"{F}1": "survived", f"{F}2": "killed"}}
 
