@@ -25,6 +25,8 @@ class APIType(Enum):
     Embeddings = "embeddings"
     Rerank = "rerank"
     SGLangGenerate = "sglang_generate"
+    OllamaGenerate = "ollama_generate"
+    OllamaChat = "ollama_chat"
 
 
 class EmbeddingsEncodingFormat(Enum):
@@ -142,7 +144,7 @@ _NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank)
 class APIConfig(StrictBaseModel):
     type: APIType = Field(
         default=APIType.Completion,
-        description="API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank or SGLang's native /generate.",
+        description="API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank, SGLang's native /generate, or Ollama's native /api/generate or /api/chat.",
     )
     streaming: bool = Field(
         default=False, description="Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics."
@@ -206,6 +208,9 @@ class APIConfig(StrictBaseModel):
         # /generate takes structured output inside sampling_params, not as response_format.
         if self.type == APIType.SGLangGenerate and self.response_format is not None:
             raise ValueError("response_format is not supported for the sglang_generate API")
+        # Ollama's /api routes take structured output as a top-level format field, not as response_format.
+        if self.type in (APIType.OllamaGenerate, APIType.OllamaChat) and self.response_format is not None:
+            raise ValueError(f"response_format is not supported for the {self.type.value} API")
         if self.return_token_ids:
             if self.type not in (APIType.Chat, APIType.Completion):
                 raise ValueError(f"return_token_ids is not supported for the {self.type.value} API")

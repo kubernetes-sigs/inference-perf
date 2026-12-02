@@ -22,6 +22,7 @@ class ModelServerType(Enum):
     VLLM = "vllm"
     SGLANG = "sglang"
     TGI = "tgi"
+    OLLAMA = "ollama"
     MOCK = "mock"
 
 

@@ -14,6 +14,7 @@ test. For the unit-level suites and the live-tier harness internals, see
 | Sim/fake e2e (`e2e/tests/`, excluding the live-server tests below) | [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim), plus an ephemeral Prometheus where needed, or a fake server | every push, the `E2E Test on change` workflow, merge-gated | full-pipeline wiring: config in, reports out, metrics collection, exact-count golden token accounting, induced failure modes |
 | Live-oracle slice (`e2e/tests/test_vllm_*.py`) | a real vLLM server in CPU mode | same workflow, one pass per release listed in `e2e/vllm_releases.txt`, merge-gated | server-sourced oracles: the real tokenizer, `usage` accounting, `/metrics` exposition |
 | SGLang native `/generate` (`e2e/tests/test_sglang_generate_live.py`) | a real SGLang Xeon server in CPU mode | scheduled or manual on Linux amd64 with AMX; not merge-gated | cumulative and incremental streams, reported token counts and normalized text |
+| Ollama native `/api/generate` and `/api/chat` (`e2e/tests/test_ollama_live.py`) | a running Ollama server | manual; skipped unless `E2E_OLLAMA_BASE_URL` is set; not merge-gated | NDJSON streams on both routes, `eval_count` and streamed text against the raw body |
 | Live tier (`tests/optional/`) | real model servers on a GPU-backed Kubernetes cluster | hand-run before merging risky changes; scheduled runs are planned (#641, #643) | everything "passes against the sim" cannot prove: real weights, real accelerators, real serving stacks |
 
 **The placement principle, from the v0.7.0 test matrix (#606): fake the
@@ -146,6 +147,21 @@ Use `--disable-overlap-schedule --stream-interval 1` on the server and repeat wi
 `--incremental-streaming-output`. Use the same model ID for SGLang and the test
 so the benchmark loads the matching tokenizer. The fake-server test still runs
 without this environment and checks timing against controlled send timestamps.
+
+For Ollama, start a server with a small model and point the test at it. Ollama
+model names are not Hugging Face ids, so name the matching tokenizer too:
+
+```sh
+docker run -d -p 11434:11434 --name ollama ollama/ollama:0.12.6
+docker exec ollama ollama pull smollm:135m
+E2E_OLLAMA_BASE_URL=http://127.0.0.1:11434 \
+E2E_OLLAMA_MODEL=smollm:135m \
+E2E_OLLAMA_TOKENIZER=HuggingFaceTB/SmolLM-135M \
+  pdm run pytest e2e/tests/test_ollama_live.py
+```
+
+`e2e/tests/test_ollama_stream.py` runs without a server, against a fake that
+streams Ollama's NDJSON, and checks timing against its send timestamps.
 
 ## Running the live tier
 

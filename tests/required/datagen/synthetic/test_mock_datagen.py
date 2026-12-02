@@ -11,7 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from inference_perf.apis import EmbeddingsAPIData, RerankAPIData, SGLangGenerateAPIData
+from inference_perf.apis import (
+    EmbeddingsAPIData,
+    OllamaChatAPIData,
+    OllamaGenerateAPIData,
+    RerankAPIData,
+    SGLangGenerateAPIData,
+)
 from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, EmbeddingsConfig, RerankConfig
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
 
@@ -67,3 +73,23 @@ def test_mock_datagen_sglang_generate() -> None:
 
     assert isinstance(data, SGLangGenerateAPIData)
     assert data.prompt == "1 2 3 1"
+
+
+# api.type ollama_generate -> the first request is an /api/generate request with prompt "1 2 3 1".
+def test_mock_datagen_ollama_generate() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.OllamaGenerate), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, OllamaGenerateAPIData)
+    assert data.prompt == "1 2 3 1"
+
+
+# api.type ollama_chat -> the first request is an /api/chat request with one user message "mock prompt 1".
+def test_mock_datagen_ollama_chat() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.OllamaChat), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, OllamaChatAPIData)
+    assert [(m.role, m.content) for m in data.messages] == [("user", "mock prompt 1")]

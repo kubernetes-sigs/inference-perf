@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -74,6 +74,8 @@ api:
 ```
 
 With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
+
+With `type: ollama_generate` or `type: ollama_chat`, requests go to Ollama's native `/api/generate` or `/api/chat` route, with the output length as `options.num_predict`. `/api/generate` sends the prompt with `raw: true`, so the model's prompt template is not applied, as for a completion. Ollama has no `ignore_eos`, so a response can end before the requested length. Streamed responses are newline-delimited JSON, not SSE; each line's new text is timed for TTFT, TPOT and ITL, and `message.thinking`/`thinking` text counts as reasoning. Prompt and completion token counts come from the last line's `prompt_eval_count` and `eval_count`. `response_format` is not supported. These types work with the `ollama` and `mock` server types and the `synthetic` and `mock` data generators.
 
 For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
 
@@ -403,7 +405,7 @@ Configures connection to the model serving backend:
 
 ```yaml
 server:
-  type: vllm                                          # Server type (vllm|sglang|tgi|mock); vLLM, SGLang and TGI verified
+  type: vllm                                          # Server type (vllm|sglang|tgi|ollama|mock); vLLM, SGLang and TGI verified
   model_name: "HuggingFaceTB/SmolLM2-135M-Instruct"   # Optional; auto-detected from /v1/models if unset
   base_url: "http://0.0.0.0:8000"                     # Required server endpoint
   ignore_eos: true                                    # Whether to ignore End-of-Sequence tokens
@@ -416,6 +418,10 @@ server:
 
 `server.type` selects the model server (vLLM by default). Verified servers are vLLM,
 SGLang, and TGI; the `mock` type runs against a built-in client that needs no network.
+`ollama` serves the `completion`, `chat`, `ollama_generate` and `ollama_chat` API types and
+exports no Prometheus metrics, so a config with `server.type: ollama` and `metrics.type: prometheus`
+is rejected, as is `load.type: batch`. Ollama model names such as `smollm:135m` are not Hugging Face
+ids, so set `tokenizer.pretrained_model_name_or_path`.
 
 `server.model_name` is optional. When it is unset, the client queries
 `GET {base_url}/v1/models` and uses the first entry's `id` as the model name, so
@@ -442,8 +448,8 @@ The same `/v1/models` lookup validates LoRA adapter names when
 `load.lora_traffic_split` is configured.
 
 `server.wait_for` sets what the client waits for before the first request. The wait
-polls the profile's readiness route (`/health` for vLLM, `/v1/models` for SGLang and
-TGI) once a second for up to `server.wait_timeout` seconds, 600 by default:
+polls the profile's readiness route (`/health` for vLLM, `/v1/models` for SGLang,
+TGI and Ollama) once a second for up to `server.wait_timeout` seconds, 600 by default:
 
 - `ready` (default): until the route answers 200. A 404 means the route is not served
   there, and the run starts without waiting.

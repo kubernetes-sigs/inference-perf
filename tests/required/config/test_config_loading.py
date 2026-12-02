@@ -373,6 +373,18 @@ def test_batch_load_rejects_the_mock_server_type() -> None:
         Config.model_validate({"server": {"type": "mock", "base_url": "http://localhost:8000"}, "load": _BATCH_LOAD})
 
 
+# load.type batch with server.type ollama and api.type completion -> rejected naming ollama: Ollama has no Batch API.
+def test_batch_load_rejects_the_ollama_server_type() -> None:
+    with pytest.raises(ValueError, match="needs an OpenAI-compatible server.type .*, not ollama"):
+        Config.model_validate(
+            {
+                "api": {"type": "completion"},
+                "server": {"type": "ollama", "base_url": "http://localhost:11434"},
+                "load": _BATCH_LOAD,
+            }
+        )
+
+
 # load.type batch with server.type vllm -> accepted.
 def test_batch_load_accepts_an_openai_compatible_server_type() -> None:
     config = Config.model_validate({"server": {"type": "vllm", "base_url": "http://localhost:8000"}, "load": _BATCH_LOAD})
@@ -384,6 +396,40 @@ def test_batch_load_accepts_an_openai_compatible_server_type() -> None:
 def test_batch_load_rejects_lora_traffic_split() -> None:
     with pytest.raises(ValueError, match="load.lora_traffic_split is not supported with load.type 'batch'"):
         Config.model_validate({"api": {"type": "completion"}, "load": {**_BATCH_LOAD, **_LORA_SPLIT}})
+
+
+# --- server.type ollama with Prometheus metrics ----------------------------
+
+_PROMETHEUS_METRICS = {"type": "prometheus", "prometheus": {"url": "http://localhost:9090"}}
+
+
+# server.type ollama with metrics.type prometheus -> rejected: Ollama exports no metrics to query.
+def test_ollama_rejects_prometheus_metrics() -> None:
+    with pytest.raises(ValueError, match="metrics.type 'prometheus' is not supported with server.type 'ollama'"):
+        Config.model_validate(
+            {"server": {"type": "ollama", "base_url": "http://localhost:11434"}, "metrics": _PROMETHEUS_METRICS}
+        )
+
+
+# server.type vllm with the same metrics -> accepted.
+def test_prometheus_metrics_accepted_for_vllm() -> None:
+    config = Config.model_validate(
+        {"server": {"type": "vllm", "base_url": "http://localhost:8000"}, "metrics": _PROMETHEUS_METRICS}
+    )
+    assert config.metrics is not None
+
+
+# server.type ollama with no metrics section, or metrics.type default -> accepted.
+@pytest.mark.parametrize("metrics", [None, {"type": "default"}])
+def test_ollama_accepted_without_prometheus_metrics(metrics: object) -> None:
+    config = Config.model_validate({"server": {"type": "ollama", "base_url": "http://localhost:11434"}, "metrics": metrics})
+    assert config.server is not None
+
+
+# No server section with metrics.type prometheus -> accepted: the rule is about Ollama alone.
+def test_prometheus_metrics_accepted_without_a_server() -> None:
+    config = Config.model_validate({"metrics": _PROMETHEUS_METRICS})
+    assert config.metrics is not None
 
 
 # --- conversation replay load-type and concurrency validation ------------

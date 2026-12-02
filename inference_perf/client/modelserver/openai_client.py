@@ -302,7 +302,7 @@ class openAIModelServerClient(ModelServerClient):
         return []
 
     @abstractmethod
-    def get_prometheus_metric_metadata(self) -> OpenAIMetrics:
+    def get_prometheus_metric_metadata(self) -> BaseMetrics:
         raise NotImplementedError
 
     def wait_until_reachable(self) -> None:

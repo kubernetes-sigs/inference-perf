@@ -23,6 +23,7 @@ from inference_perf.apis.streaming_parser import (
     StreamInterruptedError,
     _SSEStreamParser,
     finish_reason_of,
+    parse_ndjson_stream,
     parse_sse_stream,
 )
 
@@ -794,3 +795,69 @@ def test_finish_reason_of_reads_openai_and_anthropic_shapes() -> None:
     assert finish_reason_of({"delta": {"stop_reason": ""}}) is None
     assert finish_reason_of({"choices": [], "usage": {"completion_tokens": 3}}) is None
     assert finish_reason_of({"error": {"message": "boom"}}) is None
+
+
+# Extracts Ollama's /api/generate text, so {"response": "a"} -> "a".
+def _ollama_text(data: Mapping[str, object]) -> Optional[str]:
+    text = data.get("response")
+    return text if isinstance(text, str) and text else None
+
+
+# NDJSON lines "a", " b" with CRLF endings and a blank line between, then a done line with no text ->
+# "a b" over 2 content chunks, each raw line recorded, the whole body as raw_content.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_reads_one_object_per_line() -> None:
+    body = [b'{"response": "a"}\r\n', b"\r\n", b'{"response": " b"}\n{"response": "", "done": true}\n']
+    mock_response, _ = _stream(body)
+
+    parsed = await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert parsed.output_text == "a b"
+    assert len(parsed.chunk_times) == 2
+    assert parsed.response_chunks == ['{"response": "a"}', '{"response": " b"}']
+    assert parsed.raw_content == b"".join(body).decode()
+
+
+# One line split over three network chunks, the last line with no newline after it -> both lines read.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_joins_split_lines() -> None:
+    mock_response, _ = _stream([b'{"resp', b'onse": "a"}\n{"response"', b': " b"}'])
+
+    parsed = await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert parsed.output_text == "a b"
+    assert len(parsed.chunk_times) == 2
+
+
+# A line that is not JSON between two good ones -> skipped, as a malformed SSE frame is.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_skips_a_line_that_is_not_json() -> None:
+    mock_response, _ = _stream([b'{"response": "a"}\nnot json\n{"response": " b"}\n'])
+
+    parsed = await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert parsed.output_text == "a b"
+
+
+# One line, then the connection drops -> StreamInterruptedError carrying the line received.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_interrupted_preserves_partial_body() -> None:
+    mock_response, _ = _stream([b'{"response": "a"}\n'], broken_by=ConnectionResetError("reset"))
+
+    with pytest.raises(StreamInterruptedError) as exc_info:
+        await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert exc_info.value.raw_content == '{"response": "a"}\n'
+    assert isinstance(exc_info.value.original, ConnectionResetError)
+
+
+# A text line, then {"error": "..."} -> InBandError once the body ends, with the whole body as raw_content.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_raises_on_an_error_line() -> None:
+    body = b'{"response": "a"}\n{"error": "an error was encountered while running the model"}\n'
+    mock_response, _ = _stream([body])
+
+    with pytest.raises(InBandError) as exc_info:
+        await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert exc_info.value.raw_content == body.decode()

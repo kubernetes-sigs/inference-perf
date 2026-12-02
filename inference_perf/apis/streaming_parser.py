@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """
-Shared utilities for parsing Server-Sent Events (SSE) streaming responses.
+Shared utilities for parsing streaming responses: Server-Sent Events (SSE) and
+newline-delimited JSON (NDJSON).
 
 This module provides common functionality for parsing streaming responses from
 LLM APIs, reducing code duplication across different API types.
@@ -305,15 +306,22 @@ class _SSEStreamParser:
                     else:
                         del buffer[:scan_pos]
         except Exception as e:
-            # The stream broke partway (e.g. a truncated SSE stream, a dropped
-            # connection, or a proxy that 200s then sends an error page). Re-raise
-            # with the bytes received so far attached so the caller can still record
-            # what the server actually sent instead of an empty response body.
-            raw_str = b"".join(self.raw_content_chunks).decode("utf-8", errors="ignore")
-            if self.error_payload is not None:
-                raise InBandError(self.error_payload, raw_str) from e
-            raise StreamInterruptedError(e, raw_str) from e
+            raise self._interrupted(e) from e
+        return self._result()
 
+    def _interrupted(self, e: Exception) -> Exception:
+        """The error to raise for a stream that broke partway.
+
+        A truncated stream, a dropped connection, or a proxy that 200s then sends an
+        error page. The bytes received so far go with it so the caller can still record
+        what the server actually sent instead of an empty response body.
+        """
+        raw_str = b"".join(self.raw_content_chunks).decode("utf-8", errors="ignore")
+        if self.error_payload is not None:
+            return InBandError(self.error_payload, raw_str)
+        return StreamInterruptedError(e, raw_str)
+
+    def _result(self) -> ParsedSSEStream:
         output_text = "".join(self.output_text_parts)
         raw_content = b"".join(self.raw_content_chunks).decode("utf-8", errors="ignore")
         if self.error_payload is not None:
@@ -345,6 +353,38 @@ class _SSEStreamParser:
             token_id_times=self.token_id_times,
             finish_reason=self.finish_reason,
         )
+
+
+class _NDJSONStreamParser(_SSEStreamParser):
+    """Newline-delimited JSON: one JSON object per line, with no SSE framing and no [DONE].
+
+    Each line goes through the same payload handling as an SSE data frame, so
+    usage, in-band errors, channels and the first-token signal behave the same.
+    """
+
+    async def parse(self, response: ClientResponse) -> ParsedSSEStream:
+        buffer = self.buffer
+        perf_counter = time.perf_counter
+        message_time = perf_counter()
+        try:
+            async for chunk in response.content.iter_any():
+                self.raw_content_chunks.append(chunk)
+                message_time = perf_counter()
+                buffer.extend(chunk)
+                start = 0
+                while (end := buffer.find(b"\n", start)) != -1:
+                    line = bytes(buffer[start:end]).strip()
+                    start = end + 1
+                    if line:
+                        self.process_data_payload(line, message_time)
+                if start:
+                    del buffer[:start]
+            # A last line without a newline after it is still a line.
+            if line := bytes(buffer).strip():
+                self.process_data_payload(line, message_time)
+        except Exception as e:
+            raise self._interrupted(e) from e
+        return self._result()
 
 
 async def parse_sse_stream(
@@ -382,3 +422,17 @@ async def parse_sse_stream(
         StreamInterruptedError: the stream broke before it ended.
     """
     return await _SSEStreamParser(extract_content, extract_reasoning).parse(response)
+
+
+async def parse_ndjson_stream(
+    response: ClientResponse,
+    extract_content: Callable[[Mapping[str, object]], Optional[str]],
+    extract_reasoning: Optional[Callable[[Mapping[str, object]], Optional[str]]] = None,
+) -> ParsedSSEStream:
+    """Parse a newline-delimited JSON stream (Ollama's /api routes) the way parse_sse_stream parses SSE.
+
+    Each non-empty line is one JSON object, read with the same extractors and
+    recorded with the same timing as an SSE data frame. The stream ends when the
+    body does. Raises the same errors as parse_sse_stream.
+    """
+    return await _NDJSONStreamParser(extract_content, extract_reasoning).parse(response)

@@ -21,6 +21,7 @@ from inference_perf.config import (
     APIType,
     EmbeddingsConfig,
     EmbeddingsEncodingFormat,
+    ModelServerType,
     RerankConfig,
     ResponseFormat,
     ResponseFormatType,
@@ -223,3 +224,26 @@ def test_return_token_ids_requires_streaming() -> None:
 def test_return_token_ids_rejected_for_anthropic_messages() -> None:
     with pytest.raises(ValidationError, match="return_token_ids is not supported for the anthropic_messages API"):
         APIConfig(type=APIType.AnthropicMessages, streaming=True, return_token_ids=True)
+
+
+# ollama_generate and ollama_chat with streaming on -> accepted: both routes stream NDJSON.
+@pytest.mark.parametrize("api_type", [APIType.OllamaGenerate, APIType.OllamaChat])
+def test_ollama_types_accept_streaming(api_type: APIType) -> None:
+    cfg = APIConfig(type=api_type, streaming=True)
+    assert cfg.streaming is True
+
+
+# ollama_generate or ollama_chat with a response_format -> rejected: Ollama takes structured output as format.
+@pytest.mark.parametrize("api_type", [APIType.OllamaGenerate, APIType.OllamaChat])
+def test_ollama_types_reject_response_format(api_type: APIType) -> None:
+    with pytest.raises(ValidationError, match=f"response_format is not supported for the {api_type.value} API"):
+        APIConfig(type=api_type, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# api.type ollama_chat and server.type ollama from the CLI -> the enum members.
+def test_ollama_read_from_cli() -> None:
+    cfg = read_config(
+        cli_overrides={"api": {"type": "ollama_chat"}, "server": {"type": "ollama", "base_url": "http://localhost:11434"}}
+    )
+    assert cfg.api.type == APIType.OllamaChat
+    assert cfg.server is not None and cfg.server.type == ModelServerType.OLLAMA
