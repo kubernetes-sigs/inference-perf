@@ -396,13 +396,14 @@ class TestFractionalModeEquivalence:
             assert actual.min() >= 1.0 and actual.max() <= 5.0
             assert abs(float(actual.mean()) - 3.0) < 0.05
 
-    # Fractional sample_values matches sample_from_distribution for all non-fixed
-    # types, while FIXED stays unclamped so default min=10 never clips sub-second waits.
+    # Fractional sample_values over compiled legacy blocks matches sample_from_distribution
+    # for non-fixed types, while FIXED stays unclamped so default min=10 never clips sub-second waits.
     def test_fractional_sample_values_fixed_unclamped_and_others_match(self) -> None:
-        fixed = Distribution(type=DistributionType.FIXED, mean=0.25)
+        fixed = compile_legacy_distribution(Distribution(type=DistributionType.FIXED, mean=0.25), integer=False)
         np.testing.assert_array_equal(sample_values(fixed, 4, np.random.default_rng(0), integer=False), np.full(4, 0.25))
         uniform = Distribution(type=DistributionType.UNIFORM, min=1, max=5, mean=3.0)
-        via_values = sample_values(uniform, 50, np.random.default_rng(51), integer=False)
+        compiled_uniform = compile_legacy_distribution(uniform, integer=False)
+        via_values = sample_values(compiled_uniform, 50, np.random.default_rng(51), integer=False)
         direct = sample_from_distribution(uniform, 50, np.random.default_rng(51), integer=False)
         np.testing.assert_array_equal(via_values, direct)
 

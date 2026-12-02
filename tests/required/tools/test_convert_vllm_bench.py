@@ -460,35 +460,52 @@ def test_ignore_eos_without_the_flag_per_tag(version: str, expected: bool) -> No
     assert conversion.config.server.ignore_eos is expected
 
 
-# --random-input-len 101 --random-output-len 1 --random-range-ratio 0.5. v0.10.0 truncates:
-# input [50, 151], output [0, 1]. v0.34.0 rounds out and floors the output at 1: [50, 152], [1, 2].
+# --random-input-len 101 --random-output-len 3 --random-range-ratio 0.5. v0.10.0 truncates:
+# input [50, 151], output [1, 4]. v0.34.0 rounds out: [50, 152], [1, 5].
 @pytest.mark.parametrize(
     ("version", "input_bounds", "output_bounds"),
-    [("v0.10.0", (50, 151), (0, 1)), ("v0.34.0", (50, 152), (1, 2))],
+    [("v0.10.0", (50, 151), (1, 4)), ("v0.34.0", (50, 152), (1, 5))],
 )
 def test_range_ratio_bounds_per_tag(version: str, input_bounds: Tuple[int, int], output_bounds: Tuple[int, int]) -> None:
-    argv = ["--model", "m", "--random-input-len", "101", "--random-output-len", "1", "--random-range-ratio", "0.5"]
+    argv = ["--model", "m", "--random-input-len", "101", "--random-output-len", "3", "--random-range-ratio", "0.5"]
     conversion = convert(argv, version)
     assert conversion.config is not None
-    input_dist = conversion.config.data.input_distribution
-    output_dist = conversion.config.data.output_distribution
-    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
-    assert input_dist.type == output_dist.type == DistributionType.UNIFORM
-    assert (input_dist.min, input_dist.max) == input_bounds
-    assert (output_dist.min, output_dist.max) == output_bounds
+    assert conversion.config.data.input_distribution == f"floor(Uniform({input_bounds[0]}, {input_bounds[1]}) + 1/2)"
+    assert conversion.config.data.output_distribution == f"floor(Uniform({output_bounds[0]}, {output_bounds[1]}) + 1/2)"
 
 
-# --random-output-len 0 at the default ratio: v0.10.0 maps a fixed 0, v0.34.0 raises the
-# output to a fixed 1 and records why.
-@pytest.mark.parametrize(("version", "expected"), [("v0.10.0", 0), ("v0.34.0", 1)])
-def test_zero_output_len_per_tag(version: str, expected: int) -> None:
-    conversion = convert(["--model", "m", "--random-output-len", "0"], version)
-    assert conversion.config is not None
-    output_dist = conversion.config.data.output_distribution
-    assert isinstance(output_dist, Distribution)
-    assert output_dist.type == DistributionType.FIXED
-    assert output_dist.min == output_dist.max == expected
-    assert any("floor to 1 token" in item for item in conversion.assumptions) is (version == PIN)
+# --random-output-len 1 --random-range-ratio 0.5 and --random-output-len 0: v0.10.0 draws down
+# to 0 so both refuse (inference-perf lengths are at least 1), while v0.34.0 raises the output
+# floor to 1 and records why. On v0.34.0, an input length down to 0 still refuses.
+def test_zero_output_len_per_tag() -> None:
+    old_zero = convert(["--model", "m", "--random-output-len", "0"], "v0.10.0")
+    assert old_zero.config is None
+    assert any(item.startswith("--random-output-len: vllm draws lengths down to 0") for item in old_zero.refusals)
+
+    old_range = convert(
+        ["--model", "m", "--random-input-len", "101", "--random-output-len", "1", "--random-range-ratio", "0.5"],
+        "v0.10.0",
+    )
+    assert old_range.config is None
+    assert any(item.startswith("--random-output-len: vllm draws lengths down to 0") for item in old_range.refusals)
+
+    new_zero = convert(["--model", "m", "--random-output-len", "0"], PIN)
+    assert new_zero.config is not None
+    assert new_zero.config.data.output_distribution == 1
+    assert any("floor to 1 token" in item for item in new_zero.assumptions)
+
+    new_range = convert(
+        ["--model", "m", "--random-input-len", "101", "--random-output-len", "1", "--random-range-ratio", "0.5"],
+        PIN,
+    )
+    assert new_range.config is not None
+    assert new_range.config.data.input_distribution == "floor(Uniform(50, 152) + 1/2)"
+    assert new_range.config.data.output_distribution == "floor(Uniform(1, 2) + 1/2)"
+    assert any("floor to 1 token" in item for item in new_range.assumptions)
+
+    new_input_zero = convert(["--model", "m", "--random-input-len", "1", "--random-range-ratio", "0.5"], PIN)
+    assert new_input_zero.config is None
+    assert any(item.startswith("--random-input-len: vllm draws lengths down to 0") for item in new_input_zero.refusals)
 
 
 # '{"input": 0.5, "output": 0}' with lengths 100 and 50: v0.34.0 gives input uniform
@@ -498,11 +515,8 @@ def test_range_ratio_per_direction_json() -> None:
     ratio = ["--random-range-ratio", '{"input": 0.5, "output": 0}']
     conversion = convert(argv + ratio, PIN)
     assert conversion.config is not None
-    input_dist = conversion.config.data.input_distribution
-    output_dist = conversion.config.data.output_distribution
-    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
-    assert (input_dist.type, input_dist.min, input_dist.max) == (DistributionType.UNIFORM, 50, 150)
-    assert (output_dist.type, output_dist.min, output_dist.max) == (DistributionType.FIXED, 50, 50)
+    assert conversion.config.data.input_distribution == "floor(Uniform(50, 150) + 1/2)"
+    assert conversion.config.data.output_distribution == 50
     assert any("input ratio to 0.5 and the output ratio to 0" in item for item in conversion.assumptions)
     with pytest.raises(PeerUsageError):
         convert(argv + ratio, "v0.10.0")
@@ -618,11 +632,8 @@ def test_pin_general_lengths_override_random_lengths() -> None:
     ]
     conversion = convert(argv, PIN)
     assert conversion.config is not None
-    input_dist = conversion.config.data.input_distribution
-    output_dist = conversion.config.data.output_distribution
-    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
-    assert (input_dist.min, input_dist.max) == (64, 64)
-    assert (output_dist.min, output_dist.max) == (32, 32)
+    assert conversion.config.data.input_distribution == 64
+    assert conversion.config.data.output_distribution == 32
 
 
 # v0.34.0 records that it re-cuts random prompts to the server's /tokenize count;
@@ -994,11 +1005,8 @@ def test_pin_mapped_run_records_every_line() -> None:
     stage = config.load.stages[0]
     assert isinstance(stage, ConcurrentLoadStage)
     assert (stage.num_requests, stage.concurrency_level) == (1000, 4)
-    input_dist = config.data.input_distribution
-    output_dist = config.data.output_distribution
-    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
-    assert (input_dist.min, input_dist.max) == (32, 96)
-    assert (output_dist.min, output_dist.max) == (24, 40)
+    assert config.data.input_distribution == "floor(Uniform(32, 96) + 1/2)"
+    assert config.data.output_distribution == "floor(Uniform(24, 40) + 1/2)"
 
 
 # A v0.34.0 run with no --model, --random-output-len 1 at ratio 0.5, --host ::1 and three
