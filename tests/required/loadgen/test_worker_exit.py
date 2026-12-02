@@ -105,13 +105,16 @@ async def test_warns_when_the_deadline_has_already_passed(
 # A clock that starts at 0 s and moves only when the wait sleeps, by exactly the requested time.
 # Installed as the module's time.monotonic and sleep, so no outcome depends on the real scheduler.
 class _FakeClock:
+    # Starts at 0 s with no sleeps recorded.
     def __init__(self) -> None:
         self.now = 0.0
         self.sleeps = 0
 
+    # Returns the fake time, for example 1.05 after 21 sleeps of 0.05 s.
     def monotonic(self) -> float:
         return self.now
 
+    # Advances the fake time by the requested seconds at once and counts the sleep.
     async def sleep(self, seconds: float) -> None:
         self.now += seconds
         self.sleeps += 1
@@ -134,11 +137,13 @@ def _worker_exiting_at(clock: _FakeClock, exit_at: float) -> Worker:
 
 # A log handler that records the fake clock's time at each INFO record, to show when a line fired.
 class _ClockStampHandler(logging.Handler):
+    # Handles INFO and above, and starts with no recorded times.
     def __init__(self, clock: _FakeClock) -> None:
         super().__init__(logging.INFO)
         self.clock = clock
         self.info_times: List[float] = []
 
+    # An INFO record logged at fake time 1.05 appends 1.05; a WARNING record appends nothing.
     def emit(self, record: logging.LogRecord) -> None:
         if record.levelno == logging.INFO:
             self.info_times.append(self.clock.now)
