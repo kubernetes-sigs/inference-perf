@@ -130,9 +130,12 @@ class TestWaitUntil(unittest.IsolatedAsyncioTestCase):
     # Deadline 150 s with the clock at 0.0 and sleeps that wake on time.
     # Expects sleeps of 60, 60 and 30 s, with a debug line before each 60 s chunk saying 150.0s and then 90.0s remain.
     async def test_long_wait_logs_remaining_time_every_interval(self) -> None:
-        # Records each delay and advances the fake clock by it.
+        logged_before_sleep: List[int] = []
+
+        # Records each delay and how many lines were logged before it started, then advances the fake clock by it.
         async def on_time(delay: float) -> None:
             self.delays.append(delay)
+            logged_before_sleep.append(len(logs.records))
             self.clock[0] += delay
 
         with (
@@ -141,6 +144,7 @@ class TestWaitUntil(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertTrue(await _wait_until(150.0))
         self.assertEqual(self.delays, [60.0, 60.0, 30.0])
+        self.assertEqual(logged_before_sleep, [1, 2, 2])
         self.assertEqual(
             [r.getMessage() for r in logs.records],
             ["waiting 150.0s more for a request's scheduled time", "waiting 90.0s more for a request's scheduled time"],

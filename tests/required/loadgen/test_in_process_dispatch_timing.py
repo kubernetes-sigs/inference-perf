@@ -28,11 +28,13 @@ from inference_perf.metrics.request_collector.local import LocalRequestMetricCol
 class _ClockClient(MockModelServerClient):
     """Client double that records the fake clock and the scheduled time of every request it receives."""
 
+    # Reads the time from clock[0], the fake clock the test advances, and starts with no calls.
     def __init__(self, clock: List[float]) -> None:
         super().__init__(LocalRequestMetricCollector(), APIConfig(type=APIType.Completion), mock_latency=0)
         self.clock = clock
         self.calls: List[tuple[float, float]] = []
 
+    # Appends (fake clock now, scheduled_time) for each request and sends nothing.
     async def process_request(
         self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
     ) -> None:

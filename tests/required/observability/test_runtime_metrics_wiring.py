@@ -285,6 +285,7 @@ class TestLoadGeneratorStageObserver(unittest.IsolatedAsyncioTestCase):
         # Advance a fake clock on every sleep so that loop ends.
         clock = [0.0]
 
+        # Advances the fake clock by the full delay, as if the sleep woke on time.
         async def advance_clock(delay: float) -> None:
             clock[0] += delay
 
