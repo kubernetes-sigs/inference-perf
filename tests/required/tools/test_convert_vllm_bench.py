@@ -455,7 +455,7 @@ def test_range_ratio_bounds_per_tag(version: str, input_bounds: Tuple[int, int],
     assert conversion.config is not None
     input_dist = conversion.config.data.input_distribution
     output_dist = conversion.config.data.output_distribution
-    assert input_dist is not None and output_dist is not None
+    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
     assert input_dist.type == output_dist.type == DistributionType.UNIFORM
     assert (input_dist.min, input_dist.max) == input_bounds
     assert (output_dist.min, output_dist.max) == output_bounds
@@ -468,7 +468,7 @@ def test_zero_output_len_per_tag(version: str, expected: int) -> None:
     conversion = convert(["--model", "m", "--random-output-len", "0"], version)
     assert conversion.config is not None
     output_dist = conversion.config.data.output_distribution
-    assert output_dist is not None
+    assert isinstance(output_dist, Distribution)
     assert output_dist.type == DistributionType.FIXED
     assert output_dist.min == output_dist.max == expected
     assert any("floor to 1 token" in item for item in conversion.assumptions) is (version == PIN)
@@ -483,7 +483,7 @@ def test_range_ratio_per_direction_json() -> None:
     assert conversion.config is not None
     input_dist = conversion.config.data.input_distribution
     output_dist = conversion.config.data.output_distribution
-    assert input_dist is not None and output_dist is not None
+    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
     assert (input_dist.type, input_dist.min, input_dist.max) == (DistributionType.UNIFORM, 50, 150)
     assert (output_dist.type, output_dist.min, output_dist.max) == (DistributionType.FIXED, 50, 50)
     assert any("input ratio to 0.5 and the output ratio to 0" in item for item in conversion.assumptions)
@@ -603,7 +603,7 @@ def test_pin_general_lengths_override_random_lengths() -> None:
     assert conversion.config is not None
     input_dist = conversion.config.data.input_distribution
     output_dist = conversion.config.data.output_distribution
-    assert input_dist is not None and output_dist is not None
+    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
     assert (input_dist.min, input_dist.max) == (64, 64)
     assert (output_dist.min, output_dist.max) == (32, 32)
 
@@ -979,7 +979,7 @@ def test_pin_mapped_run_records_every_line() -> None:
     assert (stage.num_requests, stage.concurrency_level) == (1000, 4)
     input_dist = config.data.input_distribution
     output_dist = config.data.output_distribution
-    assert input_dist is not None and output_dist is not None
+    assert isinstance(input_dist, Distribution) and isinstance(output_dist, Distribution)
     assert (input_dist.min, input_dist.max) == (32, 96)
     assert (output_dist.min, output_dist.max) == (24, 40)
 
