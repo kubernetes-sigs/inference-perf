@@ -36,6 +36,8 @@ Hugging Face token can be provided either by providing a value (`token.hfToken`)
 | `serviceAccountName` | Standard Kubernetes `serviceAccountName`. If not provided, default service account is used. | `""` |
 | `nodeSelector` |  Standard Kubernetes `nodeSelector` map to constrain pod placement to nodes with matching labels. | `{}` |
 | `resources` | Standard Kubernetes resource requests and limits for the main `inference-perf` container. | `{}` |
+| `extraVolumes` | Extra pod volumes, e.g. a ConfigMap holding a trace file, or the projected pod certificate a [sandbox](#sandbox-gke-agent-substrate) needs. | `[]` |
+| `extraVolumeMounts` | Mounts of `extraVolumes` into the `inference-perf` container. | `[]` |
 ---
 
 > **Example Resource Block:**
@@ -110,6 +112,70 @@ To check the endpoint by hand while a run is active:
 kubectl port-forward $(kubectl get job -l app.kubernetes.io/instance=<release> -o name) 9464:9464
 curl -s localhost:9464/metrics | grep '^inference_perf_'
 ```
+
+#### Sandbox (GKE Agent Substrate)
+
+A [sandbox](../../docs/sandbox.md) run replays TraceLab sessions and executes every recorded tool
+call in a GKE Agent Substrate actor. The pod reaches the Substrate control plane (ateapi) and
+data plane (atenet-router) over mTLS, so it needs a projected pod certificate and the Substrate CA,
+a ServiceAccount the router admits, and the trace file. Run it in a namespace labeled
+`ate.dev/api-access=true`, and use an image built with the `sandbox` dependency group
+(`docker build --build-arg PDM_GROUPS=sandbox .`), which brings `grpcio` and `protobuf`.
+
+```yaml
+job:
+  image:
+    repository: <registry>/inference-perf
+    tag: <tag built with PDM_GROUPS=sandbox>
+  serviceAccountName: inference-perf      # its SPIFFE ID must be in atenet-router's --ingress-allowed-spiffe-ids
+  extraVolumeMounts:
+    - {name: trace, mountPath: /data, readOnly: true}
+    - {name: ate-client, mountPath: /run/ate, readOnly: true}
+  extraVolumes:
+    - name: trace
+      configMap: {name: tracelab-trace}   # kubectl create configmap tracelab-trace --from-file=tracelab.jsonl.gz=...
+    - name: ate-client
+      projected:
+        sources:
+          - podCertificate:
+              signerName: podidentity.podcert.ate.dev/identity
+              keyType: ECDSAP256
+              credentialBundlePath: credential-bundle.pem
+          - clusterTrustBundle:
+              signerName: servicedns.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels: {podcert.ate.dev/canarying: live}
+              path: ca.crt
+config:
+  load:
+    type: trace_session_replay
+    stages: [{concurrent_sessions: 20, num_sessions: 20}]
+  api: {type: chat, streaming: true}
+  server:
+    type: vllm
+    model_name: <model>
+    base_url: http://<llm-d gateway>
+    ignore_eos: true
+  data:
+    type: tracelab_trace_replay
+    tracelab_trace_replay:
+      trace_files: ["/data/tracelab.jsonl.gz"]
+      filter: "lambda x: x['max_tokens'] < 262144"
+      trace_idle_gap_cap_seconds: null
+      predecessor_wait_timeout_sec: 86400
+  sandbox:
+    type: substrate
+    substrate:
+      atespace: <atespace>
+      actor_template: <actor template>
+      api: {ca_path: /run/ate/ca.crt, cert_bundle_path: /run/ate/credential-bundle.pem}
+      router: {ca_path: /run/ate/ca.crt, cert_bundle_path: /run/ate/credential-bundle.pem}
+```
+
+Each replayed tool is one request held open for its whole recorded duration, so atenet-router's
+`--route-timeout` and the actor runtime's command timeout must exceed the longest tool (both default
+to 5 minutes); see [docs/sandbox.md](../../docs/sandbox.md). Sandbox runs with every gap replayed can
+take hours: write the reports to a bucket (`config.storage`) rather than reading them off the pod.
 
 ### 3. Run Deployment
 

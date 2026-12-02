@@ -16,8 +16,13 @@ COPY pyproject.toml pdm.lock ./
 # Copy source code (needed for PDM to resolve the project)
 COPY inference_perf ./inference_perf
 
+# Optional dependency groups to add, comma-separated, e.g.
+# `docker build --build-arg PDM_GROUPS=otel .` for OpenTelemetry export, or
+# `PDM_GROUPS=sandbox` for the sandbox's Substrate backend (grpcio, protobuf).
+ARG PDM_GROUPS=""
+
 # Install dependencies using PDM (this will create .venv and install all prod dependencies)
-RUN pdm install --prod --no-lock --no-editable && \
+RUN pdm install --prod ${PDM_GROUPS:+-G ${PDM_GROUPS}} --no-lock --no-editable && \
     pip cache purge
 
 # Runtime stage - minimal image

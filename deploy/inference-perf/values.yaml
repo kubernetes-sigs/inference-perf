@@ -14,6 +14,11 @@ job:
   #     cpu: "2"
   #     memory: "8Gi"
   resources: {}
+  # Extra volumes for the pod and mounts for the inference-perf container, e.g.
+  # a trace file from a ConfigMap, or the pod certificate and CA bundle a
+  # sandbox (GKE Agent Substrate) needs. See README.md#sandbox-gke-agent-substrate.
+  extraVolumes: []
+  extraVolumeMounts: []
 
 logLevel: INFO
 

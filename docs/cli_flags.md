@@ -573,3 +573,30 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--circuit_breakers` | JSON | Circuit breakers that stop the run when observed metrics cross configured thresholds. |
 | `--observability.metrics.port` | int | Port the runtime metrics endpoint listens on. Setting it turns the endpoint on. 0 picks an ephemeral port, logged at startup. |
 | `--observability.metrics.linger_seconds` | float | Seconds the runtime metrics endpoint stays up after the run ends, counted from the end of the load, so a scrape can collect the final values. Report generation and saving happen inside this window. Set it to at least the scrape interval. 0 stops the endpoint once the reports are saved. SIGINT or SIGTERM ends the wait. |
+| `--sandbox.type` | Enum (substrate, fake_substrate) | Sandbox backend. |
+| `--sandbox.actor.name_prefix` | str | Prefix for generated actor names. |
+| `--sandbox.actor.suspend.between_turns` | boolean | Suspend during user idle time between turns; the next turn wakes the actor. |
+| `--sandbox.actor.suspend.after_each_tool_call` | boolean | Suspend after every tool gap, while the next LLM call runs; the next tool gap wakes the actor. |
+| `--sandbox.actor.suspend.snapshot_durability` | Enum (async, sync) | When SuspendActor returns relative to its snapshot reaching durable storage. |
+| `--sandbox.actor.tool_call.timeout_sec` | float | Client timeout for one tool execution (one request held open for the tool's whole replayed duration). Must exceed the longest tool in the trace; so must atenet-router's --route-timeout (default 5m). |
+| `--sandbox.actor.delete_on_session_end` | boolean | Delete a session's actors once it drains. |
+| `--sandbox.substrate.atespace` | str | Atespace that holds the actors. |
+| `--sandbox.substrate.actor_template` | str | ActorTemplate (in the same atespace) every actor is created from. |
+| `--sandbox.substrate.api.endpoint` | str | ateapi gRPC endpoint (host:port). |
+| `--sandbox.substrate.api.server_name` | str | TLS server name ateapi presents. |
+| `--sandbox.substrate.api.ca_path` | str | CA bundle that verifies ateapi (servicedns.podcert.ate.dev/identity ClusterTrustBundle). |
+| `--sandbox.substrate.api.token_path` | str | File holding a bearer JWT for ateapi, e.g. a projected SA token with audience api.ate-system.svc. |
+| `--sandbox.substrate.api.cert_bundle_path` | str | Pod certificate credential bundle (key + chain PEM) for mTLS to ateapi. |
+| `--sandbox.substrate.router.url` | str | atenet-router base URL. |
+| `--sandbox.substrate.router.execute_path` | str | Path of the tool runtime's execute endpoint inside the actor (agent-sandbox runtime API). |
+| `--sandbox.substrate.router.ca_path` | str | CA bundle that verifies atenet-router. |
+| `--sandbox.substrate.router.cert_bundle_path` | str | Pod certificate credential bundle (key + chain PEM) for mTLS to atenet-router. |
+| `--sandbox.substrate.request_timeout_sec` | float | Timeout for a single control or data plane call. |
+| `--sandbox.fake.create_latency_ms` | float | Latency of CreateActor. |
+| `--sandbox.fake.cold_resume_latency_ms` | float | Latency of the first resume of an actor, restored from the template's golden snapshot. |
+| `--sandbox.fake.warm_resume_latency_ms` | float | Latency of later resumes from the actor's own snapshot. |
+| `--sandbox.fake.snapshot_capture_latency_ms` | float | SuspendActor time to capture the snapshot on the node; all an async suspend waits for. |
+| `--sandbox.fake.snapshot_upload_latency_ms` | float | Extra SuspendActor time to upload the snapshot to durable storage; paid only by sync. |
+| `--sandbox.fake.delete_latency_ms` | float | Latency of DeleteActor. |
+| `--sandbox.fake.exec_overhead_ms` | float | Router and sandbox overhead added to every tool execution. |
+| `--sandbox.fake.jitter_fraction` | float | Uniform +/- jitter applied to every simulated latency. |

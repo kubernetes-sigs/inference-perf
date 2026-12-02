@@ -29,6 +29,7 @@ cancellation/rendezvous overhead.
 """
 
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -1143,3 +1144,33 @@ async def test_wind_down_survives_a_datagen_that_cannot_flush() -> None:
     await worker._wind_down_stage([], draining)
 
     assert not draining.is_set()
+
+
+# --- sandbox actors released at wind-down -----------------------------------
+
+
+class _ToolExecutorDataGen:
+    def __init__(self, fail: bool = False) -> None:
+        self.closed = 0
+        self.fail = fail
+
+    async def aclose_tool_executor(self) -> None:
+        self.closed += 1
+        if self.fail:
+            raise RuntimeError("ateapi unavailable")
+
+
+@pytest.mark.asyncio
+async def test_wind_down_releases_sandbox_actors() -> None:
+    datagen = _ToolExecutorDataGen()
+    await _wind_down_worker(datagen)._wind_down_stage([], asyncio.Event())
+    assert datagen.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_wind_down_survives_a_failing_actor_release(caplog: pytest.LogCaptureFixture) -> None:
+    datagen = _ToolExecutorDataGen(fail=True)
+    with caplog.at_level(logging.ERROR):
+        await _wind_down_worker(datagen)._wind_down_stage([], asyncio.Event())
+    assert datagen.closed == 1
+    assert "failed to release tool executor actors: RuntimeError: ateapi unavailable" in caplog.text

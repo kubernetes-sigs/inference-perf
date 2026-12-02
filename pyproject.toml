@@ -59,6 +59,10 @@ otel = [
     "opentelemetry-semantic-conventions-ai>=0.5.0",
     "opentelemetry-exporter-otlp-proto-grpc>=1.30.0",
 ]
+sandbox = [
+    "grpcio>=1.60.0",
+    "protobuf>=4.22.0",
+]
 [dependency-groups]
 lint = [
     "mypy>=1.14.1",
@@ -248,6 +252,8 @@ module = [
     "google.cloud.*",
     "PIL.*",
     "sympy.*",
+    "grpc.*",
+    "google.protobuf.*",
 ]
 ignore_missing_imports = true
 

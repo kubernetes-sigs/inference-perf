@@ -16,18 +16,31 @@
 
 import gzip
 import json
+import logging
 import pickle
 import random
 import tarfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Union
+from typing import Dict, Iterator, List, Optional, Union
 from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
 from inference_perf.config import APIConfig, APIType, CustomTokenizerConfig, DataConfig, DataGenType
+from inference_perf.apis.agent_gap import AgentGapMetrics, GapKind
+from inference_perf.apis.chat import ChatMessage
+from inference_perf.config.sandbox import FakeSubstrateConfig, SandboxConfig, SandboxType
+from inference_perf.datagen.replay.replay_graph_session_datagen import (
+    EventOutputRegistry,
+    SessionChatCompletionAPIData,
+    SessionFailureCause,
+    WorkerSessionTracker,
+)
+from inference_perf.sandbox import GapContext, ToolExecutionError, ToolExecutor
+from inference_perf.sandbox.fake_backend import FakeSubstrateBackend
+from inference_perf.sandbox.substrate_executor import SubstrateToolExecutor
 from inference_perf.config.datagen.replay import UNCAPPED_WAIT_MS, TraceLabTraceReplayConfig
 from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
     RawCall,
@@ -1382,3 +1395,229 @@ def test_tracelab_does_not_mutate_global_random_state(tmp_path: Path) -> None:
 
     second = _make_gen([trace_file])
     assert [s.source_id for s in first.sessions if s is not None] == [s.source_id for s in second.sessions if s is not None]
+
+
+def _sandbox_gen(trace_files: List[str], sandbox: Optional[SandboxConfig]) -> TraceLabTraceReplayDataGenerator:
+    api_cfg = APIConfig(type=APIType.Chat, streaming=False)
+    data_cfg = DataConfig(type=DataGenType.TraceLabTraceReplay)
+    data_cfg.tracelab_trace_replay = TraceLabTraceReplayConfig(trace_files=trace_files)
+    return TraceLabTraceReplayDataGenerator(api_config=api_cfg, config=data_cfg, tokenizer=_mock_tokenizer(), sandbox=sandbox)
+
+
+def _gap_rows() -> List[Dict[str, object]]:
+    tools_r0 = [
+        # Read finished while round 0 was still generating (before its end at 2.0).
+        {"tool_name": "Read", "emitted_at": _ts(1.5), "result_at": _ts(1.8)},
+        {"tool_name": "Grep", "emitted_at": _ts(1.6), "result_at": _ts(2.5)},
+        {"tool_name": "Bash", "emitted_at": _ts(2.0), "result_at": _ts(4.0)},
+    ]
+    return [
+        _row("s", 0, 100, 10, tools=tools_r0, timing_events=_turn(0.0, 2.0)),
+        _row(
+            "s",
+            1,
+            120,
+            10,
+            timing_events=[
+                {"event_type": "tool_result", "timestamp": _ts(1.8)},
+                {"event_type": "tool_result", "timestamp": _ts(2.5)},
+                {"event_type": "tool_result", "timestamp": _ts(4.0)},
+                {"event_type": "text", "timestamp": _ts(5.0)},
+            ],
+        ),
+        _row("s", 2, 140, 10, tools=[{"tool_name": "Edit", "tool_wall_latency_ms": 300.0}], timing_events=_turn(40.0, 41.0)),
+        _row("s", 3, 160, 10),  # no timing events; round 2 emitted Edit
+        _row("s", 4, 180, 10),  # no timing events, no tools before it
+    ]
+
+
+def test_tracelab_describes_each_gap_for_the_sandbox(tmp_path: Path) -> None:
+    """Each round carries what its preceding gap was and the tools to replay in it.
+
+    Round 1 is fed by tool_results (a tool gap). Each tool covers the part of its
+    recorded window after round 0 ended (2.0s): Read finished before that and
+    gets zero duration, Grep runs 0.5s from the start, Bash 2.0s. Round 2 is fed
+    by a user_message (idle). A round without timing events is still a tool gap
+    when the previous round emitted tools (an untimed tool runs its recorded
+    latency); with neither, the gap is left unclassified.
+    """
+    sandbox = SandboxConfig(type=SandboxType.FAKE_SUBSTRATE)
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], sandbox)
+    session = next(s for s in gen.sessions if s is not None)
+    events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
+    attrs = [e.call.attributes or {} for e in events]
+    assert attrs[0] == {}
+    assert attrs[1]["agent.gap.kind"] == "tool"
+    tools = attrs[1]["agent.gap.tools"]
+    assert [t["name"] for t in tools] == ["Read", "Grep", "Bash"]
+    assert [t["start_sec"] for t in tools] == pytest.approx([0.0, 0.0, 0.0])
+    assert [t["duration_sec"] for t in tools] == pytest.approx([0.0, 0.5, 2.0])
+    assert attrs[2] == {"agent.gap.kind": "idle"}
+    assert attrs[3] == {"agent.gap.kind": "tool", "agent.gap.tools": [{"name": "Edit", "start_sec": 0.0, "duration_sec": 0.3}]}
+    assert attrs[4] == {}
+
+
+def test_tracelab_without_sandbox_attaches_no_gap_attributes(tmp_path: Path) -> None:
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], None)
+    session = next(s for s in gen.sessions if s is not None)
+    assert all(e.call.attributes is None for e in session.graph.events.values())
+
+
+def _answered(tool: str, end: float) -> List[Dict[str, str]]:
+    """A round fed by the result of ``tool`` arriving at ``end``, then generating for 1s."""
+    return [{"event_type": "tool_result", "timestamp": _ts(end)}, {"event_type": "text", "timestamp": _ts(end + 1.0)}]
+
+
+@pytest.mark.parametrize("tool", ["AskUserQuestion", "ExitPlanMode", "request_user_input"])
+def test_tracelab_waiting_on_a_person_is_an_idle_gap(tmp_path: Path, tool: str) -> None:
+    """The answer to a question or plan approval is the user's next input: idle, a new turn, nothing executed."""
+    rows = [
+        _row(
+            "s",
+            0,
+            100,
+            10,
+            tools=[{"tool_name": tool, "emitted_at": _ts(2.0), "result_at": _ts(30.0)}],
+            timing_events=_turn(0.0, 2.0),
+        ),
+        _row("s", 1, 120, 10, timing_events=_answered(tool, 30.0)),
+    ]
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", rows))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
+    session = next(s for s in gen.sessions if s is not None)
+    events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
+    assert events[1].call.attributes == {"agent.gap.kind": "idle"}
+    # The recorded think time is still replayed (under the default idle-gap cap).
+    assert _waits(gen)[1] == 28_000
+
+
+def test_tracelab_gap_with_a_question_and_other_tools_runs_only_the_other_tools(tmp_path: Path) -> None:
+    tools = [
+        {"tool_name": "Bash", "emitted_at": _ts(2.0), "result_at": _ts(5.0)},
+        {"tool_name": "AskUserQuestion", "emitted_at": _ts(2.0), "result_at": _ts(60.0)},
+    ]
+    rows = [
+        _row("s", 0, 100, 10, tools=tools, timing_events=_turn(0.0, 2.0)),
+        _row("s", 1, 120, 10, timing_events=_answered("AskUserQuestion", 60.0)),
+    ]
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", rows))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
+    session = next(s for s in gen.sessions if s is not None)
+    events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
+    assert events[1].call.attributes == {
+        "agent.gap.kind": "tool",
+        "agent.gap.tools": [{"name": "Bash", "start_sec": 0.0, "duration_sec": 3.0}],
+    }
+
+
+_FAST_FAKE = FakeSubstrateConfig(
+    create_latency_ms=0,
+    cold_resume_latency_ms=0,
+    warm_resume_latency_ms=0,
+    snapshot_capture_latency_ms=0,
+    snapshot_upload_latency_ms=0,
+    delete_latency_ms=0,
+    exec_overhead_ms=0,
+    jitter_fraction=0,
+)
+
+
+def _hook_event(
+    gen: TraceLabTraceReplayDataGenerator,
+    event_id: str,
+    registry: EventOutputRegistry,
+    tracker: WorkerSessionTracker,
+    predecessors: Optional[List[str]] = None,
+    attributes: Optional[Dict[str, object]] = None,
+) -> SessionChatCompletionAPIData:
+    return SessionChatCompletionAPIData(
+        messages=[ChatMessage(role="user", content="q")],
+        max_tokens=5,
+        event_id=event_id,
+        registry=registry,
+        worker_tracker=tracker,
+        completion_queue=None,
+        total_events_in_session=3,
+        predecessor_event_ids=predecessors or [],
+        call_attributes=attributes,
+        generator=gen,
+    )
+
+
+async def test_tracelab_runs_each_gap_on_the_sandbox(tmp_path: Path) -> None:
+    """Before each request the event runs its gap on this worker's executor instead of sleeping."""
+    gen = _sandbox_gen(
+        [str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE, fake=_FAST_FAKE)
+    )
+    executor = gen.get_tool_executor()
+    assert isinstance(executor, SubstrateToolExecutor) and gen.get_tool_executor() is executor
+    backend = executor.backend
+    assert isinstance(backend, FakeSubstrateBackend)
+
+    registry, tracker = EventOutputRegistry(), WorkerSessionTracker()
+    first = _hook_event(gen, "s:e0", registry, tracker)
+    await first.wait_for_predecessors_and_substitute()
+    assert first.agent_gap is not None and first.agent_gap.gap_kind == GapKind.IDLE and first.agent_gap.cold is True
+
+    registry.record("s:e0", "out", [])
+    tool_attrs: Dict[str, object] = {
+        "agent.gap.kind": "tool",
+        "agent.gap.tools": [{"name": "Bash", "start_sec": 0.0, "duration_sec": 0.01}],
+    }
+    second = _hook_event(gen, "s:e1", registry, tracker, predecessors=["s:e0"], attributes=tool_attrs)
+    await second.wait_for_predecessors_and_substitute()
+    assert second.skip_request is False
+    assert second.agent_gap is not None and [t.name for t in second.agent_gap.tools] == ["Bash"]
+    assert [op for op, _ in backend.calls] == ["create", "resume", "execute"]
+
+    # Evicting a drained session releases its actor in the background.
+    gen.evict_worker_session("s")
+    await executor.drain_background()
+    assert backend.calls[-1] == ("delete", executor.actor_name("s"))
+
+    await gen.aclose_tool_executor()
+    await gen.aclose_tool_executor()  # idempotent
+
+
+class _RaisingExecutor(ToolExecutor):
+    name = "raising"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended: List[str] = []
+
+    async def run_gap(self, ctx: GapContext) -> AgentGapMetrics:
+        metrics = AgentGapMetrics(turn_index=0, gap_kind=ctx.gap_kind, executor=self.name, trace_wait_sec=0.0, gap_start=0.0)
+        metrics.error = "router 503"
+        raise ToolExecutionError("router 503", metrics)
+
+    async def end_session(self, session_id: str) -> None:
+        self.ended.append(session_id)
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_tracelab_sandbox_failure_fails_the_session(tmp_path: Path) -> None:
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
+    executor = _RaisingExecutor()
+    gen._tool_executor = executor
+    registry, tracker = EventOutputRegistry(), WorkerSessionTracker()
+    event = _hook_event(gen, "s:e0", registry, tracker)
+    await event.wait_for_predecessors_and_substitute()
+    assert event.skip_request is True
+    assert event.agent_gap is not None and event.agent_gap.error == "router 503"
+    failure = tracker.get_session_failure("s")
+    assert failure is not None and failure[0] == SessionFailureCause.TOOL_EXECUTION_FAILED.value
+    assert "tool execution failed" in failure[1]
+
+
+def test_tracelab_evict_without_a_running_loop_only_warns(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], SandboxConfig(type=SandboxType.FAKE_SUBSTRATE))
+    gen._tool_executor = _RaisingExecutor()
+    with caplog.at_level(logging.WARNING):
+        gen.evict_worker_session("s")
+    assert "No running event loop to release actors" in caplog.text
+
+
+def test_tracelab_without_sandbox_has_no_tool_executor(tmp_path: Path) -> None:
+    gen = _sandbox_gen([str(_write_jsonl(tmp_path / "t.jsonl", _gap_rows()))], None)
+    assert gen.has_tool_executor() is False and gen.get_tool_executor() is None

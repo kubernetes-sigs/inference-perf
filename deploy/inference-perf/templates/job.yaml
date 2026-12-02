@@ -84,6 +84,9 @@ spec:
             - name: s3-dataset-volume
               mountPath: /s3Dataset
 {{- end }}
+{{- with .Values.job.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+{{- end }}
           resources:
             {{- toYaml .Values.job.resources | nindent 12 }}
       volumes:
@@ -97,4 +100,7 @@ spec:
 {{- if .Values.s3Path}}
         - name: s3-dataset-volume
           emptyDir: {}
+{{- end }}
+{{- with .Values.job.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
 {{- end }}
