@@ -1064,6 +1064,8 @@ async def test_sweep_preprocess_timeout_is_bounded() -> None:
         # The probe stage (stage_id=-1) timed out but still produced runtime info.
         assert -1 in loadgen.stage_runtime_info
         assert loadgen.stage_runtime_info[-1].status.name == "TIMED_OUT"
+        # The preprocessing failure path waits for the workers to exit, so their metrics reach the collector (#1132).
+        assert not any(w.is_alive() for w in loadgen.workers)
     finally:
         await loadgen.stop()
 
