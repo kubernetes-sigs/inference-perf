@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from aiohttp import ClientResponse
 from PIL import Image as PILImage
+from pydantic import Field
 
 from inference_perf.apis.tool_output import chat_tool_calls, count_tool_tokens, message_tool_texts
 from inference_perf.apis import (
@@ -272,8 +273,8 @@ class SessionInferenceInfo(InferenceInfo):
     output_message: Optional[Dict[str, Any]] = None
     # The server's stop reason for this turn, kept beside the message so
     # substitution can tell a length-stopped turn from a complete one. It is
-    # registry metadata only and never becomes a field on the wire message.
-    finish_reason: Optional[str] = None
+    # registry metadata only, not part of the wire message or request report.
+    finish_reason: Optional[str] = Field(default=None, exclude=True)
 
     def __init__(
         self,
@@ -302,12 +303,9 @@ class WorkerSessionTracker:
         # what keeps the reported cause pointing at the thing that actually
         # broke rather than at the cascade.
         self._session_failures: Dict[str, Tuple[str, str]] = {}
-        # Per-session set of predecessor event_ids whose live tool_call
-        # response was detected malformed at substitution time and replaced
-        # with the recorded assistant message. Empty when
-        # bad_tool_call_handling is `none`. Stored as a set so a
-        # predecessor with multiple downstream consumers (DAG fan-out) is
-        # counted once, not once per consumer.
+        # Per-session set of predecessor event IDs whose malformed tool calls
+        # or truncated turns were replaced with recorded assistant messages.
+        # A predecessor with multiple downstream consumers is counted once.
         self._recorded_substitution_event_ids: Dict[str, Set[str]] = {}
         # Per-session set of event_ids that have reached a terminal state on this worker —
         # whether they completed, were skipped, or failed. Used to detect when a session is
@@ -378,8 +376,7 @@ class WorkerSessionTracker:
         return list(self._event_completions.keys())
 
     def record_recorded_substitution(self, session_id: str, event_id: str) -> None:
-        """Tag a predecessor event_id whose live tool_call response was
-        replaced with the recorded message. Idempotent."""
+        """Tag a predecessor whose live output was replaced with the recorded message. Idempotent."""
         self._recorded_substitution_event_ids.setdefault(session_id, set()).add(event_id)
 
     def get_session_recorded_substitution_event_ids(self, session_id: str) -> List[str]:
@@ -1561,9 +1558,7 @@ class ReplaySessionState:
     # whose last request failed would look as if it ended at its last success.
     terminal_perf_counter: Optional[float] = None
     # Populated from completion_data when the worker finishes the
-    # session. None means the worker did not push the keys (i.e.
-    # bad_tool_call_handling=none); empty list means handling was
-    # enabled but no substitutions fired.
+    # session. Both fields stay None when the worker reports no substitutions.
     n_recorded_substitutions: Optional[int] = None
     recorded_substitution_event_ids: Optional[List[str]] = None
     random_string: Optional[str] = None  # Random string for KV-cache invalidation (shared by all events in session)
@@ -2134,11 +2129,8 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
                             completed_state.completed_events.add(event_id)
                             completed_state.event_completion_times[event_id] = completion_time
 
-                    # Bad tool-call handling telemetry. The two keys are
-                    # gated worker-side behind `len(...) > 0`, so their
-                    # absence here is meaningful (no substitution path
-                    # exercised) and we propagate that absence to the
-                    # session metric as None.
+                    # The worker only emits these keys if a replay policy
+                    # replaced a live output. Otherwise leave the metrics unset.
                     if "n_recorded_substitutions" in completion_data:
                         completed_state.n_recorded_substitutions = completion_data["n_recorded_substitutions"]
                         completed_state.recorded_substitution_event_ids = completion_data.get(

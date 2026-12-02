@@ -67,8 +67,9 @@ class BadToolCallHandling(str, Enum):
 class TruncatedOutputHandling(str, Enum):
     """How to handle a predecessor turn the server stopped for length.
 
-    Replay asks for the recorded output length (`max_tokens`). A reasoning
-    model can spend that budget on reasoning and stop with
+    Replay normally bases `max_tokens` on the recording, with separate
+    overrides such as `override_tool_call_max_tokens`. This policy does not
+    change the budget. A reasoning model can spend it on reasoning and stop with
     `finish_reason: "length"` before producing the shape the recording had:
     no visible text, or no tool call where the recording made one. That turn
     would otherwise enter the successor's history as-is, leaving a recorded
@@ -87,9 +88,8 @@ class TruncatedOutputHandling(str, Enum):
         and no ID rewrite is needed.
 
     fail
-        Mark the successor event failed with the `truncated_output` cause,
-        as the text-fallback path does when a tool call was expected. Use
-        when a truncated turn should be scored as a failure, not repaired.
+        Fail the session with cause `truncated_output`. The successor is not
+        sent and unstarted events are skipped, including parallel branches.
     """
 
     NONE = "none"

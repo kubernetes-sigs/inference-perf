@@ -842,7 +842,7 @@ data:
     include_errors: false                         # Skip spans with error status, that is, status != 0 (default)
     skip_invalid_files: true                      # Skip unparseable trace files during replay
 
-    # Tool-call mitigation (client-side, default disabled)
+    # Replay output mitigation for malformed tool calls and truncated turns (off by default)
     bad_tool_call_handling: none                  # none|use_recorded — see docs/otel_trace_replay.md#bad-tool-call-handling
     truncated_output_handling: none               # none|use_recorded|fail — see docs/otel_trace_replay.md#truncated-turns
 
