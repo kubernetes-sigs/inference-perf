@@ -367,3 +367,89 @@ def test_build_word_start_token_ids_gpt2_retokenizes_in_one_batch(monkeypatch: p
 
     assert pool.tolist() == expected
     assert len(expected) > 0
+
+
+# Fake tokenizer: ids are counted one per token and decode to their number, except ids in
+# `partial_ids`, which decode to "<id>\ufffd", like a gpt2 or Qwen id that holds only part
+# of a multi-byte character.
+class PartialCharTokenizer(SplittingTokenizer):
+    def __init__(self, partial_ids: frozenset[int]) -> None:
+        super().__init__(split_ids=frozenset(), word_start=False)
+        self.partial_ids = partial_ids
+
+    def decode(self, tokens: list[int], **kwargs: object) -> str:
+        return " ".join(f"{t}\ufffd" if t in self.partial_ids else str(t) for t in tokens)
+
+
+class PartialCharCustomTokenizer(SplittingCustomTokenizer):
+    def __init__(self, partial_ids: frozenset[int]) -> None:
+        self.hf_tokenizer = PartialCharTokenizer(partial_ids)
+
+
+# Seed 0, valid ids 10..499, target_len=8, and the id first sampled for the last position marked
+# as a partial character: before the fix the text is returned ending in U+FFFD. After it the
+# text still counts 8 tokens, does not end in U+FFFD, and keeps the first 7 sampled ids.
+def test_generate_random_exact_length_text_resamples_tail_ending_in_replacement_char() -> None:
+    valid_token_ids = np.arange(10, 500)
+    target_len = 8
+    initial = random_token_ids(np.random.default_rng(0), valid_token_ids, target_len)
+    tokenizer = PartialCharCustomTokenizer(frozenset({initial[-1]}) - frozenset(initial[:-1]))
+
+    text, ids = generate_random_exact_length_text(np.random.default_rng(0), valid_token_ids, tokenizer, target_len)
+
+    assert tokenizer.count_tokens(text) == target_len
+    assert not text.endswith("�")
+    assert ids[:-1] == initial[:-1]
+    assert ids[-1] != initial[-1]
+
+
+# Valid ids [10, 11] that both decode to a partial character, target_len=3: no tail can end
+# cleanly, so after 20 attempts the last text of exactly 3 tokens is returned (it ends in
+# U+FFFD, as before the fix) instead of raising ValueError.
+def test_generate_random_exact_length_text_returns_exact_length_when_every_tail_is_partial() -> None:
+    tokenizer = PartialCharCustomTokenizer(frozenset({10, 11}))
+
+    text, ids = generate_random_exact_length_text(np.random.default_rng(0), np.array([10, 11]), tokenizer, 3)
+
+    assert tokenizer.count_tokens(text) == 3
+    assert len(ids) == 3
+    assert text.endswith("�")
+
+
+# Shared-prefix suffix sampler, seed 0, target_len=8, the id first sampled for the last position
+# marked as a partial character: the suffix still counts 8 tokens, its text does not end in
+# U+FFFD, and the word-start first id is the one first drawn.
+def test_sample_suffix_ids_resamples_tail_ending_in_replacement_char() -> None:
+    valid_token_ids = np.arange(20, 500)
+    word_start_token_ids = np.arange(10, 20)
+    target_len = 8
+    probe = np.random.default_rng(0)
+    first_id = int(probe.choice(word_start_token_ids))
+    initial = [first_id] + random_token_ids(probe, valid_token_ids, target_len - 1)
+    tokenizer = PartialCharCustomTokenizer(frozenset({initial[-1]}) - frozenset(initial[:-1]))
+    generator = object.__new__(SharedPrefixDataGenerator)
+    generator.rng = np.random.default_rng(0)
+    generator.tokenizer = tokenizer
+    generator.valid_token_ids = valid_token_ids
+    generator.word_start_token_ids = word_start_token_ids
+
+    ids = generator._sample_suffix_ids(target_len)
+
+    text = tokenizer.get_tokenizer().decode(ids)
+    assert tokenizer.count_tokens(text) == target_len
+    assert not text.endswith("�")
+    assert ids[:-1] == initial[:-1]
+
+
+# Real gpt2 tokenizer, target_len=16: before the fix seeds 70, 71, 150, 223, 279 and 336 give a
+# prompt whose last id is part of a multi-byte character, so the text ends in U+FFFD. After it
+# each prompt still counts 16 tokens and none ends in U+FFFD.
+@pytest.mark.parametrize("seed", [70, 71, 150, 223, 279, 336])
+def test_generate_random_exact_length_text_gpt2_does_not_end_in_replacement_char(seed: int) -> None:
+    tokenizer = CustomTokenizer(CustomTokenizerConfig(pretrained_model_name_or_path="gpt2"))
+    _, _, valid_token_ids = init_vocab_sampling(tokenizer)
+
+    text, _ = generate_random_exact_length_text(np.random.default_rng(seed), valid_token_ids, tokenizer, 16)
+
+    assert tokenizer.count_tokens(text) == 16
+    assert not text.endswith("�")

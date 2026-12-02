@@ -69,6 +69,9 @@ def effective_sample_count(run_count: Optional[int], distribution: Distribution)
         raise ValueError("IODistribution requires total_count to be set")
     return max(candidates)
 
+# What a decoder writes for bytes that do not form a complete UTF-8 character.
+_REPLACEMENT_CHAR = "\ufffd"
+
 
 def init_vocab_sampling(tokenizer: CustomTokenizer) -> Tuple[int, Set[int], np.ndarray]:
     """Resolve a tokenizer's vocab size and build the valid-token-id pool for random sampling.
@@ -199,6 +202,15 @@ def converge_to_exact_length_text(
     another sequence (e.g. a shared-prefix suffix): the tokenizer's special
     tokens (BERT's [CLS]/[SEP], T5's </s>) belong to the whole prompt, not to
     the fragment, so counting them would make short targets unreachable.
+
+    A text of the right length that ends in U+FFFD is not accepted while
+    attempts remain. Byte-level BPE vocabularies (gpt2, Qwen) hold ids for part
+    of a multi-byte character, and a random tail id of that kind decodes to
+    U+FFFD. vLLM streams the whole prompt back in the first chunk of a
+    completion for such a prompt (vllm-project/vllm#48853), which the report
+    then counts as output. The candidate goes back to ``adjust_tokens_fn``,
+    which sees a repeated length and resamples the tail. If no other candidate
+    of the right length turns up, the last one is returned as before.
     """
     if target_len <= 0:
         return "", []
@@ -209,6 +221,7 @@ def converge_to_exact_length_text(
 
     max_iterations = 20
     last_len = -1
+    exact_fallback: Optional[Tuple[str, List[int]]] = None
     for _ in range(max_iterations):
         text = hf_tokenizer.decode(current_tokens, skip_special_tokens=True)
         if isinstance(text, list):
@@ -221,10 +234,15 @@ def converge_to_exact_length_text(
             current_len = tokenizer.count_tokens(text, add_special_tokens=False)
 
         if current_len == target_len:
-            return text, current_tokens
+            if not text.endswith(_REPLACEMENT_CHAR):
+                return text, current_tokens
+            exact_fallback = (text, list(current_tokens))
 
         last_len = current_len
         current_tokens = adjust_tokens_fn(current_tokens, current_len, target_len)
+
+    if exact_fallback is not None:
+        return exact_fallback
 
     raise ValueError(
         f"Could not generate a prompt of exactly {target_len} tokens after {max_iterations} "
