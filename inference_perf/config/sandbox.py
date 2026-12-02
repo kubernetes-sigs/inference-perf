@@ -76,11 +76,19 @@ class LlmSuspendConfig(StrictBaseModel):
     """Suspending the actor while an LLM call runs (the agent loop runs outside the actor).
 
     The prediction is the call's recorded duration from the trace. With any mode
-    but ``never`` the actor is no longer woken when a turn starts: it wakes when
-    its first tool needs it, or ahead of time with ``prewarm``.
+    but ``never`` the actor is no longer woken when a turn starts (unless
+    ``wake_at_turn_start``): it wakes when its first tool needs it, or ahead of
+    time with ``prewarm``.
     """
 
     mode: LlmSuspendMode = Field(LlmSuspendMode.NEVER, description="Which LLM calls the actor is suspended during.")
+    wake_at_turn_start: bool = Field(
+        False,
+        description=(
+            "Still wake the actor when a turn starts, as with mode never; suspends and prewarms then only cover "
+            "the LLM calls they apply to."
+        ),
+    )
     min_llm_sec: float = Field(
         0.5,
         ge=0,

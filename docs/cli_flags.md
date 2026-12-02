@@ -470,6 +470,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--sandbox.actor.name_prefix` | str | Prefix for generated actor names. |
 | `--sandbox.actor.suspend.between_turns` | boolean | Suspend during user idle time between turns; the next turn wakes the actor. |
 | `--sandbox.actor.suspend.during_llm.mode` | Enum (never, always, predicted) | Which LLM calls the actor is suspended during. |
+| `--sandbox.actor.suspend.during_llm.wake_at_turn_start` | boolean | Still wake the actor when a turn starts, as with mode never; suspends and prewarms then only cover the LLM calls they apply to. |
 | `--sandbox.actor.suspend.during_llm.min_llm_sec` | float | predicted: suspend only during calls predicted to last longer than this (suspend + resume cost). |
 | `--sandbox.actor.suspend.during_llm.prewarm` | boolean | Start resuming the actor prewarm_lead_sec before the predicted end of an LLM call whose response leads to tools, so the actor is up when they arrive. Off: the tools wait for the resume. |
 | `--sandbox.actor.suspend.during_llm.prewarm_lead_sec` | float | How long before the predicted end of the call the resume starts. |

@@ -114,8 +114,9 @@ class SubstrateToolExecutor(ToolExecutor):
         # Current turn of each session; an idle gap starts the next one.
         self._turns: Dict[str, int] = {}
         self._llm_policy = config.actor.suspend.during_llm
-        # With LLM-time suspends the actor is woken by its tools (or a prewarm), not at turn start.
-        self._wake_lazily = self._llm_policy.mode != LlmSuspendMode.NEVER
+        # With LLM-time suspends the actor is woken by its tools (or a prewarm), not at turn start,
+        # unless wake_at_turn_start keeps the turn-start wake.
+        self._wake_lazily = self._llm_policy.mode != LlmSuspendMode.NEVER and not self._llm_policy.wake_at_turn_start
         self._rng = random.Random(seed)
 
     def actor_name(self, session_id: str) -> str:
