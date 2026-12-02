@@ -130,6 +130,29 @@ load:
 - `rate` and `duration` are not allowed and will cause validation errors
 - `sweep` configuration is incompatible with concurrent load type
 
+### Ending rate stages at their planned end: hard stop
+
+By default a `constant`, `poisson`, or `trace_replay` stage lasts until every
+scheduled request has finished, and in-flight requests then get
+`stage_teardown_grace_seconds` before they are cancelled. With
+`hard_stop: true`, a stage ends at `start + duration`: nothing more is sent and
+every request still in flight is cancelled at once with no teardown grace.
+Cancelled requests are reported under `cancelled` with error type
+`StageTeardownCancelled` (and in `requests.incomplete` of the benchmark report)
+and are kept out of latency statistics and the throughput window.
+
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 50
+    duration: 120
+  hard_stop: true
+```
+
+With `hard_stop`, workers check for the end of a stage at least every 20 ms, so
+requests in flight at the end are cancelled within about 20 ms of the deadline.
+
 ### Run with specific concurrency instead of QPS (Legacy approach)
 
 **Note: This approach is deprecated. Use the `concurrent` load type instead for better concurrency control.**

@@ -331,6 +331,17 @@ class LoadConfig(StrictBaseModel):
             "is already dropping connections. Ignored when request_retries is 0."
         ),
     )
+    hard_stop: bool = Field(
+        default=False,
+        description=(
+            "End every constant, poisson and trace_replay stage at its planned end, start + duration, "
+            "instead of waiting for all of its requests to finish. At that moment nothing more is sent, "
+            "every request still in flight is cancelled at once (stage_teardown_grace_seconds is not "
+            "applied), and each cancelled request is reported under cancelled (error type "
+            "StageTeardownCancelled), beside successes and failures: it is listed in the per-request "
+            "output and kept out of latency statistics. Not valid for trace_session_replay or batch."
+        ),
+    )
     stage_teardown_grace_seconds: float = Field(
         default=120.0,
         ge=0,
@@ -360,6 +371,9 @@ class LoadConfig(StrictBaseModel):
         # Validate that sweep is not used with concurrent, trace session replay or batch load types
         if self.type in (LoadType.CONCURRENT, LoadType.TRACE_SESSION_REPLAY, LoadType.BATCH) and self.sweep is not None:
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
+
+        if self.hard_stop and self.type in (LoadType.TRACE_SESSION_REPLAY, LoadType.BATCH):
+            raise ValueError(f"hard_stop is not supported for the {self.type.value.upper()} load type")
 
         # Validate stage types match load type
         _check_stage_types(self.type, self.stages)
