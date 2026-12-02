@@ -470,6 +470,23 @@ class TestSuspendDuringLlm:
         assert llm is not None and not llm.suspend_requested and llm.predicted_sec == 1.0
         assert "suspend" not in _ops(backend)
 
+    async def test_short_call_after_an_idle_gap_still_prewarms(self) -> None:
+        executor, backend = self._predicted(min_llm_sec=5, prewarm_lead_sec=0.1)
+        await self._first_turn(executor)
+        await executor.run_gap(_ctx(GapKind.IDLE, wait_sec=0.01))  # suspended between turns
+        llm = await _llm(executor, duration=0.3, predicted=0.3)
+        m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        # Not suspended for the call, but woken before the tools need the actor.
+        assert llm is not None and not llm.suspend_requested and llm.prewarm_start is not None
+        assert m.prewarmed is True and m.actor_ready_sec is None
+        assert _ops(backend)[-3:] == ["suspend", "resume", "execute"]
+
+    async def test_short_call_without_a_prediction_wakes_at_once(self) -> None:
+        executor, _ = self._predicted(prewarm_lead_sec=0.1)
+        await executor.run_gap(_ctx(GapKind.IDLE))
+        llm = await _llm(executor, duration=0.2, predicted=None)
+        assert llm is not None and not llm.suspend_requested and llm.prewarm_start is not None
+
     async def test_prewarm_has_the_actor_up_when_the_tools_arrive(self) -> None:
         executor, backend = self._predicted(prewarm_lead_sec=0.15)
         await self._first_turn(executor)

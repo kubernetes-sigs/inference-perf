@@ -238,15 +238,24 @@ class SubstrateToolExecutor(ToolExecutor):
         if self._llm_policy.mode == LlmSuspendMode.PREDICTED and (
             predicted is None or predicted <= self._llm_policy.min_llm_sec
         ):
+            # Too short to suspend for, but the actor may still be down from the
+            # last idle gap (it is woken lazily): have it up before the tools.
+            if actor.suspended or actor.pending_suspend is not None:
+                self._schedule_prewarm(actor, call, predicted or 0.0, ctx)
             return
         call.metrics.suspend_requested = True
-        loop = asyncio.get_running_loop()
         if actor.pending_suspend is None:
-            actor.pending_suspend = loop.create_task(self._suspend(actor, call.metrics))
-        if self._llm_policy.prewarm and predicted is not None and ctx.followed_by_tools:
-            delay = max(predicted - self._llm_policy.prewarm_lead_sec, 0.0)
-            call.prewarm = loop.create_task(self._prewarm(actor, call, delay))
-            actor.pending_resume = call.prewarm
+            actor.pending_suspend = asyncio.get_running_loop().create_task(self._suspend(actor, call.metrics))
+        if predicted is not None:
+            self._schedule_prewarm(actor, call, predicted, ctx)
+
+    def _schedule_prewarm(self, actor: _ActorState, call: _LlmCall, predicted: float, ctx: LlmCallContext) -> None:
+        """Resume the actor ``prewarm_lead_sec`` before the call's predicted end, if tools follow it."""
+        if not self._llm_policy.prewarm or not ctx.followed_by_tools:
+            return
+        delay = max(predicted - self._llm_policy.prewarm_lead_sec, 0.0)
+        call.prewarm = asyncio.get_running_loop().create_task(self._prewarm(actor, call, delay))
+        actor.pending_resume = call.prewarm
 
     async def _prewarm(self, actor: _ActorState, call: _LlmCall, delay: float) -> None:
         await asyncio.sleep(delay)
