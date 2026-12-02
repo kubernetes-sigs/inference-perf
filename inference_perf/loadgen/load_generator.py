@@ -78,6 +78,7 @@ from multiprocessing.sharedctypes import Synchronized
 from concurrent.futures import TimeoutError
 from functools import partial
 import logging
+import math
 import sys
 
 if sys.platform != "win32":
@@ -128,6 +129,9 @@ _FORCE_REAP_SECONDS = 20.0
 # up to float rounding. A request scheduled within this many seconds past the end still belongs to the stage.
 _STAGE_END_TOLERANCE = 1e-6
 
+# A request scheduled further ahead than this waits in chunks of this length and logs its remaining wait at debug level.
+_WAIT_LOG_INTERVAL_SEC = 60.0
+
 # Log-line verb for each terminal StageStatus; anything not listed reads as "failed".
 _STAGE_STATUS_LOG_VERB: dict[StageStatus, str] = {
     StageStatus.COMPLETED: "completed",
@@ -145,6 +149,30 @@ def _counter_value_nolock(counter: "Synchronized[int]") -> int:
     that teardown always returns.
     """
     return int(cast("ctypes.c_int", counter.get_obj()).value)
+
+
+async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> bool:
+    """Wait until time.perf_counter() reaches deadline.
+
+    Returns True once the deadline has passed, or False as soon as cancel_event is set.
+    uvloop timers count whole milliseconds and can wake up to about 1 ms early, so the clock is re-checked after each wake.
+    uvloop also runs a delay of 0.5 ms or less at once, so each wait is rounded up to the next millisecond and never spins.
+    A wait longer than _WAIT_LOG_INTERVAL_SEC is split into chunks of that length, with a debug line before each chunk.
+    """
+    while (remaining := deadline - time.perf_counter()) > 0:
+        timeout = math.ceil(remaining * 1000.0) / 1000.0
+        if timeout > _WAIT_LOG_INTERVAL_SEC:
+            logger.debug("waiting %.1fs more for a request's scheduled time", remaining)
+            timeout = _WAIT_LOG_INTERVAL_SEC
+        if cancel_event is None:
+            await sleep(timeout)
+            continue
+        try:
+            await wait_for(cancel_event.wait(), timeout=timeout)
+        except (AsyncioTimeoutError, TimeoutError):
+            continue
+        return False
+    return True
 
 
 class TeardownResult(NamedTuple):
@@ -433,16 +461,9 @@ class Worker(PreloadedForkServerProcess):
                         streaming = True
 
                     try:
-                        # uvloop timers have millisecond resolution and can fire up to about 1 ms early.
-                        # Re-check the clock after every wake so a request never leaves before request_time.
-                        while (sleep_time := request_time - time.perf_counter()) > 0:
-                            try:
-                                await wait_for(draining.wait(), timeout=sleep_time)
-                            except (AsyncioTimeoutError, TimeoutError):
-                                continue
-                            else:
-                                logger.debug(f"[Worker {self.id}] stage tearing down, dropping scheduled-ahead request")
-                                return
+                        if not await _wait_until(request_time, draining):
+                            logger.debug(f"[Worker {self.id}] stage tearing down, dropping scheduled-ahead request")
+                            return
 
                         # Wait for dependencies before dispatching (OTel trace replay)
                         if hasattr(request_data, "wait_for_predecessors_and_substitute"):
@@ -2260,9 +2281,7 @@ class LoadGenerator:
                         logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.')
                         stage_status = StageStatus.FAILED
                         break
-                    # A timer may wake before its deadline, so sleep again until time_index has passed.
-                    while (remaining := time_index - time.perf_counter()) > 0:
-                        await sleep(remaining)
+                    await _wait_until(time_index)
                     tg.create_task(
                         self._track_in_flight(client.process_request(request_data, stage_id, time_index, lora_adapter))
                     )

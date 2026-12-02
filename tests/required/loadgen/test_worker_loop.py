@@ -23,6 +23,7 @@ its final stage.
 """
 
 import asyncio
+import inspect
 import multiprocessing as mp
 import threading
 import time
@@ -34,6 +35,7 @@ from inference_perf.apis import CompletionAPIData, InferenceAPIData, LazyLoadInf
 from inference_perf.apis.request_phase import notify_first_token
 from inference_perf.client.modelserver import ModelServerClient
 from inference_perf.datagen import DataGenerator
+from inference_perf.loadgen import load_generator
 from inference_perf.loadgen.load_generator import RequestQueueData, Worker
 from inference_perf.utils.request_queue import RequestQueue
 
@@ -400,37 +402,100 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([stage_id for _, stage_id, _, _ in client.calls], [0, 0, 1, 1])
         self.assertEqual(self.stage_done_counter.value, 2)
 
-    # One request scheduled 100 ms ahead, with every wait_for timer waking 5 ms before its timeout, as uvloop can.
-    # Expects the client to be called at or after the scheduled time, never before it.
+    # One request scheduled at 100.0 on a fake clock that reads 99.9 when the worker starts.
+    # The first schedule wait wakes 5 ms before its timeout, the second one on time, as uvloop timers can.
+    # Expects two schedule waits and the client called at 100.0 or later, never before it.
     async def test_early_timer_wake_does_not_dispatch_before_scheduled_time(self) -> None:
         real_wait_for = asyncio.wait_for
+        clock = [99.9]
+        waits: List[float] = []
         called_at: List[float] = []
+        fake_time = MagicMock(wraps=time)
+        fake_time.perf_counter.side_effect = lambda: clock[0]
 
-        # Wraps asyncio.wait_for with a timeout 5 ms shorter than asked, floored at 0.
-        async def early_wait_for(awaitable: Awaitable[bool], timeout: float) -> bool:
-            return await real_wait_for(awaitable, timeout=max(timeout - 0.005, 0.0))
+        # Fakes only the schedule wait on the draining event: it advances the fake clock and times out.
+        # Every other wait_for in the worker runs for real.
+        async def early_wait_for(awaitable: Awaitable[object], timeout: float) -> object:
+            if not inspect.iscoroutine(awaitable) or awaitable.__qualname__ != "Event.wait":
+                return await real_wait_for(awaitable, timeout=timeout)
+            awaitable.close()
+            clock[0] += timeout - 0.005 if not waits else timeout
+            waits.append(timeout)
+            raise asyncio.TimeoutError
 
-        # Records the clock when the request reaches the client.
+        # Records the fake clock when the request reaches the client.
         class _ClockClient(_ProbeClient):
             async def process_request(
                 self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
             ) -> None:
-                called_at.append(time.perf_counter())
+                called_at.append(clock[0])
                 await super().process_request(data, stage_id, scheduled_time, lora_adapter)
 
         client = _ClockClient()
         worker = self._make_worker(client)
         self.request_phase.set()
-        scheduled_time = time.perf_counter() + 0.1
-        self.request_queue.put(RequestQueueData(3, _make_data(), scheduled_time, None), 0)
+        self.request_queue.put(RequestQueueData(3, _make_data(), 100.0, None), 0)
 
-        with patch("inference_perf.loadgen.load_generator.wait_for", early_wait_for):
+        with (
+            patch("inference_perf.loadgen.load_generator.time", fake_time),
+            patch("inference_perf.loadgen.load_generator.wait_for", early_wait_for),
+        ):
             task = asyncio.get_event_loop().create_task(worker.loop())
             await self._wait_until(lambda: self.finished_counter.value == 1)
             await self._end_stage(task)
 
         self.assertEqual(len(called_at), 1)
-        self.assertGreaterEqual(called_at[0], scheduled_time, "request reached the client before its scheduled time")
+        self.assertGreaterEqual(called_at[0], 100.0, "request reached the client before its scheduled time")
+        self.assertEqual(len(waits), 2)
+
+    # One request scheduled at 5.0, with the schedule wait reporting that the stage started draining.
+    # Expects the wait to get the scheduled time and the worker's draining event, and the request to be
+    # skipped without reaching the client.
+    async def test_schedule_wait_cancelled_by_draining_drops_request(self) -> None:
+        client = _ProbeClient()
+        worker = self._make_worker(client)
+        self.request_phase.set()
+        self.request_queue.put(RequestQueueData(3, _make_data(), 5.0, None), 0)
+
+        wait_until = AsyncMock(return_value=False)
+        with patch("inference_perf.loadgen.load_generator._wait_until", wait_until):
+            task = asyncio.get_event_loop().create_task(worker.loop())
+            await self._wait_until(lambda: self.finished_counter.value == 1)
+            await self._end_stage(task)
+
+        wait_until.assert_awaited_once()
+        assert wait_until.await_args is not None
+        deadline, cancel_event = wait_until.await_args.args
+        self.assertEqual(deadline, 5.0)
+        self.assertIsInstance(cancel_event, asyncio.Event)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.skipped_counter.value, 1)
+
+    # One request scheduled an hour ahead, then the stage ends while the worker waits for it.
+    # Expects the stage-end draining to wake that wait at once: the request is skipped without reaching the client,
+    # and nothing waits out the hour or the 120 s teardown grace.
+    async def test_stage_end_wakes_schedule_wait_and_drops_request(self) -> None:
+        client = _ProbeClient()
+        worker = self._make_worker(client)
+        self.request_phase.set()
+        self.request_queue.put(RequestQueueData(3, _make_data(), time.perf_counter() + 3600, None), 0)
+
+        real_wait_until = load_generator._wait_until
+        entered = asyncio.Event()
+
+        # Signals once the worker is inside the real schedule wait.
+        async def entered_wait_until(deadline: float, cancel_event: Optional[asyncio.Event] = None) -> bool:
+            entered.set()
+            return await real_wait_until(deadline, cancel_event)
+
+        with patch("inference_perf.loadgen.load_generator._wait_until", entered_wait_until):
+            task = asyncio.get_event_loop().create_task(worker.loop())
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            await self._end_stage(task)
+
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.skipped_counter.value, 1)
+        self.assertEqual(self.finished_counter.value, 1)
 
     # stop_signal and request_phase both set before loop() starts, nothing queued.
     # Expects loop() to return at once without calling the client.

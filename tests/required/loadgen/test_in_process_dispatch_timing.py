@@ -13,8 +13,6 @@
 # limitations under the License.
 """Tests that the in-process run() path never sends a request before its scheduled time."""
 
-import asyncio
-import time
 import unittest
 from typing import List, Optional
 from unittest.mock import MagicMock, patch
@@ -28,22 +26,23 @@ from inference_perf.metrics.request_collector.local import LocalRequestMetricCol
 
 
 class _ClockClient(MockModelServerClient):
-    """Client double that records the clock and the scheduled time of every request it receives."""
+    """Client double that records the fake clock and the scheduled time of every request it receives."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: List[float]) -> None:
         super().__init__(LocalRequestMetricCollector(), APIConfig(type=APIType.Completion), mock_latency=0)
+        self.clock = clock
         self.calls: List[tuple[float, float]] = []
 
     async def process_request(
         self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
     ) -> None:
-        self.calls.append((time.perf_counter(), scheduled_time))
+        self.calls.append((self.clock[0], scheduled_time))
 
 
 class TestInProcessDispatchTiming(unittest.IsolatedAsyncioTestCase):
-    # One stage of one request scheduled 100 ms after the stage starts, with num_workers=0.
-    # Every sleep wakes 5 ms before the delay it was given, as a coarse timer can.
-    # Expects the client to be called at or after the scheduled time, never before it.
+    # One stage of one request scheduled 100 ms after the stage starts at 0.0 on a fake clock, with num_workers=0.
+    # The first sleep wakes 5 ms before its delay, the second one on time, as a coarse timer can.
+    # Expects two sleeps and the client called at 0.1 or later, never before it.
     async def test_early_sleep_wake_does_not_dispatch_before_scheduled_time(self) -> None:
         datagen = MagicMock(spec=DataGenerator)
         datagen.is_preferred_worker_requested.return_value = False
@@ -61,22 +60,27 @@ class TestInProcessDispatchTiming(unittest.IsolatedAsyncioTestCase):
 
         timer = MagicMock()
         timer.start_timer.side_effect = lambda start_time: iter([start_time + 0.1])
-        real_sleep = asyncio.sleep
+        clock = [0.0]
+        delays: List[float] = []
 
-        # Wraps asyncio.sleep with a delay 5 ms shorter than asked, floored at 0.
+        # Advances the fake clock by 5 ms less than asked on the first call and by the full delay after that.
         async def early_sleep(delay: float) -> None:
-            await real_sleep(max(delay - 0.005, 0.0))
+            clock[0] += delay - 0.005 if not delays else delay
+            delays.append(delay)
 
-        client = _ClockClient()
+        client = _ClockClient(clock)
         with (
             patch.object(load_generator, "get_timer", return_value=timer),
+            patch("inference_perf.loadgen.load_generator.time.perf_counter", side_effect=lambda: clock[0]),
             patch("inference_perf.loadgen.load_generator.sleep", early_sleep),
         ):
             await load_generator.run(client)
 
         self.assertEqual(len(client.calls), 1)
         called_at, scheduled_time = client.calls[0]
+        self.assertEqual(scheduled_time, 0.1)
         self.assertGreaterEqual(called_at, scheduled_time, "request reached the client before its scheduled time")
+        self.assertEqual(len(delays), 2)
 
 
 if __name__ == "__main__":
