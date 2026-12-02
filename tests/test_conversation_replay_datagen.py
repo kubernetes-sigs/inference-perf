@@ -177,13 +177,12 @@ class TestConversationReplayDataGenerator:
     # carries the history (#1139).
     @pytest.mark.asyncio
     async def test_empty_system_prompt_still_carries_history(self) -> None:
-        fixed = Distribution(type="fixed", min=2, max=2, mean=2, std_dev=0)
         cr_config = ConversationReplayConfig(
             num_conversations=1,
             shared_system_prompt_len=0,
-            turns_per_conversation=fixed,
-            input_tokens_per_turn=fixed,
-            output_tokens_per_turn=fixed,
+            turns_per_conversation=2,
+            input_tokens_per_turn=2,
+            output_tokens_per_turn=2,
         )
         data_config = DataConfig(type=DataGenType.ConversationReplay, conversation_replay=cr_config)
         tokenizer = _make_mock_tokenizer()
