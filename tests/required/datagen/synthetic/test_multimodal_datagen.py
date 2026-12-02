@@ -332,5 +332,51 @@ def test_multimodal_datagen_returns_text_only_before_request_body() -> None:
     assert all(isinstance(img.width, int) and img.width > 0 for img in item.multimodal_spec.images)
 
 
+# MultimodalDataGenerator samples input_distribution, media counts, and insertion_point
+# from expression strings across image, video, and audio, keeping draws in range and deterministic under seed.
+def test_multimodal_datagen_samples_expression_fields() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution="floor(Uniform(10, 20))",
+        multimodal=SyntheticMultimodalDatagenConfig(
+            image=ImageDatagenConfig(count="1 + Poisson(1)", insertion_point="Beta(2, 5)"),
+            video=VideoDatagenConfig(count="floor(Uniform(1, 3))", insertion_point="Uniform(0.1, 0.9)"),
+            audio=AudioDatagenConfig(count="Min(1 + Poisson(1), 3)", insertion_point="Min(Max(Normal(0.5, 0.1), 0), 1)"),
+        ),
+    )
+
+    def run_once() -> list[tuple[int, int, int, list[float], list[float], list[float]]]:
+        gen = MultimodalDataGenerator(api_config, data_config, _make_mock_tokenizer(), seed=17)
+        gen_iter = gen.get_data()
+        records: list[tuple[int, int, int, list[float], list[float], list[float]]] = []
+        for _ in range(15):
+            lazy = next(gen_iter)
+            assert isinstance(lazy, LazyLoadInferenceAPIData)
+            item = gen.load_lazy_data(lazy)
+            assert isinstance(item, ChatCompletionAPIData)
+            assert item.multimodal_spec is not None
+            records.append(
+                (
+                    len(item.multimodal_spec.images),
+                    len(item.multimodal_spec.videos),
+                    len(item.multimodal_spec.audios),
+                    [img.insertion_point for img in item.multimodal_spec.images],
+                    [vid.insertion_point for vid in item.multimodal_spec.videos],
+                    [aud.insertion_point for aud in item.multimodal_spec.audios],
+                )
+            )
+        return records
+
+    first = run_once()
+    second = run_once()
+    assert first == second
+    for n_img, n_vid, n_aud, img_pts, vid_pts, aud_pts in first:
+        assert n_img >= 1
+        assert 1 <= n_vid <= 2
+        assert 1 <= n_aud <= 3
+        assert all(0.0 <= p <= 1.0 for p in img_pts + vid_pts + aud_pts)
+
+
 # Silence unused import warning when running this file standalone.
 _ = cast

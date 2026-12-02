@@ -17,6 +17,13 @@ Those generators build their input and output lengths up front and look a record
 index, so a stage that draws more records than they built would read past the end.
 """
 
+from pathlib import Path
+import sys
+from typing import Optional
+
+import pytest
+
+from inference_perf import main
 from inference_perf.config import BatchJobConfig, BatchLoadStage, ConcurrentLoadStage, StandardLoadStage
 from inference_perf.main import max_stage_requests
 
@@ -43,3 +50,56 @@ def test_batch_stages_draw_the_lines_of_all_their_jobs() -> None:
         BatchLoadStage(batches=[BatchJobConfig(batch_size=5)]),
     ]
     assert max_stage_requests(stages) == 7
+
+
+# Sentinel exception used to stop main_cli right after datagen construction in sweep-sizing tests.
+class _StopAfterDatagen(RuntimeError):
+    pass
+
+
+# main_cli derives sample_count = max(max_stage_requests(stages), sweep.num_requests) + 1 and
+# hands it as total_count to both SyntheticDataGenerator and RandomDataGenerator for expression IO fields.
+@pytest.mark.parametrize(
+    ("data_type", "cls_name"), [("synthetic", "SyntheticDataGenerator"), ("random", "RandomDataGenerator")]
+)
+def test_main_cli_passes_sweep_sample_count_to_datagen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, data_type: str, cls_name: str
+) -> None:
+    cfg_path = tmp_path / f"{data_type}_sweep.yml"
+    cfg_path.write_text(
+        "api:\n"
+        "  type: completion\n"
+        "data:\n"
+        f"  type: {data_type}\n"
+        "  input_distribution: 'floor(Uniform(10, 20))'\n"
+        "  output_distribution: 'floor(Uniform(5, 10))'\n"
+        "load:\n"
+        "  type: constant\n"
+        "  num_workers: 0\n"
+        "  stages:\n"
+        "    - rate: 2\n"
+        "      duration: 3\n"
+        "  sweep:\n"
+        "    type: linear\n"
+        "    num_requests: 25\n"
+        "server:\n"
+        "  type: mock\n"
+        "  base_url: http://localhost:8000\n"
+        "tokenizer:\n"
+        "  pretrained_model_name_or_path: fake-tok\n"
+    )
+    seen: list[Optional[int]] = []
+
+    # Fake datagen factory that records total_count and stops main_cli before running a benchmark.
+    def fake_datagen(*args: object, total_count: Optional[int] = None, **kwargs: object) -> object:
+        seen.append(total_count)
+        raise _StopAfterDatagen()
+
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--config_file", str(cfg_path)])
+    monkeypatch.setattr(main, "CustomTokenizer", lambda _cfg: object())
+    monkeypatch.setattr(main, cls_name, fake_datagen)
+
+    with pytest.raises(_StopAfterDatagen):
+        main.main_cli()
+
+    assert seen == [26]

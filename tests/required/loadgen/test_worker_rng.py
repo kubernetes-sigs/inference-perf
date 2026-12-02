@@ -147,6 +147,49 @@ class TestWorkerRNGUniqueness(unittest.IsolatedAsyncioTestCase):
             + "\n".join(f"  [{i}] {p!r}" for i, p in enumerate(prompts)),
         )
 
+    # Multi-worker LoadGenerator with expression-valued input/output distributions on both
+    # RandomDataGenerator and SyntheticDataGenerator: configs pickle across workers and produce
+    # unique prompts with token counts inside the configured expression bounds.
+    async def test_multiworker_expression_distributions_produce_unique_in_range_prompts(self) -> None:
+        num_requests = 8
+        num_workers = 2
+        api_config = APIConfig(type=APIType.Completion, streaming=False)
+        for gen_type in (DataGenType.Random, DataGenType.Synthetic):
+            data_config = DataConfig(
+                type=gen_type,
+                input_distribution="floor(Uniform(10, 20))",
+                output_distribution="floor(Uniform(5, 10))",
+            )
+            datagen = (
+                RandomDataGenerator(api_config, data_config, _DummyCustomTokenizer(), seed=42, total_count=num_requests)
+                if gen_type == DataGenType.Random
+                else SyntheticDataGenerator(
+                    api_config, data_config, _DummyCustomTokenizer(), seed=42, total_count=num_requests
+                )
+            )
+            collector = MultiprocessRequestMetricCollector()
+            client = MockModelServerClient(collector, api_config, mock_latency=0)
+            load_config = LoadConfig(
+                type=LoadType.CONSTANT,
+                num_workers=num_workers,
+                worker_max_concurrency=10,
+                stages=[StandardLoadStage(rate=num_requests, duration=1)],
+                base_seed=42,
+            )
+            load_gen = LoadGenerator(datagen, load_config)
+
+            async with collector.start():
+                await load_gen.mp_run(client)
+
+            metrics = collector.get_metrics()
+            self.assertEqual(len(metrics), num_requests)
+            payloads = [ast.literal_eval(m.request_data) for m in metrics]
+            prompts = [p["prompt"] for p in payloads]
+            self.assertEqual(len(set(prompts)), num_requests)
+            for payload in payloads:
+                self.assertTrue(10 <= len(payload["prompt"].split()) <= 19)
+                self.assertTrue(5 <= payload["max_tokens"] <= 9)
+
 
 if __name__ == "__main__":
     unittest.main()

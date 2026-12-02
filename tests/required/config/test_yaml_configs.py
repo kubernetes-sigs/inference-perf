@@ -36,10 +36,13 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import List
 
+import numpy as np
 import pytest
+from pydantic import BaseModel
 import yaml
 
-from inference_perf.config import read_config
+from inference_perf.config import DataGenType, Distribution, read_config
+from inference_perf.utils.numeric.distribution import generate_distribution, sample_values
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -145,3 +148,47 @@ def test_every_tracked_yaml_is_classified(rel_path: str) -> None:
         f"{rel_path} is neither validated as a config nor declared a non-config. Add it to "
         "CONFIG_DIRS/CONFIG_FILES or NON_CONFIG_PREFIXES/NON_CONFIG_FILES/NON_CONFIG_GLOBS."
     )
+
+
+# Walk a validated Pydantic model and collect every (field_path, Distribution) pair inside it.
+def _collect_distributions(model: BaseModel, prefix: str = "") -> List[tuple[str, Distribution]]:
+    found: List[tuple[str, Distribution]] = []
+    for name in type(model).model_fields:
+        value = getattr(model, name)
+        path = f"{prefix}.{name}" if prefix else name
+        if isinstance(value, Distribution):
+            found.append((path, value))
+        elif isinstance(value, BaseModel):
+            found.extend(_collect_distributions(value, path))
+        elif isinstance(value, list):
+            for idx, item in enumerate(value):
+                if isinstance(item, BaseModel):
+                    found.extend(_collect_distributions(item, f"{path}[{idx}]"))
+    return found
+
+
+# Smoke-test every real config YAML in the repo against the expression-backed distribution samplers:
+# every Distribution configured in examples/ and workload-catalog/ compiles and draws finite samples.
+@pytest.mark.parametrize("rel_path", CONFIG_YAML)
+def test_config_yaml_distributions_sample_cleanly(rel_path: str) -> None:
+    cfg = read_config(str(REPO_ROOT / rel_path))
+    rng = np.random.default_rng(0)
+    io_paths = {"data.input_distribution", "data.output_distribution"}
+    fractional_suffixes = (".insertion_point", ".tool_call_latency_sec", ".user_think_time_sec")
+
+    for path, dist in _collect_distributions(cfg):
+        if path in io_paths and cfg.data.type in (DataGenType.Synthetic, DataGenType.Random):
+            if cfg.data.type == DataGenType.Synthetic and cfg.data.multimodal is not None:
+                draws = sample_values(dist, 5, rng, integer=True)
+            else:
+                draws = generate_distribution(
+                    dist.min, dist.max, dist.mean, dist.std_dev, 5, dist_type=dist.type, rng=rng
+                ).astype(np.float64)
+        elif path in io_paths:
+            # Dataset types (shareGPT, etc.) only read min/max as filter bounds, not as a sampler.
+            continue
+        elif path.endswith(fractional_suffixes):
+            draws = sample_values(dist, 5, rng, integer=False)
+        else:
+            draws = sample_values(dist, 5, rng, integer=True)
+        assert len(draws) == 5 and np.all(np.isfinite(draws)), f"{rel_path}:{path} produced non-finite draws"
