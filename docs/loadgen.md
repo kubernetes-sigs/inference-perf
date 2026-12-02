@@ -130,6 +130,44 @@ load:
 - `rate` and `duration` are not allowed and will cause validation errors
 - `sweep` configuration is incompatible with concurrent load type
 
+### Benchmark an overloaded server: open loop
+
+By default a worker takes one of its `worker_max_concurrency` permits *before*
+it waits for a request's scheduled time and holds it until the request finishes.
+Once `num_workers * worker_max_concurrency` requests are outstanding, later
+sends go out late: the load becomes closed-loop and the server is offered only
+what it can absorb.
+
+With `open_loop: true`, `constant`, `poisson`, and `trace_replay` requests are
+sent at their scheduled times however many are in flight. Size the connection
+pool for it (`worker_max_tcp_connections: 0` means no limit); otherwise sends
+wait for a free connection after they are timestamped, which shows up as latency
+rather than as schedule delay.
+
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 50
+    duration: 120
+  open_loop: true
+  worker_max_tcp_connections: 0
+```
+
+Check `load_summary.schedule_delay` (send time minus scheduled time) and
+`load_summary.achieved_rate` in each stage report: under open-loop dispatch the
+delay stays in the milliseconds and the achieved rate matches the requested one,
+however slow the server is.
+
+In open-loop mode each worker builds lazy request payloads (for `random` data,
+generating a prompt that tokenizes to the requested length) on its own thread,
+so a long prompt being built does not hold back a request that is already due.
+Building still costs client CPU: a long random prompt takes on the order of
+100 ms of one core, so with long prompts the rate one worker can sustain is
+limited, and a rate above `num_workers` times that limit shows up as a growing
+schedule delay. Give the load generator enough workers, and cores for them, for
+the highest rate in the sweep.
+
 ### Run with specific concurrency instead of QPS (Legacy approach)
 
 **Note: This approach is deprecated. Use the `concurrent` load type instead for better concurrency control.**

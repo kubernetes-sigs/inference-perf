@@ -75,7 +75,7 @@ import multiprocessing as mp
 from queue import Empty
 from multiprocessing.synchronize import Event as SyncEvent
 from multiprocessing.sharedctypes import Synchronized
-from concurrent.futures import TimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from functools import partial
 import logging
 import sys
@@ -123,6 +123,15 @@ WORKER_EXIT_TIMEOUT_SEC = 60.0
 _WIND_DOWN_REAP_SECONDS = 10.0
 _TEARDOWN_MARGIN_SECONDS = 15.0
 _FORCE_REAP_SECONDS = 20.0
+
+# In open-loop mode a worker stops taking requests from the shared queue while it
+# holds one due more than this far ahead. Requests are queued in schedule order, so
+# this spreads them over the workers instead of letting the first worker to poll
+# take the whole stage.
+_OPEN_LOOP_LOOKAHEAD_SECONDS = 0.25
+# Longest single sleep of a worker waiting on the lookahead, so it notices the end of
+# a stage promptly even when requests are far apart.
+_OPEN_LOOP_POLL_SECONDS = 0.05
 
 # ConstantLoadTimer scales its gaps to sum to the stage duration, so its last request is scheduled at the stage end
 # up to float rounding. A request scheduled within this many seconds past the end still belongs to the stage.
@@ -299,11 +308,15 @@ class Worker(PreloadedForkServerProcess):
         crash_queue: Optional["mp.SimpleQueue[WorkerCrash]"] = None,
         ready_event: Optional[SyncEvent] = None,
         streaming_requests_counter: Optional["Synchronized[int]"] = None,
+        open_loop: bool = False,
     ):
         super().__init__(daemon=True)  # kill worker process if main process exit unexpected
         # Requests in flight that have received their first token, shared like
         # active_requests_counter. None leaves the phase untracked.
         self.streaming_requests_counter = streaming_requests_counter
+        # Open loop (LoadConfig.open_loop): requests are dispatched on schedule with
+        # no concurrency permit, so in-flight requests are not capped.
+        self.open_loop = open_loop
         self.id = id
         self.client = client
         self.request_queue = request_queue
@@ -342,6 +355,15 @@ class Worker(PreloadedForkServerProcess):
         event_loop = get_event_loop()
         item = None
         timeout = 0.5
+        # Open loop: build each request's payload (e.g. tokenizing a long random
+        # prompt) on a dedicated thread. Inline, that CPU work blocks the event
+        # loop and delays requests already due, which shows up as schedule delay
+        # and caps the achievable rate. The tokenizers release the GIL, and a
+        # single thread keeps generation sequential, so requests and their
+        # random draws come out in the same order as inline.
+        datagen_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"datagen-{self.id}") if self.open_loop else None
+        )
 
         while not self.stop_signal.is_set():
             # Check if max_concurrency has been updated and recreate semaphore if needed (concurrent load type)
@@ -372,7 +394,7 @@ class Worker(PreloadedForkServerProcess):
                 and not self.stop_signal.is_set()
             ):
                 permit_preacquired = False
-                if not isinstance(self.datagen, SessionGenerator):
+                if not isinstance(self.datagen, SessionGenerator) and not self.open_loop:
                     # Preserve bounded queue admission for ordinary request
                     # loads. The timeout lets a worker saturated with hung
                     # requests re-check the loop condition, reach the stage
@@ -466,9 +488,12 @@ class Worker(PreloadedForkServerProcess):
 
                         # Dependency and schedule waits do not consume request
                         # concurrency. Poll so stage teardown can stop tasks that
-                        # are waiting for a permit without dispatching them.
+                        # are waiting for a permit without dispatching them. An
+                        # open-loop request takes no permit at all.
+                        needs_permit = not self.open_loop
                         while (
-                            not permit_acquired
+                            needs_permit
+                            and not permit_acquired
                             and not draining.is_set()
                             and self.request_phase.is_set()
                             and not self.cancel_signal.is_set()
@@ -481,7 +506,7 @@ class Worker(PreloadedForkServerProcess):
                         # The stage signals may change while acquire() is
                         # pending, before the worker loop observes teardown.
                         if (
-                            not permit_acquired
+                            (needs_permit and not permit_acquired)
                             or draining.is_set()
                             or not self.request_phase.is_set()
                             or self.cancel_signal.is_set()
@@ -534,7 +559,12 @@ class Worker(PreloadedForkServerProcess):
 
                 try:
                     stage_id, request, request_time, lora_adapter = item
-                    request_data = LazyLoadDataMixin.get_request(self.datagen, request)
+                    if datagen_executor is not None:
+                        request_data = await event_loop.run_in_executor(
+                            datagen_executor, LazyLoadDataMixin.get_request, self.datagen, request
+                        )
+                    else:
+                        request_data = LazyLoadDataMixin.get_request(self.datagen, request)
                 except Exception as e:
                     logger.error(f"[Worker {self.id}] Failed to get request: {e}", exc_info=True)
                     with self.skipped_requests_counter.get_lock():
@@ -560,6 +590,8 @@ class Worker(PreloadedForkServerProcess):
                 )
                 tasks.append(task)
                 await sleep(0)
+                if self.open_loop:
+                    await self._wait_until(request_time - _OPEN_LOOP_LOOKAHEAD_SECONDS)
 
             # Reset skip
             self.skip = False
@@ -597,7 +629,17 @@ class Worker(PreloadedForkServerProcess):
                     while not self.request_phase.is_set() and not self.stop_signal.is_set():
                         self.request_phase.wait(timeout=0.5)
 
+        if datagen_executor is not None:
+            datagen_executor.shutdown(wait=False, cancel_futures=True)
         logger.debug(f"[Worker {self.id}] stopped")
+
+    async def _wait_until(self, when: float) -> None:
+        """Sleep until perf_counter() reaches `when`, waking early when the stage ends."""
+        while self.request_phase.is_set() and not self.cancel_signal.is_set() and not self.stop_signal.is_set():
+            remaining = when - time.perf_counter()
+            if remaining <= 0:
+                return
+            await sleep(min(remaining, _OPEN_LOOP_POLL_SECONDS))
 
     async def _wind_down_stage(self, tasks: List["Task[None]"], draining: Event) -> None:
         """Bounded end-of-stage wind-down; always returns.
@@ -765,6 +807,7 @@ class LoadGenerator:
         self.stage_runtime_info = dict[int, StageRuntimeInfo]()
         self.num_workers = load_config.num_workers
         self.worker_max_concurrency = load_config.worker_max_concurrency
+        self.open_loop = load_config.open_loop
         self.workers: List[Worker] = []
         # Set once the workers are up and load is about to start; the reported
         # run window is measured from here rather than from process startup.
@@ -1697,6 +1740,7 @@ class LoadGenerator:
             crash_queue=dead.crash_queue,
             ready_event=MP_CONTEXT.Event(),
             streaming_requests_counter=dead.streaming_requests_counter,
+            open_loop=dead.open_loop,
         )
 
     async def run_stage(
@@ -2042,6 +2086,7 @@ class LoadGenerator:
                     crash_queue=self.worker_crash_queue,
                     ready_event=MP_CONTEXT.Event(),
                     streaming_requests_counter=streaming_requests_counter,
+                    open_loop=self.open_loop,
                 )
             )
             self.workers[-1].start()
