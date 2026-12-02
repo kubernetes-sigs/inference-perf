@@ -51,6 +51,8 @@ class GenerateStreamState:
     text_len: int = 0
     # The latest meta_info: SGLang's token counts for the request so far.
     meta_info: Optional[Dict[str, object]] = None
+    # The last non-empty stop reason seen in meta_info.finish_reason.
+    finish_reason: Optional[str] = None
 
 
 def stream_state() -> GenerateStreamState:
@@ -69,6 +71,8 @@ def parse_stream(chunk: Mapping[str, object], state: GenerateStreamState) -> Opt
     meta_info = chunk.get("meta_info")
     if isinstance(meta_info, dict):
         state.meta_info = meta_info
+        if reason := finish_reason(meta_info):
+            state.finish_reason = reason
     text = chunk.get("text")
     if not isinstance(text, str):
         return None
@@ -95,6 +99,23 @@ def _warn_cumulative_fallback() -> None:
         "cumulative output, the server's default. If the server runs with --incremental-streaming-output, "
         "output text is being dropped. Logged once per process."
     )
+
+
+def finish_reason(meta_info: object) -> Optional[str]:
+    """The server's stop reason from SGLang's ``meta_info.finish_reason``, or None.
+
+    SGLang shapes ``meta_info.finish_reason`` as a dict carrying ``type``
+    (e.g. ``{"type": "length", "length": 16}`` or ``{"type": "stop", "matched": 2}``),
+    or occasionally a bare string. Empty or null values return None.
+    """
+    if not isinstance(meta_info, dict):
+        return None
+    raw = meta_info.get("finish_reason")
+    if isinstance(raw, dict):
+        raw = raw.get("type")
+    if isinstance(raw, str) and raw:
+        return raw
+    return None
 
 
 def server_usage(meta_info: object) -> Optional[Dict[str, object]]:
@@ -139,6 +160,20 @@ class SGLangGenerateAPIData(InferenceAPIData):
             "stream": streaming,
         }
 
+    def requested_max_tokens(self, payload: Mapping[str, object]) -> Optional[int]:
+        sampling_params = payload.get("sampling_params")
+        if not isinstance(sampling_params, Mapping):
+            return None
+        value = sampling_params.get("max_new_tokens")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def requested_ignore_eos(self, payload: Mapping[str, object]) -> Optional[bool]:
+        sampling_params = payload.get("sampling_params")
+        if not isinstance(sampling_params, Mapping):
+            return None
+        value = sampling_params.get("ignore_eos")
+        return value if isinstance(value, bool) else None
+
     async def process_response(
         self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
     ) -> InferenceInfo:
@@ -171,6 +206,7 @@ class SGLangGenerateAPIData(InferenceAPIData):
                     output_tokens=output_len,
                     output_token_times=parsed.chunk_times,
                     server_usage=usage,
+                    finish_reason=state.finish_reason,
                 ),
                 lora_adapter=lora_adapter,
                 extra_info={"raw_response": parsed.raw_content},
@@ -191,6 +227,8 @@ class SGLangGenerateAPIData(InferenceAPIData):
         self.model_response = output_text
         return InferenceInfo(
             request_metrics=RequestMetrics(text=Text(input_tokens=prompt_len)),
-            response_metrics=UnaryResponseMetrics(output_tokens=output_len, server_usage=usage),
+            response_metrics=UnaryResponseMetrics(
+                output_tokens=output_len, server_usage=usage, finish_reason=finish_reason(data.get("meta_info"))
+            ),
             lora_adapter=lora_adapter,
         )

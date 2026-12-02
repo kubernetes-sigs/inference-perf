@@ -1219,3 +1219,114 @@ def test_summarize_sessions_counts_never_dispatched_sessions_separately() -> Non
     assert summary["num_sessions_completed"] == 1
     assert summary["num_sessions_not_completed_active"] == 1
     assert summary["num_sessions_not_completed_pending"] == 3
+
+
+# Builds one successful request that asked for `max_tokens` (with `ignore_eos`),
+# whose server usage says `completion_tokens` were delivered (client count 999
+# so a wrong source shows), with the given finish_reason.
+def _finished_request(
+    max_tokens: int | None,
+    completion_tokens: int | None,
+    finish_reason: str | None,
+    ignore_eos: bool | None = None,
+) -> RequestLifecycleMetric:
+    server_usage = {"completion_tokens": completion_tokens} if completion_tokens is not None else None
+    info = InferenceInfo(
+        request_metrics=RequestMetrics(text=Text(input_tokens=5)),
+        response_metrics=UnaryResponseMetrics(output_tokens=999, server_usage=server_usage, finish_reason=finish_reason),
+    )
+    return RequestLifecycleMetric(
+        scheduled_time=0.0,
+        start_time=0.0,
+        end_time=1.0,
+        request_data="r",
+        info=info,
+        error=None,
+        max_tokens=max_tokens,
+        ignore_eos=ignore_eos,
+    )
+
+
+# Six successes: three stopped at "stop" (16 of 16, 4 of 16 with ignore_eos=True,
+# 6 of 16 with ignore_eos=False), one at "beta" (16 of 16), one at "alpha"
+# (16 of 16), and one with no reason (16 of 16). Pins finish_reasons sorted by
+# descending count then alphabetically (["stop", "alpha", "beta"]),
+# output_shortfalls == 2, and ignore_eos_shortfalls == 1.
+def test_summarize_requests_reports_finish_reasons_and_shortfalls() -> None:
+    metrics = [
+        _finished_request(16, 16, "beta", ignore_eos=True),
+        _finished_request(16, 16, "stop", ignore_eos=True),
+        _finished_request(16, 4, "stop", ignore_eos=True),
+        _finished_request(16, 6, "stop", ignore_eos=False),
+        _finished_request(16, 16, "alpha", ignore_eos=True),
+        _finished_request(16, 16, None, ignore_eos=True),
+    ]
+
+    successes = summarize_requests(metrics, [50]).successes
+
+    assert successes["finish_reasons"] == {"stop": 3, "alpha": 1, "beta": 1}
+    assert list(successes["finish_reasons"]) == ["stop", "alpha", "beta"]
+    assert successes["output_shortfalls"] == 2
+    assert successes["ignore_eos_shortfalls"] == 1
+
+
+# A request with no max_tokens (None), one with no response_metrics (None), and
+# one whose server sent no usage so the client count (3) stands in against
+# max_tokens=8 with ignore_eos=None (Anthropic shape). Only the third counts as
+# a shortfall, and ignore_eos_shortfalls stays 0.
+def test_output_shortfalls_handles_missing_budget_metrics_and_client_fallback() -> None:
+    no_budget = _finished_request(None, 2, "stop", ignore_eos=True)
+    no_metrics = _finished_request(8, None, None, ignore_eos=True)
+    no_metrics.info.response_metrics = None
+    no_usage = _finished_request(8, None, "end_turn", ignore_eos=None)
+    assert no_usage.info.response_metrics is not None
+    no_usage.info.response_metrics.output_tokens = 3
+
+    successes = summarize_requests([no_budget, no_metrics, no_usage], [50]).successes
+
+    assert successes["output_shortfalls"] == 1
+    assert successes["ignore_eos_shortfalls"] == 0
+    assert successes["finish_reasons"] == {"end_turn": 1, "stop": 1}
+
+
+# Failed requests do not feed finish_reasons, output_shortfalls, or
+# ignore_eos_shortfalls: one failed short request plus one full-budget success
+# gives finish_reasons {"length": 1} and 0 shortfalls.
+def test_finish_reasons_and_shortfalls_only_count_successes() -> None:
+    failed = _finished_request(16, 4, "stop", ignore_eos=True)
+    failed.error = ErrorResponseInfo(error_type="TimeoutError", error_msg="timed out")
+
+    result = summarize_requests([failed, _finished_request(16, 16, "length", ignore_eos=True)], [50])
+
+    assert result.successes["finish_reasons"] == {"length": 1}
+    assert result.successes["output_shortfalls"] == 0
+    assert result.successes["ignore_eos_shortfalls"] == 0
+
+
+# Per-request serialization writes max_tokens and ignore_eos (both True and
+# False) when set, omits them when None, and metric_from_per_request_entry
+# round-trips them intact.
+def test_per_request_entry_round_trips_max_tokens_and_ignore_eos() -> None:
+    from inference_perf.config.reportgen.config import PerRequestFieldsConfig
+    from inference_perf.reportgen.base import build_per_request_lifecycle_entry, metric_from_per_request_entry
+
+    with_budget = _finished_request(32, 12, "stop", ignore_eos=True)
+    entry = build_per_request_lifecycle_entry(with_budget, PerRequestFieldsConfig())
+    assert entry["max_tokens"] == 32
+    assert entry["ignore_eos"] is True
+
+    restored = metric_from_per_request_entry(entry)
+    assert restored.max_tokens == 32
+    assert restored.ignore_eos is True
+    assert restored.info.response_metrics is not None
+    assert restored.info.response_metrics.finish_reason == "stop"
+
+    with_ignore_eos_false = _finished_request(32, 12, "stop", ignore_eos=False)
+    false_entry = build_per_request_lifecycle_entry(with_ignore_eos_false, PerRequestFieldsConfig())
+    assert false_entry["ignore_eos"] is False
+    assert metric_from_per_request_entry(false_entry).ignore_eos is False
+
+    without_budget = _finished_request(None, 12, None, ignore_eos=None)
+    bare_entry = build_per_request_lifecycle_entry(without_budget, PerRequestFieldsConfig())
+    assert "max_tokens" not in bare_entry
+    assert "ignore_eos" not in bare_entry

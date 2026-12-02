@@ -72,6 +72,8 @@ def mock_client() -> MagicMock:
 def mock_data() -> MagicMock:
     data = MagicMock()
     data.request_session_id = None
+    data.requested_max_tokens.return_value = None
+    data.requested_ignore_eos.return_value = None
     data.get_route.return_value = "/test"
     data.process_failure = AsyncMock(return_value=InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0))))
     data.process_response = AsyncMock(return_value=InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0))))
@@ -177,6 +179,7 @@ async def test_otel_records_output_from_sse_response(mock_client: MagicMock, moc
     mock_data.process_response = AsyncMock(
         return_value=InferenceInfo(
             request_metrics=RequestMetrics(text=Text(input_tokens=5)),
+            response_metrics=StreamedResponseMetrics(output_tokens=2, finish_reason="length"),
             extra_info={"raw_response": sse_content},
         )
     )
@@ -194,11 +197,12 @@ async def test_otel_records_output_from_sse_response(mock_client: MagicMock, moc
 
     await session.process_request(mock_data, stage_id=1, scheduled_time=0.0)
 
-    # Verify OTEL recorded the full concatenated output from all SSE chunks
+    # Verify OTEL recorded the full concatenated output from all SSE chunks and finish_reason
     mock_client.otel.record_response_metrics.assert_called_once()
     call_kwargs = mock_client.otel.record_response_metrics.call_args[1]
     response_info = call_kwargs["response_info"]
     assert response_info["output_text"] == "Hello world"
+    assert response_info["finish_reason"] == "length"
 
 
 @pytest.mark.asyncio

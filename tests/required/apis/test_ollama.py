@@ -27,7 +27,7 @@ from inference_perf.apis import (
     StreamedResponseMetrics,
     UnaryResponseMetrics,
 )
-from inference_perf.apis.ollama import output_text, parse_stream, reasoning_text, server_usage, stream_state
+from inference_perf.apis.ollama import finish_reason, output_text, parse_stream, reasoning_text, server_usage, stream_state
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError
 from inference_perf.config import APIConfig, APIType
 from inference_perf.reportgen.base import compute_request_latency_metrics, correct_streamed_response_metrics
@@ -162,6 +162,7 @@ async def test_stream_yields_each_token_once_with_the_done_lines_counts(route: s
     assert len(info.response_metrics.chunk_times) == 16
     assert info.response_metrics.output_token_times == info.response_metrics.chunk_times
     assert info.response_metrics.server_usage == {"prompt_tokens": 10, "completion_tokens": 16}
+    assert info.response_metrics.finish_reason == "length"
     assert info.request_metrics.text is not None and info.request_metrics.text.input_tokens == 10
 
 
@@ -311,6 +312,7 @@ async def test_unary_response(route: str) -> None:
     assert isinstance(info.response_metrics, UnaryResponseMetrics)
     assert info.response_metrics.output_tokens == 2
     assert info.response_metrics.server_usage == {"prompt_tokens": 7, "completion_tokens": 2}
+    assert info.response_metrics.finish_reason == "stop"
 
 
 # A unary chat body with thinking " hmm" and answer " Paris" -> both counted as output, 2 tokens.
@@ -391,7 +393,38 @@ def test_server_usage(line: Mapping[str, object], expected: object) -> None:
 def test_only_the_done_line_sets_the_counts() -> None:
     state = stream_state()
 
-    assert parse_stream({"response": " a", "eval_count": 1}, state) == " a"
+    assert parse_stream({"response": " a", "eval_count": 1, "done_reason": "stop"}, state) == " a"
     assert state.usage is None
-    assert parse_stream({"response": "", "done": True, "eval_count": 1}, state) is None
+    assert state.finish_reason is None
+    assert parse_stream({"response": "", "done": True, "eval_count": 1, "done_reason": "length"}, state) is None
     assert state.usage == {"completion_tokens": 1}
+    assert state.finish_reason == "length"
+
+
+# done_reason values: non-empty strings come back verbatim; empty, null, non-string, or absent return None.
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ({"done_reason": "stop"}, "stop"),
+        ({"done_reason": "length"}, "length"),
+        ({"done_reason": ""}, None),
+        ({"done_reason": None}, None),
+        ({"done_reason": 1}, None),
+        ({}, None),
+    ],
+)
+def test_finish_reason_reads_done_reason(body: Mapping[str, object], expected: object) -> None:
+    assert finish_reason(body) == expected
+
+
+# Ollama nests its output budget in options.num_predict and never sends ignore_eos.
+async def test_requested_max_tokens_and_ignore_eos() -> None:
+    data = OllamaGenerateAPIData(prompt="p", max_tokens=24)
+    body = await data.to_request_body("m", max_tokens=16, ignore_eos=True, streaming=True)
+
+    assert data.requested_max_tokens(body) == 24
+    assert data.requested_ignore_eos(body) is None
+    assert data.requested_max_tokens({"options": {"num_predict": True}}) is None
+    assert data.requested_max_tokens({"options": {"num_predict": "16"}}) is None
+    assert data.requested_max_tokens({"options": "not-a-dict"}) is None
+    assert data.requested_max_tokens({}) is None

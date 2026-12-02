@@ -1038,12 +1038,28 @@ def summarize_requests(
 
     mismatched_requests = 0
     tool_mismatched_requests = 0
+    # Why the server said it stopped, and how often it delivered fewer tokens
+    # than max_tokens asked for (#655). Both stay observations over successes
+    # rather than reclassifying HTTP 200 responses as failures; requests that
+    # fell short with ignore_eos set in their wire body are also counted in
+    # ignore_eos_shortfalls so report validation can warn on them.
+    finish_reason_counts: dict[str, int] = defaultdict(int)
+    output_shortfalls = 0
+    ignore_eos_shortfalls = 0
     for m in all_successful:
         if correct_streamed_response_metrics(m, tokenizer):
             if isinstance(m.info.response_metrics, StreamedResponseMetrics) and m.info.response_metrics.has_tool_calls:
                 tool_mismatched_requests += 1
             else:
                 mismatched_requests += 1
+
+        if (response_metrics := m.info.response_metrics) is not None and isinstance(response_metrics.finish_reason, str):
+            finish_reason_counts[response_metrics.finish_reason] += 1
+        delivered = reported_output_tokens(m.info.response_metrics)
+        if isinstance(m.max_tokens, int) and delivered is not None and delivered < m.max_tokens:
+            output_shortfalls += 1
+            if m.ignore_eos is True:
+                ignore_eos_shortfalls += 1
 
         latency = compute_request_latency_metrics(m, use_server_output_tokens)
         request_latency_values.append(latency["request_latency"])
@@ -1150,6 +1166,9 @@ def summarize_requests(
             "prompt": count_client_fallbacks(all_successful, SERVER_PROMPT_TOKEN_KEYS),
             "output": count_client_fallbacks(all_successful, SERVER_OUTPUT_TOKEN_KEYS),
         },
+        "finish_reasons": dict(sorted(finish_reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "output_shortfalls": output_shortfalls,
+        "ignore_eos_shortfalls": ignore_eos_shortfalls,
     }
     if goodput_metrics:
         successes_dict["goodput_metrics"] = goodput_metrics
@@ -1220,6 +1239,11 @@ def build_per_request_lifecycle_entry(
 
     if fields.response:
         entry["response"] = metric.response_data
+
+    if isinstance(metric.max_tokens, int):
+        entry["max_tokens"] = metric.max_tokens
+    if isinstance(metric.ignore_eos, bool):
+        entry["ignore_eos"] = metric.ignore_eos
 
     if fields.info:
         info = metric.info.model_dump() if metric.info else None

@@ -1267,6 +1267,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                     output_token_times=parsed.token_id_times or parsed.generated_chunk_times,
                     token_ids_returned=bool(parsed.token_id_times),
                     server_usage=server_usage,
+                    finish_reason=parsed.finish_reason,
                     reasoning_chunks=parsed.reasoning_chunks,
                     reasoning_chunk_times=parsed.reasoning_chunk_times,
                     tool_chunks=parsed.tool_chunks,
@@ -1325,7 +1326,9 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
             output_len += count_tool_tokens(tokenizer, message_tool_texts(output_message))
             info = SessionInferenceInfo(
                 request_metrics=RequestMetrics(text=Text(input_tokens=prompt_len), image=replayed_images(self.messages)),
-                response_metrics=UnaryResponseMetrics(output_tokens=output_len, server_usage=server_usage),
+                response_metrics=UnaryResponseMetrics(
+                    output_tokens=output_len, server_usage=server_usage, finish_reason=finish_reason
+                ),
                 lora_adapter=lora_adapter,
                 output_text=output_text or None,
                 output_message=output_message,
@@ -1480,6 +1483,7 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
                     output_tokens=output_len,
                     output_token_times=parsed.generated_chunk_times,
                     server_usage=server_usage,
+                    finish_reason=parsed.finish_reason,
                     reasoning_chunks=parsed.reasoning_chunks,
                     reasoning_chunk_times=parsed.reasoning_chunk_times,
                     tool_chunks=parsed.tool_chunks,
@@ -1509,7 +1513,9 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
                     ),
                     image=replayed_images(self.messages),
                 ),
-                response_metrics=UnaryResponseMetrics(output_tokens=output_len, server_usage=usage or None),
+                response_metrics=UnaryResponseMetrics(
+                    output_tokens=output_len, server_usage=usage or None, finish_reason=finish_reason
+                ),
                 lora_adapter=lora_adapter,
                 extra_info={
                     "stop_reason": data.get("stop_reason"),

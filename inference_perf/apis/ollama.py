@@ -43,19 +43,29 @@ from inference_perf.utils.custom_tokenizer import CustomTokenizer
 class OllamaStreamState:
     # The done line's counts under the OpenAI usage keys, once it has arrived.
     usage: Optional[Dict[str, object]] = None
+    # The done line's stop reason (done_reason), verbatim, once it has arrived.
+    finish_reason: Optional[str] = None
 
 
 def stream_state() -> OllamaStreamState:
     return OllamaStreamState()
 
 
+def finish_reason(body: Mapping[str, object]) -> Optional[str]:
+    """The server's stop reason from Ollama's ``done_reason`` field, or None."""
+    raw = body.get("done_reason")
+    return raw if isinstance(raw, str) and raw else None
+
+
 def parse_stream(chunk: Mapping[str, object], state: OllamaStreamState) -> Optional[str]:
     """The new output text in one streamed line, or None when it carries none.
 
-    The done line keeps its token counts in ``state``.
+    The done line keeps its token counts and stop reason in ``state``.
     """
     if chunk.get("done") is True:
         state.usage = server_usage(chunk)
+        if reason := finish_reason(chunk):
+            state.finish_reason = reason
     return output_text(chunk)
 
 
@@ -140,6 +150,13 @@ class _OllamaAPIData(InferenceAPIData):
             "options": {"num_predict": self.max_tokens},
         }
 
+    def requested_max_tokens(self, payload: Mapping[str, object]) -> Optional[int]:
+        options = payload.get("options")
+        if not isinstance(options, Mapping):
+            return None
+        value = options.get("num_predict")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     async def process_response(
         self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
     ) -> InferenceInfo:
@@ -164,6 +181,7 @@ class _OllamaAPIData(InferenceAPIData):
                     output_tokens=output_len,
                     output_token_times=parsed.generated_chunk_times,
                     server_usage=state.usage,
+                    finish_reason=state.finish_reason,
                     reasoning_chunks=parsed.reasoning_chunks,
                     reasoning_chunk_times=parsed.reasoning_chunk_times,
                 ),
@@ -187,7 +205,9 @@ class _OllamaAPIData(InferenceAPIData):
         self.model_response = text
         return InferenceInfo(
             request_metrics=RequestMetrics(text=Text(input_tokens=prompt_len)),
-            response_metrics=UnaryResponseMetrics(output_tokens=output_len, server_usage=usage),
+            response_metrics=UnaryResponseMetrics(
+                output_tokens=output_len, server_usage=usage, finish_reason=finish_reason(data)
+            ),
             lora_adapter=lora_adapter,
         )
 
