@@ -32,17 +32,19 @@ stale config would validate cleanly while quietly losing the setting it meant to
 """
 
 import subprocess
+import typing
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import List
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import pytest
 from pydantic import BaseModel
 import yaml
 
-from inference_perf.config import DataGenType, Distribution, read_config
-from inference_perf.utils.numeric.distribution import generate_distribution, sample_values
+from inference_perf.config import DataGenType, read_config
+from inference_perf.config.common import LegacyDistributionBlock
+from inference_perf.utils.numeric.distribution import sample_values, value_bounds
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -150,45 +152,54 @@ def test_every_tracked_yaml_is_classified(rel_path: str) -> None:
     )
 
 
-# Walk a validated Pydantic model and collect every (field_path, Distribution) pair inside it.
-def _collect_distributions(model: BaseModel, prefix: str = "") -> List[tuple[str, Distribution]]:
-    found: List[tuple[str, Distribution]] = []
-    for name in type(model).model_fields:
+# Return the LegacyDistributionBlock marker carried by a config field annotation, if any.
+def _legacy_marker(annotation: object, metadata: List[object]) -> Optional[LegacyDistributionBlock]:
+    for item in metadata:
+        if isinstance(item, LegacyDistributionBlock):
+            return item
+    if typing.get_origin(annotation) is typing.Annotated:
+        inner, *extras = typing.get_args(annotation)
+        return _legacy_marker(inner, list(extras))
+    for arg in typing.get_args(annotation):
+        found = _legacy_marker(arg, [])
+        if found is not None:
+            return found
+    return None
+
+
+# Walk a validated Pydantic model and collect every (field_path, value, integer) for expression-capable fields.
+def _collect_expression_values(model: BaseModel, prefix: str = "") -> List[Tuple[str, Union[int, float, str], bool]]:
+    found: List[Tuple[str, Union[int, float, str], bool]] = []
+    for name, info in type(model).model_fields.items():
+        if info.deprecated:
+            continue
         value = getattr(model, name)
         path = f"{prefix}.{name}" if prefix else name
-        if isinstance(value, Distribution):
-            found.append((path, value))
+        marker = _legacy_marker(info.annotation, list(info.metadata))
+        if marker is not None and isinstance(value, (int, float, str)) and not isinstance(value, bool):
+            found.append((path, value, marker.integer))
         elif isinstance(value, BaseModel):
-            found.extend(_collect_distributions(value, path))
+            found.extend(_collect_expression_values(value, path))
         elif isinstance(value, list):
             for idx, item in enumerate(value):
                 if isinstance(item, BaseModel):
-                    found.extend(_collect_distributions(item, f"{path}[{idx}]"))
+                    found.extend(_collect_expression_values(item, f"{path}[{idx}]"))
     return found
 
 
 # Smoke-test every real config YAML in the repo against the expression-backed distribution samplers:
-# every Distribution configured in examples/ and workload-catalog/ compiles and draws finite samples.
+# every expression/number configured in examples/, workload-catalog/, and e2e/ compiles and draws finite samples.
 @pytest.mark.parametrize("rel_path", CONFIG_YAML)
 def test_config_yaml_distributions_sample_cleanly(rel_path: str) -> None:
     cfg = read_config(str(REPO_ROOT / rel_path))
     rng = np.random.default_rng(0)
     io_paths = {"data.input_distribution", "data.output_distribution"}
-    fractional_suffixes = (".insertion_point", ".tool_call_latency_sec", ".user_think_time_sec")
 
-    for path, dist in _collect_distributions(cfg):
-        if path in io_paths and cfg.data.type in (DataGenType.Synthetic, DataGenType.Random):
-            if cfg.data.type == DataGenType.Synthetic and cfg.data.multimodal is not None:
-                draws = sample_values(dist, 5, rng, integer=True)
-            else:
-                draws = generate_distribution(
-                    dist.min, dist.max, dist.mean, dist.std_dev, 5, dist_type=dist.type, rng=rng
-                ).astype(np.float64)
-        elif path in io_paths:
-            # Dataset types (shareGPT, etc.) only read min/max as filter bounds, not as a sampler.
+    for path, value, integer in _collect_expression_values(cfg):
+        if path in io_paths and cfg.data.type not in (DataGenType.Synthetic, DataGenType.Random):
+            # Dataset types (shareGPT, etc.) read provable bounds as a length filter, not as a sampler.
+            lo, hi = value_bounds(value)
+            assert np.isfinite(lo) and np.isfinite(hi) and lo <= hi, f"{rel_path}:{path} has invalid filter bounds {(lo, hi)}"
             continue
-        elif path.endswith(fractional_suffixes):
-            draws = sample_values(dist, 5, rng, integer=False)
-        else:
-            draws = sample_values(dist, 5, rng, integer=True)
+        draws = sample_values(value, 5, rng, integer=integer)
         assert len(draws) == 5 and np.all(np.isfinite(draws)), f"{rel_path}:{path} produced non-finite draws"

@@ -55,7 +55,6 @@ from inference_perf.config import (
     Config,
     DataConfig,
     DataGenType,
-    Distribution,
     GoodputConfig,
     LoadConfig,
     LoadType,
@@ -608,7 +607,7 @@ def _range_ratios(value: object, facts: VllmBenchFacts) -> Tuple[float, float]:
         raise PeerUsageError(f"--random-range-ratio '{value}' holds a non-numeric ratio") from exc
 
 
-def _bounded_dist(low: int, high: int) -> Distribution:
+def _bounded_dist(low: int, high: int) -> Union[int, str]:
     return fixed_dist(low) if low == high else uniform_dist(low, high)
 
 
