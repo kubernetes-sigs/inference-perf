@@ -32,8 +32,9 @@ from inference_perf.datagen.replay.conversation_replay_datagen import (
     ConversationReplayDataGenerator,
     _ConversationReplayAPIData,
 )
-from inference_perf.apis.base import LazyLoadInferenceAPIData
+from inference_perf.apis.base import InferenceInfo, LazyLoadInferenceAPIData
 from inference_perf.apis.user_session import LocalUserSession
+from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.utils.numeric.distribution import generate_distribution
 
 
@@ -170,6 +171,39 @@ class TestConversationReplayDataGenerator:
 
         body = await result.to_request_body("model", 64, False, False)
         assert body["prompt"] == "SYSTEM  TURN"
+
+    # One conversation with shared_system_prompt_len=0 and no dynamic system prompt:
+    # turn 1 sends "TURN1" and the mock reply is " reply". Turn 2 must send
+    # "TURN1 reply TURN2", not just "TURN2", the same way a non-empty system prompt
+    # carries the history (#1139).
+    @pytest.mark.asyncio
+    async def test_empty_system_prompt_still_carries_history(self) -> None:
+        fixed = Distribution(type="fixed", min=2, max=2, mean=2, std_dev=0)
+        cr_config = ConversationReplayConfig(
+            num_conversations=1,
+            shared_system_prompt_len=0,
+            turns_per_conversation=fixed,
+            input_tokens_per_turn=fixed,
+            output_tokens_per_turn=fixed,
+        )
+        data_config = DataConfig(type=DataGenType.ConversationReplay, conversation_replay=cr_config)
+        tokenizer = _make_mock_tokenizer()
+        tokenizer.get_tokenizer().encode.side_effect = lambda text: list(range(len(text)))
+        gen = ConversationReplayDataGenerator(APIConfig(type=APIType.Completion), data_config, tokenizer)
+        assert gen.user_sessions[0].system_prompt == ""
+
+        prompts = []
+        for data_index, turn_prompt in enumerate(["TURN1", "TURN2"]):
+            request = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=data_index, preferred_worker_id=0))
+            assert isinstance(request, _ConversationReplayAPIData)
+            request.prompt = turn_prompt
+            body = await request.to_request_body("model", 64, False, False)
+            prompts.append(body["prompt"])
+            request.model_response = " reply"
+            request.on_completion(InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0))))
+            request.on_request_finished()
+
+        assert prompts == ["TURN1", "TURN1 reply TURN2"]
 
     def test_turn_recycling(self) -> None:
         """A completed slot wraps to a fresh conversation after its final turn."""
