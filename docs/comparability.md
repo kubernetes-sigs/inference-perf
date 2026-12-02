@@ -101,13 +101,12 @@ batching, which shows up as a client-side latency difference that no client caus
 
 ## Flag and setting map
 
-**Checked against `vllm bench serve` from vLLM v0.34.0 on 2026-11-30 and `aiperf profile` from
-AIPerf v0.12.0 on 2026-08-21.** Both tools have changed what these flags mean between releases,
-so treat a row as unverified against any other version and re-read the tool's own `--help` before
-relying on it. The version of vLLM the parity harness (#481) pins is the one these rows were
-read from.
+**Checked on 2026-11-30 against `vllm bench serve` from vLLM v0.34.0 and `aiperf profile` from
+AIPerf v0.14.0.** Both tools have changed what these flags mean between releases, so treat a row
+as unverified against any other version and re-read the tool's own `--help` before relying on
+it. The version of vLLM the parity harness (#481) pins is the one these rows were read from.
 
-| What you are pinning | inference-perf | `vllm bench serve` v0.34.0 | `aiperf profile` v0.12.0 |
+| What you are pinning | inference-perf | `vllm bench serve` v0.34.0 | `aiperf profile` v0.14.0 |
 | :--- | :--- | :--- | :---
 | Evenly spaced arrivals at a rate | `load.type: constant`, `stages[].rate` (random gaps rescaled to the exact stage duration) | `--request-rate` (random gaps rescaled to exactly `--num-prompts`/rate, the same construction); `--burstiness inf` spaces requests exactly `1/rate` apart | `--request-rate` with `--arrival-pattern constant` (perfectly even) |
 | Poisson arrivals at a rate | `load.type: poisson`, `stages[].rate` | no equivalent at v0.34.0: every finite-rate schedule is rescaled to an anchored total, not a Poisson process | `--request-rate` (default `--arrival-pattern poisson`) |
@@ -142,17 +141,18 @@ a converted config still needs reading:
 - **Count against duration.** `--num-prompts` and `--request-count` are counts; a `constant`
   inference-perf stage is a rate for a duration, so the count is `rate * duration` and only
   matches when the rate is actually achieved.
-- **Special tokens count differently in AIPerf.** vLLM subtracts the tokenizer's special
+- **Special tokens count differently in AIPerf v0.12.0.** vLLM subtracts the tokenizer's special
   tokens before constructing the prompt, and inference-perf counts them inside the input
-  length too, so their realized lengths match after the server adds BOS. AIPerf's `--isl`
-  counts content tokens; a BOS-prepending server reads one more, so the converted AIPerf
-  prompts run one token shorter on such servers.
-- **One range ratio covers both directions by default.** A single `--random-range-ratio` value
-  widens input and output together, while inference-perf configures each distribution
-  separately. At v0.34.0 `'{"input": a, "output": b}'` sets the two apart. The range is
-  `[floor(len * (1 - r)), ceil(len * (1 + r))]`, the output never drops below 1 token, and the
-  tool requires `0 <= r < 1`, so the pre-v0.8.4 fixed-length recipe of `1.0` fails loudly
-  instead of silently producing a different workload.
+  length too, so their realized lengths match after the server adds BOS. AIPerf v0.12.0's `--isl`
+  counts content tokens; a BOS-prepending server reads one more, so prompts converted at
+  v0.12.0 run one token shorter on such servers. AIPerf v0.14.0 subtracts the special tokens
+  the way vLLM does, so its `--isl` matches.
+- **One range ratio covers both directions by default.** A single `vllm bench serve`
+  `--random-range-ratio` value widens input and output together, while inference-perf configures
+  each distribution separately. At vLLM v0.34.0 `'{"input": a, "output": b}'` sets the two apart.
+  The range is `[floor(len * (1 - r)), ceil(len * (1 + r))]`, the output never drops below 1
+  token, and the tool requires `0 <= r < 1`, so the pre-v0.8.4 fixed-length recipe of `1.0` fails
+  loudly instead of silently producing a different workload.
 - **Nobody's defaults agree.** inference-perf distributions default to `type: normal` with a
   nonzero `std_dev`, AIPerf's `--isl-stddev` and `--osl-stddev` default to `0` (fixed) with
   `--isl` defaulting to 550, and vLLM's range ratio defaults to `0` (fixed) at this version.
@@ -168,13 +168,13 @@ a converted config still needs reading:
 
 `inference-perf-convert` (#755) turns a `vllm bench serve` or `aiperf profile` argument list into
 a config. The peer version is an argument, and only versions whose flag surface was verified
-against source convert: `vllm bench serve` v0.10.0 and v0.34.0 and `aiperf profile` v0.12.0
-today. Everything after `--` is the peer's own argument list, verbatim.
+against source convert: `vllm bench serve` (v0.10.0, v0.34.0) and `aiperf profile` (v0.12.0,
+v0.14.0) today. Everything after `--` is the peer's own argument list, verbatim.
 
 ```bash
 inference-perf-convert vllm-bench --peer-version v0.34.0 -o config.yaml -- \
     --model m --dataset-name random --num-prompts 600 --request-rate 40 --ignore-eos
-inference-perf-convert aiperf-profile --peer-version v0.12.0 -o config.yaml -- \
+inference-perf-convert aiperf-profile --peer-version v0.14.0 -o config.yaml -- \
     --model m --endpoint-type completions --streaming --osl 64 --concurrency 8 --request-count 48
 ```
 
@@ -187,7 +187,8 @@ defaults refuse on their own: the default `chat` endpoint (the emitted `data.typ
 the completions path only, so pass `--endpoint-type completions`), an unset `--osl` (AIPerf then
 sends no `max_tokens`), and an entry pool smaller than the converted request count (prompt reuse;
 AIPerf sizes the pool to an explicit `--request-count`, so this trips on `--num-dataset-entries`
-set low or on a `--benchmark-duration` run past the default pool of 100). A comma-separated
+set low, on a `--benchmark-duration` run past the default pool of 100, or at v0.14.0 on an
+unbounded `--concurrency` run past 50 where the default count `2 * concurrency` passes 100). A comma-separated
 value such as `--concurrency 8,16` is an AIPerf parameter sweep, one run per value, and refuses as
 well. Media input flags also refuse: the random completions generator sends only text and
 does not read `data.multimodal`. `--apply-chat-template` refuses because AIPerf compensates

@@ -113,42 +113,49 @@ _VLLM_V0_34_0 = VllmBenchFacts(
 )
 
 
+# The ``endpoint:`` section of src/aiperf/plugin/plugins.yaml at v0.12.0.
+_AIPERF_V0_12_0_ENDPOINT_TYPES: FrozenSet[str] = frozenset(
+    {
+        "chat",
+        "completions",
+        "messages",
+        "cohere_rankings",
+        "responses",
+        "chat_embeddings",
+        "embeddings",
+        "hf_tei_rankings",
+        "huggingface_generate",
+        "image_generation",
+        "image_edit",
+        "video_generation",
+        "image_retrieval",
+        "nim_embeddings",
+        "nim_rankings",
+        "solido_rag",
+        "raw",
+        "template",
+    }
+)
+
+
 @dataclass(frozen=True)
 class AiperfProfileFacts:
     """Verified behavior of ``aiperf profile`` at one tag."""
 
     version: str
-    # Endpoint types registered in the plugin registry at this tag.
-    endpoint_types: FrozenSet[str] = frozenset(
-        {
-            "chat",
-            "completions",
-            "messages",
-            "cohere_rankings",
-            "responses",
-            "chat_embeddings",
-            "embeddings",
-            "hf_tei_rankings",
-            "huggingface_generate",
-            "image_generation",
-            "image_edit",
-            "video_generation",
-            "image_retrieval",
-            "nim_embeddings",
-            "nim_rankings",
-            "solido_rag",
-            "raw",
-            "template",
-        }
-    )
+    # Endpoint types and transports registered in the plugin registry at this tag.
+    endpoint_types: FrozenSet[str] = _AIPERF_V0_12_0_ENDPOINT_TYPES
+    transports: FrozenSet[str] = frozenset({"http"})
     arrival_patterns: FrozenSet[str] = frozenset({"constant", "poisson", "gamma"})
     # An unbounded run (no --request-count, --benchmark-duration or session
-    # bound, and not a fixed schedule) sends exactly this many requests:
-    # src/aiperf/config/flags/_converter_profiling.py, _validate_profiling,
-    # ``prof.setdefault("requests", 10)``. Nothing re-derives it from the
-    # concurrency; the ``max(10, concurrency * 2)`` in the --request-count
-    # help string is a formula the code does not implement.
+    # bound, and not a fixed schedule) sends at least this many requests. At
+    # v0.12.0 ``_validate_profiling`` sets ``prof.setdefault("requests", 10)``
+    # regardless of concurrency (the ``max(10, concurrency * 2)`` in the
+    # --request-count help string is not implemented there). At v0.14.0
+    # ``_default_stop_condition`` sends ``max(10, concurrency * 2)`` on
+    # concurrency phases and still sends 10 on rate phases.
     unbounded_request_count: int = 10
+    unbounded_concurrency_multiplier: Optional[int] = None
     # CLI fields whose BeforeValidator is parse_int_or_int_list or
     # parse_float_or_float_list (cli_config.py): a comma-separated value is a
     # parameter sweep, one run per value, and a trailing comma collapses to
@@ -181,25 +188,86 @@ class AiperfProfileFacts:
         ("inter_token_latency", "itl"),
         ("request_latency", "request_latency"),
     )
+    # CLIConfig fields this tag adds to the v0.12.0 surface. A field another
+    # tag adds is an unknown flag at every tag that does not list it.
+    added_fields: FrozenSet[str] = frozenset()
+    # Pre-existing CLIConfig fields that gained a ``negative=`` declaration at
+    # this tag. At tags that omit the field here, the ``--no-`` spelling is a
+    # usage error, as it is for aiperf.
+    added_negations: FrozenSet[str] = frozenset()
+    # The composer subtracts the tokenizer's num_special_tokens_to_add() from
+    # the --isl mean (_get_turn_sequence_lengths), so --isl is the length the
+    # server sees. At v0.12.0 the server saw --isl plus those tokens.
+    isl_counts_special_tokens: bool = False
+    # Header build_headers sends with the correlation id on every request by
+    # default (base_transports.py), replacing any --header of the same name.
+    session_affinity_header: Optional[str] = None
 
     @property
     def goodput_tag_map(self) -> Dict[str, str]:
         return dict(self.goodput_tags)
 
 
+_AIPERF_V0_14_0 = AiperfProfileFacts(
+    version="v0.14.0",
+    endpoint_types=_AIPERF_V0_12_0_ENDPOINT_TYPES | {"audio_transcription"},
+    transports=frozenset({"http", "sagemaker"}),
+    unbounded_concurrency_multiplier=2,
+    added_fields=frozenset(
+        {
+            "allow_empty_content",
+            "auth_type",
+            "aws_profile",
+            "aws_region",
+            "aws_service",
+            "cache_bust_media_uuids",
+            "end_conversation_on_truncation",
+            "hf_mooncake_dataset",
+            "hf_mooncake_split",
+            "mooncake_trace_to_hf_mapping",
+            "per_chunk_usage",
+            "prompt_random_corpus_style",
+            "prompt_random_range_ratio",
+            "reset_kv_cache",
+            "reset_kv_cache_path",
+            "reset_kv_cache_timeout_seconds",
+            "sagemaker_endpoint_name",
+            "sagemaker_inference_component_name",
+            "sagemaker_target_model",
+            "sagemaker_target_variant",
+            "server_profiler",
+            "server_profiler_start_body",
+            "server_profiler_start_path",
+            "server_profiler_stop_path",
+            "server_profiler_timeout_seconds",
+            "server_profiler_urls",
+            "system_prompt",
+            "system_prompt_file",
+            "warmup_requests_per_lane",
+            "weka_nested_timestamp_basis",
+        }
+    ),
+    added_negations=frozenset({"export_outputs_json"}),
+    isl_counts_special_tokens=True,
+    session_affinity_header="X-Session-Affinity",
+)
+
+
 # The verified vllm pin. e2e/utils/vllm_bench.py pins the same tag for the
 # parity harness; tests/required/tools/test_convert_parity.py asserts the two
 # stay equal whenever that file is present in the tree.
 VLLM_BENCH_PINNED = "v0.34.0"
-AIPERF_PROFILE_PINNED = "v0.12.0"
+AIPERF_PROFILE_PINNED = "v0.14.0"
 
 VLLM_BENCH_VERSIONS: Dict[str, VllmBenchFacts] = {
     "v0.10.0": VllmBenchFacts(version="v0.10.0"),
     VLLM_BENCH_PINNED: _VLLM_V0_34_0,
 }
 
+# v0.12.0 stays verified so an argv written for it still converts as it did.
 AIPERF_PROFILE_VERSIONS: Dict[str, AiperfProfileFacts] = {
-    AIPERF_PROFILE_PINNED: AiperfProfileFacts(version=AIPERF_PROFILE_PINNED),
+    "v0.12.0": AiperfProfileFacts(version="v0.12.0"),
+    AIPERF_PROFILE_PINNED: _AIPERF_V0_14_0,
 }
 
 
