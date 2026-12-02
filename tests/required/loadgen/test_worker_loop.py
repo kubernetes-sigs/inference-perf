@@ -425,6 +425,7 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
 
         # Records the fake clock when the request reaches the client.
         class _ClockClient(_ProbeClient):
+            # Appends the fake clock to called_at, then handles the request like _ProbeClient.
             async def process_request(
                 self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
             ) -> None:
