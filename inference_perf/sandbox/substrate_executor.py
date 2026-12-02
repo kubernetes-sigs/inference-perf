@@ -167,14 +167,26 @@ class SubstrateToolExecutor(ToolExecutor):
         actor.ever_resumed = True
         return t0
 
+    @staticmethod
+    def _suspend_in_flight(actor: _ActorState) -> bool:
+        return actor.pending_suspend is not None and not actor.pending_suspend.done()
+
     async def _await_pending_suspend(self, actor: _ActorState) -> None:
         task = actor.pending_suspend
-        if task is not None:
+        if task is None:
+            return
+        try:
+            # Shielded: cancelling the waiter (e.g. a prewarm cancelled when its LLM
+            # call ends) must not cancel the SuspendActor call mid-checkpoint; it
+            # stays pending for the next waiter.
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+        except Exception as e:
+            logger.warning("Background suspend of actor %s failed: %s", actor.name, e)
+        if actor.pending_suspend is task:
             actor.pending_suspend = None
-            try:
-                await task
-            except Exception as e:
-                logger.warning("Background suspend of actor %s failed: %s", actor.name, e)
 
     async def _await_pending_resume(self, actor: _ActorState) -> None:
         task = actor.pending_resume
@@ -241,11 +253,11 @@ class SubstrateToolExecutor(ToolExecutor):
         ):
             # Too short to suspend for, but the actor may still be down from the
             # last idle gap (it is woken lazily): have it up before the tools.
-            if actor.suspended or actor.pending_suspend is not None:
+            if actor.suspended or self._suspend_in_flight(actor):
                 self._schedule_prewarm(actor, call, predicted or 0.0, ctx)
             return
         call.metrics.suspend_requested = True
-        if actor.pending_suspend is None:
+        if not self._suspend_in_flight(actor):
             actor.pending_suspend = asyncio.get_running_loop().create_task(self._suspend(actor, call.metrics))
         if predicted is not None:
             self._schedule_prewarm(actor, call, predicted, ctx)

@@ -492,6 +492,18 @@ class TestSuspendDuringLlm:
         assert llm is not None and not llm.suspend_requested and llm.prewarm_start is None
         assert m.actor_ready_sec is None and _ops(backend)[-1] == "execute"
 
+    async def test_cancelled_prewarm_does_not_cancel_a_slow_suspend(self) -> None:
+        executor, backend = self._predicted(min_llm_sec=0.01, prewarm_lead_sec=0.1)
+        await self._first_turn(executor)
+        backend.config = backend.config.model_copy(update={"snapshot_capture_latency_ms": 300})
+        # The prewarm starts at once and waits on the suspend; the call ends first and cancels it.
+        llm = await _llm(executor, duration=0.05, predicted=0.1)
+        m = await executor.run_gap(_ctx(GapKind.TOOL, tools=ONE_TOOL))
+        # The suspend still completed, and the tools waited for it, then resumed the actor.
+        assert llm is not None and llm.suspend_requested and llm.prewarm_start is None
+        assert m.actor_ready_sec is not None and m.actor_ready_sec >= 0.2
+        assert _ops(backend)[-3:] == ["suspend", "resume", "execute"]
+
     async def test_short_call_without_a_prediction_wakes_at_once(self) -> None:
         executor, _ = self._predicted(prewarm_lead_sec=0.1)
         await executor.run_gap(_ctx(GapKind.IDLE))
