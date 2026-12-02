@@ -299,9 +299,9 @@ class TestActorLiveAccounting:
         s = compute_session_sandbox(reqs)
         assert s is not None and s.actor_live_sec == pytest.approx(4.0)  # 102.0 -> 106.0
 
-    def test_without_state_changes_live_time_is_unknown(self) -> None:
+    def test_an_actor_that_never_started_has_no_live_time(self) -> None:
         turns = compute_agent_turns(_session())
-        assert turns is not None and turns[0].actor_live_sec is None and turns[0].tool_busy_sec is None
+        assert turns is not None and turns[0].actor_live_sec == 0.0
 
     def test_summary_reports_live_to_tool_and_prewarm_hits(self) -> None:
         reqs = self._session()

@@ -61,7 +61,7 @@ def actor_live_intervals(requests: Sequence[RequestLifecycleMetric]) -> Optional
 
     A running stretch starts when a resume begins and ends when a suspend
     finishes. One still open at the session's last request is closed there (the
-    actor is deleted right after). None when no state change was recorded.
+    actor is deleted right after). None when no request ran on a sandbox.
     """
     transitions = []
     for r in requests:
@@ -69,7 +69,9 @@ def actor_live_intervals(requests: Sequence[RequestLifecycleMetric]) -> Optional
             if record is not None:
                 transitions.extend(record.actor_transitions)
     if not transitions:
-        return None
+        # A sandbox ran the session but its actor never started (e.g. no tool calls
+        # under LLM-time suspends): no live time. None only without a sandbox.
+        return [] if any(r.info.agent_gap is not None for r in requests) else None
     transitions.sort(key=lambda t: t.t)
     intervals: List[Interval] = []
     since: Optional[float] = None
