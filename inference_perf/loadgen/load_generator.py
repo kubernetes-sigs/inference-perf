@@ -41,6 +41,7 @@ from inference_perf.config import (
     ConcurrentLoadStage,
     StandardLoadStage,
     TraceSessionReplayLoadStage,
+    TrafficClass,
 )
 from asyncio import (
     CancelledError,
@@ -81,6 +82,7 @@ from concurrent.futures import TimeoutError
 from functools import partial
 import logging
 import math
+import random
 import sys
 
 if sys.platform != "win32":
@@ -200,11 +202,43 @@ class StageLifecycleObserver(Protocol):
     def on_stage_end(self, context: StageContext) -> None: ...
 
 
+def _apply_traffic_class(
+    request_data: InferenceAPIData,
+    traffic_class: Optional[TrafficClass],
+) -> InferenceAPIData:
+    """Attach sampled traffic-class headers and labels without mutating existing dicts in place.
+
+    Precedence:
+    - Headers: static api.headers < traffic_class.headers < request_data.headers (case-insensitive).
+    - Labels: traffic_class.labels < request_data.labels.
+    """
+    if traffic_class is None:
+        return request_data
+    if traffic_class.headers:
+        merged_headers: dict[str, str] = dict(traffic_class.headers)
+        if request_data.headers:
+            lower_to_key = {k.lower(): k for k in merged_headers}
+            for k, v in request_data.headers.items():
+                existing = lower_to_key.get(k.lower())
+                if existing is not None and existing != k:
+                    del merged_headers[existing]
+                merged_headers[k] = v
+                lower_to_key[k.lower()] = k
+        request_data.headers = merged_headers
+    if traffic_class.labels:
+        merged_labels: dict[str, str] = dict(traffic_class.labels)
+        if request_data.labels:
+            merged_labels.update(request_data.labels)
+        request_data.labels = merged_labels
+    return request_data
+
+
 class RequestQueueData(NamedTuple):
     stage_id: int
     request_data: InferenceAPIData
     request_time: float
     lora_adapter: Optional[str]
+    traffic_class: Optional[TrafficClass] = None
 
 
 class WorkerCrash(NamedTuple):
@@ -561,8 +595,8 @@ class Worker(PreloadedForkServerProcess):
                             semaphore.release()
 
                 try:
-                    stage_id, request, request_time, lora_adapter = item
-                    request_data = LazyLoadDataMixin.get_request(self.datagen, request)
+                    stage_id, request, request_time, lora_adapter, traffic_class = item
+                    request_data = _apply_traffic_class(LazyLoadDataMixin.get_request(self.datagen, request), traffic_class)
                 except Exception as e:
                     logger.error(f"[Worker {self.id}] Failed to get request: {e}", exc_info=True)
                     with self.skipped_requests_counter.get_lock():
@@ -861,6 +895,13 @@ class LoadGenerator:
             self.lora_adapters = [config.name for config in load_config.lora_traffic_split]
             self.lora_weights = [config.split for config in load_config.lora_traffic_split]
         self.base_seed: int = load_config.base_seed
+        self.traffic_classes: Optional[List[TrafficClass]] = (
+            list(load_config.traffic_classes) if load_config.traffic_classes is not None else None
+        )
+        self._traffic_class_weights: Optional[List[float]] = (
+            [tc.weight for tc in self.traffic_classes] if self.traffic_classes is not None else None
+        )
+        self._traffic_class_rng = random.Random(self.base_seed)
         self._session_cursor: int = 0
         # Read by _run_reported_stage to close out a stage its runner left open.
         self._open_stage: Optional[StageContext] = None
@@ -1038,6 +1079,12 @@ class LoadGenerator:
         """Returns a randomly selected LoRA adapter based on configured probability weights, or None if not configured."""
         if self.lora_adapters is not None and self.lora_weights is not None:
             return str(np.random.choice(self.lora_adapters, p=self.lora_weights))
+        return None
+
+    def _get_traffic_class(self) -> Optional[TrafficClass]:
+        """Return a traffic class sampled by relative weight using base_seed, or None if not configured."""
+        if self.traffic_classes is not None and self._traffic_class_weights is not None:
+            return self._traffic_class_rng.choices(self.traffic_classes, weights=self._traffic_class_weights, k=1)[0]
         return None
 
     def get_timer(self, rate: float, duration: float) -> LoadTimer:
@@ -1288,6 +1335,7 @@ class LoadGenerator:
             dispatched_count = 0
             for lazy_data in events:
                 lora_adapter = self._get_lora_adapter()
+                traffic_class = self._get_traffic_class()
                 worker_id = lazy_data.preferred_worker_id
                 if worker_id >= 0:
                     worker_id = worker_id % active_workers
@@ -1298,7 +1346,7 @@ class LoadGenerator:
                 lazy_data.stage_id = stage_id
 
                 event_time = time.perf_counter()
-                queue_data = RequestQueueData(stage_id, lazy_data, event_time, lora_adapter)
+                queue_data = RequestQueueData(stage_id, lazy_data, event_time, lora_adapter, traffic_class)
                 request_queue.put(queue_data, worker_id)
                 dispatched_count += 1
 
@@ -1870,6 +1918,7 @@ class LoadGenerator:
                 request_data = next(data_generator)
                 request_data.stage_id = stage_id
                 lora_adapter = self._get_lora_adapter()
+                traffic_class = self._get_traffic_class()
                 worker_id = request_data.preferred_worker_id
                 if worker_id >= 0:
                     worker_id = worker_id % active_workers
@@ -1879,7 +1928,7 @@ class LoadGenerator:
                 if stop_monitor is not None:
                     stop_monitor.dispatched(scheduled_time)
                 request_queue.put(
-                    RequestQueueData(stage_id, request_data, scheduled_time, lora_adapter),
+                    RequestQueueData(stage_id, request_data, scheduled_time, lora_adapter, traffic_class),
                     worker_id,
                 )
 
@@ -2367,7 +2416,10 @@ class LoadGenerator:
                         break
                     progress.refresh()
                     data.stage_id = stage_id
-                    request_data = LazyLoadDataMixin.get_request(self.datagen, data)
+                    request_data = _apply_traffic_class(
+                        LazyLoadDataMixin.get_request(self.datagen, data),
+                        self._get_traffic_class(),
+                    )
                     lora_adapter = self._get_lora_adapter()
                     if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
                         logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.')

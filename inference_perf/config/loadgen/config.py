@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import math
 import time
 from enum import Enum
 from typing import List, Optional, Sequence, Union
@@ -354,6 +355,30 @@ class MultiLoRAConfig(StrictBaseModel):
     split: float = Field(description="Fraction of traffic sent to this adapter. All splits must sum to 1.0.")
 
 
+class TrafficClass(StrictBaseModel):
+    """Weighted traffic class defining correlated per-request headers and metric labels."""
+
+    weight: float = Field(
+        ...,
+        gt=0.0,
+        description="Relative sampling weight for this traffic class (must be positive and finite).",
+    )
+    headers: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP headers applied to requests sampled into this traffic class.",
+    )
+    labels: dict[str, str] = Field(
+        default_factory=dict,
+        description="Labels attached to request metrics for grouping (e.g. --analyze-group-by-labels).",
+    )
+
+    @model_validator(mode="after")
+    def validate_weight(self) -> "TrafficClass":
+        if not math.isfinite(self.weight):
+            raise ValueError("traffic_classes[].weight must be finite")
+        return self
+
+
 # The stage model each load type takes. Constant, poisson and trace_replay take StandardLoadStage.
 _STAGE_MODELS: dict[LoadType, type[LoadStage]] = {
     LoadType.CONCURRENT: ConcurrentLoadStage,
@@ -446,6 +471,13 @@ class LoadConfig(StrictBaseModel):
     lora_traffic_split: Optional[List[MultiLoRAConfig]] = Field(
         default=None, description="Traffic split across LoRA adapters. Splits must sum to 1.0."
     )
+    traffic_classes: Optional[List[TrafficClass]] = Field(
+        default=None,
+        description=(
+            "Weighted traffic classes sampled per request to attach correlated HTTP headers and metric labels. "
+            "Sampled deterministically from load.base_seed."
+        ),
+    )
     base_seed: int = Field(
         default_factory=lambda: int(time.time() * 1000),
         description="Base random seed for load generation. Defaults to the current time.",
@@ -465,5 +497,8 @@ class LoadConfig(StrictBaseModel):
             total = sum(config.split for config in self.lora_traffic_split)
             if total != 1.0:
                 raise ValueError("MultiLoRA traffic split in load config does not add up to 1.0")
+
+        if self.traffic_classes is not None and len(self.traffic_classes) == 0:
+            raise ValueError("load.traffic_classes must be non-empty when set")
 
         return self

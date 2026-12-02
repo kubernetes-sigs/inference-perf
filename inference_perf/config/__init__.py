@@ -80,6 +80,7 @@ from inference_perf.config.loadgen import (
     StopConditionConfig,
     SweepConfig,
     TraceSessionReplayLoadStage,
+    TrafficClass,
 )
 from inference_perf.config.metrics import (
     MetricsClientConfig,
@@ -160,6 +161,7 @@ __all__ = [
     "TraceFormat",
     "TraceLabTraceReplayConfig",
     "TraceSessionReplayLoadStage",
+    "TrafficClass",
     "TriggerConsecutive",
     "TriggerRateOverWindow",
     "TriggerSpec",

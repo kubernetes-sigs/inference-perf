@@ -24,6 +24,7 @@ from inference_perf.config.loadgen.config import (
     StopConditionConfig,
     SweepConfig,
     TraceSessionReplayLoadStage,
+    TrafficClass,
 )
 
 __all__ = [
@@ -39,4 +40,5 @@ __all__ = [
     "StopConditionConfig",
     "SweepConfig",
     "TraceSessionReplayLoadStage",
+    "TrafficClass",
 ]
