@@ -312,11 +312,11 @@ def test_synthetic_datagen_chat_requires_output_distribution() -> None:
 def test_synthetic_datagen_ollama_generate() -> None:
     data_config = DataConfig(
         type=DataGenType.Synthetic,
-        input_distribution=Distribution(type=DistributionType.FIXED, min=10, max=20, mean=15, std_dev=2, total_count=3),
-        output_distribution=Distribution(type=DistributionType.FIXED, min=5, max=10, mean=7, std_dev=1, total_count=3),
+        input_distribution=15,
+        output_distribution=7,
     )
     tokenizer = DummyCustomTokenizer()
-    generator = SyntheticDataGenerator(APIConfig(type=APIType.OllamaGenerate), data_config, tokenizer)
+    generator = SyntheticDataGenerator(APIConfig(type=APIType.OllamaGenerate), data_config, tokenizer, total_count=3)
 
     data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=2))
 
@@ -330,11 +330,11 @@ def test_synthetic_datagen_ollama_generate() -> None:
 def test_synthetic_datagen_ollama_chat() -> None:
     data_config = DataConfig(
         type=DataGenType.Synthetic,
-        input_distribution=Distribution(type=DistributionType.FIXED, min=10, max=20, mean=15, std_dev=2, total_count=3),
-        output_distribution=Distribution(type=DistributionType.FIXED, min=5, max=10, mean=7, std_dev=1, total_count=3),
+        input_distribution=15,
+        output_distribution=7,
     )
     tokenizer = DummyCustomTokenizer()
-    generator = SyntheticDataGenerator(APIConfig(type=APIType.OllamaChat), data_config, tokenizer)
+    generator = SyntheticDataGenerator(APIConfig(type=APIType.OllamaChat), data_config, tokenizer, total_count=3)
 
     data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=2))
 
