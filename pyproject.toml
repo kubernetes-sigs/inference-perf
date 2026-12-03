@@ -254,16 +254,18 @@ ignore_missing_imports = true
 [tool.coverage.run]
 source = ["inference_perf"]
 omit = ["tests/*", "**/__init__.py", "scripts/*", "scripts/**/*"]
-# Trace subprocesses (e.g. the multiprocessing request-collector Workers in
-# inference_perf/loadgen/load_generator.py) which are otherwise reported as
-# uncovered even when tests exercise them. pytest-cov owns data-file handling
-# here (it already passes data_suffix=True and combines the per-process files),
-# so parallel=true is not set. sigterm=true is deliberately not set either: it
-# installs a SIGTERM handler in every Worker, which makes Process.terminate()
-# asynchronous and lets the load generator fall through to SIGKILL, hanging
-# harness.shutdown() in Condition.notify. Data from a worker killed at the
-# force deadline is lost after SIGKILL regardless.
-concurrency = ["multiprocessing"]
+# Trace both subprocesses (e.g. multiprocessing Workers in load_generator.py)
+# and threads (dataset/tokenizer loaders, run_in_executor queue drains, trace
+# prefetchers). Setting concurrency=["multiprocessing"] alone drops coverage.py's
+# default thread tracer, leaving threaded code reported as 0% covered even when
+# tests execute it. pytest-cov owns data-file handling here (it already passes
+# data_suffix=True and combines the per-process files), so parallel=true is not
+# set. sigterm=true is deliberately not set either: it installs a SIGTERM
+# handler in every Worker, which makes Process.terminate() asynchronous and lets
+# the load generator fall through to SIGKILL, hanging harness.shutdown() in
+# Condition.notify. Data from a worker killed at the force deadline is lost
+# after SIGKILL regardless.
+concurrency = ["multiprocessing", "thread"]
 
 [tool.coverage.report]
 show_missing = true
