@@ -14,7 +14,8 @@ api:
   embeddings: locked
   rerank: locked
   session_id_header_key: open
-  clean_tool_schemas: open
+  # Stripping tool schemas alters the request payload sent to the server.
+  clean_tool_schemas: locked
   session_token_header_key: open
   return_token_ids: open
   async_polling: open
@@ -29,15 +30,31 @@ load:
   worker_max_concurrency: open
   worker_max_tcp_connections: open
   trace: locked
-  circuit_breakers: open
+  # Circuit breakers can cut a stage short before the full workload finishes.
+  circuit_breakers: locked
   request_timeout: open
   request_retries: locked
   request_retry_backoff_sec: open
-  stage_teardown_grace_seconds: open
+  # Cutting off teardown early drops in-flight completions at stage end.
+  stage_teardown_grace_seconds: locked
   lora_traffic_split: locked
   base_seed: locked
 metrics: open
-report: open
+report:
+  request_lifecycle:
+    summary: open
+    per_stage: open
+    per_request: open
+    per_request_fields: open
+    per_adapter: open
+    per_adapter_stage: open
+    percentiles: open
+    # Server token counts can diverge from client tokenization, changing reported throughput.
+    use_server_output_tokens: locked
+    max_error_messages: open
+  prometheus: open
+  session_lifecycle: open
+  goodput: open
 storage: open
 server:
   type: open
@@ -51,5 +68,6 @@ server:
   wait_for: open
   wait_timeout: open
 tokenizer: open
-circuit_breakers: open
+# Circuit breakers can cut a stage short before the full workload finishes.
+circuit_breakers: locked
 observability: open

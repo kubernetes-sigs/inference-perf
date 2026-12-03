@@ -359,8 +359,11 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
             cfg = yaml.safe_load(stream) or {}
 
     default_cfg = Config().model_dump(mode="json")
-    workload = (cli_overrides or {}).get(WORKLOAD_FIELD, cfg.get(WORKLOAD_FIELD))
-    entry = load_entry(str(workload), Config) if workload else None
+    if cli_overrides and WORKLOAD_FIELD in cli_overrides:
+        workload = cli_overrides[WORKLOAD_FIELD]
+    else:
+        workload = cfg.get(WORKLOAD_FIELD)
+    entry = load_entry(str(workload), Config) if workload is not None else None
     base_cfg = deep_merge(default_cfg, entry.config) if entry else default_cfg
     # Copied before merging. deep_merge shares the sections no layer touches. _prepare
     # rewrites those in place.
@@ -371,6 +374,19 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
         merged_cfg = deep_merge(merged_cfg, cli_overrides)
 
     _prepare(merged_cfg)
+    config = Config(**merged_cfg)
+
+    if entry:
+        _prepare(entry_cfg)
+        changed = changed_locked_fields(entry, Config(**entry_cfg).model_dump(mode="json"), config.model_dump(mode="json"))
+        if changed:
+            raise WorkloadCatalogError(
+                f"This run changes fields that workload catalog entry {entry.name!r} locks:\n"
+                + "\n".join(f"  {line}" for line in changed)
+                + f"\nTo run a variant, copy the entry's config into your own file and drop {WORKLOAD_FIELD!r}. "
+                "That run is yours, not the entry's."
+            )
+        logger.info("Running workload catalog entry %s with every locked field as the entry sets it.", entry.name)
 
     # The echoed config is the copy people paste into bug reports, so it goes out
     # with its credentials masked. merged_cfg itself keeps them, since the run
@@ -385,19 +401,6 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
         "Benchmarking with the following config:\n\n%s\n",
         yaml.dump(redact(echoed_cfg, Config), sort_keys=False, default_flow_style=False),
     )
-    config = Config(**merged_cfg)
-
-    if entry:
-        _prepare(entry_cfg)
-        changed = changed_locked_fields(entry, Config(**entry_cfg).model_dump(mode="json"), config.model_dump(mode="json"))
-        if changed:
-            raise WorkloadCatalogError(
-                f"This run changes fields that workload catalog entry {entry.name!r} locks:\n"
-                + "\n".join(f"  {line}" for line in changed)
-                + f"\nTo run a variant, copy the entry's config into your own file and drop {WORKLOAD_FIELD!r}. "
-                "That run is yours, not the entry's."
-            )
-        logger.info("Running workload catalog entry %s with every locked field as the entry sets it.", entry.name)
     return config
 
 
