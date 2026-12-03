@@ -46,14 +46,14 @@ class CatalogEntry:
 
 
 def entry_names() -> List[str]:
-    return sorted(path.name for path in CATALOG_DIR.iterdir() if path.is_dir())
+    return sorted(path.name for path in CATALOG_DIR.iterdir() if path.is_dir() and (path / CONFIG_FILE).is_file())
 
 
 def load_entry(name: str, model: type[BaseModel]) -> CatalogEntry:
     """Read an entry's config and mask, and check the mask against the config model."""
     entry_dir = CATALOG_DIR / name
     # A name is one directory of the catalog, never a path that could leave it.
-    if name != Path(name).name or not (entry_dir / CONFIG_FILE).is_file():
+    if not name or name != Path(name).name or not (entry_dir / CONFIG_FILE).is_file():
         raise WorkloadCatalogError(f"No workload catalog entry named {name!r}. Entries: {', '.join(entry_names())}.")
     config = _read_mapping(entry_dir / CONFIG_FILE)
     if WORKLOAD_FIELD in config:

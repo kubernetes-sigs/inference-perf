@@ -352,8 +352,11 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
             cfg = yaml.safe_load(stream) or {}
 
     default_cfg = Config().model_dump(mode="json")
-    workload = (cli_overrides or {}).get(WORKLOAD_FIELD, cfg.get(WORKLOAD_FIELD))
-    entry = load_entry(str(workload), Config) if workload else None
+    if cli_overrides and WORKLOAD_FIELD in cli_overrides:
+        workload = cli_overrides[WORKLOAD_FIELD]
+    else:
+        workload = cfg.get(WORKLOAD_FIELD)
+    entry = load_entry(str(workload), Config) if workload is not None else None
     base_cfg = deep_merge(default_cfg, entry.config) if entry else default_cfg
     # Copied before merging. deep_merge shares the sections no layer touches. _prepare
     # rewrites those in place.
@@ -364,14 +367,6 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
         merged_cfg = deep_merge(merged_cfg, cli_overrides)
 
     _prepare(merged_cfg)
-
-    # The echoed config is the copy people paste into bug reports, so it goes out
-    # with its credentials masked. merged_cfg itself keeps them, since the run
-    # needs them.
-    logger.info(
-        "Benchmarking with the following config:\n\n%s\n",
-        yaml.dump(redact(merged_cfg, Config), sort_keys=False, default_flow_style=False),
-    )
     config = Config(**merged_cfg)
 
     if entry:
@@ -385,6 +380,14 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
                 "That run is yours, not the entry's."
             )
         logger.info("Running workload catalog entry %s with every locked field as the entry sets it.", entry.name)
+
+    # The echoed config is the copy people paste into bug reports, so it goes out
+    # with its credentials masked. merged_cfg itself keeps them, since the run
+    # needs them.
+    logger.info(
+        "Benchmarking with the following config:\n\n%s\n",
+        yaml.dump(redact(merged_cfg, Config), sort_keys=False, default_flow_style=False),
+    )
     return config
 
 
