@@ -111,6 +111,41 @@ kubectl port-forward $(kubectl get job -l app.kubernetes.io/instance=<release> -
 curl -s localhost:9464/metrics | grep '^inference_perf_'
 ```
 
+#### Opt-In Distributed Load Generation (Experimental)
+
+Distributed mode is disabled by default (`distributed.enabled: false`), so existing standalone installs render a single `Job` unchanged. Setting `distributed.enabled: true` replaces the single `Job` with:
+- A coordinator `Job` (`<release>-coordinator`, `backoffLimit: 0`) that resolves the model/tokenizer and dataset manifest once, calibrates worker clocks, drives stage barriers, and aggregates compact worker metrics.
+- A `ClusterIP` `Service` (`<release>-coordinator:<port>`) for the gRPC control plane.
+- An Indexed worker `Job` (`<release>-workers`, `completions == parallelism == distributed.numWorkers`, `backoffLimit: 0`) that connects to the coordinator, executes assigned shards or sessions, and streams closed gzip request-log chunks back over gRPC (or writes them directly to `distributed.sharedArtifactPvc` when set).
+
+| Key | Description | Default |
+| :--- | :--- | :--- |
+| `distributed.enabled` | Opt in to multi-pod coordinator + Indexed worker deployment. | `false` |
+| `distributed.numWorkers` | Number of worker pods (`completions` and `parallelism`, must be >= 1). | `2` |
+| `distributed.port` | Coordinator gRPC port (`1..65535`). | `50051` |
+| `distributed.startupTimeoutSec` | Optional override for `--distributed.startup_timeout_sec` (coordinator wait and worker connect retry budget). | `null` |
+| `distributed.maxClockSkewMs` | Optional override for `--distributed.max_clock_skew_ms`. | `null` |
+| `distributed.heartbeatIntervalSec` | Optional override for `--distributed.heartbeat_interval_sec`. | `null` |
+| `distributed.leaseTtlSec` | Optional override for `--distributed.lease_ttl_sec` (must be greater than `heartbeatIntervalSec`). | `null` |
+| `distributed.sharedArtifactPvc` | Optional pre-existing ReadWriteMany PVC name mounted on coordinator and workers for `--distributed.shared_artifact_dir`. Leave empty for zero-shared-storage gRPC chunk streaming. | `""` |
+| `distributed.sharedArtifactMountPath` | Mount path for `distributed.sharedArtifactPvc`. | `"/artifacts"` |
+| `distributed.coordinator.resources` / `nodeSelector` / `affinity` / `tolerations` | Per-role scheduling and resource overrides for the coordinator pod (empty `resources`/`nodeSelector` inherit `job.*`). | `{}` / `[]` |
+| `distributed.worker.resources` / `nodeSelector` / `affinity` / `tolerations` | Per-role scheduling and resource overrides for worker pods (empty `resources`/`nodeSelector` inherit `job.*`). | `{}` / `[]` |
+| `distributed.worker.spreadAcrossNodes` | Add soft `podAntiAffinity` across `kubernetes.io/hostname` for worker pods when `distributed.worker.affinity` is empty. | `true` |
+
+Notes:
+- Distributed v0 supports expression `rate` and `request_interval` stages (`constant`, `poisson`, or omitted `config.load.type` for expressions) and `trace_session_replay`. Unsupported modes (`concurrent`, `batch`, `trace_replay`, `sweep`) are rejected at `helm template` / `helm install` time.
+- Runtime `/metrics` scraping annotations, `PodMonitor`, and `PodMonitoring` are suppressed while `distributed.enabled: true` because distributed pods do not yet expose the port 9464 runtime metrics server.
+- To run a 4-worker distributed benchmark with Helm:
+  ```bash
+  helm install dist-bench . \
+    --set distributed.enabled=true \
+    --set distributed.numWorkers=4 \
+    -f my-workload-values.yaml
+  kubectl wait --for=condition=complete job/dist-bench-inference-perf-coordinator --timeout=30m
+  kubectl logs job/dist-bench-inference-perf-coordinator
+  ```
+
 ### 3. Run Deployment
 
 Use the **`helm install`** command from the **`deploy/inference-perf`** directory to deploy the chart.

@@ -16,8 +16,10 @@ COPY pyproject.toml pdm.lock ./
 # Copy source code (needed for PDM to resolve the project)
 COPY inference_perf ./inference_perf
 
-# Install dependencies using PDM (this will create .venv and install all prod dependencies)
-RUN pdm install --prod --no-lock --no-editable && \
+# Install dependencies using PDM (prod dependencies plus the optional distributed
+# gRPC extra so the same image supports opt-in distributed coordinator/worker roles;
+# grpc is lazy-imported and untouched in standalone runs).
+RUN pdm install --prod -G distributed --no-lock --no-editable && \
     pip cache purge
 
 # Runtime stage - minimal image
