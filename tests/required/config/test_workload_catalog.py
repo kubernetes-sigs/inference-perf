@@ -13,8 +13,10 @@
 # limitations under the License.
 """Unit tests for running a workload catalog entry and the fields its mask locks."""
 
+import logging
+import tomllib
 from pathlib import Path
-from typing import List, Mapping, Optional
+from typing import Dict, List, Mapping, Optional
 from unittest.mock import Mock
 
 import pytest
@@ -243,3 +245,111 @@ def test_a_field_must_be_locked_or_open() -> None:
 # A mask file holding a list instead of a mapping is one problem about the whole mask.
 def test_a_mask_must_be_a_mapping() -> None:
     assert mask_problems(["server"], _Small) == ["the mask must mark each field locked or open, not ['server']"]
+
+
+# Tightened workload-affecting and measurement-affecting fields refuse changes.
+@pytest.mark.parametrize(
+    ("entry_name", "override", "expected"),
+    [
+        (ENTRY, {"api": {"clean_tool_schemas": True}}, r"api\.clean_tool_schemas must be false"),
+        (ENTRY, {"load": {"stage_teardown_grace_seconds": 10.0}}, r"load\.stage_teardown_grace_seconds must be 120\.0"),
+        (ENTRY, {"load": {"circuit_breakers": ["cb1"]}}, r"load\.circuit_breakers must be \[\]"),
+        (
+            ENTRY,
+            {
+                "circuit_breakers": [
+                    {
+                        "name": "cb1",
+                        "metrics": {"matches": ["ttft"]},
+                        "triggers": [{"type": "consecutive", "threshold": 3}],
+                    }
+                ]
+            },
+            r"circuit_breakers must be null",
+        ),
+        (
+            ENTRY,
+            {"report": {"request_lifecycle": {"use_server_output_tokens": True}}},
+            r"report\.request_lifecycle\.use_server_output_tokens must be false",
+        ),
+        ("agentic-trace-replay", {"load": {"worker_max_concurrency": 100}}, r"load\.worker_max_concurrency must be 4000"),
+    ],
+)
+def test_tightened_locked_fields_refuse_changes(entry_name: str, override: Dict[str, object], expected: str) -> None:
+    with pytest.raises(WorkloadCatalogError, match=expected):
+        read_config(None, {"workload": entry_name, **override})
+
+
+# Report output formatting stays open alongside the locked use_server_output_tokens field,
+# and concurrent entries keep load.worker_max_concurrency open.
+def test_report_formatting_and_concurrent_worker_concurrency_stay_open() -> None:
+    config = read_config(
+        None,
+        {
+            "workload": ENTRY,
+            "load": {"worker_max_concurrency": 50},
+            "report": {"request_lifecycle": {"per_request": True}},
+        },
+    )
+    assert config.load.worker_max_concurrency == 50
+    assert config.report.request_lifecycle.per_request is True
+    assert config.report.request_lifecycle.use_server_output_tokens is False
+
+
+# Directories without inference-perf.yaml (such as __pycache__ or dot-directories) are ignored.
+def test_entry_names_ignores_directories_without_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("inference_perf.config.workload_catalog.CATALOG_DIR", tmp_path)
+    _write_entry(tmp_path, "valid", {}, {"server": "open", "stages": "locked"})
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / "README.md").write_text("catalog\n")
+    assert entry_names() == ["valid"]
+
+
+# Empty-string workload names (from CLI, config file, or CLI overriding a file) are refused
+# instead of silently treated as unset.
+def test_empty_workload_name_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(WorkloadCatalogError, match=ENTRY):
+        read_config(None, {"workload": ""})
+
+    empty_file = tmp_path / "empty.yaml"
+    empty_file.write_text(yaml.safe_dump({"workload": ""}))
+    with pytest.raises(WorkloadCatalogError, match=ENTRY):
+        read_config(str(empty_file))
+
+    valid_file = tmp_path / "valid.yaml"
+    valid_file.write_text(yaml.safe_dump({"workload": ENTRY}))
+    with pytest.raises(WorkloadCatalogError, match=ENTRY):
+        read_config(str(valid_file), {"workload": ""})
+
+    # Even if a stray config sits directly under CATALOG_DIR, an empty name is refused.
+    scratch_catalog = tmp_path / "catalog"
+    scratch_catalog.mkdir()
+    (scratch_catalog / CONFIG_FILE).write_text("{}\n")
+    monkeypatch.setattr("inference_perf.config.workload_catalog.CATALOG_DIR", scratch_catalog)
+    with pytest.raises(WorkloadCatalogError, match="No workload catalog entry named ''"):
+        load_entry("", _Small)
+
+
+# Refused runs do not log the full config banner before raising WorkloadCatalogError.
+def test_refused_locked_field_does_not_log_config_banner(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="inference_perf.config.config"):
+        with pytest.raises(WorkloadCatalogError, match=r"api\.streaming must be true"):
+            read_config(None, {"workload": ENTRY, "api": {"streaming": False}})
+    assert "Benchmarking with the following config" not in caplog.text
+
+
+# pyproject.toml package-data globs cover every shipped entry's inference-perf.yaml and mask.yaml.
+def test_package_data_covers_shipped_catalog_files() -> None:
+    pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    with pyproject.open("rb") as stream:
+        data = tomllib.load(stream)
+    patterns = data["tool"]["setuptools"]["package-data"]["inference_perf"]
+    assert isinstance(patterns, list)
+    package_root = CATALOG_DIR.parent
+    matched = {path for pattern in patterns if isinstance(pattern, str) for path in package_root.glob(pattern)}
+    entries = entry_names()
+    assert entries
+    for name in entries:
+        assert (CATALOG_DIR / name / CONFIG_FILE) in matched
+        assert (CATALOG_DIR / name / MASK_FILE) in matched
