@@ -39,6 +39,7 @@ import classify_changes as cc
 
 KINDS = ("kind/feature", "kind/bug", "kind/deprecation", "kind/api-change", "kind/cleanup", "kind/documentation")
 DEPRECATION = "kind/deprecation"
+API_CHANGE = "kind/api-change"
 DOCS_ROOT = "docs/"
 
 # `Fixes #N` and GitHub's other closing keywords finish the issue. `Part of #N` is one step of several.
@@ -49,7 +50,8 @@ LINK = re.compile(
 )
 RELEASE_NOTE = re.compile(r"```release-note[^\n]*\n(?P<text>.*?)```", re.DOTALL)
 # a `/kind` line in a description is the author stating the kind. prow reads it and sets the label.
-KIND_COMMAND = re.compile(r"^/kind\s+\S", re.MULTILINE)
+# only horizontal whitespace counts, so a bare `/kind` line never swallows text on the next line.
+KIND_COMMAND = re.compile(r"^/kind[ \t]+\S", re.MULTILINE | re.IGNORECASE)
 
 COMMENT_MARKER = "<!-- pr-category -->"
 COMMENT_AUTHOR = "github-actions[bot]"
@@ -224,11 +226,13 @@ def check_kind(kind: str, c: cc.Classification) -> list[str]:
             return [
                 f"`kind/deprecation` keeps the old field working. This PR removes {shown(removed)}, which is `kind/api-change`."
             ]
-    elif kind == "kind/api-change":
-        if not fields_changed:
+    elif kind == API_CHANGE:
+        existing_source_changed = any(u.startswith(cc.SOURCE_ROOT) for u in (*c.code.altered, *c.code.removed))
+        if not (fields_changed or existing_source_changed or cc.PYPROJECT in c.paths):
             return [
-                "`kind/api-change` changes or removes an existing config or report field. This PR does neither. "
-                "A PR that only adds a field is `kind/feature`."
+                "`kind/api-change` breaks or removes an existing config field, CLI flag, report field, metric, or public API. "
+                "This PR changes no existing source code, schema field, or `pyproject.toml`. "
+                "A PR that only adds a field or new code is `kind/feature`."
             ]
     return []
 
@@ -241,6 +245,8 @@ def check_release_note(body: str, c: cc.Classification, kind: str = "") -> list[
             "`kind/deprecation` needs a `release-note` block that names the replacement "
             "and the release that removes the old one."
         ]
+    if kind == API_CHANGE:
+        return ["`kind/api-change` needs a `release-note` block that explains what broke and how to migrate."]
     reasons = []
     if any(label in c.labels for label in ("touches/config-schema", "touches/report-schema")):
         reasons.append("adds, changes or removes a config or report field")
