@@ -131,9 +131,9 @@ async def test_distributed_cli_parity_against_llm_d_inference_sim(tmp_path: Path
     async with LLMDInferenceSimRunner(
         TEST_MODEL_NAME,
         "--time-to-first-token",
-        "10",
+        "10ms",
         "--inter-token-latency",
-        "2",
+        "2ms",
         port=sim_port,
     ):
         # 1. Standalone baseline via real CLI.
@@ -240,9 +240,9 @@ async def test_distributed_cli_workers_started_before_coordinator_recover_and_co
     async with LLMDInferenceSimRunner(
         TEST_MODEL_NAME,
         "--time-to-first-token",
-        "10",
+        "10ms",
         "--inter-token-latency",
-        "2",
+        "2ms",
         port=sim_port,
     ):
         worker_procs = [
@@ -311,9 +311,9 @@ async def test_distributed_cli_worker_sigkill_fails_run_cleanly(tmp_path: Path) 
     async with LLMDInferenceSimRunner(
         TEST_MODEL_NAME,
         "--time-to-first-token",
-        "10",
+        "10ms",
         "--inter-token-latency",
-        "2",
+        "2ms",
         port=sim_port,
     ):
         coord_proc = await _spawn_cli(

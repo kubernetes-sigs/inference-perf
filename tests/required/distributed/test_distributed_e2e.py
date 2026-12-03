@@ -60,6 +60,7 @@ from inference_perf.config import (
     TriggerConsecutive,
     WaitFor,
 )
+from inference_perf.client.modelserver import openai_client as openai_client_mod
 from inference_perf.distributed.clock import ClockSkewExceededError
 from inference_perf.distributed.coordinator import (
     DistributedCoordinator,
@@ -67,6 +68,13 @@ from inference_perf.distributed.coordinator import (
     DistributedRunResult,
 )
 from inference_perf.distributed.worker import DistributedWorker, WorkerAbortedError, WorkerLeaseExpiredError
+from inference_perf.utils.custom_tokenizer import CustomTokenizer
+
+
+# Restores the real CustomTokenizer on openai_client in case an unrelated test replaced it at import time.
+@pytest.fixture(autouse=True)
+def _restore_real_custom_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(openai_client_mod, "CustomTokenizer", CustomTokenizer)
 
 
 # Lightweight streaming OpenAI-compatible HTTP server for offline distributed integration tests.
@@ -482,11 +490,17 @@ async def test_mid_stage_worker_sigkill_fails_entire_run(tmp_path: Path, test_to
 
         coord_task = asyncio.create_task(coord.wait_and_run())
         try:
-            # Wait until requests are actively flowing and at least one chunk has flushed.
-            deadline = time.monotonic() + 15.0
+            # Wait until requests are actively flowing and at least one chunk has flushed. Two cold worker
+            # subprocess starts dominate this wait, and they slow down under coverage tracing and a busy
+            # machine, so the budget is wide. The loop exits as soon as requests flow.
+            deadline = time.monotonic() + 60.0
             while len(server.requests) < 8 and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
-            assert len(server.requests) >= 8, "Expected workers to send requests before SIGKILL"
+            worker_states = "; ".join(
+                f"worker {idx} " + ("still running" if p.poll() is None else f"exited rc={p.returncode}")
+                for idx, p in enumerate(procs)
+            )
+            assert len(server.requests) >= 8, f"Expected workers to send requests before SIGKILL ({worker_states})"
 
             # Kill worker 1 abruptly with SIGKILL.
             os.kill(procs[1].pid, signal.SIGKILL)
