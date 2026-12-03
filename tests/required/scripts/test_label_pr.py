@@ -130,6 +130,16 @@ NEW_FIELD = (CONFIG, "class C(BaseModel):\n    a: int\n", "class C(BaseModel):\n
 CHANGED_FIELD = (CONFIG, "class C(BaseModel):\n    a: int\n", "class C(BaseModel):\n    a: str\n")
 REMOVED_FIELD = (CONFIG, "class C(BaseModel):\n    a: int\n    b: int\n", "class C(BaseModel):\n    a: int\n")
 REPORT_FIELD = ("inference_perf/reportgen/x.py", "class R(BaseModel):\n    a: int\n", "class R(BaseModel):\n    a: str\n")
+NEW_REPORT_FIELD = (
+    "inference_perf/reportgen/x.py",
+    "class R(BaseModel):\n    a: int\n",
+    "class R(BaseModel):\n    a: int\n    b: int\n",
+)
+REMOVED_REPORT_FIELD = (
+    "inference_perf/reportgen/x.py",
+    "class R(BaseModel):\n    a: int\n    b: int\n",
+    "class R(BaseModel):\n    a: int\n",
+)
 
 
 # `Fixes #12` closes the issue and `Part of #34` does not. Both are found, in the order written.
@@ -177,39 +187,57 @@ def test_has_release_note(lp: ModuleType, body: str, expected: bool) -> None:
     assert lp.has_release_note(body) is expected
 
 
-# A PR with no link is told to add one. Nothing else about issues is checked.
-def test_check_issue_without_a_link(lp: ModuleType) -> None:
-    assert lp.check_issue(["kind/bug"], [], {}) == ["No linked issue. Put `Fixes #N` or `Part of #N` in the description."]
+# PR #7 has no kind and says `Fixes #3`, and #3 is kind/bug. The kind to copy is kind/bug, from #3. Labels that
+# are not one of the six kinds, on the PR or on the issue, change nothing.
+def test_kind_to_copy_from_the_one_fixed_issue(lp: ModuleType) -> None:
+    api = api_with_pr(lp, body="Fixes #3", labels=("size/S", "kind/flake"), issues={3: ("kind/bug", "kind/regression")})
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) == lp.Copied("kind/bug", 3)
 
 
-# The linked number does not exist, then is a pull request. Each gets its own message.
-def test_check_issue_missing_or_a_pull_request(lp: ModuleType) -> None:
-    link = [lp.Link(3, False)]
-    assert lp.check_issue(["kind/bug"], link, {3: None}) == ["#3 is not an issue in this repository."]
-    pull = lp.Issue(3, ("kind/bug",), True)
-    assert lp.check_issue(["kind/bug"], link, {3: pull}) == ["#3 is a pull request. Link the issue it works on."]
+# The PR already has a kind, or its description has a `/kind` line for prow to apply, with any spacing and even
+# a kind that is not one of the six. The author has said what the PR is, so nothing is copied.
+@pytest.mark.parametrize(
+    ("body", "labels"),
+    [("Fixes #3", ("kind/cleanup",)), ("Fixes #3\n\n/kind cleanup", ()), ("/kind   flake\nFixes #3\n", ())],
+)
+def test_kind_to_copy_leaves_a_stated_kind_alone(lp: ModuleType, body: str, labels: tuple[str, ...]) -> None:
+    api = api_with_pr(lp, body=body, labels=labels, issues={3: ("kind/bug",)})
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) is None
 
 
-# The linked issue has no kind, then two kinds, then only kind/support, which is not one of the five. Each fails.
+# `/kind bug` inside a sentence, a `/remove-kind` line and a bare `/kind` set no kind, so the copy still happens.
+@pytest.mark.parametrize("extra", ["Say /kind bug in a comment to set it.", "/remove-kind bug", "/kind"])
+def test_kind_to_copy_ignores_text_that_sets_no_kind(lp: ModuleType, extra: str) -> None:
+    api = api_with_pr(lp, body=f"Fixes #3\n{extra}\n", labels=(), issues={3: ("kind/bug",)})
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) == lp.Copied("kind/bug", 3)
+
+
+# The description fixes nothing, only says `Part of #3`, or fixes two issues. None of them names one issue to copy from.
+@pytest.mark.parametrize("body", ["no link here", "Part of #3", "Fixes #3\nFixes #4", "Fixes #3 and closes #4"])
+def test_kind_to_copy_needs_exactly_one_fixed_issue(lp: ModuleType, body: str) -> None:
+    api = api_with_pr(lp, body=body, labels=(), issues={3: ("kind/bug",), 4: ("kind/bug",)})
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) is None
+
+
+# `Fixes #3` beside `Part of #4`. Only the fixed issue counts, so kind/bug is copied from #3 and #4's kind is not read.
+def test_kind_to_copy_does_not_count_part_of(lp: ModuleType) -> None:
+    api = api_with_pr(lp, body="Part of #4\nFixes #3", labels=(), issues={3: ("kind/bug",), 4: ("kind/feature",)})
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) == lp.Copied("kind/bug", 3)
+
+
+# The fixed number does not exist, then is a pull request that has a kind. Neither is an issue to copy from.
+def test_kind_to_copy_needs_an_issue(lp: ModuleType) -> None:
+    api = api_with_pr(lp, body="Fixes #3", labels=(), issues={})
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) is None
+    api.routes["/issues/3"] = {"labels": [{"name": "kind/bug"}], "pull_request": {"url": "x"}}
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) is None
+
+
+# The fixed issue has no kind, then two kinds, then only kind/support, which is not one of the six. Nothing is copied.
 @pytest.mark.parametrize("labels", [(), ("kind/bug", "kind/feature"), ("kind/support",)])
-def test_check_issue_needs_exactly_one_kind_on_the_issue(lp: ModuleType, labels: tuple[str, ...]) -> None:
-    problems = lp.check_issue(["kind/bug"], [lp.Link(3, False)], {3: lp.Issue(3, labels, False)})
-    assert len(problems) == 1 and problems[0].startswith("#3 needs exactly one of kind/feature")
-
-
-# A kind/cleanup PR against a kind/feature issue. `Fixes` must match and fails. `Part of` may differ and passes.
-def test_check_issue_kind_must_match_only_when_fixing(lp: ModuleType) -> None:
-    issue = {3: lp.Issue(3, ("kind/feature", "priority/backlog"), False)}
-    fixes = lp.check_issue(["kind/cleanup"], [lp.Link(3, True)], issue)
-    assert len(fixes) == 1 and "`kind/cleanup` and fixes #3, which is `kind/feature`" in fixes[0]
-    assert lp.check_issue(["kind/cleanup"], [lp.Link(3, False)], issue) == []
-    assert lp.check_issue(["kind/feature"], [lp.Link(3, True)], issue) == []
-
-
-# A PR with no kind or two kinds that fixes an issue gets no mismatch message. Its kind problem is reported elsewhere.
-@pytest.mark.parametrize("pr_kinds", [[], ["kind/bug", "kind/cleanup"]])
-def test_check_issue_skips_the_match_without_one_pr_kind(lp: ModuleType, pr_kinds: list[str]) -> None:
-    assert lp.check_issue(pr_kinds, [lp.Link(3, True)], {3: lp.Issue(3, ("kind/feature",), False)}) == []
+def test_kind_to_copy_needs_one_kind_on_the_issue(lp: ModuleType, labels: tuple[str, ...]) -> None:
+    api = api_with_pr(lp, body="Fixes #3", labels=(), issues={3: labels})
+    assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) is None
 
 
 # kind/feature with a new e2e test passes. With only a new unit test, or only an altered e2e test, it fails.
@@ -236,8 +264,10 @@ def test_cleanup_cannot_change_source_and_existing_tests(lp: ModuleType) -> None
     assert lp.check_kind("kind/cleanup", classified(lp, SOURCE, NEW_UNIT_TEST)) == []
 
 
-# kind/cleanup fails when a config field is added, changed or removed, and when a report field changes.
-@pytest.mark.parametrize("change", [NEW_FIELD, CHANGED_FIELD, REMOVED_FIELD, REPORT_FIELD])
+# kind/cleanup fails when a config field or a report field is added, changed or removed.
+@pytest.mark.parametrize(
+    "change", [NEW_FIELD, CHANGED_FIELD, REMOVED_FIELD, NEW_REPORT_FIELD, REPORT_FIELD, REMOVED_REPORT_FIELD]
+)
 def test_cleanup_cannot_touch_a_schema_field(lp: ModuleType, change: tuple[str, str, str]) -> None:
     problems = lp.check_kind("kind/cleanup", classified(lp, change))
     assert len(problems) == 1 and "can't add, change or remove a config or report field" in problems[0]
@@ -261,6 +291,16 @@ def test_api_change_needs_an_existing_field_to_change(lp: ModuleType) -> None:
     assert lp.check_kind("kind/api-change", classified(lp, SOURCE)) != []
 
 
+# kind/deprecation passes when an existing field changes, as marking it deprecated does, and when no field moves.
+# Removing a config field or a report field fails and names the field: the old spelling has to keep working.
+def test_deprecation_cannot_remove_a_field(lp: ModuleType) -> None:
+    assert lp.check_kind("kind/deprecation", classified(lp, CHANGED_FIELD)) == []
+    assert lp.check_kind("kind/deprecation", classified(lp, SOURCE)) == []
+    for change, name in ((REMOVED_FIELD, f"{CONFIG}::C::b"), (REMOVED_REPORT_FIELD, "inference_perf/reportgen/x.py::R::b")):
+        problems = lp.check_kind("kind/deprecation", classified(lp, change))
+        assert len(problems) == 1 and f"removes `{name}`, which is `kind/api-change`" in problems[0]
+
+
 # A config field change, a report field change and an altered test each need a release note, and the message says why.
 @pytest.mark.parametrize(
     ("change", "reason"),
@@ -281,6 +321,16 @@ def test_release_note_is_not_required_for_other_changes(lp: ModuleType) -> None:
     assert lp.check_release_note("", classified(lp, SOURCE, NEW_UNIT_TEST)) == []
 
 
+# A source change with a new test needs no release note as kind/bug. As kind/deprecation it does, and the message
+# asks for the replacement and the removal release. A block with text satisfies it.
+def test_deprecation_always_needs_a_release_note(lp: ModuleType) -> None:
+    c = classified(lp, SOURCE, NEW_UNIT_TEST)
+    assert lp.check_release_note("Part of #1", c, "kind/bug") == []
+    problems = lp.check_release_note("Part of #1", c, "kind/deprecation")
+    assert len(problems) == 1 and "names the replacement and the release that removes the old one" in problems[0]
+    assert lp.check_release_note("```release-note\nUse `y`. `x` goes in v2.0.0.\n```", c, "kind/deprecation") == []
+
+
 # A workflow change beside a source change fails the land-alone rule. The workflow alone, or the source alone, passes.
 def test_gate_changes_land_alone(lp: ModuleType) -> None:
     workflow = (".github/workflows/x.yml", "a\n", "b\n")
@@ -297,17 +347,32 @@ def test_gate_changes_land_alone(lp: ModuleType) -> None:
 )
 def test_find_problems_wants_exactly_one_kind(lp: ModuleType, labels: tuple[str, ...], message: str) -> None:
     pr = lp.PullRequest(7, "Part of #1", labels, "b", "h")
-    problems = lp.find_problems(pr, [lp.Link(1, False)], {1: lp.Issue(1, ("kind/bug",), False)}, classified(lp, SOURCE))
+    problems = lp.find_problems(pr, classified(lp, SOURCE))
     assert len(problems) == 1 and problems[0].startswith(message)
 
 
-# A kind/cleanup PR that changes a workflow and a doc together. Its kind and issue are fine, so the one problem
+# A kind/cleanup PR that changes a workflow and a doc together. Its kind is fine, so the one problem
 # find_problems returns is the land-alone rule.
 def test_find_problems_includes_the_gate_rule(lp: ModuleType) -> None:
     pr = lp.PullRequest(7, "Part of #1", ("kind/cleanup",), "b", "h")
     c = classified(lp, (".github/workflows/x.yml", None, "a\n"), ("docs/a.md", None, "a\n"))
-    problems = lp.find_problems(pr, [lp.Link(1, False)], {1: lp.Issue(1, ("kind/bug",), False)}, c)
+    problems = lp.find_problems(pr, c)
     assert len(problems) == 1 and problems[0].startswith("Gate changes land alone.")
+
+
+# A PR with no linked issue at all, labeled kind/cleanup, that adds one source file. Linking an issue is optional,
+# so it has no problems.
+def test_find_problems_does_not_ask_for_an_issue(lp: ModuleType) -> None:
+    pr = lp.PullRequest(7, "no link here", ("kind/cleanup",), "b", "h")
+    assert lp.find_problems(pr, classified(lp, NEW_SOURCE)) == []
+
+
+# A kind/deprecation PR with a source change, a new test and no release note. kind/deprecation is one of the six
+# kinds, so the one problem find_problems returns is the release note every deprecation needs.
+def test_find_problems_holds_a_deprecation_to_its_release_note(lp: ModuleType) -> None:
+    pr = lp.PullRequest(7, "Part of #1", ("kind/deprecation",), "b", "h")
+    problems = lp.find_problems(pr, classified(lp, SOURCE, NEW_UNIT_TEST))
+    assert len(problems) == 1 and problems[0].startswith("`kind/deprecation` needs a `release-note` block")
 
 
 # Six names with a limit of five: the first five are shown in backticks and the rest is counted.
@@ -462,6 +527,31 @@ def test_decide_with_nothing_to_do(lp: ModuleType) -> None:
     assert (outcome.add, outcome.remove, outcome.problems) == ([], [], [])
 
 
+# PR #7 with no kind, which says `Fixes #3` and adds one doc. #3 is kind/bug. Returns a fake API holding both.
+def api_with_unlabeled_pr_fixing_a_bug(lp: ModuleType) -> FakeApi:
+    return api_with_pr(lp, body="Fixes #3", labels=(), files=(file_entry("docs/a.md", "added"),), issues={3: ("kind/bug",)})
+
+
+# That PR on the run its opening starts. decide adds kind/bug ahead of the diff label, holds the PR to it (a bug fix
+# with no test fails), and the comment says where the kind came from. decide itself writes nothing.
+def test_decide_copies_the_kind_when_the_pr_opens(lp: ModuleType) -> None:
+    api = api_with_unlabeled_pr_fixing_a_bug(lp)
+    outcome = lp.decide(api, REPO, 7, opened=True)
+    assert outcome.add == ["kind/bug", "purely-additive"]
+    assert outcome.problems == ["`kind/bug` needs a new or changed test that fails without the fix."]
+    assert "Copied `kind/bug` from #3, which this PR fixes." in outcome.comment
+    assert api.sent == []
+
+
+# The same PR on any later run. Nothing is copied: the one problem is the missing kind, and the comment says
+# nothing about a copy.
+def test_decide_copies_nothing_after_the_pr_opened(lp: ModuleType) -> None:
+    outcome = lp.decide(api_with_unlabeled_pr_fixing_a_bug(lp), REPO, 7)
+    assert outcome.add == ["purely-additive"]
+    assert len(outcome.problems) == 1 and outcome.problems[0].startswith("No kind.")
+    assert "Copied" not in outcome.comment
+
+
 # An outcome that adds two labels, removes one and has no comment on the PR yet. apply posts the labels in one
 # call, deletes the stale one with its slash escaped, and creates the comment.
 def test_apply_writes_labels_and_a_new_comment(lp: ModuleType) -> None:
@@ -528,24 +618,16 @@ def api_with_two_open_prs(lp: ModuleType) -> FakeApi:
 # A pull request event picks that one PR and its problems fail the run. So does --pr.
 def test_targets_for_a_pull_request(lp: ModuleType, tmp_path: Path) -> None:
     api = api_with_two_open_prs(lp)
-    args = lp.argparse.Namespace(pr=None, issue=None, event=event_file(tmp_path, {"pull_request": {"number": 8}}))
-    assert lp.targets(api, REPO, args) == ([8], True)
-    assert lp.targets(api, REPO, lp.argparse.Namespace(pr=7, issue=None, event=None)) == ([7], True)
+    args = lp.argparse.Namespace(pr=None, event=event_file(tmp_path, {"pull_request": {"number": 8}}))
+    assert lp.targets(api, args) == ([8], True)
+    assert lp.targets(api, lp.argparse.Namespace(pr=7, event=None)) == ([7], True)
 
 
-# An issue event for #2 picks only the open PR that links #2, and that sweep never fails the run. So does --issue.
-def test_targets_for_an_issue(lp: ModuleType, tmp_path: Path) -> None:
-    api = api_with_two_open_prs(lp)
-    args = lp.argparse.Namespace(pr=None, issue=None, event=event_file(tmp_path, {"issue": {"number": 2}}))
-    assert lp.targets(api, REPO, args) == ([8], False)
-    assert lp.targets(api, REPO, lp.argparse.Namespace(pr=None, issue=1, event=None)) == ([7], False)
-
-
-# A manual run has neither a pull request nor an issue in its payload. It sweeps every open PR and never fails.
+# A manual run has no pull request in its payload. It sweeps every open PR and never fails.
 def test_targets_for_a_manual_run(lp: ModuleType, tmp_path: Path) -> None:
     api = api_with_two_open_prs(lp)
-    args = lp.argparse.Namespace(pr=None, issue=None, event=event_file(tmp_path, {"inputs": None}))
-    assert lp.targets(api, REPO, args) == ([7, 8], False)
+    args = lp.argparse.Namespace(pr=None, event=event_file(tmp_path, {"inputs": None}))
+    assert lp.targets(api, args) == ([7, 8], False)
 
 
 # main on a PR that meets its conditions exits 0, writes its comment and prints "ok".
@@ -556,34 +638,73 @@ def test_main_passes_a_clean_pr(lp: ModuleType, capsys: pytest.CaptureFixture[st
     assert capsys.readouterr().out.splitlines()[0] == "#7: ok"
 
 
-# main on a PR with no linked issue exits 1 and prints the problem. With --dry-run it still exits 1 and writes nothing.
+# main on a PR with no kind exits 1 and prints the problem. With --dry-run it still exits 1 and writes nothing.
 def test_main_fails_a_pr_with_problems(lp: ModuleType, capsys: pytest.CaptureFixture[str]) -> None:
-    api = api_with_pr(lp, body="no link here", files=(file_entry("docs/a.md", "added"),))
+    api = api_with_pr(lp, labels=(), files=(file_entry("docs/a.md", "added"),))
     assert lp.main(["--repo", REPO, "--pr", "7", "--dry-run"], api) == 1
     assert api.sent == []
     out = capsys.readouterr().out
-    assert "#7: conditions not met" in out and "add label purely-additive" in out and "problem: No linked issue." in out
+    assert "#7: conditions not met" in out and "add label purely-additive" in out and "problem: No kind." in out
     assert lp.main(["--repo", REPO, "--pr", "7"], api) == 1
     assert api.sent != []
 
 
-# The same failing PR reached through an issue sweep. Its comment is refreshed but the run exits 0,
-# because a sweep only fails on the PR that started it.
+# The same failing PR reached through a manual sweep. Its labels are refreshed but the run exits 0,
+# because only a run started by one PR fails on that PR's problems.
 def test_main_sweep_does_not_fail_on_problems(lp: ModuleType) -> None:
     api = api_with_pr(lp, body="Part of #1", labels=(), files=(file_entry("docs/a.md", "added"),))
     api.routes["/pulls?state=open"] = [{"number": 7, "body": "Part of #1"}]
-    assert lp.main(["--repo", REPO, "--issue", "1"], api) == 0
+    assert lp.main(["--repo", REPO], api) == 0
     assert ("POST", "/issues/7/labels", {"labels": ["purely-additive"]}) in api.sent
 
 
-# A sweep over PR #7, which loads, and PR #8, whose API calls fail. #7 is still processed and the run exits 2.
+# A sweep over PR #7, which loads, and PR #8, whose API calls fail. #7 is still processed and the run exits 2,
+# whichever of the two comes first.
 def test_main_reports_an_api_error_and_carries_on(lp: ModuleType, capsys: pytest.CaptureFixture[str]) -> None:
     api = api_with_two_open_prs(lp)
-    assert lp.main(["--repo", REPO, "--issue", "2"], api) == 2
-    assert "#8: GitHub API 404" in capsys.readouterr().err
+    assert lp.main(["--repo", REPO], api) == 2
+    captured = capsys.readouterr()
+    assert "#8: GitHub API 404" in captured.err and "#7: ok" in captured.out
     api.routes["/pulls?state=open"] = [{"number": 8, "body": "Part of #1"}, {"number": 7, "body": "Part of #1"}]
-    assert lp.main(["--repo", REPO, "--issue", "1"], api) == 2
+    assert lp.main(["--repo", REPO], api) == 2
     assert "#7: ok" in capsys.readouterr().out
+
+
+# PR #7 has no kind, says `Fixes #3` and adds one doc. #3 is kind/documentation. Returns a fake API holding both
+# and listing #7 as the one open PR.
+def api_with_unlabeled_pr_fixing_a_doc_issue(lp: ModuleType) -> FakeApi:
+    api = api_with_pr(
+        lp, body="Fixes #3", labels=(), files=(file_entry("docs/a.md", "added"),), issues={3: ("kind/documentation",)}
+    )
+    api.routes["/pulls?state=open"] = [{"number": 7, "body": "Fixes #3"}]
+    return api
+
+
+# The `opened` event for that PR. main copies kind/documentation in the same call as the diff label, and with
+# that kind the PR meets its conditions, so the run exits 0.
+def test_main_copies_the_kind_on_the_opened_event(lp: ModuleType, tmp_path: Path) -> None:
+    api = api_with_unlabeled_pr_fixing_a_doc_issue(lp)
+    event = event_file(tmp_path, {"action": "opened", "pull_request": {"number": 7}})
+    assert lp.main(["--repo", REPO, "--event", event], api) == 0
+    assert ("POST", "/issues/7/labels", {"labels": ["kind/documentation", "purely-additive"]}) in api.sent
+
+
+# The same PR on every other pull request event, and through --pr. None is the PR opening, so no kind is copied:
+# only the diff label is added and the run exits 1 for the missing kind.
+@pytest.mark.parametrize("action", ["reopened", "synchronize", "edited", "labeled", "unlabeled", None])
+def test_main_copies_no_kind_after_the_pr_opened(lp: ModuleType, tmp_path: Path, action: str | None) -> None:
+    api = api_with_unlabeled_pr_fixing_a_doc_issue(lp)
+    target = ["--event", event_file(tmp_path, {"action": action, "pull_request": {"number": 7}})] if action else ["--pr", "7"]
+    assert lp.main(["--repo", REPO, *target], api) == 1
+    assert ("POST", "/issues/7/labels", {"labels": ["purely-additive"]}) in api.sent
+
+
+# A payload that says `opened` but names no pull request starts a sweep. A sweep copies no kind onto the PRs it
+# visits: #7 gets only its diff label.
+def test_main_sweep_copies_no_kind(lp: ModuleType, tmp_path: Path) -> None:
+    api = api_with_unlabeled_pr_fixing_a_doc_issue(lp)
+    assert lp.main(["--repo", REPO, "--event", event_file(tmp_path, {"action": "opened"})], api) == 0
+    assert ("POST", "/issues/7/labels", {"labels": ["purely-additive"]}) in api.sent
 
 
 # With no --repo and no GITHUB_REPOSITORY in the environment, main exits with a usage error.
@@ -606,3 +727,11 @@ def test_workflow_is_report_only_and_never_checks_out_pr_code() -> None:
     assert "github.event.pull_request.head" not in text
     assert 'python scripts/label_pr.py --event "$GITHUB_EVENT_PATH"' in text
     assert workflow["name"] not in (workflows / "merge_gate.yml").read_text()
+
+
+# The workflow runs on pull request events, `opened` among them since that is the run that copies a kind, and on
+# a manual sweep. An issue's labels decide nothing about a PR after it opens, so no issue event starts it.
+def test_workflow_runs_on_pull_requests_and_manual_sweeps_only() -> None:
+    triggers = yaml.safe_load((ROOT / ".github" / "workflows" / "pr_category.yml").read_text())[True]
+    assert set(triggers) == {"pull_request_target", "workflow_dispatch"}
+    assert "opened" in triggers["pull_request_target"]["types"]

@@ -18,7 +18,9 @@ commits and the bytes of its changed files. Nothing from the pull request is
 checked out, imported or run, so this is safe under `pull_request_target`.
 scripts/classify_changes.py says what the diff does. This script applies those
 labels, posts the list of names as one comment it keeps up to date, and exits 1
-when the pull request does not meet the conditions in #868.
+when the pull request does not meet the conditions in #868. The kind on the pull
+request is the one it is held to. A pull request that opens without a kind and
+fixes one issue that has one is given that issue's kind, that one time.
 """
 
 import argparse
@@ -29,13 +31,14 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
 import classify_changes as cc
 
-KINDS = ("kind/feature", "kind/bug", "kind/cleanup", "kind/documentation", "kind/api-change")
+KINDS = ("kind/feature", "kind/bug", "kind/deprecation", "kind/api-change", "kind/cleanup", "kind/documentation")
+DEPRECATION = "kind/deprecation"
 DOCS_ROOT = "docs/"
 
 # `Fixes #N` and GitHub's other closing keywords finish the issue. `Part of #N` is one step of several.
@@ -45,6 +48,8 @@ LINK = re.compile(
     re.IGNORECASE,
 )
 RELEASE_NOTE = re.compile(r"```release-note[^\n]*\n(?P<text>.*?)```", re.DOTALL)
+# a `/kind` line in a description is the author stating the kind. prow reads it and sets the label.
+KIND_COMMAND = re.compile(r"^/kind\s+\S", re.MULTILINE)
 
 COMMENT_MARKER = "<!-- pr-category -->"
 COMMENT_AUTHOR = "github-actions[bot]"
@@ -131,6 +136,14 @@ class Issue:
     is_pull_request: bool
 
 
+@dataclass(frozen=True)
+class Copied:
+    """A kind taken from the issue a pull request fixes."""
+
+    kind: str
+    issue: int
+
+
 @dataclass
 class Outcome:
     """What one run decided for one pull request."""
@@ -183,29 +196,6 @@ def shown(names: list[str]) -> str:
     return ", ".join(f"`{name}`" for name in names[:NAMES_SHOWN]) + more
 
 
-def check_issue(pr_kinds: list[str], links: list[Link], issues: dict[int, Issue | None]) -> list[str]:
-    if not links:
-        return ["No linked issue. Put `Fixes #N` or `Part of #N` in the description."]
-    problems = []
-    for link in links:
-        issue = issues.get(link.number)
-        if issue is None:
-            problems.append(f"#{link.number} is not an issue in this repository.")
-            continue
-        if issue.is_pull_request:
-            problems.append(f"#{link.number} is a pull request. Link the issue it works on.")
-            continue
-        issue_kinds = kinds_of(issue.labels)
-        if len(issue_kinds) != 1:
-            problems.append(f"#{link.number} needs exactly one of {', '.join(KINDS)}. Set it on the issue with `/kind`.")
-        elif link.closes and len(pr_kinds) == 1 and pr_kinds != issue_kinds:
-            problems.append(
-                f"This PR is `{pr_kinds[0]}` and fixes #{link.number}, which is `{issue_kinds[0]}`. "
-                "Relabel one of them, or say `Part of` if this PR is one step of several."
-            )
-    return problems
-
-
 def check_kind(kind: str, c: cc.Classification) -> list[str]:
     fields_added = [*c.config_fields.added, *c.report_fields.added]
     fields_changed = [*c.config_fields.altered, *c.config_fields.removed, *c.report_fields.altered, *c.report_fields.removed]
@@ -228,6 +218,12 @@ def check_kind(kind: str, c: cc.Classification) -> list[str]:
         other = [p for p in c.paths if p in c.gate_paths or not (p.startswith(DOCS_ROOT) or p.endswith(".md"))]
         if other:
             return [f"`kind/documentation` only changes `docs/` and Markdown. These are neither: {shown(other)}."]
+    elif kind == DEPRECATION:
+        removed = [*c.config_fields.removed, *c.report_fields.removed]
+        if removed:
+            return [
+                f"`kind/deprecation` keeps the old field working. This PR removes {shown(removed)}, which is `kind/api-change`."
+            ]
     elif kind == "kind/api-change":
         if not fields_changed:
             return [
@@ -237,9 +233,14 @@ def check_kind(kind: str, c: cc.Classification) -> list[str]:
     return []
 
 
-def check_release_note(body: str, c: cc.Classification) -> list[str]:
+def check_release_note(body: str, c: cc.Classification, kind: str = "") -> list[str]:
     if has_release_note(body):
         return []
+    if kind == DEPRECATION:
+        return [
+            "`kind/deprecation` needs a `release-note` block that names the replacement "
+            "and the release that removes the old one."
+        ]
     reasons = []
     if any(label in c.labels for label in ("touches/config-schema", "touches/report-schema")):
         reasons.append("adds, changes or removes a config or report field")
@@ -257,25 +258,31 @@ def check_gates(c: cc.Classification) -> list[str]:
     return []
 
 
-def find_problems(pr: PullRequest, links: list[Link], issues: dict[int, Issue | None], c: cc.Classification) -> list[str]:
+def find_problems(pr: PullRequest, c: cc.Classification) -> list[str]:
     pr_kinds = kinds_of(pr.labels)
-    problems = check_issue(pr_kinds, links, issues)
-    if len(pr_kinds) == 1:
-        problems += check_kind(pr_kinds[0], c)
+    kind = pr_kinds[0] if len(pr_kinds) == 1 else ""
+    if kind:
+        problems = check_kind(kind, c)
     elif pr_kinds:
-        problems.append(f"Pick one kind or split the PR. Found {', '.join(pr_kinds)}.")
+        problems = [f"Pick one kind or split the PR. Found {', '.join(pr_kinds)}."]
     else:
-        problems.append(f"No kind. Add one of {', '.join(KINDS)} with `/kind`.")
-    return problems + check_release_note(pr.body, c) + check_gates(c)
+        problems = [f"No kind. Add one of {', '.join(KINDS)} with `/kind`."]
+    return problems + check_release_note(pr.body, c, kind) + check_gates(c)
 
 
-def render_comment(problems: list[str], c: cc.Classification) -> str:
+def render_comment(problems: list[str], c: cc.Classification, copied: Copied | None = None) -> str:
     # names come from the pull request. a backtick could close the code block and a control
     # character could hide text, so both are dropped before the names are shown.
     report = re.sub(r"[`\x00-\x08\x0b-\x1f\x7f]", "", cc.report(c))
     if len(report) > REPORT_LIMIT:
         report = report[:REPORT_LIMIT] + "\n(cut short)"
     lines = [COMMENT_MARKER, "PR category check. Report-only for now: nothing here blocks a merge.", ""]
+    if copied:
+        lines += [
+            f"Copied `{copied.kind}` from #{copied.issue}, which this PR fixes. "
+            "If the PR is another kind, swap it with `/remove-kind` and `/kind`.",
+            "",
+        ]
     if problems:
         lines += ["To pass:", *(f"{i}. {problem}" for i, problem in enumerate(problems, 1))]
     else:
@@ -339,20 +346,43 @@ def load_changes(api: Api, pr: PullRequest) -> tuple[list[cc.FileChange], list[c
     return files, commits
 
 
-def decide(api: Api, repo: str, number: int) -> Outcome:
-    """Read one pull request and work out its labels, problems and comment. Writes nothing."""
+def kind_to_copy(api: Api, repo: str, pr: PullRequest) -> Copied | None:
+    """The kind of the one issue this pull request fixes, when the pull request states no kind of its own.
+
+    `Part of #N` never counts: a step toward a feature is often a cleanup or a test.
+    """
+    if kinds_of(pr.labels) or KIND_COMMAND.search(pr.body):
+        return None
+    fixed = [link.number for link in find_links(pr.body, repo) if link.closes]
+    if len(fixed) != 1:
+        return None
+    issue = load_issue(api, fixed[0])
+    if issue is None or issue.is_pull_request:
+        return None
+    issue_kinds = kinds_of(issue.labels)
+    return Copied(issue_kinds[0], issue.number) if len(issue_kinds) == 1 else None
+
+
+def decide(api: Api, repo: str, number: int, opened: bool = False) -> Outcome:
+    """Read one pull request and work out its labels, problems and comment. Writes nothing.
+
+    `opened` says this run is the pull request being opened, the one time a kind is copied onto it.
+    """
     pr = load_pr(api, number)
     classification = cc.classify(*load_changes(api, pr))
-    links = find_links(pr.body, repo)
-    issues = {link.number: load_issue(api, link.number) for link in links}
-    problems = find_problems(pr, links, issues, classification)
+    copied = kind_to_copy(api, repo, pr) if opened else None
+    if copied:
+        # hold the pull request to the kind it is about to get
+        pr = replace(pr, labels=(*pr.labels, copied.kind))
+    problems = find_problems(pr, classification)
     wanted, current = set(classification.labels), set(pr.labels)
+    add = [label for label in cc.LABELS if label in wanted - current]
     return Outcome(
         number=number,
         problems=problems,
-        add=[label for label in cc.LABELS if label in wanted - current],
+        add=[copied.kind, *add] if copied else add,
         remove=[label for label in cc.LABELS if label in current - wanted],
-        comment=render_comment(problems, classification),
+        comment=render_comment(problems, classification, copied),
     )
 
 
@@ -387,21 +417,21 @@ def summary(outcome: Outcome) -> str:
     return "\n".join(lines)
 
 
-def targets(api: Api, repo: str, args: argparse.Namespace) -> tuple[list[int], bool]:
+def load_event(args: argparse.Namespace) -> object:
+    event: object = json.loads(Path(args.event).read_text()) if args.event else {}
+    return event
+
+
+def targets(api: Api, args: argparse.Namespace) -> tuple[list[int], bool]:
     """The pull requests to process, and whether their problems fail this run.
 
     A run started by one pull request fails on that pull request's problems. A
-    sweep over other pull requests only refreshes their labels and comments.
+    sweep over every open pull request only refreshes their labels and comments.
     """
-    event: object = json.loads(Path(args.event).read_text()) if args.event else {}
-    pr = args.pr or dig(event, "pull_request", "number")
+    pr = args.pr or dig(load_event(args), "pull_request", "number")
     if isinstance(pr, int):
         return [pr], True
-    numbered = [(n, text(p, "body")) for p in api.get_all("/pulls?state=open") if isinstance(n := dig(p, "number"), int)]
-    issue = args.issue or dig(event, "issue", "number")
-    if isinstance(issue, int):
-        return [n for n, body in numbered if any(link.number == issue for link in find_links(body, repo))], False
-    return [n for n, _ in numbered], False
+    return [n for p in api.get_all("/pulls?state=open") if isinstance(n := dig(p, "number"), int)], False
 
 
 def main(argv: list[str] | None = None, api: Api | None = None) -> int:
@@ -409,8 +439,7 @@ def main(argv: list[str] | None = None, api: Api | None = None) -> int:
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name. Default: $GITHUB_REPOSITORY")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--pr", type=int, help="Check this pull request. Exits 1 when its conditions are not met.")
-    target.add_argument("--issue", type=int, help="Refresh every open pull request that links this issue")
-    target.add_argument("--event", help="Path to a GitHub event payload. Picks the pull request or issue it is about.")
+    target.add_argument("--event", help="Path to a GitHub event payload. Picks the pull request it is about.")
     parser.add_argument("--dry-run", action="store_true", help="Print what would change and write nothing")
     args = parser.parse_args(argv)
     if not args.repo:
@@ -419,13 +448,15 @@ def main(argv: list[str] | None = None, api: Api | None = None) -> int:
 
     failed = errored = False
     try:
-        numbers, fail_on_problems = targets(api, args.repo, args)
+        numbers, fail_on_problems = targets(api, args)
     except ApiError as e:
         print(e, file=sys.stderr)
         return 2
+    # a kind is copied once: on the run that a pull request's `opened` event starts, never on a sweep
+    opened = fail_on_problems and dig(load_event(args), "action") == "opened"
     for number in numbers:
         try:
-            outcome = decide(api, args.repo, number)
+            outcome = decide(api, args.repo, number, opened)
             if not args.dry_run:
                 apply(api, outcome)
         except ApiError as e:
