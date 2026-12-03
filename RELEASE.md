@@ -45,8 +45,9 @@ git push upstream upstream/main:refs/heads/release-vX.Y   # minor branch for fut
 ```
 
 For a patch cut (`vX.Y.Z`, `Z > 0`), cherry-pick fixes onto `release-vX.Y` first and tag that
-branch instead of `main`. Drafting and publishing a release in the GitHub UI creates the same tag
-and triggers the same workflow.
+branch instead of `main`. Push tags from git rather than clicking Publish on a Draft Release in
+the GitHub UI, because publishing in the UI makes the GitHub Release public before release
+verification runs.
 
 ## 3. What the automation does
 
