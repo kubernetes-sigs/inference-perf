@@ -31,15 +31,17 @@ Note that (2) only has teeth because the config models set `extra="forbid"` (see
 stale config would validate cleanly while quietly losing the setting it meant to apply.
 """
 
+import math
+import re
 import subprocess
 import typing
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 import yaml
 
 from inference_perf.config import DataGenType, read_config
@@ -203,3 +205,123 @@ def test_config_yaml_distributions_sample_cleanly(rel_path: str) -> None:
             continue
         draws = sample_values(value, 5, rng, integer=integer)
         assert len(draws) == 5 and np.all(np.isfinite(draws)), f"{rel_path}:{path} produced non-finite draws"
+
+
+class _CatalogFieldSpec(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    min: float
+    max: float
+    mean: float
+    standard_deviation: float
+
+
+class _CatalogConfigJson(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    multi_turn: bool
+    system_prompt: _CatalogFieldSpec
+    number_of_turns: _CatalogFieldSpec
+    input_sequence_length: _CatalogFieldSpec
+    input_sequence_length_per_turn: _CatalogFieldSpec
+    output_sequence_length: _CatalogFieldSpec
+    time_between_turns: _CatalogFieldSpec
+
+
+_LOGNORMAL_CALL_RE = re.compile(r"LogNormal\(\s*([^,\s]+)\s*,\s*([^)\s]+)\s*\)")
+_NORMAL_CALL_RE = re.compile(r"Normal\(\s*([^,\s]+)\s*,\s*([^)\s]+)\s*\)")
+
+# Existing catalog overrides where inference-perf.yaml intentionally caps below config.json max.
+_CATALOG_MAX_OVERRIDES: Dict[Tuple[str, str], float] = {
+    ("code-generation", "tool_call_latency_sec"): 100.0,
+}
+
+
+def _workload_catalog_conversation_replay_dirs() -> List[str]:
+    catalog_root = REPO_ROOT / "workload-catalog"
+    found: List[str] = []
+    for entry in sorted(catalog_root.iterdir()):
+        if not entry.is_dir():
+            continue
+        cfg_yaml = entry / "inference-perf.yaml"
+        cfg_json = entry / "config.json"
+        if not (cfg_yaml.exists() and cfg_json.exists()):
+            continue
+        cfg = read_config(str(cfg_yaml))
+        if cfg.data.conversation_replay is not None:
+            found.append(entry.name)
+    return found
+
+
+CATALOG_CONVERSATION_REPLAY = _workload_catalog_conversation_replay_dirs()
+
+
+def test_workload_catalog_conversation_replay_discovered() -> None:
+    """Guard against catalog moment verification silently skipping entries."""
+    assert len(CATALOG_CONVERSATION_REPLAY) >= 6
+
+
+@pytest.mark.parametrize("catalog_name", CATALOG_CONVERSATION_REPLAY)
+def test_workload_catalog_expressions_match_config_json(catalog_name: str) -> None:
+    """Every migrated workload-catalog expression matches its config.json moments and bounds."""
+    entry_dir = REPO_ROOT / "workload-catalog" / catalog_name
+    spec = _CatalogConfigJson.model_validate_json((entry_dir / "config.json").read_text())
+    cfg = read_config(str(entry_dir / "inference-perf.yaml"))
+    cr = cfg.data.conversation_replay
+    assert cr is not None
+
+    assert cr.shared_system_prompt_len == spec.system_prompt.mean
+
+    field_pairs: List[Tuple[str, Optional[Union[int, float, str]], _CatalogFieldSpec]] = [
+        ("turns_per_conversation", cr.turns_per_conversation, spec.number_of_turns),
+        ("output_tokens_per_turn", cr.output_tokens_per_turn, spec.output_sequence_length),
+    ]
+    if spec.multi_turn:
+        field_pairs.extend(
+            [
+                ("dynamic_system_prompt_len", cr.dynamic_system_prompt_len, spec.input_sequence_length),
+                ("input_tokens_per_turn", cr.input_tokens_per_turn, spec.input_sequence_length_per_turn),
+                ("tool_call_latency_sec", cr.tool_call_latency_sec, spec.time_between_turns),
+            ]
+        )
+    else:
+        field_pairs.append(("input_tokens_per_turn", cr.input_tokens_per_turn, spec.input_sequence_length))
+
+    for field_name, value, target in field_pairs:
+        assert value is not None, f"{catalog_name}.{field_name} is missing"
+        expected_max = _CATALOG_MAX_OVERRIDES.get((catalog_name, field_name), target.max)
+
+        if isinstance(value, (int, float)):
+            assert math.isclose(float(value), target.mean, rel_tol=1e-9), (
+                f"{catalog_name}.{field_name}: fixed value {value} != {target.mean}"
+            )
+            continue
+
+        lo, hi = value_bounds(value)
+        assert math.isclose(lo, target.min, rel_tol=1e-9) and math.isclose(hi, expected_max, rel_tol=1e-9), (
+            f"{catalog_name}.{field_name}: bounds {(lo, hi)} != {(target.min, expected_max)}"
+        )
+
+        if lognormal := _LOGNORMAL_CALL_RE.search(value):
+            mu, sigma = float(lognormal.group(1)), float(lognormal.group(2))
+            implied_mean = math.exp(mu + sigma**2 / 2.0)
+            implied_std = implied_mean * math.sqrt(math.expm1(sigma**2))
+            assert math.isclose(implied_mean, target.mean, rel_tol=0.002), (
+                f"{catalog_name}.{field_name}: LogNormal({mu}, {sigma}) mean {implied_mean:.3f} != {target.mean}"
+            )
+            assert math.isclose(implied_std, target.standard_deviation, rel_tol=0.002), (
+                f"{catalog_name}.{field_name}: LogNormal({mu}, {sigma}) std {implied_std:.3f} != {target.standard_deviation}"
+            )
+        elif normal := _NORMAL_CALL_RE.search(value):
+            mean, std = float(normal.group(1)), float(normal.group(2))
+            assert math.isclose(mean, target.mean, rel_tol=1e-9), (
+                f"{catalog_name}.{field_name}: Normal mean {mean} != {target.mean}"
+            )
+            assert math.isclose(std, target.standard_deviation, rel_tol=1e-9), (
+                f"{catalog_name}.{field_name}: Normal std {std} != {target.standard_deviation}"
+            )
+        elif "Uniform(" in value:
+            # Uniform bounds were already verified above.
+            pass
+        else:
+            pytest.fail(f"{catalog_name}.{field_name}: unrecognized distribution expression {value!r}")

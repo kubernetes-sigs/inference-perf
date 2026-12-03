@@ -16,8 +16,8 @@ data:
     tool_loop_depth: "floor(Uniform(0, 2) + 1/2)"
     tool_catalog_size_per_agent: 10
     max_events_per_session: 512
-    input_tokens_per_turn: "floor(Min(Max(LogNormal(5.768, 0.668), 100), 4000) + 1/2)"
-    output_tokens_per_turn: "floor(Min(Max(LogNormal(5.58, 1.127), 10), 3000) + 1/2)"
+    input_tokens_per_turn: "floor(Min(Max(LogNormal(5.768, 0.668), 100), 4000) + 1/2)"  # lognormal: mean=400, std_dev=300
+    output_tokens_per_turn: "floor(Min(Max(LogNormal(5.58, 1.127), 10), 3000) + 1/2)"  # lognormal: mean=500, std_dev=800
     tool_call_latency_sec: 1.0
     user_think_time_sec: 2.0
 load:

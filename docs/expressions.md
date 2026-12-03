@@ -46,6 +46,16 @@ their old sampler used, so a `uniform` there stays `floor(Uniform(min, max) + 1/
 `min`. Same seed, same config gives the same draws run after run; the draws differ from those the block
 produced before it was compiled this way.
 
+`LogNormal(mu, sigma)` takes the underlying normal's parameters rather than the target lognormal's `mean` and `std_dev`. To convert a desired unclipped `(mean, std_dev)` into `(mu, sigma)`:
+
+```text
+sigma_sq = log(1 + (std_dev / mean)**2)
+sigma    = sqrt(sigma_sq)
+mu       = log(mean) - sigma_sq / 2
+```
+
+For `data.input_distribution` and `data.output_distribution`, the legacy sampler shifted by `min`, so substitute `mean - min` for `mean` above and add `min` back (`min + LogNormal(mu, sigma)`). For `skew_normal`, the Azzalini two-normal coefficients are `delta = skew / sqrt(1 + skew**2)` and `sqrt(1 - delta**2)`.
+
 ## Grammar
 
 | Element | Examples | Notes |
