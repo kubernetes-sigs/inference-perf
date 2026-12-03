@@ -8,8 +8,8 @@ WORKDIR /workspace
 # This ensures we don't run the nix develop too often.
 COPY flake.nix flake.lock pyproject.toml pdm.lock .
 
-# Build Nix shell and install all dev PDM dependencies.
-RUN nix develop path:///workspace -c pdm sync -d
+# Build Nix shell and install dev PDM dependencies plus the optional distributed extra.
+RUN nix develop path:///workspace -c pdm sync -d -G distributed
 
 # Copy the actual module and E2E tests, then install self.
 # This is what will be edited during development, so we run it last.
