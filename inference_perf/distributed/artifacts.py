@@ -134,8 +134,8 @@ class CompactRequestRecord:
     labels: dict[str, str] = field(default_factory=dict)
 
     def to_json_line(self) -> bytes:
-        """Encode as a single compact UTF-8 JSON line."""
-        return (json.dumps(asdict(self), separators=(",", ":")) + "\n").encode("utf-8")
+        """Encode as a single compact UTF-8 JSON line without dataclasses.asdict deepcopy overhead."""
+        return (json.dumps(self.__dict__, separators=(",", ":")) + "\n").encode("utf-8")
 
     @classmethod
     def from_json_line(cls, raw: str) -> "CompactRequestRecord":
@@ -399,6 +399,48 @@ class ClosedArtifactChunk:
     streamed_via_rpc: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class SealedChunkBuffer:
+    """Immutable raw JSONL snapshot handed off to background C gzip/SHA-256 compression."""
+
+    raw_bytes: bytes
+    chunk_id: str
+    stage_id: int
+    worker_rank: int
+    record_count: int
+    relative_path: str
+    output_dir: Optional[Path]
+    compresslevel: int
+
+
+def compress_sealed_chunk(sealed: SealedChunkBuffer) -> ClosedArtifactChunk:
+    """Compress a sealed JSONL buffer with zlib, hash with SHA-256, and optionally persist atomically.
+
+    Intended to run off the event loop in a single-thread executor: zlib compression,
+    OpenSSL SHA-256 hashing, and filesystem writes release the CPython GIL so mid-stage
+    chunk flushes do not stall HTTP/SSE dispatch pacing.
+    """
+    compressed = gzip.compress(sealed.raw_bytes, compresslevel=sealed.compresslevel)
+    digest = hashlib.sha256(compressed).hexdigest()
+    if sealed.output_dir is not None:
+        target = sealed.output_dir / sealed.relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_target = target.with_suffix(".gz.tmp")
+        tmp_target.write_bytes(compressed)
+        tmp_target.replace(target)
+    return ClosedArtifactChunk(
+        chunk_id=sealed.chunk_id,
+        stage_id=sealed.stage_id,
+        worker_rank=sealed.worker_rank,
+        sha256=digest,
+        byte_size=len(compressed),
+        record_count=sealed.record_count,
+        relative_path=sealed.relative_path,
+        compressed_bytes=b"" if sealed.output_dir is not None else compressed,
+        streamed_via_rpc=sealed.output_dir is None,
+    )
+
+
 class GzipChunkWriter:
     """Buffers compact request records and flushes closed, digest-verified gzip chunks."""
 
@@ -412,6 +454,7 @@ class GzipChunkWriter:
         max_interval_sec: float = 10.0,
         output_dir: Optional[Path] = None,
         on_chunk_closed: Optional[Callable[[ClosedArtifactChunk], None]] = None,
+        compresslevel: int = 1,
     ) -> None:
         self.run_id = run_id
         self.stage_id = stage_id
@@ -420,6 +463,7 @@ class GzipChunkWriter:
         self.max_interval_sec = max_interval_sec
         self.output_dir = output_dir
         self._on_chunk_closed = on_chunk_closed
+        self.compresslevel = compresslevel
 
         self._buffer = bytearray()
         self._buffered_count = 0
@@ -427,49 +471,59 @@ class GzipChunkWriter:
         self._chunk_seq = 0
         self.closed_chunks: list[ClosedArtifactChunk] = []
 
-    def append(self, record: CompactRequestRecord) -> Optional[ClosedArtifactChunk]:
-        """Append one record; flushes and returns a closed chunk when thresholds trigger."""
+    def append_and_seal(self, record: CompactRequestRecord) -> Optional[SealedChunkBuffer]:
+        """Append one record and return a sealed raw buffer when flush thresholds trigger."""
         self._buffer.extend(record.to_json_line())
         self._buffered_count += 1
         now = time.monotonic()
         if self._buffered_count >= self.max_records or (now - self._last_flush_mono) >= self.max_interval_sec:
-            return self.flush()
+            return self.seal()
         return None
 
-    def flush(self) -> Optional[ClosedArtifactChunk]:
-        """Close the current buffer as an independent gzip member and reset memory."""
+    def seal(self) -> Optional[SealedChunkBuffer]:
+        """Snapshot the current raw JSONL buffer and reset memory without running gzip."""
         if self._buffered_count == 0:
             return None
-        compressed = gzip.compress(bytes(self._buffer), compresslevel=6)
-        digest = hashlib.sha256(compressed).hexdigest()
         chunk_id = f"stage{self.stage_id}_w{self.worker_rank}_{self._chunk_seq:06d}"
         rel_path = f"chunks/worker_{self.worker_rank}/{chunk_id}.jsonl.gz"
         self._chunk_seq += 1
-
-        if self.output_dir is not None:
-            target = self.output_dir / rel_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp_target = target.with_suffix(".gz.tmp")
-            tmp_target.write_bytes(compressed)
-            tmp_target.replace(target)
-
-        chunk = ClosedArtifactChunk(
+        sealed = SealedChunkBuffer(
+            raw_bytes=bytes(self._buffer),
             chunk_id=chunk_id,
             stage_id=self.stage_id,
             worker_rank=self.worker_rank,
-            sha256=digest,
-            byte_size=len(compressed),
             record_count=self._buffered_count,
             relative_path=rel_path,
-            compressed_bytes=b"" if self.output_dir is not None else compressed,
-            streamed_via_rpc=self.output_dir is None,
+            output_dir=self.output_dir,
+            compresslevel=self.compresslevel,
         )
         self._buffer.clear()
         self._buffered_count = 0
         self._last_flush_mono = time.monotonic()
+        return sealed
+
+    def record_closed_chunk(self, chunk: ClosedArtifactChunk) -> None:
+        """Record a completed chunk and invoke any registered close callback."""
         self.closed_chunks.append(chunk)
         if self._on_chunk_closed is not None:
             self._on_chunk_closed(chunk)
+
+    def append(self, record: CompactRequestRecord) -> Optional[ClosedArtifactChunk]:
+        """Append one record; synchronously flushes and returns a closed chunk when thresholds trigger."""
+        sealed = self.append_and_seal(record)
+        if sealed is None:
+            return None
+        chunk = compress_sealed_chunk(sealed)
+        self.record_closed_chunk(chunk)
+        return chunk
+
+    def flush(self) -> Optional[ClosedArtifactChunk]:
+        """Close the current buffer as an independent gzip member and reset memory."""
+        sealed = self.seal()
+        if sealed is None:
+            return None
+        chunk = compress_sealed_chunk(sealed)
+        self.record_closed_chunk(chunk)
         return chunk
 
 
