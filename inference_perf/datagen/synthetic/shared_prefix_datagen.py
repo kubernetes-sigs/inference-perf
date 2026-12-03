@@ -267,12 +267,16 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         seen_lens: List[int] = []
 
-        def adjust(current: List[int], current_len: int, target_len: int) -> List[int]:
+        def adjust(current: List[int], current_len: int, target_len: int) -> Optional[List[int]]:
             # Re-tokenizing can merge a token with its neighbour, so appending or trimming
             # n ids can move the count by n+1 and the loop bounces between target-1 and
             # target+1. When a length repeats the tail is the problem: drop it and resample
-            # in its place. The word-start first id is never dropped.
-            stuck = current_len in seen_lens
+            # in its place. The word-start first id is never dropped. A call at the target
+            # length means the text ends in U+FFFD: the tail is resampled the same way, and
+            # a suffix that is only the word-start id has no other candidate.
+            if current_len == target_len and len(current) <= 1:
+                return None
+            stuck = current_len == target_len or current_len in seen_lens
             seen_lens.append(current_len)
             if stuck and len(current) > 1:
                 current = current[:-1]
