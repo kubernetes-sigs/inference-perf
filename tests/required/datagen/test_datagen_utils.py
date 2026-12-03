@@ -441,10 +441,62 @@ def test_sample_suffix_ids_resamples_tail_ending_in_replacement_char() -> None:
 
     ids = generator._sample_suffix_ids(target_len)
 
+    assert tokenizer.partial_char_tokenizer.decode_calls == 2
     text = tokenizer.get_tokenizer().decode(ids)
     assert tokenizer.count_tokens(text) == target_len
     assert not text.endswith("\ufffd")
     assert ids[:-1] == initial[:-1]
+
+
+# Shared-prefix suffix sampler, seed 0, target_len=2, the second sampled id marked as a partial
+# character: a two-id suffix still has a tail to resample, so the sampler does not give up. The
+# suffix counts 2 tokens, keeps the word-start first id and does not end in U+FFFD, after two
+# decodes.
+def test_sample_suffix_ids_resamples_partial_tail_of_two_token_suffix() -> None:
+    valid_token_ids = np.arange(20, 500)
+    word_start_token_ids = np.arange(10, 20)
+    probe = np.random.default_rng(0)
+    first_id = int(probe.choice(word_start_token_ids))
+    initial = [first_id] + random_token_ids(probe, valid_token_ids, 1)
+    tokenizer = PartialCharCustomTokenizer(frozenset({initial[1]}))
+    generator = object.__new__(SharedPrefixDataGenerator)
+    generator.rng = np.random.default_rng(0)
+    generator.tokenizer = tokenizer
+    generator.valid_token_ids = valid_token_ids
+    generator.word_start_token_ids = word_start_token_ids
+
+    ids = generator._sample_suffix_ids(2)
+
+    assert tokenizer.partial_char_tokenizer.decode_calls == 2
+    text = tokenizer.get_tokenizer().decode(ids)
+    assert tokenizer.count_tokens(text) == 2
+    assert not text.endswith("\ufffd")
+    assert ids[0] == first_id
+    assert ids[1] != initial[1]
+
+
+# Shared-prefix suffix sampler, seed 0, target_len=2, the second sampled id re-tokenizing to two
+# tokens: the suffix counts 3, is trimmed to the word-start id alone (1 token, below the target)
+# and must grow again. It returns two ids that count 2 tokens instead of raising ValueError.
+def test_sample_suffix_ids_grows_again_after_trim_to_word_start_id() -> None:
+    valid_token_ids = np.arange(20, 500)
+    word_start_token_ids = np.arange(10, 20)
+    probe = np.random.default_rng(0)
+    first_id = int(probe.choice(word_start_token_ids))
+    initial = [first_id] + random_token_ids(probe, valid_token_ids, 1)
+    tokenizer = SplittingCustomTokenizer(split_ids=frozenset({initial[1]}))
+    generator = object.__new__(SharedPrefixDataGenerator)
+    generator.rng = np.random.default_rng(0)
+    generator.tokenizer = tokenizer
+    generator.valid_token_ids = valid_token_ids
+    generator.word_start_token_ids = word_start_token_ids
+
+    ids = generator._sample_suffix_ids(2)
+
+    assert len(ids) == 2
+    assert ids[0] == first_id
+    assert ids[1] != initial[1]
+    assert tokenizer.count_tokens(tokenizer.get_tokenizer().decode(ids)) == 2
 
 
 # Real gpt2 tokenizer, target_len=16: before the fix seeds 70, 71, 150, 223, 279 and 336 give a
