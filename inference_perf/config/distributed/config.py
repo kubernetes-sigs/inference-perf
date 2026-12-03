@@ -29,6 +29,14 @@ class DistributedRole(Enum):
     WORKER = "worker"
 
 
+def _validate_lease_timing(lease_ttl_sec: float, heartbeat_interval_sec: float) -> None:
+    if lease_ttl_sec <= heartbeat_interval_sec:
+        raise ValueError(
+            f"distributed.lease_ttl_sec ({lease_ttl_sec}) must be greater than "
+            f"distributed.heartbeat_interval_sec ({heartbeat_interval_sec})."
+        )
+
+
 class DistributedConfig(StrictBaseModel):
     """Settings for coordinating load generation across multiple hosts or pods."""
 
@@ -114,9 +122,5 @@ class DistributedConfig(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_lease_timing(self) -> "DistributedConfig":
-        if self.lease_ttl_sec <= self.heartbeat_interval_sec:
-            raise ValueError(
-                f"distributed.lease_ttl_sec ({self.lease_ttl_sec}) must be greater than "
-                f"distributed.heartbeat_interval_sec ({self.heartbeat_interval_sec})."
-            )
+        _validate_lease_timing(self.lease_ttl_sec, self.heartbeat_interval_sec)
         return self
