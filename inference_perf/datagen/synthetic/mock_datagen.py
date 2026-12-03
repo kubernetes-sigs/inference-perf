@@ -21,6 +21,8 @@ from inference_perf.apis import (
     CompletionAPIData,
     EmbeddingsAPIData,
     InferenceAPIData,
+    OllamaChatAPIData,
+    OllamaGenerateAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
 )
@@ -39,6 +41,8 @@ class MockDataGenerator(DataGenerator):
             APIType.Embeddings,
             APIType.Rerank,
             APIType.SGLangGenerate,
+            APIType.OllamaGenerate,
+            APIType.OllamaChat,
         ]
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
@@ -72,6 +76,14 @@ class MockDataGenerator(DataGenerator):
             while True:
                 i += 1
                 yield SGLangGenerateAPIData(prompt=f"1 2 3 {i}")
+        elif self.api_config.type == APIType.OllamaGenerate:
+            while True:
+                i += 1
+                yield OllamaGenerateAPIData(prompt=f"1 2 3 {i}")
+        elif self.api_config.type == APIType.OllamaChat:
+            while True:
+                i += 1
+                yield OllamaChatAPIData(messages=[ChatMessage(role="user", content=f"mock prompt {i}")])
         else:
             raise Exception("Unsupported API type")
 

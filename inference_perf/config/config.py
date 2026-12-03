@@ -32,7 +32,7 @@ from inference_perf.config.loadgen import (
     StandardLoadStage,
     TraceSessionReplayLoadStage,
 )
-from inference_perf.config.metrics import MetricsClientConfig
+from inference_perf.config.metrics import MetricsClientConfig, MetricsClientType
 from inference_perf.config.observability import ObservabilityConfig
 from inference_perf.config.redaction import REDACTED, redact, redacted_credentials
 from inference_perf.config.reportgen import ReportConfig
@@ -279,13 +279,17 @@ class Config(StrictBaseModel):
     def validate_batch_load(self) -> "Config":
         return _validate_batch_load(self)
 
+    @model_validator(mode="after")
+    def validate_ollama_metrics(self) -> "Config":
+        return _validate_ollama_metrics(self)
+
 
 def _validate_batch_load(config: Config) -> Config:
     """Reject the settings a batch run cannot honor.
 
     The Batch API takes completion, chat and embeddings lines, and it answers each line with a whole
     response, so a batch run has no endpoint for the other API types and nothing to stream. Every line
-    names the run's one model, so no LoRA traffic split applies, and the mock server type has no Batch API.
+    names the run's one model, so no LoRA traffic split applies, and the mock and ollama server types have no Batch API.
     Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
     """
     if config.load.type != LoadType.BATCH:
@@ -300,8 +304,23 @@ def _validate_batch_load(config: Config) -> Config:
     if config.load.lora_traffic_split:
         raise ValueError("load.lora_traffic_split is not supported with load.type 'batch'")
     # Refused here rather than when the run starts, after the tokenizer and the data have loaded.
-    if config.server is not None and config.server.type == ModelServerType.MOCK:
-        raise ValueError("load.type 'batch' needs an OpenAI-compatible server.type (vllm, sglang or tgi), not mock")
+    if config.server is not None and config.server.type in (ModelServerType.MOCK, ModelServerType.OLLAMA):
+        raise ValueError(
+            f"load.type 'batch' needs an OpenAI-compatible server.type (vllm, sglang or tgi), not {config.server.type.value}"
+        )
+    return config
+
+
+def _validate_ollama_metrics(config: Config) -> Config:
+    """Reject metrics.type prometheus with server.type ollama.
+
+    Ollama exports no Prometheus metrics, so the run would query nothing and write Prometheus
+    reports holding only defaults. Undecorated for mutation testing, as _validate_batch_load is.
+    """
+    if config.server is None or config.server.type != ModelServerType.OLLAMA:
+        return config
+    if config.metrics is not None and config.metrics.type == MetricsClientType.PROMETHEUS:
+        raise ValueError("metrics.type 'prometheus' is not supported with server.type 'ollama': Ollama exports no metrics")
     return config
 
 

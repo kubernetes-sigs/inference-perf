@@ -26,6 +26,8 @@ from inference_perf.apis import (
     EmbeddingsAPIData,
     InferenceAPIData,
     LazyLoadInferenceAPIData,
+    OllamaChatAPIData,
+    OllamaGenerateAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
 )
@@ -104,7 +106,15 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         self._last_progress_log_time: Optional[float] = None
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Chat, APIType.Embeddings, APIType.Rerank, APIType.SGLangGenerate]
+        return [
+            APIType.Completion,
+            APIType.Chat,
+            APIType.Embeddings,
+            APIType.Rerank,
+            APIType.SGLangGenerate,
+            APIType.OllamaGenerate,
+            APIType.OllamaChat,
+        ]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -185,6 +195,19 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return SGLangGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n % len(self.output_lengths)])
+        elif self.api_config.type == APIType.OllamaGenerate:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return OllamaGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n % len(self.output_lengths)])
+        elif self.api_config.type == APIType.OllamaChat:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return OllamaChatAPIData(
+                messages=[ChatMessage(role="user", content=prompt_text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
         elif self.api_config.type == APIType.Embeddings:
             batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
             start = (n % batch_count) * self.embeddings_batch_size

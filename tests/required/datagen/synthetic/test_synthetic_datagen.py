@@ -23,6 +23,8 @@ from inference_perf.apis import (
     CompletionAPIData,
     EmbeddingsAPIData,
     LazyLoadInferenceAPIData,
+    OllamaChatAPIData,
+    OllamaGenerateAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
 )
@@ -318,3 +320,40 @@ def test_synthetic_datagen_chat_requires_output_distribution() -> None:
             data_config,
             DummyCustomTokenizer(),
         )
+
+
+# Fixed 15-token inputs and 7-token outputs with api.type ollama_generate -> an /api/generate request whose
+# prompt is 15 tokens and whose max_tokens is 7.
+def test_synthetic_datagen_ollama_generate() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=10, max=20, mean=15, std_dev=2, total_count=3),
+        output_distribution=Distribution(type=DistributionType.FIXED, min=5, max=10, mean=7, std_dev=1, total_count=3),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(APIConfig(type=APIType.OllamaGenerate), data_config, tokenizer)
+
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=2))
+
+    assert isinstance(data, OllamaGenerateAPIData)
+    assert tokenizer.count_tokens(data.prompt) == 15
+    assert data.max_tokens == 7
+
+
+# The same distributions with api.type ollama_chat -> an /api/chat request with one 15-token user message
+# and max_tokens 7.
+def test_synthetic_datagen_ollama_chat() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=10, max=20, mean=15, std_dev=2, total_count=3),
+        output_distribution=Distribution(type=DistributionType.FIXED, min=5, max=10, mean=7, std_dev=1, total_count=3),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(APIConfig(type=APIType.OllamaChat), data_config, tokenizer)
+
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=2))
+
+    assert isinstance(data, OllamaChatAPIData)
+    assert len(data.messages) == 1 and data.messages[0].role == "user"
+    assert isinstance(data.messages[0].content, str) and tokenizer.count_tokens(data.messages[0].content) == 15
+    assert data.max_tokens == 7

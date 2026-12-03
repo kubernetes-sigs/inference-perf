@@ -36,6 +36,7 @@ from inference_perf.apis import (
     UnaryResponseMetrics,
 )
 from inference_perf.apis.chat import reasoning_field
+from inference_perf.apis.ollama import output_text as ollama_output_text, reasoning_text as ollama_reasoning_text
 from inference_perf.apis.response_errors import InBandError
 from inference_perf.payloads import Audios, Images, Videos
 from inference_perf.utils.numeric.expression import SERIES
@@ -709,7 +710,10 @@ def summarize_prometheus_metrics(metrics: ModelServerMetrics) -> ResponsesSummar
 
 
 def _chunk_content(data: Any) -> Optional[str]:
-    """Content text from a parsed SSE chunk (chat/completions choices, an Anthropic text delta or a bare text chunk)."""
+    """Content text from a parsed stream chunk.
+
+    Chat/completions choices, an Anthropic text delta, a bare text chunk or an Ollama line.
+    """
     if choices := data.get("choices"):
         delta = choices[0]
         text = delta.get("text") or delta.get("delta", {}).get("content")
@@ -725,6 +729,8 @@ def _chunk_content(data: Any) -> Optional[str]:
     elif isinstance(text := data.get("text"), str) and text:
         # A chunk that is only its new text, as sglang_generate records its chunks.
         return text
+    elif text := ollama_output_text(data):
+        return text
     return None
 
 
@@ -737,7 +743,7 @@ def _extract_chunk_text(chunk_str: str) -> Optional[str]:
 
 
 def _extract_chunk_reasoning(data: dict[str, Any]) -> Optional[str]:
-    """Reasoning text from a parsed SSE chunk: OpenAI-style delta fields or an Anthropic thinking event."""
+    """Reasoning text from a parsed stream chunk: OpenAI-style delta fields, an Anthropic thinking event or an Ollama line."""
     if choices := data.get("choices"):
         delta = choices[0].get("delta") or {}
         return reasoning_field(delta) if isinstance(delta, dict) else None
@@ -750,6 +756,8 @@ def _extract_chunk_reasoning(data: dict[str, Any]) -> Optional[str]:
         block = data.get("content_block") or {}
         if isinstance(block, dict) and block.get("type") == "thinking" and (thinking := block.get("thinking")):
             return str(thinking)
+    elif event_type is None:
+        return ollama_reasoning_text(data)
     return None
 
 
