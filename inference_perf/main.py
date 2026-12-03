@@ -30,6 +30,7 @@ from inference_perf.config import (
     BatchLoadStage,
     Config,
     DataGenType,
+    DistributedRole,
     LoadType,
     MetricsClientType,
     ModelServerType,
@@ -224,6 +225,47 @@ def main_cli() -> None:
     cli_overrides = unflatten_dict(cli_overrides_flat)
 
     config = read_config(args.config_file, cli_overrides)
+
+    # Distributed coordinator / worker dispatch. Kept lazy so standalone runs
+    # never import grpc or initialize gRPC threads before forkserver startup.
+    if config.distributed is not None and config.distributed.role != DistributedRole.STANDALONE:
+        import sys
+
+        if config.distributed.role == DistributedRole.WORKER:
+            from inference_perf.distributed.worker import DistributedWorker
+
+            worker = DistributedWorker(config.distributed)
+            try:
+                asyncio.run(worker.run())
+            except Exception as exc:
+                logger.error("Distributed worker failed: %s", exc)
+                sys.exit(1)
+            return
+
+        if config.distributed.role == DistributedRole.COORDINATOR:
+            from inference_perf.distributed.coordinator import DistributedCoordinator
+
+            coordinator = DistributedCoordinator(config)
+            try:
+                result = asyncio.run(coordinator.run())
+            except Exception as exc:
+                logger.error("Distributed coordinator failed: %s", exc)
+                sys.exit(1)
+            for report in result.reports:
+                if report.name == "summary_lifecycle_metrics":
+                    print("=== START_SUMMARY ===")
+                    print(json.dumps(report.contents, indent=2))
+                    print("=== END_SUMMARY ===")
+                elif report.name.startswith("stage_") and report.name.endswith("_lifecycle_metrics"):
+                    try:
+                        stage_id = report.name.split("_")[1]
+                        print(f"=== START_STAGE_{stage_id} ===")
+                        print(json.dumps(report.contents, indent=2))
+                        print(f"=== END_STAGE_{stage_id} ===")
+                    except Exception:
+                        pass
+            print_summary_table(result.reports)
+            return
 
     # Set stage rates to high values if using concurrent load type
     if config.load.type == LoadType.CONCURRENT:
