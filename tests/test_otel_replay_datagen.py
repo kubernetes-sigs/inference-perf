@@ -62,7 +62,11 @@ from inference_perf.datagen.replay.replay_graph_session_datagen import (
     SessionInferenceInfo,
     WorkerSessionTracker,
 )
-from inference_perf.config.datagen.replay import BadToolCallHandling, OTelTraceReplayConfig, ToolChoiceMode
+from inference_perf.config.datagen.replay import (
+    BadToolCallHandling,
+    OTelTraceReplayConfig,
+    ToolChoiceMode,
+)
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
     build_graph,
@@ -2232,6 +2236,22 @@ class TestWorkerSessionEviction:
         datas[1].on_completion(info)
         assert not self._session_is_resident(gen, "s", 0), "session not evicted after all events completed"
         assert "s" not in gen.worker_tracker._drained_events
+
+    # Eviction removes the finish reason alongside the output so a reused
+    # event ID recorded without a stop reason cannot inherit the old one.
+    def test_finish_reason_is_evicted_with_session(self) -> None:
+        gen = _make_generator()
+        gen.initialize_sessions([ReplaySession(session_id="s", source_id="src", session_index=0, graph=_make_simple_graph(1))])
+        event = gen.load_lazy_data(gen.get_session_events(0)[0])
+        assert isinstance(event, SessionChatCompletionAPIData)
+        registry = gen.output_registry
+        registry.record(event.event_id, "", [], finish_reason="length")
+        assert registry.get_finish_reason_by_event_id(event.event_id) == "length"
+
+        gen.evict_worker_session("s")
+        assert registry.get_finish_reason_by_event_id(event.event_id) is None
+        registry.record(event.event_id, "", [])
+        assert registry.get_finish_reason_by_event_id(event.event_id) is None
 
     def test_evicted_after_failure_and_skips_drain(self) -> None:
         """Root failure + successor skips still drain every event, so the session is freed."""

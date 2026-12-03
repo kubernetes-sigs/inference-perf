@@ -64,6 +64,39 @@ class BadToolCallHandling(str, Enum):
     USE_RECORDED = "use_recorded"
 
 
+class TruncatedOutputHandling(str, Enum):
+    """How to handle a predecessor turn the server stopped for length.
+
+    Replay normally bases `max_tokens` on the recording, with separate
+    overrides such as `override_tool_call_max_tokens`. This policy does not
+    change the budget. A reasoning model can spend it on reasoning and stop with
+    `finish_reason: "length"` before producing the shape the recording had:
+    no visible text, or no tool call where the recording made one. That turn
+    would otherwise enter the successor's history as-is, leaving a recorded
+    `role: tool` result answering a call that was never made, or an empty
+    assistant turn where the recording had a full answer.
+
+    none
+        Default. No mitigation. The truncated message enters the next
+        turn's history unchanged. Use for strict trace fidelity.
+
+    use_recorded
+        When the live turn was length-stopped and lacks the recorded shape,
+        discard it and substitute the recorded assistant message at this
+        slot. The recorded `tool_call_id`s line up with the recorded
+        `role: tool` successor, so the next request is structurally valid
+        and no ID rewrite is needed.
+
+    fail
+        Fail the session with cause `truncated_output`. The successor is not
+        sent and unstarted events are skipped, including parallel branches.
+    """
+
+    NONE = "none"
+    USE_RECORDED = "use_recorded"
+    FAIL = "fail"
+
+
 class ToolChoiceMode(str, Enum):
     """Whether replay injects a `tool_choice` policy on recorded tool-call turns.
 
@@ -271,6 +304,20 @@ class OTelTraceReplayConfig(SessionReplayConfig):
             "(text and tool calls) instead of substituting the live output from "
             "predecessor calls. Dependency timing (waiting for predecessors) is "
             "still enforced. Default False preserves faithful live-output replay."
+        ),
+    )
+    truncated_output_handling: TruncatedOutputHandling = Field(
+        TruncatedOutputHandling.NONE,
+        description=(
+            "How to handle a predecessor turn stopped for length "
+            "(finish_reason 'length', Anthropic stop_reason 'max_tokens') "
+            "whose live message lacks the recorded shape: a recorded tool "
+            "call and no live tool call, or recorded text and no live "
+            "content. none (default): keep the live message. use_recorded: "
+            "substitute the recorded assistant message at the affected slot, "
+            "keeping the recorded tool_call_id linkage intact. fail: fail "
+            "the session with cause truncated_output. Malformed tool-call "
+            "arguments are handled separately by bad_tool_call_handling."
         ),
     )
     attribute_to_header_map: Optional[Dict[str, str]] = Field(None, description="Map OTel span attributes to HTTP headers")

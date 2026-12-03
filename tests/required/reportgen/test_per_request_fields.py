@@ -39,6 +39,7 @@ from inference_perf.config import (
     StandardLoadStage,
     StorageConfigBase,
 )
+from inference_perf.datagen.replay.replay_graph_session_datagen import SessionInferenceInfo
 from inference_perf.metrics.request_collector import LocalRequestMetricCollector
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import (
@@ -85,6 +86,20 @@ def test_per_request_fields_default_preserves_full_report_shape() -> None:
     assert entry["response"] == "raw response"
     assert entry["info"]["response_metrics"]["response_chunks"] == ['{"choices": [{"text": "hello"}]}']
     assert entry["error"] is None
+
+
+# A live stop reason stays accessible to replay but never appears in the
+# per-request report, including as null for responses that omit it.
+@pytest.mark.parametrize("finish_reason", ["length", None])
+def test_per_request_report_excludes_replay_finish_reason(finish_reason: str | None) -> None:
+    info = SessionInferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=5)), finish_reason=finish_reason)
+    metric = _metric()
+    metric.info = info
+
+    entry = build_per_request_lifecycle_entry(metric, PerRequestFieldsConfig())
+
+    assert info.finish_reason == finish_reason
+    assert "finish_reason" not in entry["info"]
 
 
 def test_per_request_fields_can_omit_top_level_raw_fields() -> None:

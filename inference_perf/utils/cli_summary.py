@@ -414,7 +414,7 @@ def print_session_summary_tables(reports: List[ReportFile]) -> None:
     session_summary_table.add_column("Total Events", justify="right")
     session_summary_table.add_column("Events Completed", justify="right")
     session_summary_table.add_column("Events Cancelled", justify="right")
-    session_summary_table.add_column("Bad Tool Calls Substitutions", justify="right")
+    session_summary_table.add_column("Recorded Substitutions", justify="right")
     # Only when something actually retried: this table already runs 10 columns wide
     # and squeezes headers, so a permanent all-zero column costs real legibility.
     has_retries = any(session_reports[sid].get("total_retry_attempts", 0) for sid in sorted_stages)
@@ -668,7 +668,7 @@ def _build_error_table(
     table.add_column("Stage", justify="right")
     table.add_column(successes_label, justify="right")
     if has_substitutions:
-        table.add_column("Bad Tool Calls Substitutions", justify="right")
+        table.add_column("Recorded Substitutions", justify="right")
     if has_retries:
         # Retries are not an error label: they never go through build_error_counts,
         # so they stay out of failures.count and out of the red error columns.
