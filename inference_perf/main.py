@@ -230,13 +230,26 @@ def main_cli() -> None:
     # never import grpc or initialize gRPC threads before forkserver startup.
     if config.distributed is not None and config.distributed.role != DistributedRole.STANDALONE:
         import sys
+        from typing import Coroutine, TypeVar
+
+        _T = TypeVar("_T")
+
+        def _run_distributed_coro(coro: Coroutine[object, object, _T]) -> _T:
+            if sys.platform != "win32":
+                try:
+                    import uvloop
+
+                    return asyncio.run(coro, loop_factory=uvloop.new_event_loop)
+                except ImportError:
+                    pass
+            return asyncio.run(coro)
 
         if config.distributed.role == DistributedRole.WORKER:
             from inference_perf.distributed.worker import DistributedWorker
 
             worker = DistributedWorker(config.distributed)
             try:
-                asyncio.run(worker.run())
+                _run_distributed_coro(worker.run())
             except Exception as exc:
                 logger.error("Distributed worker failed: %s", exc)
                 sys.exit(1)
@@ -247,7 +260,7 @@ def main_cli() -> None:
 
             coordinator = DistributedCoordinator(config)
             try:
-                result = asyncio.run(coordinator.run())
+                result = _run_distributed_coro(coordinator.run())
             except Exception as exc:
                 logger.error("Distributed coordinator failed: %s", exc)
                 sys.exit(1)
