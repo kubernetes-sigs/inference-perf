@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Verification that committed gRPC stubs match distributed.proto and stay forkserver-safe."""
+"""Verification that the files generated from distributed.proto are current and stay forkserver-safe."""
 
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ import sys
 from inference_perf.distributed.proto.generate import PROTO_DIR, render_generated_files
 
 
-# Regenerates stubs from distributed.proto in memory and compares against committed files.
-# Fails whenever distributed.proto changes without running inference_perf.distributed.proto.generate.
+# Regenerates the descriptor-backed distributed_pb2.py and its .pyi type stub from distributed.proto in a temp
+# directory and compares them against the committed files. Fails whenever distributed.proto changes without
+# running inference_perf.distributed.proto.generate.
 def test_distributed_proto_stubs_in_sync() -> None:
     rendered = render_generated_files()
     for name, expected in rendered.items():
