@@ -194,21 +194,36 @@ def test_kind_to_copy_from_the_one_fixed_issue(lp: ModuleType) -> None:
     assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) == lp.Copied("kind/bug", 3)
 
 
-# The PR already has a kind, or its description has a `/kind` line for prow to apply, with any spacing and even
-# a kind that is not one of the six. The author has said what the PR is, so nothing is copied.
+# The PR already has a kind, or its description has a `/kind` line for prow to apply, in any case, with any
+# horizontal spacing and even a kind that is not one of the six. The author has said what the PR is, so nothing is copied.
 @pytest.mark.parametrize(
     ("body", "labels"),
-    [("Fixes #3", ("kind/cleanup",)), ("Fixes #3\n\n/kind cleanup", ()), ("/kind   flake\nFixes #3\n", ())],
+    [
+        ("Fixes #3", ("kind/cleanup",)),
+        ("Fixes #3\n\n/kind cleanup", ()),
+        ("/kind   flake\nFixes #3\n", ()),
+        ("/KIND bug\nFixes #3\n", ()),
+    ],
 )
 def test_kind_to_copy_leaves_a_stated_kind_alone(lp: ModuleType, body: str, labels: tuple[str, ...]) -> None:
     api = api_with_pr(lp, body=body, labels=labels, issues={3: ("kind/bug",)})
     assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) is None
 
 
-# `/kind bug` inside a sentence, a `/remove-kind` line and a bare `/kind` set no kind, so the copy still happens.
-@pytest.mark.parametrize("extra", ["Say /kind bug in a comment to set it.", "/remove-kind bug", "/kind"])
-def test_kind_to_copy_ignores_text_that_sets_no_kind(lp: ModuleType, extra: str) -> None:
-    api = api_with_pr(lp, body=f"Fixes #3\n{extra}\n", labels=(), issues={3: ("kind/bug",)})
+# `/kind bug` inside a sentence, a `/remove-kind` line, and a bare `/kind` line (at the end or before another line
+# with LF or CRLF) set no kind, so the copy still happens.
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Fixes #3\nSay /kind bug in a comment to set it.\n",
+        "Fixes #3\n/remove-kind bug\n",
+        "Fixes #3\n/kind\n",
+        "/kind\nFixes #3\n",
+        "/kind\r\nFixes #3\r\n",
+    ],
+)
+def test_kind_to_copy_ignores_text_that_sets_no_kind(lp: ModuleType, body: str) -> None:
+    api = api_with_pr(lp, body=body, labels=(), issues={3: ("kind/bug",)})
     assert lp.kind_to_copy(api, REPO, lp.load_pr(api, 7)) == lp.Copied("kind/bug", 3)
 
 
@@ -283,12 +298,18 @@ def test_documentation_only_changes_docs(lp: ModuleType) -> None:
         assert len(problems) == 1 and f"`{path}`" in problems[0]
 
 
-# kind/api-change passes when an existing config or report field is changed or removed. Adding a field is not enough.
-def test_api_change_needs_an_existing_field_to_change(lp: ModuleType) -> None:
-    for change in (CHANGED_FIELD, REMOVED_FIELD, REPORT_FIELD):
+# kind/api-change passes when an existing config/report field moves or changes, when existing source under
+# inference_perf/ is altered or removed (CLI flags, dict reports, metrics, Python API), or when pyproject.toml
+# changes (CLI entrypoints). Purely additive changes, docs, and test-only changes fail.
+def test_api_change_needs_an_existing_surface_to_change(lp: ModuleType) -> None:
+    moved_field = (CONFIG, "class A(BaseModel):\n    a: int\n", "class B(BaseModel):\n    a: int\n")
+    removed_source = ("inference_perf/main.py", "def old_flag():\n    return 1\n", "")
+    pyproject_change = ("pyproject.toml", '[project.scripts]\nold = "x:y"\n', "[project.scripts]\n")
+    altered_script = ("scripts/x.py", "def h():\n    return 1\n", "def h():\n    return 2\n")
+    for change in (CHANGED_FIELD, REMOVED_FIELD, REPORT_FIELD, moved_field, SOURCE, removed_source, pyproject_change):
         assert lp.check_kind("kind/api-change", classified(lp, change)) == []
-    assert lp.check_kind("kind/api-change", classified(lp, NEW_FIELD)) != []
-    assert lp.check_kind("kind/api-change", classified(lp, SOURCE)) != []
+    for rejected in (NEW_FIELD, NEW_SOURCE, ALTERED_TEST, altered_script, ("docs/a.md", "a\n", "b\n")):
+        assert lp.check_kind("kind/api-change", classified(lp, rejected)) != []
 
 
 # kind/deprecation passes when an existing field changes, as marking it deprecated does, and when no field moves.
@@ -321,14 +342,17 @@ def test_release_note_is_not_required_for_other_changes(lp: ModuleType) -> None:
     assert lp.check_release_note("", classified(lp, SOURCE, NEW_UNIT_TEST)) == []
 
 
-# A source change with a new test needs no release note as kind/bug. As kind/deprecation it does, and the message
-# asks for the replacement and the removal release. A block with text satisfies it.
-def test_deprecation_always_needs_a_release_note(lp: ModuleType) -> None:
+# A source change with a new test needs no release note as kind/bug. As kind/deprecation or kind/api-change it
+# does, with each kind naming what the block should explain. A block with text satisfies both.
+def test_deprecation_and_api_change_always_need_a_release_note(lp: ModuleType) -> None:
     c = classified(lp, SOURCE, NEW_UNIT_TEST)
     assert lp.check_release_note("Part of #1", c, "kind/bug") == []
-    problems = lp.check_release_note("Part of #1", c, "kind/deprecation")
-    assert len(problems) == 1 and "names the replacement and the release that removes the old one" in problems[0]
+    dep_problems = lp.check_release_note("Part of #1", c, "kind/deprecation")
+    assert len(dep_problems) == 1 and "names the replacement and the release that removes the old one" in dep_problems[0]
     assert lp.check_release_note("```release-note\nUse `y`. `x` goes in v2.0.0.\n```", c, "kind/deprecation") == []
+    api_problems = lp.check_release_note("Part of #1", c, "kind/api-change")
+    assert len(api_problems) == 1 and "explains what broke and how to migrate" in api_problems[0]
+    assert lp.check_release_note("```release-note\nRemoved `--old-flag`; use `--new-flag`.\n```", c, "kind/api-change") == []
 
 
 # A workflow change beside a source change fails the land-alone rule. The workflow alone, or the source alone, passes.
