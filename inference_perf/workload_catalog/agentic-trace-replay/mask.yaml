@@ -43,6 +43,7 @@ data:
     include_errors: locked
     skip_invalid_files: locked
     bad_tool_call_handling: locked
+    truncated_output_handling: locked
     trace_directory: locked
     trace_files: locked
     hf_dataset_path: locked
