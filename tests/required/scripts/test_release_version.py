@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.error
+from email.message import Message
 from pathlib import Path
 
 import pytest
@@ -231,3 +233,25 @@ def test_release_workflows_enforce_verify_tag_and_preserve_latest() -> None:
     publish_change = (REPO_ROOT / ".github/workflows/publish-on-change.yml").read_text(encoding="utf-8")
     # Dev push branch must not overwrite quay.io/inference-perf/inference-perf:latest.
     assert "inference-perf:latest,quay.io/inference-perf/inference-perf:main" not in publish_change
+
+
+def test_fetch_prs_for_range_handles_deleted_pr_404(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def fake_git(_repo: Path, *_args: str) -> str:
+        return "aaaaaaa0000000\x00feat: live PR (#100)\nbbbbbbb0000000\x00Wait for readiness (#1021)\n"
+
+    def fake_request(url: str, _token: str | None, **_kwargs: object) -> object:
+        if url.endswith("/issues/100"):
+            return {"number": 100, "title": "feat: live PR", "user": {"login": "alice"}, "labels": [{"name": "kind/feature"}]}
+        if url.endswith("/issues/1021"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
+        if "/commits/" in url and url.endswith("/pulls"):
+            return []
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr(rv, "_git", fake_git)
+    monkeypatch.setattr(rv, "_github_request", fake_request)
+
+    prs, non_pr = rv.fetch_prs_for_range(tmp_path, "kubernetes-sigs/inference-perf", rv.Version(0, 7, 0), "HEAD", None)
+    assert len(prs) == 1
+    assert prs[0].number == 100
+    assert non_pr == ["bbbbbbb (Wait for readiness (#1021))"]
