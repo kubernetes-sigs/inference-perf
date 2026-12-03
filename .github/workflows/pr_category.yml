@@ -2,8 +2,9 @@ name: PR Category
 
 # Labels each pull request by what its diff does, posts the names as one
 # comment, and goes red when the pull request doesn't meet the conditions for
-# its kind (#868). Report-only: merge_gate.yml does not list this workflow, so
-# a red run blocks nothing.
+# its kind (#868). A pull request that opens without a kind and fixes one issue
+# that has one is given that kind. Report-only: merge_gate.yml does not list
+# this workflow, so a red run blocks nothing.
 #
 # NOTE: this uses pull_request_target, which runs with write permissions on
 # fork PRs. It must never check out or execute PR code. The checkout below is
@@ -12,9 +13,6 @@ name: PR Category
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, edited, labeled, unlabeled]
-  # a kind label moving on an issue changes what the PRs linking it must match
-  issues:
-    types: [labeled, unlabeled]
   # one sweep over every open PR, for labels on PRs opened before this workflow
   workflow_dispatch:
 
@@ -37,7 +35,7 @@ jobs:
     # group of its own, so a label prow adds can never cancel a real run.
     concurrency:
       group: >-
-        pr-category-${{ github.event.pull_request.number || github.event.issue.number || 'sweep' }}-${{
+        pr-category-${{ github.event.pull_request.number || 'sweep' }}-${{
         ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || startsWith(github.event.label.name, 'kind/'))
         && 'run' || github.run_id }}
       cancel-in-progress: true
