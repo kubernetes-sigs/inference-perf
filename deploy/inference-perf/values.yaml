@@ -64,6 +64,40 @@ token:
     key: ""  # The key within the Secret that holds the token value (e.g., 'token' or 'hf-token').
   hfToken: ""
 
+# Opt-in multi-pod distributed load generation (experimental).
+# Disabled by default so existing standalone installs render a single Job unchanged.
+# When enabled, renders a coordinator Job, a ClusterIP Service for the gRPC control
+# plane, and an Indexed worker Job with `numWorkers` pods.
+distributed:
+  enabled: false
+  # Number of worker pods in the Indexed worker Job (must be >= 1).
+  numWorkers: 2
+  # TCP port for the coordinator gRPC control plane (1..65535).
+  port: 50051
+  # Optional distributed timing overrides; leave null to use config.distributed or tool defaults.
+  startupTimeoutSec: null
+  maxClockSkewMs: null
+  heartbeatIntervalSec: null
+  leaseTtlSec: null
+  # Optional pre-existing ReadWriteMany PVC mounted on coordinator and workers so workers
+  # write closed gzip request-log chunks directly. When empty, workers stream closed chunks
+  # to the coordinator over gRPC with no shared storage required.
+  sharedArtifactPvc: ""
+  sharedArtifactMountPath: /artifacts
+  # Per-role scheduling and resource overrides. Empty maps inherit from job.*.
+  coordinator:
+    resources: {}
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+  worker:
+    resources: {}
+    nodeSelector: {}
+    # Spread worker pods across nodes via soft podAntiAffinity when no custom affinity is set.
+    spreadAcrossNodes: true
+    affinity: {}
+    tolerations: []
+
 config:
   load:
     type: constant
