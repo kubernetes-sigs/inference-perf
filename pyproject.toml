@@ -78,6 +78,8 @@ test = [
     "pytest-cov>=7.0.0",
     "pytest-xdist>=3.6.0",
     "pytest-timeout>=2.3.0",
+    "grpcio>=1.68.0",
+    "grpcio-tools>=1.68.0",
 ]
 types = [
     "types-PyYAML>=6.0.12.20241230",
