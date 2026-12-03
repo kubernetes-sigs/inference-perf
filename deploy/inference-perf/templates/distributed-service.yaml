@@ -1,0 +1,23 @@
+# inference-perf/templates/distributed-service.yaml
+{{- if include "inference-perf.distributedEnabled" . }}
+{{- include "inference-perf.validateDistributed" . }}
+{{- $port := include "inference-perf.distributedPort" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "inference-perf.coordinatorName" . }}
+  labels:
+    {{- include "inference-perf.labels" . | nindent 4 }}
+    app: inference-perf
+    app.kubernetes.io/component: coordinator
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "inference-perf.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+  ports:
+    - name: grpc
+      port: {{ $port }}
+      targetPort: grpc
+      protocol: TCP
+{{- end }}

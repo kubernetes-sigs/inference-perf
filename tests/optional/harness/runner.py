@@ -29,6 +29,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from harness import requirements
 
 
@@ -45,11 +47,17 @@ DEFAULT_IMAGE = "quay.io/inference-perf/inference-perf:latest"
 _TEMPLATE_IMAGE = "quay.io/inference-perf/inference-perf:latest"
 _CONFIG_MAP = "inference-perf-config"
 _JOB = "inference-perf"
+_COORDINATOR_JOB = "inference-perf-coordinator"
+_WORKERS_JOB = "inference-perf-workers"
+_COORDINATOR_SVC = "inference-perf-coordinator"
 _JOB_TIMEOUT = "600s"
+_WORKER_DRAIN_TIMEOUT = "120s"
 _ROLLOUT_TIMEOUT = "900s"
-# deploy/manifests.yaml relative to the repo root (this file is 3 levels deep
+# deploy/manifests*.yaml relative to the repo root (this file is 3 levels deep
 # under tests/optional/harness/).
-_MANIFEST_TEMPLATE = Path(__file__).resolve().parents[3] / "deploy" / "manifests.yaml"
+_DEPLOY_DIR = Path(__file__).resolve().parents[3] / "deploy"
+_MANIFEST_TEMPLATE = _DEPLOY_DIR / "manifests.yaml"
+_DISTRIBUTED_MANIFEST_TEMPLATE = _DEPLOY_DIR / "manifests-distributed.yaml"
 
 
 def _kubectl(
@@ -146,25 +154,59 @@ def run_case(
     )
     _kubectl(kubeconfig, namespace, "apply", "-f", "-", stdin=cm)
 
-    # Step 3: inference-perf job (case override, else templated default).
-    _kubectl(kubeconfig, namespace, "delete", "job", _JOB, "--ignore-not-found")
+    # Step 3: inference-perf job(s) (case override, distributed suite manifest, else standalone default).
     case_manifest = case_dir / "manifest.yaml"
     if case_manifest.is_file():
-        _kubectl(kubeconfig, namespace, "apply", "-f", str(case_manifest))
+        rendered = case_manifest.read_text().replace(_TEMPLATE_IMAGE, image)
+    elif case_dir.parents[1].name == "distributed":
+        rendered = _DISTRIBUTED_MANIFEST_TEMPLATE.read_text().replace(_TEMPLATE_IMAGE, image)
     else:
         rendered = _MANIFEST_TEMPLATE.read_text().replace(_TEMPLATE_IMAGE, image)
-        _kubectl(kubeconfig, namespace, "apply", "-f", "-", stdin=rendered)
+
+    job_names = _job_names(rendered)
+    distributed = _COORDINATOR_JOB in job_names and _WORKERS_JOB in job_names
+    if distributed:
+        _kubectl(kubeconfig, namespace, "delete", "service", _COORDINATOR_SVC, "--ignore-not-found")
+        _kubectl(kubeconfig, namespace, "delete", "job", _COORDINATOR_JOB, _WORKERS_JOB, "--ignore-not-found")
+    else:
+        _kubectl(kubeconfig, namespace, "delete", "job", _JOB, "--ignore-not-found")
+    _kubectl(kubeconfig, namespace, "apply", "-f", "-", stdin=rendered)
 
     # Step 4: wait, extract, verify.
-    _kubectl(
-        kubeconfig,
-        namespace,
-        "wait",
-        "--for=condition=complete",
-        f"job/{_JOB}",
-        f"--timeout={_JOB_TIMEOUT}",
-    )
-    logs = _kubectl(kubeconfig, namespace, "logs", f"job/{_JOB}", capture=True)
+    primary_job = _COORDINATOR_JOB if distributed else _JOB
+    try:
+        _kubectl(
+            kubeconfig,
+            namespace,
+            "wait",
+            "--for=condition=complete",
+            f"job/{primary_job}",
+            f"--timeout={_JOB_TIMEOUT}",
+        )
+        if distributed:
+            _kubectl(
+                kubeconfig,
+                namespace,
+                "wait",
+                "--for=condition=complete",
+                f"job/{_WORKERS_JOB}",
+                f"--timeout={_WORKER_DRAIN_TIMEOUT}",
+            )
+    except subprocess.CalledProcessError:
+        _dump_job_diagnostics(kubeconfig, namespace, distributed)
+        raise
+
+    if distributed:
+        workers_raw = _kubectl(kubeconfig, namespace, "get", "job", _WORKERS_JOB, "-o", "json", capture=True)
+        workers_obj = json.loads(workers_raw)
+        expected_workers = int(workers_obj.get("spec", {}).get("completions", 0))
+        succeeded_workers = int(workers_obj.get("status", {}).get("succeeded", 0))
+        assert expected_workers >= 2, f"expected >= 2 distributed workers, got {expected_workers}"
+        assert succeeded_workers == expected_workers, (
+            f"distributed workers succeeded={succeeded_workers}, expected={expected_workers}"
+        )
+
+    logs = _kubectl(kubeconfig, namespace, "logs", f"job/{primary_job}", capture=True)
 
     # Persist reports for debugging, mirroring the per-case output/ layout.
     output_dir = case_dir / "output"
@@ -180,6 +222,27 @@ def run_case(
     failures = metrics.get("failures", {}).get("count", 0)
     assert successes, f"zero successful requests for case {case_dir.name}"
     assert not failures, f"case {case_dir.name} had {failures} failed requests"
+
+
+def _job_names(manifest_text: str) -> list[str]:
+    names: list[str] = []
+    for doc in yaml.safe_load_all(manifest_text):
+        if not isinstance(doc, dict) or doc.get("kind") != "Job":
+            continue
+        meta = doc.get("metadata")
+        name = meta.get("name") if isinstance(meta, dict) else None
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def _dump_job_diagnostics(kubeconfig: str | None, namespace: str, distributed: bool) -> None:
+    pods = _kubectl(kubeconfig, namespace, "get", "pods", "-o", "wide", capture=True, check=False)
+    print(f"=== Pods in {namespace} ===\n{pods}")
+    jobs = [_COORDINATOR_JOB, _WORKERS_JOB] if distributed else [_JOB]
+    for job in jobs:
+        jlogs = _kubectl(kubeconfig, namespace, "logs", f"job/{job}", "--all-containers=true", capture=True, check=False)
+        print(f"=== Logs for job/{job} ===\n{jlogs[-4000:]}")
 
 
 def _extract_block(text: str, start: str, end: str) -> str:

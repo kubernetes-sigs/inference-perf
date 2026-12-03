@@ -40,3 +40,23 @@ Currently, inference-perf outputs benchmark results to standard output only. To 
 ```bash
 kubectl wait --for=condition=complete job/inference-perf && kubectl logs jobs/inference-perf
 ```
+
+### Opt-In Multi-Pod Distributed Mode (Experimental)
+
+To fan load generation across multiple pods without an external broker, apply `manifests-distributed.yaml` instead of `manifests.yaml`. It creates a coordinator `Job`, a `ClusterIP` `Service` (`inference-perf-coordinator:50051`) for the gRPC control plane, and an Indexed worker `Job` (`inference-perf-workers`) using the same `inference-perf-config` ConfigMap and optional `hf-secret` Secret.
+
+```bash
+kubectl apply -f manifests-distributed.yaml
+```
+
+Watch the coordinator and collect the merged summary once it completes:
+```bash
+kubectl wait --for=condition=complete job/inference-perf-coordinator --timeout=30m
+kubectl logs job/inference-perf-coordinator
+```
+
+Notes:
+- Update `--distributed.num_workers` on `inference-perf-coordinator` together with `spec.completions` and `spec.parallelism` on `inference-perf-workers` when changing worker count.
+- Both Jobs set `backoffLimit: 0`: if any worker fails or loses its heartbeat lease mid-stage, the coordinator fails the entire run rather than emitting a degraded report.
+- To clean up between runs: `kubectl delete -f manifests-distributed.yaml`.
+- For Helm-managed distributed runs (including optional RWX PVC artifact storage, per-role resource limits, and template-time validation), see [deploy/inference-perf/README.md](./inference-perf/README.md#opt-in-distributed-load-generation-experimental).
