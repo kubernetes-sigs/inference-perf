@@ -58,6 +58,11 @@ CHANGELOG_CONFIG_PATH = ".github/changelog-config.json"
 
 DRAFT_MARKER = "<!-- inference-perf-draft-release -->"
 DRAFT_BODY_MARKER = "<!-- inference-perf-draft-release:body -->"
+DEFAULT_SUMMARY_PLACEHOLDERS: tuple[str, ...] = (
+    "_Add a short summary of highlights and any measurement or behavior changes before cutting._",
+    "_Merge the `pdm run prepare-release` version-bump PR before tagging so `verify-tag` passes._",
+    "_Do not click Publish in the GitHub UI; merge `pdm run prepare-release` and push the tag with `git push` so `verify-tag` runs first._",
+)
 
 VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$")
 PEP440_PRERELEASE_RE = re.compile(r"^(alpha|a|beta|b|rc)\.?(\d+)$", re.IGNORECASE)
@@ -493,14 +498,32 @@ def render_changelog(prs: Sequence[MergedPR], config: ChangelogConfig) -> str:
     return "\n\n".join(sections) if sections else "_No pull requests since previous release._"
 
 
-def render_draft_body(plan: PlanResult, config: ChangelogConfig) -> str:
+def resolve_draft_tag(evaluation: ReleaseEvaluation, target_branch: str = "main") -> Version | None:
+    """Resolve the Draft Release tag for target_branch (main never proposes a patch tag)."""
+    if evaluation.proposed is None:
+        return None
+    if target_branch == "main" and evaluation.required_bump == BumpLevel.PATCH:
+        return evaluation.previous.bump(BumpLevel.MINOR)
+    return evaluation.proposed
+
+
+def render_draft_body(plan: PlanResult, config: ChangelogConfig, target_branch: str | None = None) -> str:
     ev = plan.evaluation
-    proposed = ev.proposed.tag if ev.proposed else f"{ev.previous.tag} (no user-facing bump yet)"
+    if target_branch == "main" and ev.required_bump == BumpLevel.PATCH and ev.proposed is not None:
+        main_tag = ev.previous.bump(BumpLevel.MINOR)
+        proposed_line = (
+            f"- **Proposed next release from `main`:** `{main_tag.tag}` "
+            f"(commits only require `patch`; cut `{ev.proposed.tag}` from `{ev.previous.release_branch}`, "
+            f"or cut `{main_tag.tag}` from `main`)"
+        )
+    else:
+        proposed = ev.proposed.tag if ev.proposed else f"{ev.previous.tag} (no user-facing bump yet)"
+        proposed_line = f"- **Proposed next version:** `{proposed}` (`{ev.required_bump.value}`)"
     lines = [
         "## Release Plan (auto-generated)",
         "",
         f"- **Previous release:** `{ev.previous.tag}`",
-        f"- **Proposed next version:** `{proposed}` (`{ev.required_bump.value}`)",
+        proposed_line,
         f"- **Commits inspected:** `{ev.previous.tag}..{plan.head[:7]}` ({len(plan.prs)} PRs)",
     ]
     if ev.major_reasons:
@@ -526,10 +549,7 @@ def render_draft_body(plan: PlanResult, config: ChangelogConfig) -> str:
 def merge_draft_body(existing_body: str | None, generated_section: str) -> str:
     """Preserve any human-written text above DRAFT_BODY_MARKER while replacing the auto-generated section."""
     default_header = (
-        f"{DRAFT_MARKER}\n\n"
-        "## Summary\n\n"
-        "_Add a short summary of highlights and any measurement or behavior changes before cutting._\n"
-        "_Merge the `pdm run prepare-release` version-bump PR before tagging so `verify-tag` passes._\n\n"
+        f"{DRAFT_MARKER}\n\n## Summary\n\n{DEFAULT_SUMMARY_PLACEHOLDERS[0]}\n{DEFAULT_SUMMARY_PLACEHOLDERS[2]}\n\n"
     )
     if existing_body and DRAFT_BODY_MARKER in existing_body:
         header = existing_body.split(DRAFT_BODY_MARKER, 1)[0]
@@ -538,6 +558,35 @@ def merge_draft_body(existing_body: str | None, generated_section: str) -> str:
     else:
         header = default_header
     return f"{header.rstrip()}\n\n{DRAFT_BODY_MARKER}\n\n{generated_section.lstrip()}"
+
+
+def extract_draft_summary(existing_body: str | None) -> str:
+    """Extract human-written summary text above DRAFT_BODY_MARKER, ignoring untouched placeholders."""
+    if not existing_body or DRAFT_BODY_MARKER not in existing_body:
+        return ""
+    header = existing_body.split(DRAFT_BODY_MARKER, 1)[0].replace(DRAFT_MARKER, "")
+    cleaned_lines = [line for line in header.splitlines() if line.strip() not in DEFAULT_SUMMARY_PLACEHOLDERS]
+    meaningful = [line.strip() for line in cleaned_lines if line.strip() and line.strip() != "## Summary"]
+    if not meaningful:
+        return ""
+    return "\n".join(cleaned_lines).strip()
+
+
+def render_release_body(tag: Version, changelog: str, contributors: str, summary: str = "") -> str:
+    """Render the published GitHub Release body, prepending any human-written draft summary."""
+    parts: list[str] = [f"# {tag.tag}"]
+    if summary.strip():
+        parts.append(summary.strip())
+    parts.extend(
+        [
+            f"## What's Changed\n{changelog.strip()}",
+            f"## Docker Image\n\n`quay.io/inference-perf/inference-perf:{tag.tag}`",
+            f"## Python Package\n\n`pip install inference-perf=={tag.pep440}`",
+            f"## Helm Chart\n\n`helm install inference-perf oci://quay.io/inference-perf/charts/inference-perf --version {tag.semver}`",
+            f"## Contributors\n\n{contributors.strip()}",
+        ]
+    )
+    return "\n\n".join(parts) + "\n"
 
 
 # --- Git & GitHub helpers (IO boundary) ---
@@ -567,6 +616,23 @@ def find_previous_stable_tag(repo_root: Path, head: str, exclude_tag: Version | 
             continue
         candidates.append(ver)
     return max(candidates) if candidates else Version(0, 0, 0)
+
+
+def is_latest_stable_tag(repo_root: Path, tag: Version) -> bool:
+    """Return True only when tag is stable and not older than any other stable v* tag in git."""
+    if tag.is_prerelease:
+        return False
+    raw_tags = _git(repo_root, "tag", "--list", "v*").splitlines()
+    for raw in raw_tags:
+        try:
+            ver = parse_version(raw)
+        except ValueError:
+            continue
+        if ver.is_prerelease:
+            continue
+        if (ver.major, ver.minor, ver.patch) > (tag.major, tag.minor, tag.patch):
+            return False
+    return True
 
 
 def is_commit_on_release_branch(repo_root: Path, head: str, release_branch: str) -> bool:
@@ -728,9 +794,34 @@ def build_plan(
     )
 
 
-def sync_draft_release(repo_slug: str, plan: PlanResult, config: ChangelogConfig, token: str) -> str:
+def fetch_draft_summary(repo_slug: str, tag: Version, token: str | None) -> str:
+    """Fetch any human-written summary from the managed Draft Release matching tag."""
+    if not token:
+        return ""
+    releases = _github_request(f"https://api.github.com/repos/{repo_slug}/releases?per_page=30", token)
+    if not isinstance(releases, list):
+        return ""
+    for item in releases:
+        if not isinstance(item, dict) or not item.get("draft"):
+            continue
+        if item.get("tag_name") != tag.tag:
+            continue
+        body = item.get("body")
+        if isinstance(body, str) and DRAFT_MARKER in body:
+            return extract_draft_summary(body)
+    return ""
+
+
+def sync_draft_release(
+    repo_slug: str,
+    plan: PlanResult,
+    config: ChangelogConfig,
+    token: str,
+    target_branch: str = "main",
+) -> str:
     ev = plan.evaluation
-    if ev.proposed is None:
+    draft_tag = resolve_draft_tag(ev, target_branch=target_branch)
+    if draft_tag is None:
         return "No user-facing changes since previous tag; skipped Draft GitHub Release update."
 
     releases = _github_request(f"https://api.github.com/repos/{repo_slug}/releases?per_page=30", token)
@@ -747,15 +838,15 @@ def sync_draft_release(repo_slug: str, plan: PlanResult, config: ChangelogConfig
                 existing_body = body
                 break
 
-    generated = render_draft_body(plan, config)
+    generated = render_draft_body(plan, config, target_branch=target_branch)
     body_text = merge_draft_body(existing_body, generated)
     payload: dict[str, object] = {
-        "tag_name": ev.proposed.tag,
-        "target_commitish": "main",
-        "name": ev.proposed.tag,
+        "tag_name": draft_tag.tag,
+        "target_commitish": target_branch,
+        "name": draft_tag.tag,
         "body": body_text,
         "draft": True,
-        "prerelease": ev.proposed.is_prerelease,
+        "prerelease": draft_tag.is_prerelease,
     }
     if existing_id is not None:
         resp = _github_request(
@@ -774,7 +865,7 @@ def sync_draft_release(repo_slug: str, plan: PlanResult, config: ChangelogConfig
         )
         action = "Created"
     html_url = resp.get("html_url") if isinstance(resp, dict) and isinstance(resp.get("html_url"), str) else ""
-    return f"{action} draft release {ev.proposed.tag}: {html_url}"
+    return f"{action} draft release {draft_tag.tag}: {html_url}"
 
 
 def _cmd_plan(args: argparse.Namespace, repo_root: Path) -> int:
@@ -842,10 +933,34 @@ def _cmd_verify(args: argparse.Namespace, repo_root: Path) -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
+    is_latest = is_latest_stable_tag(repo_root, tag)
+    if args.github_output:
+        output_lines = [
+            f"is_prerelease={'true' if tag.is_prerelease else 'false'}",
+            f"is_latest={'true' if is_latest else 'false'}",
+            f"pep440_version={tag.pep440}",
+            f"semver_version={tag.semver}",
+        ]
+        with Path(args.github_output).open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(output_lines) + "\n")
     print(
         f"Verified {tag.tag} against {plan.previous_tag} "
-        f"(required={plan.evaluation.required_bump.value}, prs={len(plan.prs)})."
+        f"(required={plan.evaluation.required_bump.value}, prs={len(plan.prs)}, "
+        f"prerelease={tag.is_prerelease}, latest={is_latest})."
     )
+    return 0
+
+
+def _cmd_render_release_body(args: argparse.Namespace) -> int:
+    tag = parse_version(args.tag)
+    changelog = os.environ.get("RELEASE_CHANGELOG", "")
+    contributors = os.environ.get("RELEASE_CONTRIBUTORS", "")
+    summary = fetch_draft_summary(args.repo, tag, _github_token())
+    body = render_release_body(tag, changelog, contributors, summary=summary)
+    if args.output:
+        Path(args.output).write_text(body, encoding="utf-8")
+    else:
+        print(body, end="")
     return 0
 
 
@@ -860,14 +975,23 @@ def _cmd_prepare(args: argparse.Namespace, repo_root: Path) -> int:
         print(f"No user-facing changes since {plan.previous_tag}. Pass --version X.Y.Z to force a bump.", file=sys.stderr)
         return 1
 
-    # Validate the target version against SemVer and under-bump rules before editing files.
+    # Validate the target version against SemVer, branch, and under-bump rules before editing files.
     simulated_artifacts = ArtifactVersions(target.pep440, target.semver, target.tag)
-    on_release_branch = target.patch > 0
+    on_release_branch = (
+        is_commit_on_release_branch(repo_root, plan.head, target.release_branch) if not target.is_prerelease else False
+    )
     errors = verify_tag(target, ev, simulated_artifacts, on_release_branch=on_release_branch)
     if errors:
         print(f"Cannot prepare release {target.tag}:", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
+        if target.patch > 0 and not on_release_branch:
+            next_minor = ev.previous.bump(BumpLevel.MINOR).semver
+            print(
+                f"Hint: cherry-pick bug fixes onto {target.release_branch} before running prepare-release, "
+                f"or pass --version {next_minor} to prepare a minor release from main.",
+                file=sys.stderr,
+            )
         return 1
 
     config = load_changelog_config(repo_root / CHANGELOG_CONFIG_PATH)
@@ -922,6 +1046,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Fail on unlabeled PRs even on minor or major tags (patch tags always fail on unlabeled PRs)",
     )
+    p_verify.add_argument(
+        "--github-output",
+        help="Optional GitHub Actions GITHUB_OUTPUT file path to write release metadata outputs",
+    )
+
+    p_render = sub.add_parser(
+        "render-release-body",
+        help="Render the published GitHub Release body while preserving any human-written Draft Release summary.",
+    )
+    p_render.add_argument("--tag", required=True, help="Release tag (e.g., v0.8.0 or v1.0.0-rc.1)")
+    p_render.add_argument("--repo", default="kubernetes-sigs/inference-perf", help="GitHub repository owner/name")
+    p_render.add_argument("--output", help="Optional output file path (prints to stdout if omitted)")
 
     p_prep = sub.add_parser("prepare", help="Bump pyproject.toml and Chart.yaml and print the Release PR body.")
     p_prep.add_argument("--version", help="Explicit version override (e.g., 1.0.0); validated against SemVer rules")
@@ -936,6 +1072,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_plan(args, repo_root)
     if args.command == "verify":
         return _cmd_verify(args, repo_root)
+    if args.command == "render-release-body":
+        return _cmd_render_release_body(args)
     return _cmd_prepare(args, repo_root)
 
 
