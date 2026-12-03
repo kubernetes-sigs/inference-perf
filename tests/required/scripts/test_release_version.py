@@ -221,18 +221,189 @@ def test_changelog_config_maps_every_allowed_kind_label() -> None:
     assert raw.get("uncategorized_label"), f"{rv.CHANGELOG_CONFIG_PATH} must define uncategorized_label"
 
 
+# Check publish-on-release.yml wires verify-tag outputs, preserves draft summaries, gates :latest on is_latest, and avoids sed.
 def test_release_workflows_enforce_verify_tag_and_preserve_latest() -> None:
-    publish_release = yaml.safe_load((REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8"))
+    publish_release_text = (REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8")
+    publish_release = yaml.safe_load(publish_release_text)
     jobs = publish_release["jobs"]
     assert "verify-tag" in jobs
-    for gated_job in ("build-and-publish", "helm-chart"):
+    assert {"is_prerelease", "is_latest", "pep440_version", "semver_version"} <= set(jobs["verify-tag"].get("outputs", {}))
+    for gated_job in ("build-and-publish", "python-package", "docker", "helm-chart"):
         needs = jobs[gated_job].get("needs")
         needs_list = [needs] if isinstance(needs, str) else list(needs or [])
         assert "verify-tag" in needs_list, f"{gated_job} must depend on verify-tag"
 
+    gh_release_steps = [
+        step for step in jobs["build-and-publish"]["steps"] if "softprops/action-gh-release" in step.get("uses", "")
+    ]
+    assert len(gh_release_steps) == 1
+    gh_with = gh_release_steps[0]["with"]
+    assert "body_path" in gh_with
+    assert "needs.verify-tag.outputs.is_prerelease" in str(gh_with.get("prerelease"))
+    assert "needs.verify-tag.outputs.is_latest" in str(gh_with.get("make_latest"))
+
+    assert "sed -i" not in publish_release_text
+    assert "needs.verify-tag.outputs.is_latest" in json.dumps(jobs["docker"])
+    assert "needs.verify-tag.outputs.is_latest" in json.dumps(jobs["helm-chart"])
+
     publish_change = (REPO_ROOT / ".github/workflows/publish-on-change.yml").read_text(encoding="utf-8")
     # Dev push branch must not overwrite quay.io/inference-perf/inference-perf:latest.
     assert "inference-perf:latest,quay.io/inference-perf/inference-perf:main" not in publish_change
+
+
+# Untouched default draft summary returns empty, while custom summary text is kept and placeholder lines are stripped.
+def test_extract_draft_summary_filters_placeholders() -> None:
+    default_body = rv.merge_draft_body(None, "## Release Plan\n\nauto\n")
+    assert rv.extract_draft_summary(default_body) == ""
+    assert rv.extract_draft_summary("no markers here") == ""
+
+    edited = (
+        f"{rv.DRAFT_MARKER}\n\n"
+        "## Summary\n\n"
+        "New embeddings API and latency fixes.\n"
+        f"{rv.DEFAULT_SUMMARY_PLACEHOLDERS[2]}\n\n"
+        f"{rv.DRAFT_BODY_MARKER}\n\n"
+        "## Release Plan\n"
+    )
+    assert rv.extract_draft_summary(edited) == "## Summary\n\nNew embeddings API and latency fixes."
+
+
+# Rendered GitHub Release body prepends a human summary when present, omits it when empty, and formats PEP 440 pip installs.
+def test_render_release_body_includes_summary_and_pep440() -> None:
+    rc = rv.parse_version("v1.0.0-rc.1")
+    with_summary = rv.render_release_body(rc, "- feat (#1)", "@alice", summary="## Summary\n\nRC highlights.")
+    assert "## Summary\n\nRC highlights.\n\n## What's Changed" in with_summary
+    assert "`pip install inference-perf==1.0.0rc1`" in with_summary
+    assert "--version 1.0.0-rc.1" in with_summary
+
+    without_summary = rv.render_release_body(rv.Version(0, 8, 0), "- feat (#1)", "@alice")
+    assert "## Summary" not in without_summary
+    assert "`pip install inference-perf==0.8.0`" in without_summary
+
+
+# Prereleases and backport patches behind a higher stable tag are never latest; the highest stable release or its patch is latest.
+def test_is_latest_stable_tag_rules(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(rv, "_git", lambda _root, *_args: "v0.7.0\nv0.7.1\nv0.8.0\nv1.0.0-rc.1\n")
+    assert rv.is_latest_stable_tag(tmp_path, rv.Version(0, 8, 0)) is True
+    assert rv.is_latest_stable_tag(tmp_path, rv.Version(0, 8, 1)) is True
+    assert rv.is_latest_stable_tag(tmp_path, rv.Version(0, 9, 0)) is True
+    assert rv.is_latest_stable_tag(tmp_path, rv.Version(0, 7, 2)) is False
+    assert rv.is_latest_stable_tag(tmp_path, rv.Version(1, 0, 0, "rc.1")) is False
+
+
+# Patch-only commits on main promote the Draft Release tag to the next minor instead of proposing an invalid patch tag on main.
+def test_sync_draft_release_never_proposes_patch_on_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    ev = rv.evaluate_release(rv.Version(0, 8, 0), [_pr(1200, rv.KIND_BUG, title="fix timer")], rv.PackagingDiff())
+    assert rv.resolve_draft_tag(ev, target_branch="main") == rv.Version(0, 9, 0)
+    assert rv.resolve_draft_tag(ev, target_branch="release-v0.8") == rv.Version(0, 8, 1)
+
+    plan = rv.PlanResult(previous_tag="v0.8.0", head="abcdef1234567", evaluation=ev, prs=[_pr(1200, rv.KIND_BUG)])
+    config = rv.ChangelogConfig(categories=(rv.ChangelogCategory("### Bug Fixes", (rv.KIND_BUG,)),))
+    sent_payloads: list[dict[str, object]] = []
+
+    def fake_request(
+        url: str,
+        _token: str | None,
+        method: str = "GET",
+        payload: dict[str, object] | None = None,
+    ) -> object:
+        if method == "GET":
+            return []
+        assert payload is not None
+        sent_payloads.append(dict(payload))
+        return {"html_url": "https://github.com/example/releases/1"}
+
+    monkeypatch.setattr(rv, "_github_request", fake_request)
+    msg = rv.sync_draft_release("kubernetes-sigs/inference-perf", plan, config, token="tok")
+    assert "v0.9.0" in msg
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["tag_name"] == "v0.9.0"
+    assert sent_payloads[0]["target_commitish"] == "main"
+    assert "cut `v0.8.1` from `release-v0.8`" in str(sent_payloads[0]["body"])
+
+
+# prepare-release checks the real git release branch: it rejects a patch cut from main and accepts a patch on release-v0.8 or a minor override on main.
+def test_cmd_prepare_enforces_release_branch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ev = rv.evaluate_release(rv.Version(0, 8, 0), [_pr(1200, rv.KIND_BUG, title="fix timer")], rv.PackagingDiff())
+    plan = rv.PlanResult(previous_tag="v0.8.0", head="abcdef1234567", evaluation=ev, prs=[_pr(1200, rv.KIND_BUG)])
+    monkeypatch.setattr(rv, "build_plan", lambda *_args, **_kwargs: plan)
+    monkeypatch.setattr(rv, "load_changelog_config", lambda _p: rv.ChangelogConfig(categories=()))
+
+    # On main (not on release-v0.8), patch prepare fails with branch error and hint.
+    monkeypatch.setattr(rv, "is_commit_on_release_branch", lambda *_args: False)
+    assert rv.main(["prepare", "--dry-run"]) == 1
+    err = capsys.readouterr().err
+    assert "must be cut from branch release-v0.8" in err
+    assert "--version 0.9.0" in err
+
+    # Explicit minor override on main passes dry-run.
+    assert rv.main(["prepare", "--version", "0.9.0", "--dry-run"]) == 0
+    assert "v0.9.0" in capsys.readouterr().out
+
+    # On release-v0.8, patch prepare passes dry-run.
+    monkeypatch.setattr(rv, "is_commit_on_release_branch", lambda *_args: True)
+    assert rv.main(["prepare", "--dry-run"]) == 0
+    assert "v0.8.1" in capsys.readouterr().out
+
+
+# verify writes is_prerelease, is_latest, pep440_version, and semver_version to --github-output when verification passes.
+def test_cmd_verify_writes_github_outputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    ev = rv.evaluate_release(rv.Version(0, 9, 0), [_pr(1300, rv.KIND_FEATURE)], rv.PackagingDiff())
+    plan = rv.PlanResult(previous_tag="v0.9.0", head="abcdef1234567", evaluation=ev, prs=[_pr(1300, rv.KIND_FEATURE)])
+    monkeypatch.setattr(rv, "_git", lambda _root, *args: "abcdef1234567\n" if args[0] == "rev-parse" else "v0.9.0\n")
+    monkeypatch.setattr(rv, "build_plan", lambda *_args, **_kwargs: plan)
+    monkeypatch.setattr(
+        rv,
+        "_git_show_optional",
+        lambda _root, _rev, path: (
+            '[project]\nversion = "1.0.0rc1"\n'
+            if path == rv.PYPROJECT_PATH
+            else 'version: 1.0.0-rc.1\nappVersion: "v1.0.0-rc.1"\n'
+        ),
+    )
+    out_file = tmp_path / "github_output.txt"
+    assert rv.main(["verify", "--tag", "v1.0.0-rc.1", "--github-output", str(out_file)]) == 0
+    written = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+    assert written == {
+        "is_prerelease": "true",
+        "is_latest": "false",
+        "pep440_version": "1.0.0rc1",
+        "semver_version": "1.0.0-rc.1",
+    }
+
+
+# render-release-body fetches the human summary from the matching Draft Release and writes the full body to --output.
+def test_cmd_render_release_body_reads_matching_draft_summary(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    drafts = [
+        {
+            "draft": False,
+            "tag_name": "v0.8.0",
+            "body": f"{rv.DRAFT_MARKER}\n\n## Summary\n\nPublished release.\n\n{rv.DRAFT_BODY_MARKER}\n",
+        },
+        {
+            "draft": True,
+            "tag_name": "v0.9.0",
+            "body": f"{rv.DRAFT_MARKER}\n\n## Summary\n\nWrong tag draft.\n\n{rv.DRAFT_BODY_MARKER}\n",
+        },
+        {
+            "draft": True,
+            "tag_name": "v0.8.0",
+            "body": f"{rv.DRAFT_MARKER}\n\n## Summary\n\nHighlights for v0.8.0.\n\n{rv.DRAFT_BODY_MARKER}\nauto",
+        },
+    ]
+    monkeypatch.setattr(rv, "_github_token", lambda: "tok")
+    monkeypatch.setattr(rv, "_github_request", lambda _url, _tok, **_kw: drafts)
+    monkeypatch.setenv("RELEASE_CHANGELOG", "### Features\n\n- feat (#1) (@dev)")
+    monkeypatch.setenv("RELEASE_CONTRIBUTORS", "@dev")
+
+    out_path = tmp_path / "release_body.md"
+    assert rv.main(["render-release-body", "--tag", "v0.8.0", "--output", str(out_path)]) == 0
+    rendered = out_path.read_text(encoding="utf-8")
+    assert "## Summary\n\nHighlights for v0.8.0.\n\n## What's Changed" in rendered
+    assert "Wrong tag draft." not in rendered
+    assert "`pip install inference-perf==0.8.0`" in rendered
 
 
 def test_fetch_prs_for_range_handles_deleted_pr_404(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
