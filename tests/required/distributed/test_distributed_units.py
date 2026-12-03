@@ -363,7 +363,7 @@ def test_factory_builders_and_config_roundtrip(tmp_path: Path) -> None:
         assert dist_factory.build_tokenizer(tok_cfg) is not None
         tok_cls.assert_called_once()
 
-    # build_model_server_client covers missing server, VLLM, SGLang, TGI, and MOCK.
+    # build_model_server_client covers missing server, VLLM, SGLang, TGI, Ollama, and MOCK.
     collector = LocalRequestMetricCollector()
     with pytest.raises(ValueError, match="model server client config missing"):
         dist_factory.build_model_server_client(Config(server=None), collector)
@@ -372,6 +372,7 @@ def test_factory_builders_and_config_roundtrip(tmp_path: Path) -> None:
         (ModelServerType.VLLM, "vLLMModelServerClient"),
         (ModelServerType.SGLANG, "SGlangModelServerClient"),
         (ModelServerType.TGI, "TGImodelServerClient"),
+        (ModelServerType.OLLAMA, "OllamaModelServerClient"),
     ):
         fake_client = MagicMock(tokenizer=MagicMock())
         with patch.object(dist_factory, cls_name, return_value=fake_client) as mocked_cls:

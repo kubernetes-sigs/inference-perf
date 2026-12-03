@@ -34,6 +34,7 @@ from inference_perf.client.modelserver import (
     SGlangModelServerClient,
     vLLMModelServerClient,
 )
+from inference_perf.client.modelserver.ollama_client import OllamaModelServerClient
 from inference_perf.client.modelserver.tgi_client import TGImodelServerClient
 from inference_perf.client.server_metrics.base import ServerMetricsClient
 from inference_perf.client.server_metrics.prometheus_client import (
@@ -208,6 +209,28 @@ def build_model_server_client(
         )
         tokenizer = tgi_client.tokenizer
         client = tgi_client
+    elif config.server.type == ModelServerType.OLLAMA:
+        ollama_client = OllamaModelServerClient(
+            collector,
+            api_config=config.api,
+            uri=config.server.base_url,
+            model_name=config.server.model_name,
+            tokenizer_config=config.tokenizer,
+            ignore_eos=config.server.ignore_eos,
+            max_tcp_connections=config.load.worker_max_tcp_connections,
+            additional_filters=additional_filters,
+            api_key=api_key,
+            timeout=config.load.request_timeout,
+            request_retries=config.load.request_retries,
+            request_retry_backoff_sec=config.load.request_retry_backoff_sec,
+            cert_path=config.server.cert_path,
+            key_path=config.server.key_path,
+            lora_config=config.load.lora_traffic_split,
+            wait_for=wait_for,
+            readiness_timeout_sec=config.server.wait_timeout,
+        )
+        tokenizer = ollama_client.tokenizer
+        client = ollama_client
     elif config.server.type == ModelServerType.MOCK:
         tokenizer = build_tokenizer(config)
         mock_client = MockModelServerClient(
