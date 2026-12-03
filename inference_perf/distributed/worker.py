@@ -34,6 +34,7 @@ import time
 import traceback
 import uuid
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncIterator, Callable, Optional
@@ -70,7 +71,9 @@ from inference_perf.datagen.replay.replay_graph_session_datagen import (
 from inference_perf.distributed.artifacts import (
     ClosedArtifactChunk,
     GzipChunkWriter,
+    SealedChunkBuffer,
     compact_from_lifecycle_metric,
+    compress_sealed_chunk,
 )
 from inference_perf.distributed.clock import StageClock
 from inference_perf.distributed.factory import (
@@ -167,7 +170,13 @@ def _calibrate_metric_timestamps(
 
 
 class DistributedWorkerMetricCollector(RequestMetricCollector):
-    """Per-worker collector that calibrates clocks, compacts records, and streams closed gzip chunks."""
+    """Per-worker collector that compacts records inline and offloads chunk gzip/SHA-256 to a C-only thread.
+
+    Running pure-Python compaction inline avoids per-request CPython GIL contention
+    with the HTTP/SSE event loop, while offloading chunk-boundary ``gzip.compress``,
+    SHA-256 hashing, and optional disk writes to a single-thread executor keeps
+    periodic chunk flushes from stalling dispatch pacing.
+    """
 
     def __init__(
         self,
@@ -176,6 +185,7 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
         use_server_output_tokens: bool,
         breaker_matchers: list[_LocalBreakerMatcher],
         on_chunk_ready: Callable[[ClosedArtifactChunk], None],
+        on_compaction_error: Optional[Callable[[Exception], None]] = None,
         mono_fn: Callable[[], float] = time.perf_counter,
     ) -> None:
         super().__init__()
@@ -183,18 +193,60 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
         self._use_server_output_tokens = use_server_output_tokens
         self._breaker_matchers = breaker_matchers
         self._on_chunk_ready = on_chunk_ready
+        self._on_compaction_error = on_compaction_error
         self._mono_fn = mono_fn
 
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stage_clock: Optional[StageClock] = None
         self._chunk_writer: Optional[GzipChunkWriter] = None
         self._collect_telemetry = False
         self._sent_index_by_scheduled_mono: dict[float, list[int]] = {}
+
+        self._gzip_executor: Optional[ThreadPoolExecutor] = None
+        self._pending_compress_tasks: list[asyncio.Task[None]] = []
+        self._compression_error: Optional[Exception] = None
+        self._closed = False
 
         self.pending_telemetry: list[pb.TelemetrySample] = []
         self.pending_breaker_hits: list[pb.BreakerHit] = []
         self.recorded_count = 0
         self.cancelled_count = 0
         self.max_schedule_delay_sec = 0.0
+
+    def _ensure_executor(self) -> ThreadPoolExecutor:
+        if self._gzip_executor is None:
+            self._closed = False
+            self._gzip_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="distributed-chunk-gzip")
+        return self._gzip_executor
+
+    def _submit_sealed_chunk(self, chunk_writer: GzipChunkWriter, sealed: SealedChunkBuffer) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            chunk = compress_sealed_chunk(sealed)
+            chunk_writer.record_closed_chunk(chunk)
+            self._on_chunk_ready(chunk)
+            return
+
+        executor = self._ensure_executor()
+        prev_task = self._pending_compress_tasks[-1] if self._pending_compress_tasks else None
+
+        async def _compress_and_deliver() -> None:
+            try:
+                chunk = await loop.run_in_executor(executor, compress_sealed_chunk, sealed)
+                if prev_task is not None:
+                    await prev_task
+                chunk_writer.record_closed_chunk(chunk)
+                self._on_chunk_ready(chunk)
+            except Exception as exc:
+                logger.exception("Distributed chunk compression failed for %s", sealed.chunk_id)
+                if self._compression_error is None:
+                    self._compression_error = exc
+                if self._on_compaction_error is not None:
+                    self._on_compaction_error(exc)
+
+        task: asyncio.Task[None] = loop.create_task(_compress_and_deliver())
+        self._pending_compress_tasks.append(task)
+        task.add_done_callback(lambda t: self._pending_compress_tasks.remove(t) if t in self._pending_compress_tasks else None)
 
     def configure_stage(
         self,
@@ -203,6 +255,10 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
         *,
         collect_telemetry: bool,
     ) -> None:
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
         self._stage_clock = stage_clock
         self._chunk_writer = chunk_writer
         self._collect_telemetry = collect_telemetry
@@ -236,7 +292,6 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
         if schedule_delay > self.max_schedule_delay_sec:
             self.max_schedule_delay_sec = schedule_delay
 
-        # Evaluate local JMESPath circuit-breaker predicates before discarding raw bodies.
         if self._breaker_matchers:
             dumped = metric.model_dump(mode="json", exclude_unset=True, exclude_none=True)
             for matcher in self._breaker_matchers:
@@ -244,16 +299,15 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
                 if hit is not None:
                     self.pending_breaker_hits.append(hit)
 
-        # Correct streamed token timings locally on the worker and strip bulky raw bodies.
         compact = compact_from_lifecycle_metric(
             metric,
             self._tokenizer,
             use_server_output_tokens=self._use_server_output_tokens,
         )
         if self._chunk_writer is not None:
-            closed = self._chunk_writer.append(compact)
-            if closed is not None:
-                self._on_chunk_ready(closed)
+            sealed = self._chunk_writer.append_and_seal(compact)
+            if sealed is not None:
+                self._submit_sealed_chunk(self._chunk_writer, sealed)
 
         if self._collect_telemetry and stage_clock is not None:
             stage_t0 = stage_clock.stage_wall_t0_sec
@@ -284,6 +338,32 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
                     has_output_tokens=compact.error_type is None,
                 )
             )
+
+    async def drain_pending(self) -> None:
+        """Raise any background chunk-compression error observed so far."""
+        if self._compression_error is not None:
+            raise self._compression_error
+
+    async def flush_stage(self, chunk_writer: GzipChunkWriter) -> None:
+        """Seal the trailing buffer and wait for every background chunk compression to finish."""
+        sealed = chunk_writer.seal()
+        if sealed is not None:
+            self._submit_sealed_chunk(chunk_writer, sealed)
+        while self._pending_compress_tasks:
+            pending = list(self._pending_compress_tasks)
+            await asyncio.gather(*pending)
+        if self._compression_error is not None:
+            raise self._compression_error
+
+    def close(self) -> None:
+        """Shut down the chunk-compression executor cleanly."""
+        if self._closed:
+            return
+        self._closed = True
+        executor = self._gzip_executor
+        self._gzip_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     def drain_telemetry(self) -> tuple[list[pb.TelemetrySample], list[pb.BreakerHit]]:
         samples = self.pending_telemetry
@@ -371,6 +451,7 @@ class DistributedWorker:
         self._start_stage_event = asyncio.Event()
         self._stop_stage_msg: Optional[pb.StopStage] = None
         self._stop_stage_event = asyncio.Event()
+        self._stage_halt_event = asyncio.Event()
         self._assign_session_queue: asyncio.Queue[pb.AssignSession] = asyncio.Queue()
         self._prepare_task: Optional[asyncio.Task[None]] = None
         self._stage_task: Optional[asyncio.Task[None]] = None
@@ -384,6 +465,18 @@ class DistributedWorker:
         msg.worker_rank = self.worker_rank
         msg.worker_incarnation = self.worker_incarnation
         self._send_queue.put_nowait(msg)
+
+    def _trigger_fence(self) -> None:
+        self._fenced_event.set()
+        self._stage_halt_event.set()
+
+    def _trigger_stop_stage(self) -> None:
+        self._stop_stage_event.set()
+        self._stage_halt_event.set()
+
+    def _on_compaction_error(self, exc: Exception) -> None:
+        self._abort_reason = f"Worker {self.worker_rank} metric compaction failed: {type(exc).__name__}: {exc}"
+        self._trigger_fence()
 
     def _on_chunk_closed(self, chunk: ClosedArtifactChunk) -> None:
         if chunk.streamed_via_rpc:
@@ -401,7 +494,7 @@ class DistributedWorker:
             except Exception as exc:
                 self._upload_error = exc
                 logger.error("[Worker %d] failed uploading chunk %s: %s", self.worker_rank, chunk.chunk_id, exc)
-                self._fenced_event.set()
+                self._trigger_fence()
             finally:
                 self._upload_queue.task_done()
 
@@ -447,6 +540,7 @@ class DistributedWorker:
             use_server_output_tokens=use_srv_out,
             breaker_matchers=matchers,
             on_chunk_ready=self._on_chunk_closed,
+            on_compaction_error=self._on_compaction_error,
             mono_fn=self._mono_fn,
         )
         # Coordinator already verified readiness and resolved model_name + tokenizer,
@@ -488,7 +582,7 @@ class DistributedWorker:
                     "without coordinator HeartbeatAck; self-fencing immediately."
                 )
                 logger.error(self._abort_reason)
-                self._fenced_event.set()
+                self._trigger_fence()
                 if self._active_call is not None:
                     self._active_call.cancel()
                 return
@@ -590,6 +684,8 @@ class DistributedWorker:
         self._start_stage_event.clear()
         self._stop_stage_msg = None
         self._stop_stage_event.clear()
+        if not self._fenced_event.is_set():
+            self._stage_halt_event.clear()
         while not self._assign_session_queue.empty():
             self._assign_session_queue.get_nowait()
 
@@ -692,7 +788,7 @@ class DistributedWorker:
 
         max_conc = self.config.load.worker_max_concurrency
         semaphore: Optional[asyncio.Semaphore] = asyncio.Semaphore(max_conc) if max_conc > 0 else None
-        tasks: list[asyncio.Task[None]] = []
+        active_tasks: set[asyncio.Task[None]] = set()
         dropped_requests = 0
 
         async def _run_one(req: ScheduledRequest, target_mono: float) -> None:
@@ -708,15 +804,15 @@ class DistributedWorker:
                     self._streaming += 1
 
             try:
-                if self._stop_stage_event.is_set() or self._fenced_event.is_set():
+                if self._stage_halt_event.is_set():
                     dropped_requests += 1
                     return
                 if semaphore is not None:
                     await semaphore.acquire()
                     acquired = True
-                if self._stop_stage_event.is_set() or self._fenced_event.is_set():
-                    dropped_requests += 1
-                    return
+                    if self._stage_halt_event.is_set():
+                        dropped_requests += 1
+                        return
 
                 assert self._datagen is not None
                 assert self._client is not None
@@ -745,52 +841,46 @@ class DistributedWorker:
                     semaphore.release()
 
         try:
+            mono_fn = self._mono_fn
+            halt_event = self._stage_halt_event
+            scheduled_monos = self._stage_scheduled_monos
             for idx, req in enumerate(scheduled):
-                if self._stop_stage_event.is_set() or self._fenced_event.is_set():
+                if halt_event.is_set():
                     dropped_requests += len(scheduled) - idx
                     break
-                target_mono = self._stage_scheduled_monos[idx]
-                sleep_sec = target_mono - self._mono_fn()
-                if sleep_sec > 0:
-                    stop_wait = asyncio.create_task(self._stop_stage_event.wait())
-                    fence_wait = asyncio.create_task(self._fenced_event.wait())
-                    _, pending = await asyncio.wait(
-                        {stop_wait, fence_wait},
-                        timeout=sleep_sec,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for t in pending:
-                        t.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if self._stop_stage_event.is_set() or self._fenced_event.is_set():
-                        dropped_requests += len(scheduled) - idx
-                        break
-                    # Re-check clock after wake so requests never dispatch early (#1104).
-                    rem = target_mono - self._mono_fn()
-                    while rem > 0 and not self._stop_stage_event.is_set() and not self._fenced_event.is_set():
+                target_mono = scheduled_monos[idx]
+                # Task-free pacing loop: use bare sleep for short sub-5ms waits (zero
+                # per-request waiter task churn) and re-check clock to never fire early (#1104).
+                rem = target_mono - mono_fn()
+                while rem > 0 and not halt_event.is_set():
+                    if rem > 0.005:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(halt_event.wait(), timeout=rem)
+                    else:
                         await asyncio.sleep(rem)
-                        rem = target_mono - self._mono_fn()
-                    if self._stop_stage_event.is_set() or self._fenced_event.is_set():
-                        dropped_requests += len(scheduled) - idx
-                        break
+                    rem = target_mono - mono_fn()
+                if halt_event.is_set():
+                    dropped_requests += len(scheduled) - idx
+                    break
 
-                tasks.append(asyncio.create_task(_run_one(req, target_mono)))
+                req_task = asyncio.create_task(_run_one(req, target_mono))
+                active_tasks.add(req_task)
+                req_task.add_done_callback(active_tasks.discard)
 
-            # Wait for all spawned tasks to finish, OR StopStage / fence.
-            if tasks:
+            # Wait for all still-active tasks to finish, OR StopStage / fence.
+            if active_tasks:
+                remaining_tasks = list(active_tasks)
 
                 async def _await_all_requests() -> None:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*remaining_tasks, return_exceptions=True)
 
-                async def _await_event(ev: asyncio.Event) -> None:
-                    await ev.wait()
+                async def _wait_halt() -> None:
+                    await halt_event.wait()
 
                 gather_task: asyncio.Task[None] = asyncio.create_task(_await_all_requests())
-                wait_stop: asyncio.Task[None] = asyncio.create_task(_await_event(self._stop_stage_event))
-                wait_fence: asyncio.Task[None] = asyncio.create_task(_await_event(self._fenced_event))
+                wait_halt: asyncio.Task[None] = asyncio.create_task(_wait_halt())
                 _done_futs, pending_futs = await asyncio.wait(
-                    {gather_task, wait_stop, wait_fence},
+                    {gather_task, wait_halt},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for pf in pending_futs:
@@ -800,11 +890,11 @@ class DistributedWorker:
                     await asyncio.gather(*(pf for pf in pending_futs if pf is not gather_task), return_exceptions=True)
 
                 if self._fenced_event.is_set():
-                    for req_task in tasks:
-                        if not req_task.done():
-                            req_task.cancel()
+                    for rt in remaining_tasks:
+                        if not rt.done():
+                            rt.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
-                        await asyncio.gather(*tasks, return_exceptions=True)
+                        await asyncio.gather(*remaining_tasks, return_exceptions=True)
                     return
 
                 if not gather_task.done() and self._stop_stage_msg is not None:
@@ -814,37 +904,27 @@ class DistributedWorker:
                         with contextlib.suppress(asyncio.TimeoutError):
                             await asyncio.wait_for(asyncio.shield(gather_task), timeout=grace_rem)
                     if not gather_task.done():
-                        for req_task in tasks:
-                            if not req_task.done():
-                                req_task.cancel()
+                        for rt in remaining_tasks:
+                            if not rt.done():
+                                rt.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
-                            await asyncio.gather(*tasks, return_exceptions=True)
+                            await asyncio.gather(*remaining_tasks, return_exceptions=True)
                 else:
                     await gather_task
 
-            # Push final heartbeat before StageDone so coordinator sees completed counts
-            # even if StopStage was not triggered yet.
+            # Ensure all queued metrics have compacted into telemetry/breaker queues before
+            # pushing the final heartbeat so stop_condition and breakers observe every request.
+            await self._collector.drain_pending()
             self._send_heartbeat(stage_id)
 
             # Wait for coordinator StopStage barrier before closing stage (unless already received).
-            if not self._stop_stage_event.is_set() and not self._fenced_event.is_set():
-                stop_wait = asyncio.create_task(self._stop_stage_event.wait())
-                fence_wait = asyncio.create_task(self._fenced_event.wait())
-                _, pending_ev = await asyncio.wait(
-                    {stop_wait, fence_wait},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for pe in pending_ev:
-                    pe.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.gather(*pending_ev, return_exceptions=True)
+            if not halt_event.is_set():
+                await halt_event.wait()
             if self._fenced_event.is_set():
                 return
 
-            # Flush final gzip chunk and wait for all RPC uploads to finish before StageDone.
-            last_chunk = chunk_writer.flush()
-            if last_chunk is not None:
-                self._on_chunk_closed(last_chunk)
+            # Flush final gzip chunk on the background thread and wait for all RPC uploads before StageDone.
+            await self._collector.flush_stage(chunk_writer)
             await self._upload_queue.join()
             if self._upload_error is not None:
                 raise self._upload_error
@@ -1174,9 +1254,7 @@ class DistributedWorker:
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.gather(*session_runner_tasks, return_exceptions=True)
 
-            last_chunk = chunk_writer.flush()
-            if last_chunk is not None:
-                self._on_chunk_closed(last_chunk)
+            await self._collector.flush_stage(chunk_writer)
             await self._upload_queue.join()
             if self._upload_error is not None:
                 raise self._upload_error
@@ -1340,11 +1418,11 @@ class DistributedWorker:
                             self._assign_session_queue.put_nowait(coord_msg.assign_session)
                         elif which == "stop_stage":
                             self._stop_stage_msg = coord_msg.stop_stage
-                            self._stop_stage_event.set()
+                            self._trigger_stop_stage()
                         elif which == "abort_run":
                             self._abort_reason = coord_msg.abort_run.reason
                             logger.error("[Worker %d] Coordinator aborted run: %s", self.worker_rank, self._abort_reason)
-                            self._fenced_event.set()
+                            self._trigger_fence()
                             break
                         elif which == "shutdown":
                             logger.info("[Worker %d] Shutdown received for run %s", self.worker_rank, self.run_id)
@@ -1375,14 +1453,14 @@ class DistributedWorker:
                     elif not self._shutdown_event.is_set() and not self._fenced_event.is_set():
                         self._abort_reason = f"Control stream broken ({exc.code()}): {exc.details()}"
                         logger.error("[Worker %d] %s; self-fencing.", self.worker_rank, self._abort_reason)
-                        self._fenced_event.set()
+                        self._trigger_fence()
                 finally:
                     self._active_call = None
                     if not should_retry:
                         if not self._shutdown_event.is_set() and not self._fenced_event.is_set():
                             # Control stream ended before explicit Shutdown: self-fence immediately.
                             self._abort_reason = "Coordinator control stream closed unexpectedly; self-fencing."
-                            self._fenced_event.set()
+                            self._trigger_fence()
 
                         if self._prepare_task is not None and not self._prepare_task.done():
                             self._prepare_task.cancel()
@@ -1409,6 +1487,8 @@ class DistributedWorker:
                         await uploader_task
 
                     self._send_queue.put_nowait(None)
+                    if not should_retry and self._collector is not None:
+                        self._collector.close()
                     if not should_retry and self._client is not None:
                         close_fn = getattr(self._client, "close", None)
                         if callable(close_fn):
@@ -1424,7 +1504,7 @@ class DistributedWorker:
                     f"Timed out after {self.distributed_config.startup_timeout_sec:.1f}s waiting to connect to "
                     f"coordinator at {self.distributed_config.coordinator_address}."
                 )
-                self._fenced_event.set()
+                self._trigger_fence()
                 break
             await asyncio.sleep(min(retry_backoff_sec, remaining))
             retry_backoff_sec = min(retry_backoff_sec * 1.5, 2.0)
