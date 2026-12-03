@@ -37,8 +37,8 @@ async def test_ollama_live(api_type: str, route: str) -> None:
         {
             "data": {
                 "type": "synthetic",
-                "input_distribution": {"type": "fixed", "min": 8, "max": 8, "mean": 8, "total_count": 8},
-                "output_distribution": {"type": "fixed", "min": budget, "max": budget, "mean": budget, "total_count": 8},
+                "input_distribution": 8,
+                "output_distribution": budget,
             },
             "load": {"type": "constant", "stages": [{"rate": 1, "duration": 2}], "num_workers": 0, "base_seed": 42},
             "api": {"type": api_type, "streaming": True},
