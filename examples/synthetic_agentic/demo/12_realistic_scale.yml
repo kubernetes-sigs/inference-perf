@@ -17,8 +17,8 @@ data:
     tool_loop_depth: "floor(Uniform(1, 4) + 1/2)"
     tool_catalog_size_per_agent: 487  # real Exgentic catalog size
     parallel_tool_calls_per_step: 1  # real: ~97% single-call
-    input_tokens_per_turn: "floor(Min(Max(LogNormal(11.572, 0.268), 300), 160000) + 1/2)"
-    output_tokens_per_turn: "floor(Min(Max(LogNormal(4.791, 1.055), 5), 3600) + 1/2)"
+    input_tokens_per_turn: "floor(Min(Max(LogNormal(11.572, 0.268), 300), 160000) + 1/2)"  # lognormal: mean=110000, std_dev=30000
+    output_tokens_per_turn: "floor(Min(Max(LogNormal(4.791, 1.055), 5), 3600) + 1/2)"  # lognormal: mean=210, std_dev=300
     tool_call_latency_sec: 1.0
     max_events_per_session: 512
 load:
