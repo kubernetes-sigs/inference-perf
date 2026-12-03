@@ -628,6 +628,26 @@ def _parse_pr_json(raw: object) -> MergedPR | None:
     return MergedPR(number=number, title=title, author=author, labels=tuple(sorted(labels)))
 
 
+def _fetch_prs_for_commit(
+    repo_slug: str,
+    sha: str,
+    token: str | None,
+    seen_prs: set[int],
+) -> list[MergedPR]:
+    found: list[MergedPR] = []
+    try:
+        assoc = _github_request(f"https://api.github.com/repos/{repo_slug}/commits/{sha}/pulls", token)
+    except urllib.error.URLError:
+        return found
+    if isinstance(assoc, list):
+        for item in assoc:
+            pr = _parse_pr_json(item)
+            if pr and pr.number not in seen_prs:
+                seen_prs.add(pr.number)
+                found.append(pr)
+    return found
+
+
 def fetch_prs_for_range(
     repo_root: Path,
     repo_slug: str,
@@ -637,7 +657,7 @@ def fetch_prs_for_range(
 ) -> tuple[list[MergedPR], list[str]]:
     rev_range = f"{previous_tag.tag}..{head}" if previous_tag != Version(0, 0, 0) else head
     log_out = _git(repo_root, "log", "--reverse", "--format=%H%x00%s", rev_range)
-    pr_numbers: list[int] = []
+    pr_candidates: list[tuple[int, str, str]] = []
     seen_prs: set[int] = set()
     non_pr_commits: list[str] = []
     prs: list[MergedPR] = []
@@ -651,26 +671,27 @@ def fetch_prs_for_range(
             num = int(match.group(1))
             if num not in seen_prs:
                 seen_prs.add(num)
-                pr_numbers.append(num)
+                pr_candidates.append((num, sha, subject))
             continue
-        # Fallback: ask GitHub API whether this commit belongs to a PR.
-        found = False
-        try:
-            assoc = _github_request(f"https://api.github.com/repos/{repo_slug}/commits/{sha}/pulls", token)
-            if isinstance(assoc, list):
-                for item in assoc:
-                    pr = _parse_pr_json(item)
-                    if pr and pr.number not in seen_prs:
-                        seen_prs.add(pr.number)
-                        prs.append(pr)
-                        found = True
-        except urllib.error.URLError:
-            found = False
-        if not found:
+        fallback = _fetch_prs_for_commit(repo_slug, sha, token, seen_prs)
+        if fallback:
+            prs.extend(fallback)
+        else:
             non_pr_commits.append(f"{sha[:7]} ({subject})")
 
-    for num in pr_numbers:
-        raw = _github_request(f"https://api.github.com/repos/{repo_slug}/issues/{num}", token)
+    for num, sha, subject in pr_candidates:
+        try:
+            raw = _github_request(f"https://api.github.com/repos/{repo_slug}/issues/{num}", token)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            # A PR referenced in a commit title can return 404 if deleted or spam-removed after merge.
+            fallback = _fetch_prs_for_commit(repo_slug, sha, token, seen_prs)
+            if fallback:
+                prs.extend(fallback)
+            else:
+                non_pr_commits.append(f"{sha[:7]} ({subject})")
+            continue
         pr = _parse_pr_json(raw)
         if pr:
             prs.append(pr)
