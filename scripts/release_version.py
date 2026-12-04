@@ -80,12 +80,47 @@ class BumpLevel(Enum):
     MAJOR = "major"
 
 
-@dataclass(frozen=True, order=True)
+def _prerelease_key(prerelease: str) -> tuple[tuple[int, int, str], ...]:
+    parts: list[tuple[int, int, str]] = []
+    for ident in prerelease.split("."):
+        if ident.isdigit():
+            parts.append((0, int(ident), ""))
+        else:
+            parts.append((1, 0, ident))
+    return tuple(parts)
+
+
+@dataclass(frozen=True)
 class Version:
     major: int
     minor: int
     patch: int
     prerelease: str | None = None
+
+    def _sort_key(self) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]:
+        if self.prerelease is None:
+            return (self.major, self.minor, self.patch, 1, ())
+        return (self.major, self.minor, self.patch, 0, _prerelease_key(self.prerelease))
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, Version):
+            return NotImplemented
+        return self._sort_key() < other._sort_key()
+
+    def __le__(self, other: object) -> bool:
+        if not isinstance(other, Version):
+            return NotImplemented
+        return self._sort_key() <= other._sort_key()
+
+    def __gt__(self, other: object) -> bool:
+        if not isinstance(other, Version):
+            return NotImplemented
+        return self._sort_key() > other._sort_key()
+
+    def __ge__(self, other: object) -> bool:
+        if not isinstance(other, Version):
+            return NotImplemented
+        return self._sort_key() >= other._sort_key()
 
     @property
     def is_prerelease(self) -> bool:
@@ -144,14 +179,6 @@ class PackagingDiff:
     deps_changed: tuple[str, ...] = ()
     scripts_added: tuple[str, ...] = ()
     scripts_removed: tuple[str, ...] = ()
-
-    @property
-    def has_minor_change(self) -> bool:
-        return bool(self.deps_added or self.deps_changed or self.scripts_added)
-
-    @property
-    def has_major_change(self) -> bool:
-        return bool(self.scripts_removed)
 
 
 @dataclass(frozen=True)
@@ -317,8 +344,6 @@ def evaluate_release(
         minor_reasons.append(f"Added CLI script in {PYPROJECT_PATH}: {script}")
     for dep in packaging_diff.deps_added:
         minor_reasons.append(f"Added runtime dependency in {PYPROJECT_PATH}: {dep}")
-    for dep in packaging_diff.deps_changed:
-        minor_reasons.append(f"Changed runtime dependency in {PYPROJECT_PATH}: {dep}")
 
     if previous.major == 0:
         if major_reasons or minor_reasons:
@@ -532,6 +557,10 @@ def render_draft_body(plan: PlanResult, config: ChangelogConfig, target_branch: 
         lines.append(f"- **Minor triggers ({len(ev.minor_reasons)}):** " + "; ".join(ev.minor_reasons[:5]))
     if ev.patch_reasons:
         lines.append(f"- **Bug fixes:** {len(ev.patch_reasons)}")
+    if plan.packaging_diff.deps_changed:
+        changed = "; ".join(plan.packaging_diff.deps_changed[:5])
+        more = f" (+{len(plan.packaging_diff.deps_changed) - 5} more)" if len(plan.packaging_diff.deps_changed) > 5 else ""
+        lines.append(f"- **Runtime dependency pin changes (informational):** {changed}{more}")
     if ev.unlabeled_prs:
         nums = ", ".join(f"#{n}" for n in ev.unlabeled_prs)
         lines.append(f"- **Warning (unlabeled PRs missing `kind/*`):** {nums}")
@@ -703,7 +732,9 @@ def _fetch_prs_for_commit(
     found: list[MergedPR] = []
     try:
         assoc = _github_request(f"https://api.github.com/repos/{repo_slug}/commits/{sha}/pulls", token)
-    except urllib.error.URLError:
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (404, 410, 422):
+            raise
         return found
     if isinstance(assoc, list):
         for item in assoc:
@@ -722,7 +753,7 @@ def fetch_prs_for_range(
     token: str | None,
 ) -> tuple[list[MergedPR], list[str]]:
     rev_range = f"{previous_tag.tag}..{head}" if previous_tag != Version(0, 0, 0) else head
-    log_out = _git(repo_root, "log", "--reverse", "--format=%H%x00%s", rev_range)
+    log_out = _git(repo_root, "log", "--first-parent", "--reverse", "--format=%H%x00%s", rev_range)
     pr_candidates: list[tuple[int, str, str]] = []
     seen_prs: set[int] = set()
     non_pr_commits: list[str] = []
@@ -749,9 +780,17 @@ def fetch_prs_for_range(
         try:
             raw = _github_request(f"https://api.github.com/repos/{repo_slug}/issues/{num}", token)
         except urllib.error.HTTPError as exc:
-            if exc.code != 404:
+            if exc.code not in (404, 410):
                 raise
-            # A PR referenced in a commit title can return 404 if deleted or spam-removed after merge.
+            # A PR referenced in a commit title can return 404 or 410 if deleted or spam-removed after merge.
+            fallback = _fetch_prs_for_commit(repo_slug, sha, token, seen_prs)
+            if fallback:
+                prs.extend(fallback)
+            else:
+                non_pr_commits.append(f"{sha[:7]} ({subject})")
+            continue
+        if not isinstance(raw, dict) or "pull_request" not in raw:
+            # The commit title referenced a plain issue rather than a pull request; resolve via commit SHA instead.
             fallback = _fetch_prs_for_commit(repo_slug, sha, token, seen_prs)
             if fallback:
                 prs.extend(fallback)
