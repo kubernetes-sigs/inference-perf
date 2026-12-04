@@ -192,7 +192,14 @@ BACKEND = Backend(
             }
         ],
     },
-    expected_supported_apis=[APIType.Completion, APIType.Chat, APIType.Embeddings, APIType.SGLangGenerate],
+    expected_supported_apis=[
+        APIType.Completion,
+        APIType.Chat,
+        APIType.Embeddings,
+        APIType.SGLangGenerate,
+        APIType.AudioTranscription,
+        APIType.AudioTranslation,
+    ],
     expected_metric_filters=[f"model_name='{MODEL}'"],
     queue_metric_name="sglang:num_queue_reqs",
 )
