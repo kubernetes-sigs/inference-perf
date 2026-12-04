@@ -17,6 +17,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`data.multimodal.*.count`, `data.shared_prefix.multimodal.*.count`](./config.md#multimodal-data-generation) | no | yes | Whole items, see [Whole numbers](#whole-numbers). |
 | [`data.multimodal.*.insertion_point`, `data.shared_prefix.multimodal.*.insertion_point`, `data.visionarena.insertion_point`](./config.md#multimodal-data-generation) | no | yes | Provably within [0, 1]. |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
+| [`load.stages[].stop_condition`](./config.md#stop-conditions) (trace_session_replay) | yes | no | A [condition](#conditions) without `_over_sent` windows. |
 
 ## Grammar
 
