@@ -16,6 +16,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`data.synthetic_agentic` knobs and `context_compaction`](./synthetic_agentic.md) | no | yes | Counts are whole numbers; latencies take fractions. |
 | [`data.multimodal.*.count`, `data.shared_prefix.multimodal.*.count`](./config.md#multimodal-data-generation) | no | yes | Whole items, see [Whole numbers](#whole-numbers). |
 | [`data.multimodal.*.insertion_point`, `data.shared_prefix.multimodal.*.insertion_point`, `data.visionarena.insertion_point`](./config.md#multimodal-data-generation) | no | yes | Provably within [0, 1]. |
+| [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
 
 ## Grammar
 
@@ -124,9 +125,11 @@ A condition may use `+ * /`, powers, `sqrt`, `exp`, `log`, `Min`, `Max`, the fou
 | `Normal(0, 1) >= t` | Random. A condition must be the same on every run. |
 | `requests >= 1000` | `requests` is not a known symbol. |
 
+An error names the comparison or name at fault and, when the condition has more than one clause joined by `|`, the clause it sits in: `Cause: 't < 120' in clause 37 of 50, '((t >= 60) & (t < 120))'`. It quotes at most the first 80 characters of the condition, so the message is the same size for one clause or fifty.
+
 ## Measured terms
 
-A condition can read what the stage measures, so it can become true on a latency or error threshold as well as on time. A measured term is a window function over finished requests, written in PromQL's range syntax: `quantile_over_time(0.99, ttft[30s])` is the p99 time to first token of the requests that finished in the last 30 seconds. Terms are evaluated in-process on every finished request, from each request's timings as received, so a quantile is the exact quantile of those requests rather than a histogram estimate. When a tokenizer is configured the report re-derives `ttft` and `tpot` from the response chunks before it writes them, so those two can differ from the value the window saw.
+A condition can read what the stage measures, so it can become true on a latency or error threshold as well as on time. A measured term is a window function over finished requests, written in PromQL's range syntax: `quantile_over_time(0.99, ttft[30s])` is the p99 time to first token of the requests that finished in the last 30 seconds. Terms are evaluated in-process on every finished request, by the report's own formulas, so a quantile is the exact quantile of those requests rather than a histogram estimate and each value is the one the report writes.
 
 > **Series names are short, not the report's field names.** A condition says `ttft` where the report says `time_to_first_token`, and `latency` where it says `request_latency`. Writing the report's name is rejected with the short name in the error. The table below is the full list. It is checked against the code in both directions, so a series cannot be added, renamed or dropped without this table changing too.
 

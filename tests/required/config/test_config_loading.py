@@ -37,7 +37,7 @@ from inference_perf.config import (
     deep_merge,
     read_config,
 )
-from inference_perf.config.loadgen import BatchLoadStage, ConcurrentLoadStage, TraceSessionReplayLoadStage
+from inference_perf.config.loadgen import BatchLoadStage, ConcurrentLoadStage, StandardLoadStage, TraceSessionReplayLoadStage
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
@@ -659,3 +659,84 @@ def test_conversation_replay_default_survives_a_round_trip() -> None:
         stage = reloaded.load.stages[0]
         assert isinstance(stage, ConcurrentLoadStage)
         assert stage.concurrency_level == 4
+
+
+# A YAML file whose stage sets stop_condition 't >= 30' instead of duration loads through read_config; the stage's effective_duration is 30.0.
+def test_read_config_stop_condition_stage() -> None:
+    config_content = {
+        "data": {"type": "mock"},
+        "load": {"type": "constant", "stages": [{"rate": 2, "stop_condition": "t >= 30"}]},
+    }
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump(config_content, tmp)
+        tmp_path = tmp.name
+    try:
+        config = read_config(tmp_path)
+        stage = config.load.stages[0]
+        assert isinstance(stage, StandardLoadStage)
+        assert stage.duration is None
+        assert stage.stop_condition == "t >= 30"
+        assert stage.effective_duration == 30.0
+    finally:
+        os.remove(tmp_path)
+
+
+# A YAML stage whose stop_condition is the object form {condition: '(t >= 300) |
+# (quantile_over_time(0.99, ttft[30s]) > 2)', hold: 2} loads through read_config with that hold; effective_duration
+# is the 300s deadline.
+def test_read_config_stop_condition_object_form() -> None:
+    config_content = {
+        "data": {"type": "mock"},
+        "load": {
+            "type": "constant",
+            "stages": [
+                {
+                    "rate": 2,
+                    "stop_condition": {"condition": "(t >= 300) | (quantile_over_time(0.99, ttft[30s]) > 2)", "hold": 2},
+                }
+            ],
+        },
+    }
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump(config_content, tmp)
+        tmp_path = tmp.name
+    try:
+        config = read_config(tmp_path)
+        stage = config.load.stages[0]
+        assert isinstance(stage, StandardLoadStage)
+        assert stage.stop_settings.condition == "(t >= 300) | (quantile_over_time(0.99, ttft[30s]) > 2)"
+        assert stage.stop_settings.hold == 2
+        assert stage.effective_duration == 300.0
+    finally:
+        os.remove(tmp_path)
+
+
+# Config with both string and object stop_condition round-trips through pickle and model_dump(mode="json") ->
+# model_validate without failing on cached SymPy Predicate internals.
+def test_stop_condition_config_pickles_and_json_round_trips() -> None:
+    import pickle
+
+    from inference_perf.config import Config, LoadConfig, LoadType, StopConditionConfig
+
+    cfg = Config(
+        load=LoadConfig(
+            type=LoadType.CONSTANT,
+            stages=[
+                StandardLoadStage(rate=2, stop_condition="t >= 30"),
+                StandardLoadStage(rate=5, stop_condition=StopConditionConfig(condition="(t >= 60) | (errors >= 3)", hold=2)),
+            ],
+        )
+    )
+    restored_pickle = pickle.loads(pickle.dumps(cfg))
+    assert isinstance(restored_pickle, Config)
+    p0, p1 = restored_pickle.load.stages
+    assert isinstance(p0, StandardLoadStage) and isinstance(p1, StandardLoadStage)
+    assert p0.effective_duration == 30.0
+    assert p1.stop_settings.hold == 2
+
+    dumped = cfg.model_dump(mode="json")
+    restored_json = Config.model_validate(dumped)
+    j0, j1 = restored_json.load.stages
+    assert isinstance(j0, StandardLoadStage) and isinstance(j1, StandardLoadStage)
+    assert j0.stop_condition == "t >= 30"
+    assert j1.stop_settings == StopConditionConfig(condition="(t >= 60) | (errors >= 3)", hold=2)
