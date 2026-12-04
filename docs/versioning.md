@@ -39,8 +39,8 @@ contract defined below:
   existing spellings working with a warning, metric stability promotions (`ALPHA` to `BETA` to
   `STABLE`), internal refactors, and documented measurement bug fixes.
 - **`X.Y.(Z+1)` (patch, `Z > 0`):** Bug fixes only, cut from `release-vX.Y`. A patch adds no new
-  features, no new runtime dependencies, no metric promotions, and breaks no Tier 1 or Tier 2
-  compatibility test from `vX.Y.0`.
+  features, no new runtime dependencies, no metric promotions, and alters no frozen compatibility
+  or measurement contract tests.
 
 Version numbers describe what actually shipped in the diff, not the size of an internal rewrite.
 Rewriting internal loadgen or datagen code stays inside `1.x` as long as the public contract still
@@ -123,24 +123,23 @@ end-of-life. Dropping a Python version that is still supported upstream requires
 
 ## Planned release automation and compatibility checks (#1158)
 
-The enforcement checks below are tracked in #1158 and roll out in two phases ahead of `v1.0.0`.
-All compatibility checks compare `previous_tag..head`, never sums of per-PR diffs, so mid-cycle
-iteration on unreleased features (such as #740 followed by #884) is not misread as a breaking
-removal.
+The enforcement checks below are tracked in #1158 and roll out ahead of `v1.0.0`. Release
+automation stays agnostic to internal implementation details (relying only on git tags, branches,
+PR `kind/*` labels, and `pyproject.toml`), while `1.x` compatibility lives in ordinary PR tests
+so future architectural shifts do not fight release-blocking scripts.
 
 ### 1. Version calculation from PR labels and packaging diffs
 
 PR `kind/*` labels (#868) are the single source of truth for both version calculation and
-changelog generation. The planned Draft GitHub Release workflow inspects `previous_tag..main` and
+changelog generation. The Draft GitHub Release workflow inspects `previous_tag..head` and
 computes the proposed next version by taking the highest level triggered:
 
 - **Major (`(X+1).0.0`, post-1.0):** Any PR carrying `kind/api-change` (breaking removal or
-  incompatible contract change), or any Tier 1 compatibility failure against the previous tag.
+  incompatible contract change) or removing a CLI script in `pyproject.toml`.
 - **Minor (`X.(Y+1).0`):** Any PR carrying `kind/feature` or `kind/deprecation`, any added runtime
-  dependency or CLI script in `pyproject.toml`, any Tier 2 golden failure against the previous
-  tag, or any `0.Y.0` cut from `main` pre-1.0.
+  dependency or CLI script in `pyproject.toml`, or any `0.Y.0` cut from `main` pre-1.0.
 - **Patch (`X.Y.(Z+1)`):** Only `kind/bug` (plus optional `kind/cleanup` or `kind/documentation`)
-  cherry-picked onto `release-vX.Y`, with both Tier 1 and Tier 2 checks passing.
+  cherry-picked onto `release-vX.Y`.
 
 Updates to existing runtime dependency pins follow PR `kind/*` intent: bug-fix or CVE pin bumps
 (`kind/bug`) are permitted in patch releases on `release-vX.Y`, while feature-enabling upgrades
@@ -149,36 +148,31 @@ notes for reviewer visibility.
 
 Automated workflows prepare a Draft GitHub Release showing the proposed tag right above the full
 changelog; they never auto-publish to PyPI or quay.io on a timer. A maintainer always reviews the
-Draft Release and confirms `main` has no half-landed feature stack before tagging.
+Draft Release and confirms `main` has no half-landed feature stack before triggering a cut.
 
 ### 2. Pre-publish tag verification (`verify-tag`)
 
 Before `publish-on-release.yml` builds or uploads any artifact, a pre-publish gate verifies:
 
-- `pyproject.toml` version and `deploy/inference-perf/Chart.yaml` version match the pushed
-  `vX.Y.Z` tag.
+- Package and chart versions match the pushed `vX.Y.Z` tag (either statically in `pyproject.toml`
+  and `Chart.yaml`, or dynamically derived from the tag at build time).
 - Any patch tag (`vX.Y.Z`, `Z > 0`) lives on `release-vX.Y` and carries no `kind/feature`,
   `kind/deprecation`, `kind/api-change`, or added runtime dependencies since `vX.Y.0`.
-- Post-1.0: Tier 1 compatibility passes on non-major tags, and Tier 2 compatibility passes on
-  patch tags.
+- Post-1.0: non-major tags carry no `kind/api-change` PRs or removed CLI scripts.
 
-### 3. Two-tier cross-version compatibility checks (post-1.0)
+### 3. Frozen compatibility tests and `OWNERS` guard (post-1.0)
 
-At release time, CI runs two compatibility suites from the previous release tag against `head`:
+`1.x` compatibility is enforced at PR time rather than through cross-tag checkout scripts at
+release time:
 
-- **Tier 1 (API and schema compatibility, gates `MAJOR`):**
-  1. Diffs `Config.model_json_schema()` between `previous_tag` and `head` (ignoring `description`
-     and `title`, and normalizing timestamp defaults). Flags removed models, removed properties or
-     enum values, new required fields, and narrowed types.
-  2. Validates the frozen YAML config corpus from `previous_tag` through `head`'s strict `Config`
-     loader.
-  3. Validates emitted benchmark report JSON and `BR0.2` partials against the `previous_tag`
-     report schemas.
-  4. Runs the #911 public package signature and `EndpointShape` conformance suite.
-  Deleting or weakening an existing Tier 1 assertion weakens the contract and requires a `MAJOR`
-  bump. Adding a new Tier 1 assertion expands the contract and belongs in a `MINOR` bump.
-- **Tier 2 (measurement and default-behavior goldens, blocks `PATCH`):**
-  Runs the curated black-box subset of `e2e/tests/` from `previous_tag` unmodified against `head`'s
-  installed CLI. Marked Tier 2 test files may not import `inference_perf.*` internals, so they run
-  cleanly across versions. A Tier 2 failure blocks a patch release and requires at least a minor
-  release with a release note explaining the measurement or behavior delta.
+- **Frozen compatibility suite (`tests/required/compat/`):** Holds representative `v1.0` YAML
+  configs and `BR0.2` report validation (`validate()`) checks, plus any pinned `#911` public API
+  conformance tests. Runs in normal `unit-tests` CI on every PR so accidental breaking changes fail
+  before merge.
+- **Prow `OWNERS` guard:** `tests/required/compat/OWNERS` (`no_parent_owners: true`, approvers
+  limited to `inference-perf-maintainers`, with optional Prow `owners-label`) requires explicit
+  maintainer approval before any PR can alter, weaken, or delete a frozen compatibility test.
+- **Measurement goldens:** Existing `e2e/` golden tests stay in normal PR CI; fixing a wrong
+  metric formula updates the golden in a minor release with a release-note callout rather than
+  forcing a major bump. When `v2.0.0` intentionally changes architecture, a maintainer approves
+  replacing or removing `tests/required/compat/` in that PR.
