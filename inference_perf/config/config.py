@@ -24,6 +24,7 @@ from inference_perf.config.circuit_breaker import CircuitBreakerConfig
 from inference_perf.config.client.filestorage import StorageConfig
 from inference_perf.config.client.modelserver import ModelServerClientConfig, ModelServerType
 from inference_perf.config.datagen import ConversationReplayConfig, DataConfig, DataGenType
+from inference_perf.config.distributed import DistributedConfig, DistributedRole
 from inference_perf.config.loadgen import (
     BatchLoadStage,
     ConcurrentLoadStage,
@@ -145,6 +146,10 @@ class Config(StrictBaseModel):
     observability: ObservabilityConfig = Field(
         default=ObservabilityConfig(),
         description="Runtime observability of the benchmark run itself: the metrics inference-perf exports.",
+    )
+    distributed: Optional[DistributedConfig] = Field(
+        default=None,
+        description="Distributed load generation settings for coordinating multiple worker pods over gRPC.",
     )
 
     @model_validator(mode="before")
@@ -283,6 +288,32 @@ class Config(StrictBaseModel):
     def validate_ollama_metrics(self) -> "Config":
         return _validate_ollama_metrics(self)
 
+    @model_validator(mode="after")
+    def validate_distributed_load(self) -> "Config":
+        return _validate_distributed_load(self)
+
+
+def _validate_distributed_load(config: Config) -> Config:
+    """Reject load modes not supported in distributed v0 before launching workers.
+
+    Distributed v0 supports expression rate and request_interval stages (plus
+    stop_condition) and TRACE_SESSION_REPLAY. Stateless CONCURRENT stages,
+    BATCH, TRACE_REPLAY, and sweep are rejected explicitly rather than silently
+    changing concurrency or scheduling semantics across pods.
+    """
+    if config.distributed is None or config.distributed.role == DistributedRole.STANDALONE:
+        return config
+    if config.distributed.role == DistributedRole.WORKER:
+        return config
+    if config.load.type in (LoadType.CONCURRENT, LoadType.BATCH, LoadType.TRACE_REPLAY):
+        raise ValueError(
+            f"distributed mode does not support load.type '{config.load.type.value}' in v0. "
+            "Use rate or request_interval stages (CONSTANT/POISSON) or 'trace_session_replay'."
+        )
+    if config.load.sweep is not None:
+        raise ValueError("distributed mode does not support load.sweep in v0.")
+    return config
+
 
 def _validate_batch_load(config: Config) -> Config:
     """Reject the settings a batch run cannot honor.
@@ -347,6 +378,17 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
 
     if cli_overrides:
         merged_cfg = deep_merge(merged_cfg, cli_overrides)
+
+    # The defaults merged in above make load.type look set on every run, and a
+    # rate expression or a request_interval stage is only valid when the user
+    # left it out. Drop the merged-in default for those stages so the check
+    # sees what the user wrote.
+    user_load_keys = {**(cfg.get("load") or {}), **((cli_overrides or {}).get("load") or {})}
+    merged_stages = merged_cfg.get("load", {}).get("stages") or []
+    if "type" not in user_load_keys and any(
+        isinstance(s, dict) and (isinstance(s.get("rate"), str) or "request_interval" in s) for s in merged_stages
+    ):
+        merged_cfg["load"].pop("type", None)
 
     # Handle timestamp substitution in storage paths
     if "storage" in merged_cfg and merged_cfg["storage"]:

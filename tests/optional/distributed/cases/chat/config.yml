@@ -1,0 +1,29 @@
+# Live multi-pod distributed benchmark case exercising deploy/manifests-distributed.yaml
+# (coordinator Job + ClusterIP Service + Indexed 2-worker Job) against real vLLM on H100
+# with a streaming expression-rate shared_prefix chat workload.
+api:
+  type: chat
+  streaming: true
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-0.6B
+  base_url: http://qwen3-distributed-vllm-service:8000
+  ignore_eos: true
+data:
+  type: shared_prefix
+  shared_prefix:
+    num_groups: 2
+    num_prompts_per_group: 8
+    system_prompt_len: { type: fixed, min: 64, max: 64, mean: 64 }
+    question_len: { type: uniform, min: 32, max: 96 }
+    output_len: { type: uniform, min: 16, max: 32 }
+load:
+  base_seed: 42
+  stages:
+    - rate: "Piecewise((2, t < 5), (6, True))"
+      duration: 10
+report:
+  request_lifecycle:
+    summary: true
+    per_stage: true
+    per_request: false

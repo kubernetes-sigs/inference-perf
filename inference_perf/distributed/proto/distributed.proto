@@ -1,0 +1,286 @@
+// Copyright 2026 The Kubernetes Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package inference_perf.distributed.v1;
+
+service DistributedLoadGen {
+  // Bidirectional control stream held open by each worker for the lifetime of
+  // a distributed run. Carries registration, RTT clock calibration, two-phase
+  // stage barriers, heartbeat leases, dynamic session leases, and batched
+  // compact telemetry for fleet-global circuit breakers and stop conditions.
+  rpc ControlStream(stream WorkerMessage) returns (stream CoordinatorMessage);
+
+  // Client-streaming upload for closed, append-only gzip request-log chunks
+  // (Durable Artifacts aligned) when no shared_artifact_dir is configured.
+  rpc UploadArtifactChunk(stream ArtifactChunkUpload) returns (ArtifactChunkAck);
+}
+
+enum StageKind {
+  STAGE_KIND_UNSPECIFIED = 0;
+  STAGE_KIND_STANDARD = 1;
+  STAGE_KIND_SESSION_REPLAY = 2;
+}
+
+enum StopReason {
+  STOP_REASON_UNSPECIFIED = 0;
+  STOP_REASON_COMPLETED = 1;
+  STOP_REASON_DURATION_ELAPSED = 2;
+  STOP_REASON_STOP_CONDITION = 3;
+  STOP_REASON_CIRCUIT_BREAKER = 4;
+  STOP_REASON_TIMED_OUT = 5;
+  STOP_REASON_INTERRUPTED = 6;
+  STOP_REASON_ABORT_WORKER_LOSS = 7;
+}
+
+message RegisterWorker {
+  string worker_id = 1;
+  string hostname = 2;
+  int32 pid = 3;
+  int32 cpu_count = 4;
+  string worker_incarnation = 5;
+  int64 local_clock_wall_ns = 6;
+}
+
+message RegisterAck {
+  string run_id = 1;
+  int32 worker_rank = 2;
+  int32 num_workers = 3;
+  string resolved_config_json = 4;
+  string pinned_manifest_json = 5;
+  double lease_ttl_sec = 6;
+  double heartbeat_interval_sec = 7;
+  int32 artifact_chunk_requests = 8;
+  double artifact_chunk_interval_sec = 9;
+  double telemetry_interval_sec = 10;
+  string shared_artifact_dir = 11;
+  string api_key = 12;
+}
+
+message ClockPing {
+  int32 probe_id = 1;
+  int64 t1_coord_wall_ns = 2;
+}
+
+message ClockPong {
+  int32 probe_id = 1;
+  int64 t1_coord_wall_ns = 2;
+  int64 t2_worker_recv_wall_ns = 3;
+  int64 t3_worker_send_wall_ns = 4;
+  int64 t3_worker_mono_ns = 5;
+}
+
+message PrepareStage {
+  string run_id = 1;
+  int32 stage_id = 2;
+  StageKind stage_kind = 3;
+  uint64 stage_seed = 4;
+  int64 planned_total_requests = 5;
+  string stage_config_json = 6;
+}
+
+message StageReady {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int32 worker_rank = 3;
+  double prefetch_duration_sec = 4;
+  int64 planned_local_requests = 5;
+  bool manifest_verified = 6;
+  string error_message = 7;
+}
+
+message StartStage {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int64 stage_wall_t0_ns = 3;
+  int64 clock_offset_ns = 4;
+  int64 lease_deadline_wall_ns = 5;
+}
+
+message TelemetrySample {
+  double end_offset_sec = 1;
+  double scheduled_offset_sec = 2;
+  int64 sent_index = 3;
+  bool has_sent_index = 4;
+  bool failed = 5;
+  bool cancelled = 6;
+  double schedule_delay_sec = 7;
+  double request_latency_sec = 8;
+  bool has_request_latency = 9;
+  double ttft_sec = 10;
+  bool has_ttft = 11;
+  double ttfo_sec = 12;
+  bool has_ttfo = 13;
+  double tpot_sec = 14;
+  bool has_tpot = 15;
+  double ntpot_sec = 16;
+  bool has_ntpot = 17;
+  double itl_sec = 18;
+  bool has_itl = 19;
+  double prompt_tokens = 20;
+  bool has_prompt_tokens = 21;
+  double output_tokens = 22;
+  bool has_output_tokens = 23;
+}
+
+message BreakerHit {
+  string breaker_name = 1;
+  double sample_time_sec = 2;
+  bool matched = 3;
+  int32 hit = 4;
+}
+
+message Heartbeat {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int32 worker_rank = 3;
+  int64 seq = 4;
+  int64 in_flight = 5;
+  int64 queued = 6;
+  int64 streaming = 7;
+  int64 finished = 8;
+  int64 skipped = 9;
+  int64 active_sessions = 10;
+  repeated TelemetrySample telemetry_samples = 11;
+  repeated BreakerHit breaker_hits = 12;
+}
+
+message HeartbeatAck {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int64 seq = 3;
+  int64 lease_deadline_wall_ns = 4;
+}
+
+message AssignSession {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int64 session_index = 3;
+  string session_id = 4;
+}
+
+message SessionCompleted {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int32 worker_rank = 3;
+  int64 session_index = 4;
+  string session_id = 5;
+  bool skipped = 6;
+  string session_metric_json = 7;
+}
+
+message StopStage {
+  string run_id = 1;
+  int32 stage_id = 2;
+  StopReason reason = 3;
+  int64 grace_deadline_wall_ns = 4;
+}
+
+message ArtifactChunkRef {
+  string chunk_id = 1;
+  string sha256 = 2;
+  int64 byte_size = 3;
+  int64 record_count = 4;
+  string relative_path = 5;
+  bool streamed_via_rpc = 6;
+}
+
+message StageDone {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int32 worker_rank = 3;
+  int64 finished_requests = 4;
+  int64 skipped_requests = 5;
+  int64 cancelled_requests = 6;
+  int64 dropped_requests = 7;
+  bool dropped_requests_exact = 8;
+  double max_schedule_delay_sec = 9;
+  double stage_end_wall_sec = 10;
+  repeated ArtifactChunkRef artifact_chunks = 11;
+  repeated string truncated_session_metrics_json = 12;
+  string error_message = 13;
+}
+
+message WorkerError {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int32 worker_rank = 3;
+  bool fatal = 4;
+  string error_type = 5;
+  string error_message = 6;
+  string traceback_text = 7;
+}
+
+message AbortRun {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message Shutdown {
+  string run_id = 1;
+}
+
+message WorkerMessage {
+  string run_id = 1;
+  int32 worker_rank = 2;
+  string worker_incarnation = 3;
+  oneof payload {
+    RegisterWorker register_worker = 10;
+    ClockPong clock_pong = 11;
+    StageReady stage_ready = 12;
+    Heartbeat heartbeat = 13;
+    SessionCompleted session_completed = 14;
+    StageDone stage_done = 15;
+    WorkerError worker_error = 16;
+  }
+}
+
+message CoordinatorMessage {
+  string run_id = 1;
+  oneof payload {
+    RegisterAck register_ack = 10;
+    ClockPing clock_ping = 11;
+    PrepareStage prepare_stage = 12;
+    StartStage start_stage = 13;
+    HeartbeatAck heartbeat_ack = 14;
+    AssignSession assign_session = 15;
+    StopStage stop_stage = 16;
+    AbortRun abort_run = 17;
+    Shutdown shutdown = 18;
+  }
+}
+
+message ArtifactChunkMeta {
+  string run_id = 1;
+  int32 stage_id = 2;
+  int32 worker_rank = 3;
+  string chunk_id = 4;
+  string sha256 = 5;
+  int64 byte_size = 6;
+  int64 record_count = 7;
+}
+
+message ArtifactChunkUpload {
+  oneof part {
+    ArtifactChunkMeta meta = 1;
+    bytes data = 2;
+  }
+}
+
+message ArtifactChunkAck {
+  string chunk_id = 1;
+  bool accepted = 2;
+  string error_message = 3;
+}

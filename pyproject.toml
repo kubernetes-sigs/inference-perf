@@ -38,6 +38,10 @@ inference-perf-convert = "inference_perf.tools.convert:main_cli"
 analysis = [
     "matplotlib>=3.9.0",
 ]
+distributed = [
+    "grpcio>=1.68.0",
+    "protobuf>=5.29.0",
+]
 dev = [
     "mypy>=1.14.1",
     "ruff>=0.9.4",
@@ -50,6 +54,7 @@ dev = [
     "pytest-picked",
     "pytest-timeout>=2.3.0",
     "types-PyYAML>=6.0.0",
+    "grpcio-tools>=1.68.0",
 ]
 otel = [
     "opentelemetry-api>=1.30.0",
@@ -73,12 +78,15 @@ test = [
     "pytest-cov>=7.0.0",
     "pytest-xdist>=3.6.0",
     "pytest-timeout>=2.3.0",
+    "grpcio>=1.68.0",
+    "grpcio-tools>=1.68.0",
 ]
 types = [
     "types-PyYAML>=6.0.12.20241230",
     "types-requests>=2.32.0.20250328",
     "types-tqdm>=4.67.0.20250809",
     "types-jmespath>=1.0.2.20250809",
+    "types-protobuf>=5.29.0",
 ]
 # Pinned exactly: mutation operators change between releases, which would
 # move survivor counts on main and PRs alike and trip the ratchet.
@@ -246,6 +254,7 @@ module = [
     "botocore.*",
     "opentelemetry.*",
     "google.cloud.*",
+    "grpc.*",
     "PIL.*",
     "sympy.*",
 ]

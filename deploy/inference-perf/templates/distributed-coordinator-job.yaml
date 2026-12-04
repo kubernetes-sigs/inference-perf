@@ -1,0 +1,129 @@
+# inference-perf/templates/distributed-coordinator-job.yaml
+{{- if include "inference-perf.distributedEnabled" . }}
+{{- include "inference-perf.validateDistributed" . }}
+{{- $dist := .Values.distributed | default dict }}
+{{- $coord := $dist.coordinator | default dict }}
+{{- $port := include "inference-perf.distributedPort" . }}
+{{- $numWorkers := include "inference-perf.distributedNumWorkers" . }}
+{{- $sharedMount := $dist.sharedArtifactMountPath | default "/artifacts" }}
+{{- $nodeSelector := $coord.nodeSelector | default .Values.job.nodeSelector }}
+{{- $resources := $coord.resources | default .Values.job.resources }}
+{{- $initContainers := trim (include "inference-perf.distributedDatasetInitContainers" .) }}
+{{- $hfEnv := trim (include "inference-perf.hfTokenEnv" .) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "inference-perf.coordinatorName" . }}
+  labels:
+    {{- include "inference-perf.labels" . | nindent 4 }}
+    app: inference-perf
+    app.kubernetes.io/component: coordinator
+spec:
+  # Never respawn a failed coordinator; preserve forensic manifest and chunks.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "inference-perf.selectorLabels" . | nindent 8 }}
+        app: inference-perf
+        app.kubernetes.io/component: coordinator
+{{- if include "inference-perf.annotationsEnabled" . }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ include "inference-perf.metricsPort" . | quote }}
+        prometheus.io/path: /metrics
+{{- end }}
+    spec:
+      restartPolicy: Never
+      {{- with .Values.job.serviceAccountName }}
+      serviceAccountName: {{ . }}
+      {{- end }}
+      {{- with $nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $coord.affinity }}
+      affinity:
+        {{- toYaml $coord.affinity | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "inference-perf.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: worker
+      {{- end }}
+      {{- with $coord.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $initContainers }}
+      initContainers:
+        {{- $initContainers | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: inference-perf-coordinator
+          image: "{{ .Values.job.image.repository }}:{{ .Values.job.image.tag | default .Chart.AppVersion }}"
+          command: ["inference-perf"]
+          args:
+            - "--config_file"
+            - "{{ include "inference-perf.configMount" . }}/config.yml"
+            - "--log-level"
+            - {{ .Values.logLevel | quote }}
+            - "--distributed.role"
+            - "coordinator"
+            - "--distributed.coordinator_address"
+            - "0.0.0.0:{{ $port }}"
+            - "--distributed.num_workers"
+            - {{ $numWorkers | quote }}
+            {{- if ne $dist.startupTimeoutSec nil }}
+            - "--distributed.startup_timeout_sec"
+            - {{ $dist.startupTimeoutSec | quote }}
+            {{- end }}
+            {{- if ne $dist.maxClockSkewMs nil }}
+            - "--distributed.max_clock_skew_ms"
+            - {{ $dist.maxClockSkewMs | quote }}
+            {{- end }}
+            {{- if ne $dist.heartbeatIntervalSec nil }}
+            - "--distributed.heartbeat_interval_sec"
+            - {{ $dist.heartbeatIntervalSec | quote }}
+            {{- end }}
+            {{- if ne $dist.leaseTtlSec nil }}
+            - "--distributed.lease_ttl_sec"
+            - {{ $dist.leaseTtlSec | quote }}
+            {{- end }}
+            {{- if $dist.sharedArtifactPvc }}
+            - "--distributed.shared_artifact_dir"
+            - {{ $sharedMount | quote }}
+            {{- end }}
+          ports:
+            - name: grpc
+              containerPort: {{ $port }}
+              protocol: TCP
+{{- if eq (include "inference-perf.metricsEnabled" .) "true" }}
+            - name: metrics
+              containerPort: {{ include "inference-perf.metricsPort" . }}
+              protocol: TCP
+{{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 3
+          {{- if $hfEnv }}
+          env:
+            {{- $hfEnv | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            {{- include "inference-perf.distributedVolumeMounts" . | nindent 12 }}
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+      volumes:
+        {{- include "inference-perf.distributedVolumes" . | nindent 8 }}
+{{- end }}

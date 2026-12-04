@@ -51,6 +51,26 @@ def _no_workers_lost() -> tuple[str, ...]:
 
 
 @dataclass(frozen=True)
+class CoordinatorContext:
+    """Live probes into a distributed coordinator for worker-fleet metrics."""
+
+    workers_expected: int = 0
+    workers_registered: Callable[[], int] = _zero
+    workers_alive: Callable[[], int] = _zero
+    clock_skew_seconds: Callable[[], float] = _no_time_elapsed
+    max_lease_age_seconds: Callable[[], float] = _no_time_elapsed
+
+
+@dataclass(frozen=True)
+class WorkerContext:
+    """Live probes into a distributed worker pod for worker-local health metrics."""
+
+    fenced: Callable[[], int] = _zero
+    lease_remaining_seconds: Callable[[], float] = _no_time_elapsed
+    upload_queue_depth: Callable[[], int] = _zero
+
+
+@dataclass(frozen=True)
 class RunContext:
     """What ``on_run_start`` hooks may read: the static run config plus live
     probes into the load generator that gauges can sample on every scrape."""
@@ -64,6 +84,8 @@ class RunContext:
     # which are final on every run except a sweep: that configures none and
     # generates them once its saturation probe finishes, after the run starts.
     stage_count: Optional[Callable[[], int]] = None
+    coordinator: Optional[CoordinatorContext] = None
+    worker: Optional[WorkerContext] = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +130,7 @@ class StageContext:
     planned_duration_seconds: Optional[float] = None
     elapsed_seconds: Callable[[], float] = _no_time_elapsed
     workers_lost: Callable[[], "tuple[str, ...]"] = _no_workers_lost
+    worker_planned_requests: Optional[int] = None
 
     @property
     def stage_label(self) -> str:
