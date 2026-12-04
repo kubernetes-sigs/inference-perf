@@ -85,16 +85,21 @@ distributed:
   sharedArtifactPvc: ""
   sharedArtifactMountPath: /artifacts
   # Per-role scheduling and resource overrides. Empty maps inherit from job.*.
+  # Each worker pod runs a single Python event loop, so prefer small horizontal pods
+  # (for example, 2 CPU requests per worker) scaled via distributed.numWorkers.
   coordinator:
     resources: {}
     nodeSelector: {}
+    # Leave empty to prefer scheduling off worker nodes via soft podAntiAffinity.
     affinity: {}
     tolerations: []
   worker:
     resources: {}
     nodeSelector: {}
-    # Spread worker pods across nodes via soft podAntiAffinity when no custom affinity is set.
+    # Spread worker pods evenly across nodes (maxSkew: 1, ScheduleAnyway) via
+    # topologySpreadConstraints when topologySpreadConstraints is empty.
     spreadAcrossNodes: true
+    topologySpreadConstraints: []
     affinity: {}
     tolerations: []
 

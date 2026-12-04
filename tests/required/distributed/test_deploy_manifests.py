@@ -145,16 +145,27 @@ def test_plain_distributed_manifest_structure_and_cli_parsing(tmp_path: Path) ->
     coord_spec = _as_map(coord_job["spec"], "coord.spec")
     assert coord_spec["backoffLimit"] == 0
     coord_tpl = _as_map(coord_spec["template"], "coord.template")
-    coord_labels = _as_map(_as_map(coord_tpl["metadata"], "coord.tpl.meta")["labels"], "coord.labels")
+    coord_meta = _as_map(coord_tpl["metadata"], "coord.tpl.meta")
+    coord_labels = _as_map(coord_meta["labels"], "coord.labels")
     assert {k: coord_labels.get(k) for k in svc_selector} == svc_selector
+    coord_ann = _as_map(coord_meta["annotations"], "coord.annotations")
+    assert coord_ann["prometheus.io/scrape"] == "true"
+    assert coord_ann["prometheus.io/port"] == "9464"
+    assert coord_ann["prometheus.io/path"] == "/metrics"
     coord_pod = _as_map(coord_tpl["spec"], "coord.pod")
     assert coord_pod["restartPolicy"] == "Never"
+    assert "podAntiAffinity" in _as_map(coord_pod["affinity"], "coord.affinity")
     coord_container = _as_map(_as_list(coord_pod["containers"], "coord.containers")[0], "coord.container")
     coord_args = _as_str_list(coord_container["args"], "coord.args")
+    assert _arg_value(coord_args, "--observability.metrics.port") == "9464"
     assert _arg_value(coord_args, "--distributed.role") == "coordinator"
     assert _arg_value(coord_args, "--distributed.coordinator_address") == "0.0.0.0:50051"
     num_workers = int(_arg_value(coord_args, "--distributed.num_workers"))
     assert num_workers >= 1
+    coord_ports = {
+        str(_as_map(p, "cp")["name"]): _as_map(p, "cp")["containerPort"] for p in _as_list(coord_container["ports"], "cp")
+    }
+    assert coord_ports == {"grpc": 50051, "metrics": 9464}
     readiness = _as_map(coord_container["readinessProbe"], "coord.readinessProbe")
     assert _as_map(readiness["tcpSocket"], "tcpSocket")["port"] == "grpc"
 
@@ -163,13 +174,29 @@ def test_plain_distributed_manifest_structure_and_cli_parsing(tmp_path: Path) ->
     assert worker_spec["completions"] == num_workers
     assert worker_spec["parallelism"] == num_workers
     assert worker_spec["backoffLimit"] == 0
-    worker_pod = _as_map(_as_map(worker_spec["template"], "worker.tpl")["spec"], "worker.pod")
+    worker_tpl = _as_map(worker_spec["template"], "worker.tpl")
+    worker_ann = _as_map(_as_map(worker_tpl["metadata"], "worker.tpl.meta")["annotations"], "worker.annotations")
+    assert worker_ann["prometheus.io/scrape"] == "true"
+    assert worker_ann["prometheus.io/port"] == "9464"
+    assert worker_ann["prometheus.io/path"] == "/metrics"
+    worker_pod = _as_map(worker_tpl["spec"], "worker.pod")
     assert worker_pod["restartPolicy"] == "Never"
+    spread_list = _as_list(worker_pod["topologySpreadConstraints"], "worker.spread")
+    assert len(spread_list) == 1
+    spread0 = _as_map(spread_list[0], "worker.spread[0]")
+    assert spread0["maxSkew"] == 1
+    assert spread0["topologyKey"] == "kubernetes.io/hostname"
+    assert spread0["whenUnsatisfiable"] == "ScheduleAnyway"
     worker_container = _as_map(_as_list(worker_pod["containers"], "worker.containers")[0], "worker.container")
     worker_args = _as_str_list(worker_container["args"], "worker.args")
+    assert _arg_value(worker_args, "--observability.metrics.port") == "9464"
     assert _arg_value(worker_args, "--distributed.role") == "worker"
     assert _arg_value(worker_args, "--distributed.coordinator_address") == f"{svc_name}:50051"
     assert _arg_value(worker_args, "--distributed.worker_id") == "$(POD_NAME)"
+    worker_ports = {
+        str(_as_map(p, "wp")["name"]): _as_map(p, "wp")["containerPort"] for p in _as_list(worker_container["ports"], "wp")
+    }
+    assert worker_ports == {"metrics": 9464}
 
     # Parse both container arg lists with the real CLI parser against the repo default config.yml.
     cfg_path = tmp_path / "config.yml"
@@ -200,7 +227,7 @@ def test_helm_default_and_null_distributed_render_standalone_only() -> None:
 
 
 # Input: distributed.enabled=true with 4 workers, custom port 50060, and both monitors enabled in values.
-# Expects Service + coordinator Job + Indexed worker Job, no standalone Job or broken metrics monitors, and valid CLI args.
+# Expects Service + coordinator Job + Indexed worker Job + PodMonitor + PodMonitoring selecting both pods, metrics ports declared, annotations suppressed while monitors are enabled, and topologySpreadConstraints on workers.
 @_HELM_SKIP
 def test_helm_distributed_renders_coordinator_service_and_indexed_workers(tmp_path: Path) -> None:
     docs = _render_docs(
@@ -214,13 +241,15 @@ def test_helm_distributed_renders_coordinator_service_and_indexed_workers(tmp_pa
     assert kinds.count("ConfigMap") == 1
     assert kinds.count("Service") == 1
     assert kinds.count("Job") == 2
-    assert "PodMonitor" not in kinds
-    assert "PodMonitoring" not in kinds
+    assert kinds.count("PodMonitor") == 1
+    assert kinds.count("PodMonitoring") == 1
 
     cm = _find_doc(docs, "ConfigMap")
     svc = _find_doc(docs, "Service")
     coord_job = _find_doc(docs, "Job", "-coordinator")
     worker_job = _find_doc(docs, "Job", "-workers")
+    pod_monitor = _find_doc(docs, "PodMonitor")
+    pod_monitoring = _find_doc(docs, "PodMonitoring")
 
     svc_name = str(_as_map(svc["metadata"], "svc.meta")["name"])
     svc_spec = _as_map(svc["spec"], "svc.spec")
@@ -236,14 +265,18 @@ def test_helm_distributed_renders_coordinator_service_and_indexed_workers(tmp_pa
     assert coord_tpl_meta.get("annotations") is None
     coord_labels = _as_map(coord_tpl_meta["labels"], "coord.labels")
     assert {k: coord_labels.get(k) for k in svc_selector} == svc_selector
-    coord_container = _as_map(_as_list(_as_map(coord_tpl["spec"], "coord.pod")["containers"], "c")[0], "c0")
+    coord_pod = _as_map(coord_tpl["spec"], "coord.pod")
+    assert "podAntiAffinity" in _as_map(coord_pod["affinity"], "coord.affinity")
+    coord_container = _as_map(_as_list(coord_pod["containers"], "c")[0], "c0")
     coord_args = _as_str_list(coord_container["args"], "coord.args")
     assert _arg_value(coord_args, "--distributed.role") == "coordinator"
     assert _arg_value(coord_args, "--distributed.coordinator_address") == "0.0.0.0:50060"
     assert _arg_value(coord_args, "--distributed.num_workers") == "4"
-    coord_ports = _as_list(coord_container["ports"], "coord.ports")
-    assert len(coord_ports) == 1
-    assert _as_map(coord_ports[0], "coord.port0")["containerPort"] == 50060
+    coord_ports = {
+        str(_as_map(p, "cp")["name"]): _as_map(p, "cp")["containerPort"]
+        for p in _as_list(coord_container["ports"], "coord.ports")
+    }
+    assert coord_ports == {"grpc": 50060, "metrics": 9464}
 
     worker_spec = _as_map(worker_job["spec"], "worker.spec")
     assert worker_spec["completionMode"] == "Indexed"
@@ -251,14 +284,29 @@ def test_helm_distributed_renders_coordinator_service_and_indexed_workers(tmp_pa
     assert worker_spec["parallelism"] == 4
     assert worker_spec["backoffLimit"] == 0
     worker_tpl = _as_map(worker_spec["template"], "worker.tpl")
-    assert _as_map(worker_tpl["metadata"], "worker.tpl.meta").get("annotations") is None
+    worker_tpl_meta = _as_map(worker_tpl["metadata"], "worker.tpl.meta")
+    assert worker_tpl_meta.get("annotations") is None
+    worker_labels = _as_map(worker_tpl_meta["labels"], "worker.labels")
     worker_pod = _as_map(worker_tpl["spec"], "worker.pod")
-    assert "podAntiAffinity" in _as_map(worker_pod["affinity"], "worker.affinity")
+    spread_list = _as_list(worker_pod["topologySpreadConstraints"], "worker.spread")
+    assert len(spread_list) == 1
+    assert _as_map(spread_list[0], "worker.spread[0]")["maxSkew"] == 1
+    assert _as_map(spread_list[0], "worker.spread[0]")["whenUnsatisfiable"] == "ScheduleAnyway"
     worker_container = _as_map(_as_list(worker_pod["containers"], "wc")[0], "wc0")
+    worker_ports = {
+        str(_as_map(p, "wp")["name"]): _as_map(p, "wp")["containerPort"] for p in _as_list(worker_container["ports"], "wp")
+    }
+    assert worker_ports == {"metrics": 9464}
     worker_args = _as_str_list(worker_container["args"], "worker.args")
     assert _arg_value(worker_args, "--distributed.role") == "worker"
     assert _arg_value(worker_args, "--distributed.coordinator_address") == f"{svc_name}:50060"
     assert _arg_value(worker_args, "--distributed.worker_id") == "$(POD_NAME)"
+
+    # Both monitors select both coordinator and worker pods by release selectorLabels.
+    for monitor in (pod_monitor, pod_monitoring):
+        sel = _as_map(_as_map(_as_map(monitor["spec"], "ms")["selector"], "msel")["matchLabels"], "ml")
+        assert {k: coord_labels.get(k) for k in sel} == sel
+        assert {k: worker_labels.get(k) for k in sel} == sel
 
     # Verify rendered ConfigMap YAML + rendered coordinator/worker CLI args parse cleanly through main_cli.
     cfg_path = tmp_path / "rendered-config.yml"
@@ -308,6 +356,7 @@ def test_helm_distributed_optional_knobs_pvc_and_expression_load(tmp_path: Path)
     assert len(_as_list(coord_pod["initContainers"], "coord.init")) == 2
     assert len(_as_list(worker_pod["initContainers"], "worker.init")) == 2
     assert "affinity" not in worker_pod
+    assert "topologySpreadConstraints" not in worker_pod
 
     coord_c = _as_map(_as_list(coord_pod["containers"], "cc")[0], "cc0")
     worker_c = _as_map(_as_list(worker_pod["containers"], "wc")[0], "wc0")
@@ -363,6 +412,43 @@ def test_helm_distributed_long_release_name_stays_within_dns_limit() -> None:
     )
     worker_args = _as_str_list(worker_c["args"], "wa")
     assert _arg_value(worker_args, "--distributed.coordinator_address") == f"{svc_name}:50051"
+
+
+# Input: distributed.enabled=true with custom metrics port 9500 (annotations enabled) and then config.observability.metrics=null (monitors enabled).
+# Expects both coordinator and worker pods to carry prometheus.io/port=9500 + metrics container port in the first render, and neither metrics port, annotations, nor monitors when metrics is nulled.
+@_HELM_SKIP
+def test_helm_distributed_metrics_annotations_and_null_gate() -> None:
+    docs = _render_docs("distributed.enabled=true", "config.observability.metrics.port=9500")
+    kinds = [str(d["kind"]) for d in docs]
+    assert "PodMonitor" not in kinds
+    assert "PodMonitoring" not in kinds
+    for suffix in ("-coordinator", "-workers"):
+        job = _find_doc(docs, "Job", suffix)
+        tpl = _as_map(_as_map(job["spec"], "spec")["template"], "tpl")
+        ann = _as_map(_as_map(tpl["metadata"], "meta")["annotations"], "ann")
+        assert ann["prometheus.io/scrape"] == "true"
+        assert ann["prometheus.io/port"] == "9500"
+        assert ann["prometheus.io/path"] == "/metrics"
+        container = _as_map(_as_list(_as_map(tpl["spec"], "ps")["containers"], "cs")[0], "c0")
+        ports = {str(_as_map(p, "p")["name"]): _as_map(p, "p")["containerPort"] for p in _as_list(container["ports"], "ports")}
+        assert ports["metrics"] == 9500
+
+    off_docs = _render_docs(
+        "distributed.enabled=true",
+        "config.observability.metrics=null",
+        "metrics.podMonitor.enabled=true",
+        "metrics.podMonitoring.enabled=true",
+    )
+    off_kinds = [str(d["kind"]) for d in off_docs]
+    assert "PodMonitor" not in off_kinds
+    assert "PodMonitoring" not in off_kinds
+    for suffix in ("-coordinator", "-workers"):
+        job = _find_doc(off_docs, "Job", suffix)
+        tpl = _as_map(_as_map(job["spec"], "spec")["template"], "tpl")
+        assert _as_map(tpl["metadata"], "meta").get("annotations") is None
+        container = _as_map(_as_list(_as_map(tpl["spec"], "ps")["containers"], "cs")[0], "c0")
+        port_names = [str(_as_map(p, "p")["name"]) for p in _as_list(container.get("ports") or [], "ports")]
+        assert "metrics" not in port_names
 
 
 # Input: invalid distributed Helm overrides (numWorkers, port, unsupported v0 load modes, bad lease timing).

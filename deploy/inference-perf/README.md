@@ -129,13 +129,15 @@ Distributed mode is disabled by default (`distributed.enabled: false`), so exist
 | `distributed.leaseTtlSec` | Optional override for `--distributed.lease_ttl_sec` (must be greater than `heartbeatIntervalSec`). | `null` |
 | `distributed.sharedArtifactPvc` | Optional pre-existing ReadWriteMany PVC name mounted on coordinator and workers for `--distributed.shared_artifact_dir`. Leave empty for zero-shared-storage gRPC chunk streaming. | `""` |
 | `distributed.sharedArtifactMountPath` | Mount path for `distributed.sharedArtifactPvc`. | `"/artifacts"` |
-| `distributed.coordinator.resources` / `nodeSelector` / `affinity` / `tolerations` | Per-role scheduling and resource overrides for the coordinator pod (empty `resources`/`nodeSelector` inherit `job.*`). | `{}` / `[]` |
+| `distributed.coordinator.resources` / `nodeSelector` / `affinity` / `tolerations` | Per-role scheduling and resource overrides for the coordinator pod (empty `resources`/`nodeSelector` inherit `job.*`; empty `affinity` applies soft `podAntiAffinity` away from worker pods). | `{}` / `[]` |
 | `distributed.worker.resources` / `nodeSelector` / `affinity` / `tolerations` | Per-role scheduling and resource overrides for worker pods (empty `resources`/`nodeSelector` inherit `job.*`). | `{}` / `[]` |
-| `distributed.worker.spreadAcrossNodes` | Add soft `podAntiAffinity` across `kubernetes.io/hostname` for worker pods when `distributed.worker.affinity` is empty. | `true` |
+| `distributed.worker.spreadAcrossNodes` | Spread worker pods evenly across `kubernetes.io/hostname` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`) via `topologySpreadConstraints` when `distributed.worker.topologySpreadConstraints` is empty. | `true` |
+| `distributed.worker.topologySpreadConstraints` | Custom Kubernetes `topologySpreadConstraints` list for worker pods (overrides `spreadAcrossNodes`). | `[]` |
 
 Notes:
 - Distributed v0 supports expression `rate` and `request_interval` stages (`constant`, `poisson`, or omitted `config.load.type` for expressions) and `trace_session_replay`. Unsupported modes (`concurrent`, `batch`, `trace_replay`, `sweep`) are rejected at `helm template` / `helm install` time.
-- Runtime `/metrics` scraping annotations, `PodMonitor`, and `PodMonitoring` are suppressed while `distributed.enabled: true` because distributed pods do not yet expose the port 9464 runtime metrics server.
+- Runtime `/metrics` scraping works in distributed mode using the same `config.observability.metrics`, `metrics.annotations`, `PodMonitor`, and `PodMonitoring` settings as standalone mode. Coordinator and worker pods export disjoint metric sets (fleet progress and worker-membership metrics on the coordinator; per-request, token, latency, and chunk-upload metrics on each worker pod) so Prometheus queries aggregate cleanly without double-counting. See [`docs/runtime_metrics.md`](../../docs/runtime_metrics.md).
+- Worker sizing: each worker pod runs one event loop, so prefer small horizontal pods (for example, `2` CPU requests per worker on a dedicated CPU node pool) scaled via `distributed.numWorkers`. As a starting point for streaming workloads, size `numWorkers` for the peak stage using `worker_ceiling_rps ~= 1000 / (1.1 + 0.0157 * avg_output_tokens)` and keep target per-worker load below 65% of that ceiling (monitoring `inference_perf_requests_queued` and `inference_perf_schedule_delay_seconds` per pod).
 - To run a 4-worker distributed benchmark with Helm:
   ```bash
   helm install dist-bench . \

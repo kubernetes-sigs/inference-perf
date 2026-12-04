@@ -27,6 +27,12 @@ spec:
         {{- include "inference-perf.selectorLabels" . | nindent 8 }}
         app: inference-perf
         app.kubernetes.io/component: coordinator
+{{- if include "inference-perf.annotationsEnabled" . }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ include "inference-perf.metricsPort" . | quote }}
+        prometheus.io/path: /metrics
+{{- end }}
     spec:
       restartPolicy: Never
       {{- with .Values.job.serviceAccountName }}
@@ -36,9 +42,20 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $coord.affinity }}
+      {{- if $coord.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml $coord.affinity | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "inference-perf.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: worker
       {{- end }}
       {{- with $coord.tolerations }}
       tolerations:
@@ -87,6 +104,11 @@ spec:
             - name: grpc
               containerPort: {{ $port }}
               protocol: TCP
+{{- if eq (include "inference-perf.metricsEnabled" .) "true" }}
+            - name: metrics
+              containerPort: {{ include "inference-perf.metricsPort" . }}
+              protocol: TCP
+{{- end }}
           readinessProbe:
             tcpSocket:
               port: grpc

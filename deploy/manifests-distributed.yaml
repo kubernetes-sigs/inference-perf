@@ -41,8 +41,23 @@ spec:
       labels:
         app: inference-perf
         app.kubernetes.io/component: coordinator
+      # 9464 matches --observability.metrics.port in the container args below. Change them together.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
     spec:
       restartPolicy: Never
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: inference-perf
+                    app.kubernetes.io/component: worker
       containers:
         - name: inference-perf-coordinator
           image: quay.io/inference-perf/inference-perf:latest
@@ -51,6 +66,8 @@ spec:
           args:
             - "--config_file"
             - "/etc/config/config.yml"
+            - "--observability.metrics.port"
+            - "9464"
             - "--distributed.role"
             - "coordinator"
             - "--distributed.coordinator_address"
@@ -60,6 +77,9 @@ spec:
           ports:
             - name: grpc
               containerPort: 50051
+              protocol: TCP
+            - name: metrics
+              containerPort: 9464
               protocol: TCP
           readinessProbe:
             tcpSocket:
@@ -102,18 +122,21 @@ spec:
       labels:
         app: inference-perf
         app.kubernetes.io/component: worker
+      # 9464 matches --observability.metrics.port in the container args below. Change them together.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
     spec:
       restartPolicy: Never
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels:
-                    app: inference-perf
-                    app.kubernetes.io/component: worker
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: inference-perf
+              app.kubernetes.io/component: worker
       containers:
         - name: inference-perf-worker
           image: quay.io/inference-perf/inference-perf:latest
@@ -122,12 +145,18 @@ spec:
           args:
             - "--config_file"
             - "/etc/config/config.yml"
+            - "--observability.metrics.port"
+            - "9464"
             - "--distributed.role"
             - "worker"
             - "--distributed.coordinator_address"
             - "inference-perf-coordinator:50051"
             - "--distributed.worker_id"
             - "$(POD_NAME)"
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
           env:
             - name: POD_NAME
               valueFrom:

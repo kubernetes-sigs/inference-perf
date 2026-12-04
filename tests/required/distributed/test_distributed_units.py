@@ -1092,8 +1092,8 @@ def test_main_cli_distributed_role_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
     ran_roles: list[str] = []
 
     class _FakeWorker:
-        def __init__(self, _cfg: DistributedConfig) -> None:
-            pass
+        def __init__(self, _cfg: DistributedConfig, *, initial_config: Optional[Config] = None) -> None:
+            assert initial_config is base_cfg
 
         async def run(self) -> None:
             ran_roles.append("worker")
@@ -1125,8 +1125,8 @@ def test_main_cli_distributed_role_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
 
     # Verify non-zero exit when worker or coordinator raises.
     class _FailingWorker:
-        def __init__(self, _cfg: DistributedConfig) -> None:
-            pass
+        def __init__(self, _cfg: DistributedConfig, *, initial_config: Optional[Config] = None) -> None:
+            assert initial_config is base_cfg
 
         async def run(self) -> None:
             raise RuntimeError("boom")
@@ -1333,3 +1333,52 @@ def test_local_breaker_matcher_expression_failure_and_rule_miss(caplog: pytest.L
     hit = rule_miss.evaluate(payload, 3.0)
     assert hit is not None
     assert (hit.matched, hit.hit) == (True, 0)
+
+
+# Starts a runtime metrics server on an ephemeral port, then triggers an OSError port collision on that same port.
+# Expects the first call to bind and serve, the collision to log an error and return None without raising, and linger helpers to stop cleanly.
+async def test_runtime_metrics_server_bind_collision_and_linger(caplog: pytest.LogCaptureFixture) -> None:
+    import asyncio
+    import time
+
+    from prometheus_client import CollectorRegistry
+
+    from inference_perf.config import RuntimeMetricsConfig
+    from inference_perf.distributed.factory import linger_runtime_metrics_async, start_runtime_metrics_server
+
+    registry = CollectorRegistry()
+    assert start_runtime_metrics_server(registry, None) is None
+
+    server = start_runtime_metrics_server(registry, RuntimeMetricsConfig(port=0, linger_seconds=0.0), addr="127.0.0.1")
+    assert server is not None
+    assert server.bound_port is not None and server.bound_port > 0
+    try:
+        with caplog.at_level(logging.ERROR, logger="inference_perf.distributed.factory"):
+            collided = start_runtime_metrics_server(
+                registry,
+                RuntimeMetricsConfig(port=server.bound_port, linger_seconds=0.0),
+                addr="127.0.0.1",
+            )
+        assert collided is None
+        assert any("Could not start the runtime metrics endpoint" in r.getMessage() for r in caplog.records)
+    finally:
+        await linger_runtime_metrics_async(server, linger_seconds=0.0, run_end_mono=time.perf_counter())
+        assert server.bound_port is None
+
+    await linger_runtime_metrics_async(None, linger_seconds=1.0, run_end_mono=time.perf_counter())
+
+    # Positive linger stops after wait; cancelling an active linger still stops the server cleanly.
+    server2 = start_runtime_metrics_server(registry, RuntimeMetricsConfig(port=0, linger_seconds=0.01), addr="127.0.0.1")
+    assert server2 is not None
+    await linger_runtime_metrics_async(server2, linger_seconds=0.01, run_end_mono=time.perf_counter())
+    assert server2.bound_port is None
+
+    server3 = start_runtime_metrics_server(registry, RuntimeMetricsConfig(port=0, linger_seconds=10.0), addr="127.0.0.1")
+    assert server3 is not None
+    linger_task = asyncio.create_task(
+        linger_runtime_metrics_async(server3, linger_seconds=10.0, run_end_mono=time.perf_counter())
+    )
+    await asyncio.sleep(0.02)
+    linger_task.cancel()
+    await linger_task
+    assert server3.bound_port is None

@@ -78,7 +78,9 @@ from inference_perf.distributed.factory import (
     build_server_metrics_client,
     build_storage_clients,
     is_session_replay_data,
+    linger_runtime_metrics_async,
     serialize_resolved_config,
+    start_runtime_metrics_server,
 )
 from inference_perf.distributed.manifest import (
     PinnedManifest,
@@ -92,6 +94,14 @@ from inference_perf.distributed.sharding import build_global_arrival_offsets, de
 from inference_perf.loadgen.stop_condition import StopConditionMonitor
 from inference_perf.metrics.request_collector import LocalRequestMetricCollector
 from inference_perf.metrics.session_collector import SessionMetricsCollector
+from inference_perf.observability.metrics import (
+    CoordinatorContext,
+    MetricsHub,
+    PrometheusMetricsServer,
+    RunContext,
+    StageContext,
+    build_metrics,
+)
 from inference_perf.reportgen import ReportGenerator
 from inference_perf.utils import CustomTokenizer, ReportFile
 from inference_perf.utils.numeric.expression import Observation
@@ -182,6 +192,8 @@ class DistributedCoordinator:
         wall_ns_fn: Callable[[], int] = time.time_ns,
         mono_fn: Callable[[], float] = time.perf_counter,
         save_reports: bool = True,
+        metrics_hub: Optional[MetricsHub] = None,
+        auto_stop_metrics: bool = True,
     ) -> None:
         if config.distributed is None:
             raise ValueError("DistributedCoordinator requires config.distributed to be set.")
@@ -191,6 +203,13 @@ class DistributedCoordinator:
         self._wall_ns_fn = wall_ns_fn
         self._mono_fn = mono_fn
         self._save_reports_enabled = save_reports
+        self.metrics_hub: MetricsHub = metrics_hub if metrics_hub is not None else build_metrics(config)
+        self._metrics_server: Optional[PrometheusMetricsServer] = None
+        self._metrics_started = False
+        self._auto_stop_metrics = auto_stop_metrics
+        self._watchdog_active = False
+        self._stage_workers_lost: dict[int, list[str]] = defaultdict(list)
+        self._failure_cause: Optional[str] = None
 
         if artifact_dir is not None:
             self.artifact_dir = artifact_dir
@@ -313,8 +332,58 @@ class DistributedCoordinator:
         }
         self._manifest.write(self.manifest_path)
 
+    @property
+    def metrics_bound_port(self) -> Optional[int]:
+        """TCP port the coordinator's runtime ``/metrics`` endpoint is bound to, if started."""
+        if self._metrics_server is None:
+            return None
+        return self._metrics_server.bound_port
+
+    def stop_metrics_server(self) -> None:
+        """Stop the coordinator's runtime ``/metrics`` HTTP server if running."""
+        if self._metrics_server is not None:
+            self._metrics_server.stop()
+            self._metrics_server = None
+
+    def _workers_registered_count(self) -> int:
+        return len(self._peers)
+
+    def _workers_alive_count(self) -> int:
+        return sum(1 for peer in self._peers.values() if peer.alive)
+
+    def _clock_skew_seconds(self) -> float:
+        return self._max_clock_skew_ms / 1000.0
+
+    def _max_lease_age_seconds(self) -> float:
+        if not self._watchdog_active:
+            return 0.0
+        now_mono = self._mono_fn()
+        return max((max(0.0, now_mono - peer.last_seen_mono) for peer in self._peers.values() if peer.alive), default=0.0)
+
+    def _ensure_metrics_started(self) -> None:
+        if self._metrics_started:
+            return
+        self._metrics_started = True
+        self._metrics_server = start_runtime_metrics_server(
+            self.metrics_hub.registry,
+            self.config.observability.metrics,
+        )
+        self.metrics_hub.on_run_start(
+            RunContext(
+                config=self.config,
+                coordinator=CoordinatorContext(
+                    workers_expected=self.distributed_config.num_workers,
+                    workers_registered=self._workers_registered_count,
+                    workers_alive=self._workers_alive_count,
+                    clock_skew_seconds=self._clock_skew_seconds,
+                    max_lease_age_seconds=self._max_lease_age_seconds,
+                ),
+            )
+        )
+
     async def start(self) -> int:
         """Resolve config once (off the event loop) and start listening for worker gRPC connections."""
+        self._ensure_metrics_started()
         await asyncio.to_thread(self._resolve_once)
         options = [
             ("grpc.max_send_message_length", _GRPC_MAX_MESSAGE_BYTES),
@@ -346,16 +415,20 @@ class DistributedCoordinator:
             await self._server.stop(grace=2.0)
             self._server = None
 
-    def _fail_run(self, reason: str) -> None:
+    def _fail_run(self, reason: str, *, cause: str = "RunFailed") -> None:
         """Mark the entire run FAILED, write forensic manifest, and abort surviving workers."""
         if self._run_failed_event.is_set():
             return
         self._failure_reason = reason
+        self._failure_cause = cause
         self._run_failed_event.set()
         self._stage_stop_reason_event.set()
         self._manifest.status = "FAILED"
         self._manifest.failure_reason = reason
         self._manifest.write(self.manifest_path)
+        self.metrics_hub.on_run_failed(cause)
+        if self._active_stage_id >= 0 and cause in ("WorkerLost", "LeaseExpired", "WorkerError", "ControlStreamError"):
+            self._stage_workers_lost[self._active_stage_id].append(cause)
         logger.error("Distributed run %s FAILED: %s", self.run_id, reason)
         for peer in list(self._peers.values()):
             if peer.alive:
@@ -429,6 +502,7 @@ class DistributedCoordinator:
             }
         )
         self._manifest.write(self.manifest_path)
+        self.metrics_hub.on_chunk_received(stage_id)
 
     async def _handle_worker_stream(
         self,
@@ -517,7 +591,8 @@ class DistributedCoordinator:
                         self._stage_ready[ready.stage_id][peer.worker_rank] = ready
                         if not ready.manifest_verified or ready.error_message:
                             self._fail_run(
-                                f"Worker {peer.worker_rank} failed PrepareStage {ready.stage_id}: {ready.error_message}"
+                                f"Worker {peer.worker_rank} failed PrepareStage {ready.stage_id}: {ready.error_message}",
+                                cause="PrepareStageFailed",
                             )
                         ev = self._stage_ready_events.get(ready.stage_id)
                         if ev is not None and len(self._stage_ready[ready.stage_id]) >= self.distributed_config.num_workers:
@@ -530,7 +605,8 @@ class DistributedCoordinator:
                         done_msg = msg.stage_done
                         if done_msg.error_message:
                             self._fail_run(
-                                f"Worker {peer.worker_rank} failed StageDone {done_msg.stage_id}: {done_msg.error_message}"
+                                f"Worker {peer.worker_rank} failed StageDone {done_msg.stage_id}: {done_msg.error_message}",
+                                cause="StageDoneFailed",
                             )
                         self._stage_done[done_msg.stage_id][peer.worker_rank] = done_msg
                         ev = self._stage_done_events.get(done_msg.stage_id)
@@ -540,18 +616,25 @@ class DistributedCoordinator:
                         err = msg.worker_error
                         if err.fatal:
                             self._fail_run(
-                                f"Worker {peer.worker_rank} fatal {err.error_type} in stage {err.stage_id}: {err.error_message}"
+                                f"Worker {peer.worker_rank} fatal {err.error_type} in stage {err.stage_id}: {err.error_message}",
+                                cause="WorkerError",
                             )
             except Exception as exc:
                 if not self._run_complete and not self._run_failed_event.is_set():
                     rank_desc = peer.worker_rank if peer is not None else -1
-                    self._fail_run(f"Worker {rank_desc} control stream error: {type(exc).__name__}: {exc}")
+                    self._fail_run(
+                        f"Worker {rank_desc} control stream error: {type(exc).__name__}: {exc}",
+                        cause="ControlStreamError",
+                    )
             finally:
                 if peer is not None:
                     peer.alive = False
                     peer.send_queue.put_nowait(None)
                     if not self._run_complete and not self._run_failed_event.is_set():
-                        self._fail_run(f"Worker {peer.worker_rank} ({peer.worker_id}) disconnected before run completed.")
+                        self._fail_run(
+                            f"Worker {peer.worker_rank} ({peer.worker_id}) disconnected before run completed.",
+                            cause="WorkerLost",
+                        )
 
         reader_task = asyncio.create_task(_reader())
         try:
@@ -662,12 +745,13 @@ class DistributedCoordinator:
             now_mono = self._mono_fn()
             for peer in list(self._peers.values()):
                 if not peer.alive:
-                    self._fail_run(f"Worker {peer.worker_rank} ({peer.worker_id}) died mid-run.")
+                    self._fail_run(f"Worker {peer.worker_rank} ({peer.worker_id}) died mid-run.", cause="WorkerLost")
                     return
                 if (now_mono - peer.last_seen_mono) > self.distributed_config.lease_ttl_sec:
                     self._fail_run(
                         f"Worker {peer.worker_rank} ({peer.worker_id}) missed heartbeat lease "
-                        f"({now_mono - peer.last_seen_mono:.2f}s > {self.distributed_config.lease_ttl_sec:.2f}s)."
+                        f"({now_mono - peer.last_seen_mono:.2f}s > {self.distributed_config.lease_ttl_sec:.2f}s).",
+                        cause="LeaseExpired",
                     )
                     return
             await asyncio.sleep(tick)
@@ -711,13 +795,17 @@ class DistributedCoordinator:
                 cal.rtt_ms,
             )
 
+        if calibrations:
+            self._max_clock_skew_ms = max(cal.abs_offset_ms for cal in calibrations)
         max_skew = validate_clock_skew(calibrations, self.distributed_config.max_clock_skew_ms)
         self._max_clock_skew_ms = max_skew
         self._manifest.max_clock_skew_ms = max_skew
         self._manifest.write(self.manifest_path)
         return max_skew
 
-    async def _await_or_fail(self, event: asyncio.Event, timeout: float, label: str) -> None:
+    async def _await_or_fail(
+        self, event: asyncio.Event, timeout: float, label: str, *, timeout_cause: str = "BarrierTimeout"
+    ) -> None:
         ev_task = asyncio.create_task(event.wait())
         fail_task = asyncio.create_task(self._run_failed_event.wait())
         done, pending = await asyncio.wait({ev_task, fail_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
@@ -728,7 +816,7 @@ class DistributedCoordinator:
         if self._run_failed_event.is_set():
             raise DistributedRunFailedError(self._failure_reason or f"Run failed while waiting for {label}.")
         if ev_task not in done:
-            self._fail_run(f"Timed out after {timeout:.1f}s waiting for {label}.")
+            self._fail_run(f"Timed out after {timeout:.1f}s waiting for {label}.", cause=timeout_cause)
             raise DistributedRunFailedError(self._failure_reason or f"Timed out waiting for {label}.")
 
     def _reset_stage_counters(self, stage_id: int) -> None:
@@ -757,12 +845,16 @@ class DistributedCoordinator:
                 if not path.is_file():
                     self._fail_run(
                         f"Stage {stage_id}: worker {done.worker_rank} reported chunk {ref.chunk_id} at {path}, "
-                        "but file does not exist."
+                        "but file does not exist.",
+                        cause="ArtifactError",
                     )
                     raise DistributedRunFailedError(self._failure_reason or "Missing worker artifact chunk.")
                 actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
                 if actual_sha != ref.sha256:
-                    self._fail_run(f"Stage {stage_id}: digest mismatch for worker {done.worker_rank} chunk {ref.chunk_id}.")
+                    self._fail_run(
+                        f"Stage {stage_id}: digest mismatch for worker {done.worker_rank} chunk {ref.chunk_id}.",
+                        cause="ArtifactError",
+                    )
                     raise DistributedRunFailedError(self._failure_reason or "Artifact chunk digest mismatch.")
                 self._record_chunk(
                     ref.chunk_id,
@@ -809,7 +901,8 @@ class DistributedCoordinator:
         sum_planned = sum(int(r.planned_local_requests) for r in self._stage_ready[stage_id].values())
         if sum_planned != planned_total:
             self._fail_run(
-                f"Stage {stage_id} sharding mismatch: sum(worker planned)={sum_planned} != global planned={planned_total}."
+                f"Stage {stage_id} sharding mismatch: sum(worker planned)={sum_planned} != global planned={planned_total}.",
+                cause="ShardingMismatch",
             )
             raise DistributedRunFailedError(self._failure_reason or "Sharding count mismatch.")
 
@@ -830,120 +923,142 @@ class DistributedCoordinator:
             stop_monitor.start(stage_wall_t0_sec)
             self._active_stop_monitor = stop_monitor
 
+        final_finished: Optional[int] = None
+        final_skipped: Optional[int] = None
+        stage_ctx = StageContext(
+            stage_id=stage_id,
+            planned_requests=planned_total,
+            requests_finished=lambda: (
+                final_finished if final_finished is not None else sum(p.finished + p.skipped for p in self._peers.values())
+            ),
+            requests_skipped=lambda: (
+                final_skipped if final_skipped is not None else sum(p.skipped for p in self._peers.values())
+            ),
+            workers_lost=lambda: tuple(self._stage_workers_lost.get(stage_id, ())),
+        )
+        self.metrics_hub.on_stage_start(stage_ctx)
+
         lease_deadline_ns = stage_wall_t0_ns + int(self.distributed_config.lease_ttl_sec * 1_000_000_000)
         self._stage_running = True
-        for peer in self._peers.values():
-            assert peer.calibration is not None
-            peer.last_seen_mono = self._mono_fn() + self.distributed_config.start_lead_time_sec
-            peer.send(
-                self.run_id,
-                pb.CoordinatorMessage(
-                    start_stage=pb.StartStage(
-                        run_id=self.run_id,
-                        stage_id=stage_id,
-                        stage_wall_t0_ns=stage_wall_t0_ns,
-                        clock_offset_ns=peer.calibration.offset_ns,
-                        lease_deadline_wall_ns=lease_deadline_ns,
-                    )
-                ),
-            )
+        try:
+            for peer in self._peers.values():
+                assert peer.calibration is not None
+                peer.last_seen_mono = self._mono_fn() + self.distributed_config.start_lead_time_sec
+                peer.send(
+                    self.run_id,
+                    pb.CoordinatorMessage(
+                        start_stage=pb.StartStage(
+                            run_id=self.run_id,
+                            stage_id=stage_id,
+                            stage_wall_t0_ns=stage_wall_t0_ns,
+                            clock_offset_ns=peer.calibration.offset_ns,
+                            lease_deadline_wall_ns=lease_deadline_ns,
+                        )
+                    ),
+                )
 
-        effective_duration = float(stage.effective_duration)
-        stage_status = StageStatus.COMPLETED
+            effective_duration = float(stage.effective_duration)
+            stage_status = StageStatus.COMPLETED
 
-        # Wait until all requests complete, idle window elapses, stop_condition holds, breaker opens, or worker fails.
-        while True:
-            if self._run_failed_event.is_set():
-                raise DistributedRunFailedError(self._failure_reason or "Worker failure during stage.")
+            # Wait until all requests complete, idle window elapses, stop_condition holds, breaker opens, or worker fails.
+            while True:
+                if self._run_failed_event.is_set():
+                    raise DistributedRunFailedError(self._failure_reason or "Worker failure during stage.")
 
-            now_sec = self._wall_ns_fn() / 1_000_000_000.0
-            if stop_monitor is not None and now_sec >= stage_wall_t0_sec:
-                stop_monitor.tick(now_sec, self._fleet_phases())
-                if stop_monitor.met_at is not None and not self._stage_stop_reason_event.is_set():
-                    self._stage_stop_reason = pb.STOP_REASON_STOP_CONDITION
-                    self._stage_stop_reason_event.set()
+                now_sec = self._wall_ns_fn() / 1_000_000_000.0
+                if stop_monitor is not None and now_sec >= stage_wall_t0_sec:
+                    stop_monitor.tick(now_sec, self._fleet_phases())
+                    if stop_monitor.met_at is not None and not self._stage_stop_reason_event.is_set():
+                        self._stage_stop_reason = pb.STOP_REASON_STOP_CONDITION
+                        self._stage_stop_reason_event.set()
 
-            if self._stage_stop_reason_event.is_set():
-                if self._stage_stop_reason == pb.STOP_REASON_CIRCUIT_BREAKER:
-                    stage_status = StageStatus.FAILED
-                break
-
-            fleet_done = sum(p.finished + p.skipped for p in self._peers.values())
-            if planned_total == 0:
-                if now_sec >= stage_wall_t0_sec + effective_duration:
-                    self._stage_stop_reason = pb.STOP_REASON_DURATION_ELAPSED
+                if self._stage_stop_reason_event.is_set():
+                    if self._stage_stop_reason == pb.STOP_REASON_CIRCUIT_BREAKER:
+                        stage_status = StageStatus.FAILED
                     break
-            elif fleet_done >= planned_total:
-                self._stage_stop_reason = pb.STOP_REASON_COMPLETED
-                break
 
-            await asyncio.sleep(0.05)
+                fleet_done = sum(p.finished + p.skipped for p in self._peers.values())
+                if planned_total == 0:
+                    if now_sec >= stage_wall_t0_sec + effective_duration:
+                        self._stage_stop_reason = pb.STOP_REASON_DURATION_ELAPSED
+                        break
+                elif fleet_done >= planned_total:
+                    self._stage_stop_reason = pb.STOP_REASON_COMPLETED
+                    break
 
-        self._stage_running = False
+                await asyncio.sleep(0.05)
 
-        stop_wall_ns = self._wall_ns_fn()
-        grace_sec = float(self.config.load.stage_teardown_grace_seconds)
-        grace_deadline_ns = stop_wall_ns + int(grace_sec * 1_000_000_000)
-        for peer in self._peers.values():
-            peer.send(
-                self.run_id,
-                pb.CoordinatorMessage(
-                    stop_stage=pb.StopStage(
-                        run_id=self.run_id,
-                        stage_id=stage_id,
-                        reason=self._stage_stop_reason,
-                        grace_deadline_wall_ns=grace_deadline_ns,
-                    )
-                ),
+            self._stage_running = False
+
+            stop_wall_ns = self._wall_ns_fn()
+            grace_sec = float(self.config.load.stage_teardown_grace_seconds)
+            grace_deadline_ns = stop_wall_ns + int(grace_sec * 1_000_000_000)
+            for peer in self._peers.values():
+                peer.send(
+                    self.run_id,
+                    pb.CoordinatorMessage(
+                        stop_stage=pb.StopStage(
+                            run_id=self.run_id,
+                            stage_id=stage_id,
+                            reason=self._stage_stop_reason,
+                            grace_deadline_wall_ns=grace_deadline_ns,
+                        )
+                    ),
+                )
+
+            await self._await_or_fail(
+                self._stage_done_events[stage_id],
+                grace_sec + _TEARDOWN_MARGIN_SEC,
+                f"Stage {stage_id} STAGE_DONE barrier",
             )
+            done_msgs = list(self._stage_done[stage_id].values())
+            self._register_stage_done_chunks(stage_id, done_msgs)
 
-        await self._await_or_fail(
-            self._stage_done_events[stage_id],
-            grace_sec + _TEARDOWN_MARGIN_SEC,
-            f"Stage {stage_id} STAGE_DONE barrier",
-        )
-        done_msgs = list(self._stage_done[stage_id].values())
-        self._register_stage_done_chunks(stage_id, done_msgs)
+            total_finished = sum(int(d.finished_requests) for d in done_msgs)
+            total_skipped = sum(int(d.skipped_requests) for d in done_msgs)
+            total_cancelled = sum(int(d.cancelled_requests) for d in done_msgs)
+            total_dropped = sum(int(d.dropped_requests) for d in done_msgs)
+            accounted = total_finished + total_skipped + total_dropped
+            final_finished = accounted
+            final_skipped = total_skipped
+            if accounted != planned_total:
+                self._fail_run(
+                    f"Stage {stage_id} accounting mismatch: planned={planned_total}, "
+                    f"finished={total_finished} + skipped={total_skipped} + dropped={total_dropped} = {accounted}.",
+                    cause="AccountingMismatch",
+                )
+                raise DistributedRunFailedError(self._failure_reason or "Accounting mismatch.")
 
-        total_finished = sum(int(d.finished_requests) for d in done_msgs)
-        total_skipped = sum(int(d.skipped_requests) for d in done_msgs)
-        total_cancelled = sum(int(d.cancelled_requests) for d in done_msgs)
-        total_dropped = sum(int(d.dropped_requests) for d in done_msgs)
-        accounted = total_finished + total_skipped + total_dropped
-        if accounted != planned_total:
-            self._fail_run(
-                f"Stage {stage_id} accounting mismatch: planned={planned_total}, "
-                f"finished={total_finished} + skipped={total_skipped} + dropped={total_dropped} = {accounted}."
+            end_wall_sec = max((d.stage_end_wall_sec for d in done_msgs), default=stop_wall_ns / 1_000_000_000.0)
+            teardown_duration = max(0.0, (self._wall_ns_fn() - stop_wall_ns) / 1_000_000_000.0)
+
+            report_rate: Optional[float] = stage.mean_rate if stage.request_interval is None else None
+            report_interval: Optional[str] = str(stage.request_interval) if stage.request_interval is not None else None
+            self._stage_runtime_info[stage_id] = StageRuntimeInfo(
+                stage_id=stage_id,
+                rate=report_rate,
+                request_interval=report_interval,
+                start_time=stage_wall_t0_sec,
+                end_time=end_wall_sec,
+                status=stage_status,
+                teardown_duration=teardown_duration,
+                dropped_requests=total_dropped,
+                dropped_requests_exact=all(d.dropped_requests_exact for d in done_msgs),
+                stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
             )
-            raise DistributedRunFailedError(self._failure_reason or "Accounting mismatch.")
-
-        end_wall_sec = max((d.stage_end_wall_sec for d in done_msgs), default=stop_wall_ns / 1_000_000_000.0)
-        teardown_duration = max(0.0, (self._wall_ns_fn() - stop_wall_ns) / 1_000_000_000.0)
-
-        report_rate: Optional[float] = stage.mean_rate if stage.request_interval is None else None
-        report_interval: Optional[str] = str(stage.request_interval) if stage.request_interval is not None else None
-        self._stage_runtime_info[stage_id] = StageRuntimeInfo(
-            stage_id=stage_id,
-            rate=report_rate,
-            request_interval=report_interval,
-            start_time=stage_wall_t0_sec,
-            end_time=end_wall_sec,
-            status=stage_status,
-            teardown_duration=teardown_duration,
-            dropped_requests=total_dropped,
-            dropped_requests_exact=all(d.dropped_requests_exact for d in done_msgs),
-            stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
-        )
-        self._manifest.stage_accounting[str(stage_id)] = {
-            "planned_requests": planned_total,
-            "finished_requests": total_finished,
-            "skipped_requests": total_skipped,
-            "cancelled_requests": total_cancelled,
-            "dropped_requests": total_dropped,
-            "max_schedule_delay_sec": max((d.max_schedule_delay_sec for d in done_msgs), default=0.0),
-            "status": stage_status.name,
-        }
-        self._manifest.write(self.manifest_path)
+            self._manifest.stage_accounting[str(stage_id)] = {
+                "planned_requests": planned_total,
+                "finished_requests": total_finished,
+                "skipped_requests": total_skipped,
+                "cancelled_requests": total_cancelled,
+                "dropped_requests": total_dropped,
+                "max_schedule_delay_sec": max((d.max_schedule_delay_sec for d in done_msgs), default=0.0),
+                "status": stage_status.name,
+            }
+            self._manifest.write(self.manifest_path)
+        finally:
+            self._stage_running = False
+            self.metrics_hub.on_stage_end(stage_ctx)
 
     async def _run_session_stage(self, stage_id: int, stage: TraceSessionReplayLoadStage) -> None:
         assert self._session_datagen is not None
@@ -1006,169 +1121,191 @@ class DistributedCoordinator:
         lease_deadline_ns = stage_wall_t0_ns + int(self.distributed_config.lease_ttl_sec * 1_000_000_000)
         self._stage_running = True
 
-        for peer in self._peers.values():
-            assert peer.calibration is not None
-            peer.last_seen_mono = self._mono_fn() + self.distributed_config.start_lead_time_sec
-            peer.send(
-                self.run_id,
-                pb.CoordinatorMessage(
-                    start_stage=pb.StartStage(
-                        run_id=self.run_id,
-                        stage_id=stage_id,
-                        stage_wall_t0_ns=stage_wall_t0_ns,
-                        clock_offset_ns=peer.calibration.offset_ns,
-                        lease_deadline_wall_ns=lease_deadline_ns,
-                    )
-                ),
-            )
-
-        # Wait until calibrated t0 before leasing sessions so workers start on time.
-        wait_to_t0 = stage_wall_t0_sec - (self._wall_ns_fn() / 1_000_000_000.0)
-        if wait_to_t0 > 0:
-            await asyncio.sleep(wait_to_t0)
-
         active_by_worker: dict[int, set[int]] = {rank: set() for rank in self._peers}
         completed_sessions = 0
         skipped_sessions = 0
+        truncated_count = 0
         next_dispatch_wall = stage_wall_t0_sec
         stage_status = StageStatus.COMPLETED
         queue_pos = 0
 
-        def _total_active() -> int:
-            return sum(len(s) for s in active_by_worker.values())
+        planned_dur = float(stage.duration) if (cycle_corpus and stage.duration is not None) else None
+        stage_ctx = StageContext(
+            stage_id=stage_id,
+            planned_sessions=None if cycle_corpus else len(planned_queue),
+            sessions_finished=lambda: completed_sessions + skipped_sessions + truncated_count,
+            sessions_skipped=lambda: skipped_sessions,
+            planned_duration_seconds=planned_dur,
+            elapsed_seconds=lambda: (
+                min(planned_dur, max(0.0, (self._wall_ns_fn() / 1_000_000_000.0) - stage_wall_t0_sec))
+                if planned_dur is not None
+                else 0.0
+            ),
+            workers_lost=lambda: tuple(self._stage_workers_lost.get(stage_id, ())),
+        )
+        self.metrics_hub.on_stage_start(stage_ctx)
 
-        def _next_plan_item() -> Optional[SessionPlanItem]:
-            nonlocal queue_pos, next_cycle_offset
-            if queue_pos < len(planned_queue):
-                item = planned_queue[queue_pos]
-                queue_pos += 1
-                return item
-            if cycle_corpus and total_sessions > 0:
-                idx = next_cycle_offset
-                next_cycle_offset += 1
-                return SessionPlanItem(session_index=idx, session_id=f"cycle_{idx}", estimated_cost=1)
-            return None
-
-        while True:
-            if self._run_failed_event.is_set():
-                raise DistributedRunFailedError(self._failure_reason or "Worker failure during session stage.")
-            if self._stage_stop_reason_event.is_set():
-                stage_status = StageStatus.FAILED
-                break
-
-            now_sec = self._wall_ns_fn() / 1_000_000_000.0
-            elapsed = now_sec - stage_wall_t0_sec
-            if stage.max_stage_duration is not None and elapsed >= stage.max_stage_duration:
-                stage_status = StageStatus.TIMED_OUT
-                self._stage_stop_reason = pb.STOP_REASON_TIMED_OUT
-                break
-            if stage.duration is not None and elapsed >= stage.duration:
-                stage_status = StageStatus.COMPLETED
-                self._stage_stop_reason = pb.STOP_REASON_DURATION_ELAPSED
-                break
-
-            # Dispatch sessions to least-loaded workers while concurrency and rate allow.
-            while True:
-                if stage.concurrent_sessions > 0 and _total_active() >= stage.concurrent_sessions:
-                    break
-                if stage.session_rate is not None and now_sec < next_dispatch_wall:
-                    break
-                next_item = _next_plan_item()
-                if next_item is None:
-                    break
-                target_rank = min(active_by_worker, key=lambda r: (len(active_by_worker[r]), r))
-                active_by_worker[target_rank].add(next_item.session_index)
-                self._peers[target_rank].send(
+        try:
+            for peer in self._peers.values():
+                assert peer.calibration is not None
+                peer.last_seen_mono = self._mono_fn() + self.distributed_config.start_lead_time_sec
+                peer.send(
                     self.run_id,
                     pb.CoordinatorMessage(
-                        assign_session=pb.AssignSession(
+                        start_stage=pb.StartStage(
                             run_id=self.run_id,
                             stage_id=stage_id,
-                            session_index=next_item.session_index,
-                            session_id=next_item.session_id,
+                            stage_wall_t0_ns=stage_wall_t0_ns,
+                            clock_offset_ns=peer.calibration.offset_ns,
+                            lease_deadline_wall_ns=lease_deadline_ns,
                         )
                     ),
                 )
-                if stage.session_rate is not None:
-                    next_dispatch_wall = max(next_dispatch_wall + (1.0 / stage.session_rate), now_sec)
 
-            if not cycle_corpus and queue_pos >= len(planned_queue) and _total_active() == 0:
-                self._stage_stop_reason = pb.STOP_REASON_COMPLETED
-                break
+            # Wait until calibrated t0 before leasing sessions so workers start on time.
+            wait_to_t0 = stage_wall_t0_sec - (self._wall_ns_fn() / 1_000_000_000.0)
+            if wait_to_t0 > 0:
+                await asyncio.sleep(wait_to_t0)
 
-            # Drain any completed session notifications.
-            try:
-                comp = await asyncio.wait_for(self._session_completed_queue.get(), timeout=0.05)
-                if comp.stage_id == stage_id:
-                    active_by_worker[comp.worker_rank].discard(int(comp.session_index))
-                    if comp.skipped:
-                        skipped_sessions += 1
-                    else:
-                        completed_sessions += 1
-                        if comp.session_metric_json:
-                            self._session_metrics.append(SessionLifecycleMetric.model_validate_json(comp.session_metric_json))
-            except asyncio.TimeoutError:
-                pass
+            def _total_active() -> int:
+                return sum(len(s) for s in active_by_worker.values())
 
-        pending_unstarted = max(0, len(planned_queue) - queue_pos) if not cycle_corpus else 0
-        self._stage_running = False
-        stop_wall_ns = self._wall_ns_fn()
-        grace_sec = float(self.config.load.stage_teardown_grace_seconds)
-        grace_deadline_ns = stop_wall_ns + int(grace_sec * 1_000_000_000)
-        for peer in self._peers.values():
-            peer.send(
-                self.run_id,
-                pb.CoordinatorMessage(
-                    stop_stage=pb.StopStage(
-                        run_id=self.run_id,
-                        stage_id=stage_id,
-                        reason=self._stage_stop_reason or pb.STOP_REASON_COMPLETED,
-                        grace_deadline_wall_ns=grace_deadline_ns,
+            def _next_plan_item() -> Optional[SessionPlanItem]:
+                nonlocal queue_pos, next_cycle_offset
+                if queue_pos < len(planned_queue):
+                    item = planned_queue[queue_pos]
+                    queue_pos += 1
+                    return item
+                if cycle_corpus and total_sessions > 0:
+                    idx = next_cycle_offset
+                    next_cycle_offset += 1
+                    return SessionPlanItem(session_index=idx, session_id=f"cycle_{idx}", estimated_cost=1)
+                return None
+
+            while True:
+                if self._run_failed_event.is_set():
+                    raise DistributedRunFailedError(self._failure_reason or "Worker failure during session stage.")
+                if self._stage_stop_reason_event.is_set():
+                    stage_status = StageStatus.FAILED
+                    break
+
+                now_sec = self._wall_ns_fn() / 1_000_000_000.0
+                elapsed = now_sec - stage_wall_t0_sec
+                if stage.max_stage_duration is not None and elapsed >= stage.max_stage_duration:
+                    stage_status = StageStatus.TIMED_OUT
+                    self._stage_stop_reason = pb.STOP_REASON_TIMED_OUT
+                    break
+                if stage.duration is not None and elapsed >= stage.duration:
+                    stage_status = StageStatus.COMPLETED
+                    self._stage_stop_reason = pb.STOP_REASON_DURATION_ELAPSED
+                    break
+
+                # Dispatch sessions to least-loaded workers while concurrency and rate allow.
+                while True:
+                    if stage.concurrent_sessions > 0 and _total_active() >= stage.concurrent_sessions:
+                        break
+                    if stage.session_rate is not None and now_sec < next_dispatch_wall:
+                        break
+                    next_item = _next_plan_item()
+                    if next_item is None:
+                        break
+                    target_rank = min(active_by_worker, key=lambda r: (len(active_by_worker[r]), r))
+                    active_by_worker[target_rank].add(next_item.session_index)
+                    self._peers[target_rank].send(
+                        self.run_id,
+                        pb.CoordinatorMessage(
+                            assign_session=pb.AssignSession(
+                                run_id=self.run_id,
+                                stage_id=stage_id,
+                                session_index=next_item.session_index,
+                                session_id=next_item.session_id,
+                            )
+                        ),
                     )
-                ),
+                    if stage.session_rate is not None:
+                        next_dispatch_wall = max(next_dispatch_wall + (1.0 / stage.session_rate), now_sec)
+
+                if not cycle_corpus and queue_pos >= len(planned_queue) and _total_active() == 0:
+                    self._stage_stop_reason = pb.STOP_REASON_COMPLETED
+                    break
+
+                # Drain any completed session notifications.
+                try:
+                    comp = await asyncio.wait_for(self._session_completed_queue.get(), timeout=0.05)
+                    if comp.stage_id == stage_id:
+                        active_by_worker[comp.worker_rank].discard(int(comp.session_index))
+                        if comp.skipped:
+                            skipped_sessions += 1
+                        else:
+                            completed_sessions += 1
+                            if comp.session_metric_json:
+                                self._session_metrics.append(
+                                    SessionLifecycleMetric.model_validate_json(comp.session_metric_json)
+                                )
+                except asyncio.TimeoutError:
+                    pass
+
+            pending_unstarted = max(0, len(planned_queue) - queue_pos) if not cycle_corpus else 0
+            self._stage_running = False
+            stop_wall_ns = self._wall_ns_fn()
+            grace_sec = float(self.config.load.stage_teardown_grace_seconds)
+            grace_deadline_ns = stop_wall_ns + int(grace_sec * 1_000_000_000)
+            for peer in self._peers.values():
+                peer.send(
+                    self.run_id,
+                    pb.CoordinatorMessage(
+                        stop_stage=pb.StopStage(
+                            run_id=self.run_id,
+                            stage_id=stage_id,
+                            reason=self._stage_stop_reason or pb.STOP_REASON_COMPLETED,
+                            grace_deadline_wall_ns=grace_deadline_ns,
+                        )
+                    ),
+                )
+
+            await self._await_or_fail(
+                self._stage_done_events[stage_id],
+                grace_sec + _TEARDOWN_MARGIN_SEC,
+                f"Session stage {stage_id} STAGE_DONE barrier",
             )
+            done_msgs = list(self._stage_done[stage_id].values())
+            self._register_stage_done_chunks(stage_id, done_msgs)
 
-        await self._await_or_fail(
-            self._stage_done_events[stage_id],
-            grace_sec + _TEARDOWN_MARGIN_SEC,
-            f"Session stage {stage_id} STAGE_DONE barrier",
-        )
-        done_msgs = list(self._stage_done[stage_id].values())
-        self._register_stage_done_chunks(stage_id, done_msgs)
+            for done in done_msgs:
+                for raw_sm in done.truncated_session_metrics_json:
+                    sm = SessionLifecycleMetric.model_validate_json(raw_sm)
+                    self._session_metrics.append(sm)
+                    if sm.truncated:
+                        truncated_count += 1
 
-        truncated_count = 0
-        for done in done_msgs:
-            for raw_sm in done.truncated_session_metrics_json:
-                sm = SessionLifecycleMetric.model_validate_json(raw_sm)
-                self._session_metrics.append(sm)
-                if sm.truncated:
-                    truncated_count += 1
-
-        end_wall_sec = max((d.stage_end_wall_sec for d in done_msgs), default=stop_wall_ns / 1_000_000_000.0)
-        teardown_duration = max(0.0, (self._wall_ns_fn() - stop_wall_ns) / 1_000_000_000.0)
-        self._stage_runtime_info[stage_id] = StageRuntimeInfo(
-            stage_id=stage_id,
-            rate=stage.session_rate if stage.session_rate else 0.0,
-            start_time=stage_wall_t0_sec,
-            end_time=end_wall_sec,
-            status=stage_status,
-            concurrency_level=stage.concurrent_sessions,
-            max_stage_duration=stage.max_stage_duration,
-            duration=stage.duration,
-            teardown_duration=teardown_duration,
-            dropped_requests=sum(int(d.dropped_requests) for d in done_msgs),
-            dropped_requests_exact=all(d.dropped_requests_exact for d in done_msgs),
-            sessions_not_completed_active=truncated_count,
-            sessions_not_completed_pending=pending_unstarted,
-        )
-        self._manifest.stage_accounting[str(stage_id)] = {
-            "completed_sessions": completed_sessions,
-            "skipped_sessions": skipped_sessions,
-            "truncated_sessions": truncated_count,
-            "pending_sessions": pending_unstarted,
-            "status": stage_status.name,
-        }
-        self._manifest.write(self.manifest_path)
+            end_wall_sec = max((d.stage_end_wall_sec for d in done_msgs), default=stop_wall_ns / 1_000_000_000.0)
+            teardown_duration = max(0.0, (self._wall_ns_fn() - stop_wall_ns) / 1_000_000_000.0)
+            self._stage_runtime_info[stage_id] = StageRuntimeInfo(
+                stage_id=stage_id,
+                rate=stage.session_rate if stage.session_rate else 0.0,
+                start_time=stage_wall_t0_sec,
+                end_time=end_wall_sec,
+                status=stage_status,
+                concurrency_level=stage.concurrent_sessions,
+                max_stage_duration=stage.max_stage_duration,
+                duration=stage.duration,
+                teardown_duration=teardown_duration,
+                dropped_requests=sum(int(d.dropped_requests) for d in done_msgs),
+                dropped_requests_exact=all(d.dropped_requests_exact for d in done_msgs),
+                sessions_not_completed_active=truncated_count,
+                sessions_not_completed_pending=pending_unstarted,
+            )
+            self._manifest.stage_accounting[str(stage_id)] = {
+                "completed_sessions": completed_sessions,
+                "skipped_sessions": skipped_sessions,
+                "truncated_sessions": truncated_count,
+                "pending_sessions": pending_unstarted,
+                "status": stage_status.name,
+            }
+            self._manifest.write(self.manifest_path)
+        finally:
+            self._stage_running = False
+            self.metrics_hub.on_stage_end(stage_ctx)
 
     def _generate_reports_from_chunks(self, run_start_wall: float, run_end_wall: float) -> list[ReportFile]:
         """Stream closed gzip chunks into memory-bounded numeric aggregators and build reports."""
@@ -1300,17 +1437,20 @@ class DistributedCoordinator:
         watchdog_done = asyncio.Event()
         watchdog_task: Optional[asyncio.Task[None]] = None
         run_start_wall = time.time()
+        run_end_mono: Optional[float] = None
 
         try:
             await self._await_or_fail(
                 self._all_registered_event,
                 self.distributed_config.startup_timeout_sec,
                 f"registration of {self.distributed_config.num_workers} worker(s)",
+                timeout_cause="StartupTimeout",
             )
             await self._calibrate_all_clocks()
 
             for peer in self._peers.values():
                 peer.last_seen_mono = self._mono_fn()
+            self._watchdog_active = True
             watchdog_task = asyncio.create_task(self._lease_watchdog(watchdog_done))
 
             run_start_wall = time.time()
@@ -1325,7 +1465,9 @@ class DistributedCoordinator:
                     await asyncio.sleep(self.config.load.interval)
 
             run_end_wall = time.time()
+            run_end_mono = self._mono_fn()
             self._run_complete = True
+            self._watchdog_active = False
             watchdog_done.set()
             if watchdog_task is not None:
                 await watchdog_task
@@ -1353,15 +1495,27 @@ class DistributedCoordinator:
             )
         except Exception as exc:
             if not self._run_failed_event.is_set():
-                self._fail_run(f"{type(exc).__name__}: {exc}")
+                self._fail_run(f"{type(exc).__name__}: {exc}", cause=type(exc).__name__)
             raise
         finally:
+            self._watchdog_active = False
             watchdog_done.set()
             if watchdog_task is not None:
                 watchdog_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await watchdog_task
             await self.stop_server()
+            if self._auto_stop_metrics and self._metrics_server is not None:
+                linger = (
+                    self.config.observability.metrics.linger_seconds if self.config.observability.metrics is not None else 0.0
+                )
+                await linger_runtime_metrics_async(
+                    self._metrics_server,
+                    linger,
+                    run_end_mono if run_end_mono is not None else self._mono_fn(),
+                    mono_fn=self._mono_fn,
+                )
+                self._metrics_server = None
 
     async def run(self) -> DistributedRunResult:
         """Start the gRPC coordinator, execute the full distributed run, and stop cleanly."""
