@@ -105,7 +105,12 @@ def _stamp_last_completion(gauge: Gauge, request: ObservedRequest) -> None:
         return
     # end_time is on the perf_counter clock the workers share. Shifting it by
     # that clock's gap to Unix time now gives the Unix time the request finished.
-    finished = time.time() - (time.perf_counter() - request.metric.end_time)
+    # Distributed workers already calibrate end_time onto coordinator wall time.
+    finished = (
+        request.end_time_wall
+        if request.end_time_wall is not None
+        else time.time() - (time.perf_counter() - request.metric.end_time)
+    )
     gauge.labels(stage_label(request.metric)).set(finished)
 
 

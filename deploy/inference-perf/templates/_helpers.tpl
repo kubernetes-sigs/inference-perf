@@ -108,18 +108,18 @@ annotation would otherwise collect the pod twice and double-count.
 */}}
 {{- define "inference-perf.podMonitorEnabled" -}}
 {{- $metrics := .Values.metrics | default dict -}}
-{{- if and (not (include "inference-perf.distributedEnabled" .)) (eq (include "inference-perf.metricsEnabled" .) "true") ($metrics.podMonitor | default dict).enabled }}true{{ end -}}
+{{- if and (eq (include "inference-perf.metricsEnabled" .) "true") ($metrics.podMonitor | default dict).enabled }}true{{ end -}}
 {{- end -}}
 
 {{- define "inference-perf.podMonitoringEnabled" -}}
 {{- $metrics := .Values.metrics | default dict -}}
-{{- if and (not (include "inference-perf.distributedEnabled" .)) (eq (include "inference-perf.metricsEnabled" .) "true") ($metrics.podMonitoring | default dict).enabled }}true{{ end -}}
+{{- if and (eq (include "inference-perf.metricsEnabled" .) "true") ($metrics.podMonitoring | default dict).enabled }}true{{ end -}}
 {{- end -}}
 
 {{- define "inference-perf.annotationsEnabled" -}}
 {{- $metrics := .Values.metrics | default dict -}}
 {{- $monitored := or (include "inference-perf.podMonitorEnabled" .) (include "inference-perf.podMonitoringEnabled" .) -}}
-{{- if and (not (include "inference-perf.distributedEnabled" .)) (eq (include "inference-perf.metricsEnabled" .) "true") $metrics.annotations (not $monitored) }}true{{ end -}}
+{{- if and (eq (include "inference-perf.metricsEnabled" .) "true") $metrics.annotations (not $monitored) }}true{{ end -}}
 {{- end -}}
 
 {{/*

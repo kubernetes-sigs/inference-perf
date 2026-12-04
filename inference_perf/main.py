@@ -247,7 +247,7 @@ def main_cli() -> None:
         if config.distributed.role == DistributedRole.WORKER:
             from inference_perf.distributed.worker import DistributedWorker
 
-            worker = DistributedWorker(config.distributed)
+            worker = DistributedWorker(config.distributed, initial_config=config)
             try:
                 _run_distributed_coro(worker.run())
             except Exception as exc:
