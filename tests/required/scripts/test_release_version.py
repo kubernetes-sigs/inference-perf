@@ -30,10 +30,12 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import release_version as rv  # noqa: E402
 
 
+# Build a MergedPR fixture from a PR number and label names for offline release tests.
 def _pr(number: int, *labels: str, title: str = "Change", author: str = "dev") -> rv.MergedPR:
     return rv.MergedPR(number=number, title=title, author=author, labels=labels)
 
 
+# Build an ArtifactVersions fixture whose pyproject.toml and Chart.yaml fields all match version.
 def _matching_artifacts(version: rv.Version) -> rv.ArtifactVersions:
     return rv.ArtifactVersions(
         pyproject_version=version.pep440,
@@ -42,6 +44,7 @@ def _matching_artifacts(version: rv.Version) -> rv.ArtifactVersions:
     )
 
 
+# Parsing v0.7.1, 0.8.0, and v1.0.0-rc.1 yields expected semver/PEP 440 forms; incomplete v1.2 raises ValueError.
 def test_parse_version_variants() -> None:
     assert rv.parse_version("v0.7.1") == rv.Version(0, 7, 1)
     assert rv.parse_version("0.8.0") == rv.Version(0, 8, 0)
@@ -55,6 +58,26 @@ def test_parse_version_variants() -> None:
         rv.parse_version("v1.2")
 
 
+# Prerelease versions sort below their matching stable release and compare numeric identifiers numerically per SemVer.
+def test_version_ordering_handles_prereleases_and_stable() -> None:
+    ordered = [
+        rv.Version(0, 9, 0),
+        rv.Version(1, 0, 0, "alpha"),
+        rv.Version(1, 0, 0, "alpha.1"),
+        rv.Version(1, 0, 0, "alpha.beta"),
+        rv.Version(1, 0, 0, "rc.2"),
+        rv.Version(1, 0, 0, "rc.10"),
+        rv.Version(1, 0, 0),
+        rv.Version(1, 0, 1),
+    ]
+    assert sorted(reversed(ordered)) == ordered
+    assert rv.Version(1, 0, 0, "rc.1") < rv.Version(1, 0, 0)
+    assert rv.Version(1, 0, 0) > rv.Version(1, 0, 0, "rc.1")
+    assert rv.Version(1, 0, 0, "rc.1") <= rv.Version(1, 0, 0, "rc.1")
+    assert rv.Version(1, 0, 0) >= rv.Version(1, 0, 0, "rc.1")
+
+
+# Diffing old and new pyproject.toml detects added and changed runtime dependencies plus added and removed CLI scripts.
 def test_compute_packaging_diff_detects_deps_and_scripts() -> None:
     old = """
 [project]
@@ -82,10 +105,9 @@ inference-perf-convert = "inference_perf.tools.convert:main_cli"
     assert diff.deps_removed == ()
     assert diff.scripts_added == ("inference-perf-convert",)
     assert diff.scripts_removed == ("old-tool",)
-    assert diff.has_minor_change
-    assert diff.has_major_change
 
 
+# Evaluate pre-1.0 and post-1.0 PR label and packaging-diff inputs and verify the required bump level and proposed tag.
 @pytest.mark.parametrize(
     ("previous", "prs", "pkg_diff", "expected_bump", "expected_tag"),
     [
@@ -134,6 +156,34 @@ def test_evaluate_release_matrix(
     assert (ev.proposed.tag if ev.proposed else None) == expected_tag
 
 
+# Changed runtime dependency pins follow PR kind/* intent (allowing CVE patch bumps) and appear in the Draft Release body.
+def test_changed_runtime_dep_pin_follows_pr_kind_and_shows_in_draft() -> None:
+    pin_diff = rv.PackagingDiff(deps_changed=("aiohttp>=3.11.11 -> aiohttp>=3.11.15",))
+
+    cleanup_ev = rv.evaluate_release(rv.Version(1, 0, 0), [_pr(1500, rv.KIND_CLEANUP)], pin_diff)
+    assert cleanup_ev.required_bump == rv.BumpLevel.NONE
+    assert cleanup_ev.proposed is None
+
+    cve_ev = rv.evaluate_release(rv.Version(1, 0, 0), [_pr(1501, rv.KIND_BUG, title="fix CVE")], pin_diff)
+    assert cve_ev.required_bump == rv.BumpLevel.PATCH
+    patch_tag = rv.Version(1, 0, 1)
+    assert rv.verify_tag(patch_tag, cve_ev, _matching_artifacts(patch_tag), on_release_branch=True) == []
+
+    feat_ev = rv.evaluate_release(rv.Version(1, 0, 0), [_pr(1502, rv.KIND_FEATURE, title="new model")], pin_diff)
+    assert feat_ev.required_bump == rv.BumpLevel.MINOR
+
+    plan = rv.PlanResult(
+        previous_tag="v1.0.0",
+        head="abcdef1234567",
+        evaluation=cve_ev,
+        prs=[_pr(1501, rv.KIND_BUG, title="fix CVE")],
+        packaging_diff=pin_diff,
+    )
+    body = rv.render_draft_body(plan, rv.ChangelogConfig(categories=()))
+    assert "**Runtime dependency pin changes (informational):** aiohttp>=3.11.11 -> aiohttp>=3.11.15" in body
+
+
+# Tagging v0.7.1 from main with a feature PR and added runtime dep fails on both release-branch and under-bump checks.
 def test_verify_tag_blocks_v071_style_feature_patch() -> None:
     ev = rv.evaluate_release(
         rv.Version(0, 7, 0),
@@ -146,6 +196,7 @@ def test_verify_tag_blocks_v071_style_feature_patch() -> None:
     assert any("under-bumps required minor version v0.8.0" in e for e in errors)
 
 
+# A bug-only diff on release-v0.8 with matching artifacts passes verify_tag for v0.8.1 with zero errors.
 def test_verify_tag_accepts_valid_patch_on_release_branch() -> None:
     ev = rv.evaluate_release(rv.Version(0, 8, 0), [_pr(1200, rv.KIND_BUG, title="fix crash")], rv.PackagingDiff())
     tag = rv.Version(0, 8, 1)
@@ -153,6 +204,7 @@ def test_verify_tag_accepts_valid_patch_on_release_branch() -> None:
     assert errors == []
 
 
+# Unlabeled PRs fail verify_tag on patch tags, pass by default on minor tags, and fail on minor tags with strict_labels=True.
 def test_verify_tag_rejects_unlabeled_pr_on_patch_but_warns_on_minor() -> None:
     ev = rv.evaluate_release(rv.Version(0, 8, 0), [_pr(1201, title="unlabeled")], rv.PackagingDiff())
     patch_tag = rv.Version(0, 8, 1)
@@ -165,6 +217,7 @@ def test_verify_tag_rejects_unlabeled_pr_on_patch_but_warns_on_minor() -> None:
     assert any("--strict-labels" in e for e in strict_errors)
 
 
+# Jumping from v0.9.0 to v1.0.0 is accepted, while skipping a minor version (v0.9.0 to v0.11.0) is rejected.
 def test_verify_tag_allows_deliberate_jump_to_v1_0_0_and_blocks_skips() -> None:
     ev = rv.evaluate_release(rv.Version(0, 9, 0), [_pr(1300, rv.KIND_FEATURE)], rv.PackagingDiff())
     v1 = rv.Version(1, 0, 0)
@@ -175,6 +228,7 @@ def test_verify_tag_allows_deliberate_jump_to_v1_0_0_and_blocks_skips() -> None:
     assert any("not a valid next version" in e for e in errors)
 
 
+# Post-1.0, a PR carrying kind/api-change blocks a minor v1.1.0 tag and demands v2.0.0.
 def test_verify_tag_blocks_minor_when_post_1_0_breaking_change_present() -> None:
     ev = rv.evaluate_release(rv.Version(1, 0, 0), [_pr(1400, rv.KIND_API_CHANGE)], rv.PackagingDiff())
     minor = rv.Version(1, 1, 0)
@@ -182,6 +236,7 @@ def test_verify_tag_blocks_minor_when_post_1_0_breaking_change_present() -> None
     assert any("under-bumps required major version v2.0.0" in e for e in errors)
 
 
+# Mismatched pyproject.toml and Chart.yaml versions produce three errors; a matching v1.0.0-rc.1 prerelease passes.
 def test_verify_tag_checks_artifact_mismatch_and_prerelease() -> None:
     ev = rv.evaluate_release(rv.Version(0, 7, 1), [_pr(1151, rv.KIND_FEATURE)], rv.PackagingDiff())
     tag = rv.Version(0, 8, 0)
@@ -193,6 +248,7 @@ def test_verify_tag_checks_artifact_mismatch_and_prerelease() -> None:
     assert rv.verify_tag(rc, ev, _matching_artifacts(rc), on_release_branch=False) == []
 
 
+# Updating pyproject.toml and Chart.yaml text to v0.8.0 parses back to matching ArtifactVersions fields.
 def test_update_release_artifact_texts_round_trip() -> None:
     pyproject = '[project]\nname = "inference-perf"\nversion = "0.7.1"\n'
     chart = 'apiVersion: v2\nname: inference-perf\nversion: 0.7.1\nappVersion: "v0.7.1"\n'
@@ -201,6 +257,7 @@ def test_update_release_artifact_texts_round_trip() -> None:
     assert parsed == rv.ArtifactVersions("0.8.0", "0.8.0", "v0.8.0")
 
 
+# Merging a new generated section replaces text below DRAFT_BODY_MARKER while keeping human summary text above it.
 def test_merge_draft_body_preserves_human_summary() -> None:
     existing = f"{rv.DRAFT_MARKER}\n\n## Summary\n\nHand-written highlights.\n\n{rv.DRAFT_BODY_MARKER}\n\nold generated body\n"
     merged = rv.merge_draft_body(existing, "## Release Plan\n\nnew generated body\n")
@@ -209,6 +266,7 @@ def test_merge_draft_body_preserves_human_summary() -> None:
     assert "old generated body" not in merged
 
 
+# .github/changelog-config.json covers every canonical kind/* label in ALLOWED_KIND_LABELS and sets uncategorized_label.
 def test_changelog_config_maps_every_allowed_kind_label() -> None:
     config_path = REPO_ROOT / rv.CHANGELOG_CONFIG_PATH
     raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -406,15 +464,50 @@ def test_cmd_render_release_body_reads_matching_draft_summary(monkeypatch: pytes
     assert "`pip install inference-perf==0.8.0`" in rendered
 
 
-def test_fetch_prs_for_range_handles_deleted_pr_404(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    def fake_git(_repo: Path, *_args: str) -> str:
-        return "aaaaaaa0000000\x00feat: live PR (#100)\nbbbbbbb0000000\x00Wait for readiness (#1021)\n"
+# fetch_prs_for_range passes --first-parent to git log, records deleted PR 404/410s in non_pr_commits, and skips plain issues.
+def test_fetch_prs_for_range_handles_deleted_pr_404_410_and_plain_issues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen_git_args: list[tuple[str, ...]] = []
+
+    def fake_git(_repo: Path, *args: str) -> str:
+        seen_git_args.append(args)
+        return (
+            "aaaaaaa0000000\x00feat: live PR (#100)\n"
+            "bbbbbbb0000000\x00Wait for readiness (#1021)\n"
+            "ccccccc0000000\x00Gone PR (#1022)\n"
+            "ddddddd0000000\x00fix: references plain issue (#1023)\n"
+        )
 
     def fake_request(url: str, _token: str | None, **_kwargs: object) -> object:
         if url.endswith("/issues/100"):
-            return {"number": 100, "title": "feat: live PR", "user": {"login": "alice"}, "labels": [{"name": "kind/feature"}]}
+            return {
+                "number": 100,
+                "title": "feat: live PR",
+                "user": {"login": "alice"},
+                "labels": [{"name": "kind/feature"}],
+                "pull_request": {"url": "https://api.github.com/repos/kubernetes-sigs/inference-perf/pulls/100"},
+            }
         if url.endswith("/issues/1021"):
             raise urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
+        if url.endswith("/issues/1022"):
+            raise urllib.error.HTTPError(url, 410, "Gone", Message(), None)
+        if url.endswith("/issues/1023"):
+            return {
+                "number": 1023,
+                "title": "Bug report issue, not a PR",
+                "user": {"login": "bob"},
+                "labels": [{"name": "kind/bug"}],
+            }
+        if url.endswith("/commits/ddddddd0000000/pulls"):
+            return [
+                {
+                    "number": 2023,
+                    "title": "fix: actual PR for issue 1023",
+                    "user": {"login": "carol"},
+                    "labels": [{"name": "kind/bug"}],
+                }
+            ]
         if "/commits/" in url and url.endswith("/pulls"):
             return []
         raise AssertionError(f"unexpected URL: {url}")
@@ -423,6 +516,34 @@ def test_fetch_prs_for_range_handles_deleted_pr_404(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(rv, "_github_request", fake_request)
 
     prs, non_pr = rv.fetch_prs_for_range(tmp_path, "kubernetes-sigs/inference-perf", rv.Version(0, 7, 0), "HEAD", None)
-    assert len(prs) == 1
-    assert prs[0].number == 100
-    assert non_pr == ["bbbbbbb (Wait for readiness (#1021))"]
+    assert seen_git_args and "--first-parent" in seen_git_args[0]
+    assert [pr.number for pr in prs] == [100, 2023]
+    assert non_pr == [
+        "bbbbbbb (Wait for readiness (#1021))",
+        "ccccccc (Gone PR (#1022))",
+    ]
+
+
+# _fetch_prs_for_commit ignores 404/410/422 missing-commit responses, but re-raises 403/500 and network errors.
+def test_fetch_prs_for_commit_propagates_api_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def make_http_error(code: int) -> object:
+        def _fail(url: str, _token: str | None, **_kwargs: object) -> object:
+            raise urllib.error.HTTPError(url, code, f"HTTP {code}", Message(), None)
+
+        return _fail
+
+    for ignorable in (404, 410, 422):
+        monkeypatch.setattr(rv, "_github_request", make_http_error(ignorable))
+        assert rv._fetch_prs_for_commit("kubernetes-sigs/inference-perf", "deadbeef", None, set()) == []
+
+    for fatal in (403, 500):
+        monkeypatch.setattr(rv, "_github_request", make_http_error(fatal))
+        with pytest.raises(urllib.error.HTTPError):
+            rv._fetch_prs_for_commit("kubernetes-sigs/inference-perf", "deadbeef", None, set())
+
+    def _fail_url(_url: str, _token: str | None, **_kwargs: object) -> object:
+        raise urllib.error.URLError("timeout")
+
+    monkeypatch.setattr(rv, "_github_request", _fail_url)
+    with pytest.raises(urllib.error.URLError):
+        rv._fetch_prs_for_commit("kubernetes-sigs/inference-perf", "deadbeef", None, set())
