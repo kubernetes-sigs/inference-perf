@@ -43,12 +43,14 @@ FRAMES_BUCKETS = (1.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0)
 
 def request_media(metric: RequestLifecycleMetric) -> MediaByModality:
     request = metric.info.request_metrics
+    if request.image is None and request.video is None and request.audio is None:
+        return {}
     return {"image": request.image, "video": request.video, "audio": request.audio}
 
 
 def response_media(metric: RequestLifecycleMetric) -> MediaByModality:
     response = metric.info.response_metrics
-    if response is None:
+    if response is None or (response.image is None and response.video is None and response.audio is None):
         return {}
     return {"image": response.image, "video": response.video, "audio": response.audio}
 

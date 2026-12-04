@@ -19,8 +19,13 @@ and storage clients without touching gRPC C-core threads.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Optional
+import logging
+import time
+from typing import Callable, Optional
+
+from prometheus_client import CollectorRegistry
 
 from inference_perf.client.filestorage import (
     GoogleCloudStorageClient,
@@ -50,6 +55,7 @@ from inference_perf.config import (
     LoadType,
     MetricsClientType,
     ModelServerType,
+    RuntimeMetricsConfig,
     StandardLoadStage,
     TraceSessionReplayLoadStage,
     WaitFor,
@@ -73,7 +79,54 @@ from inference_perf.datagen import (
 )
 from inference_perf.datagen.base import BaseGenerator
 from inference_perf.metrics.request_collector import RequestMetricCollector
+from inference_perf.observability.metrics.prometheus import PrometheusMetricsServer
 from inference_perf.utils import CustomTokenizer
+
+logger = logging.getLogger(__name__)
+
+
+def start_runtime_metrics_server(
+    registry: CollectorRegistry,
+    metrics_config: Optional[RuntimeMetricsConfig],
+    *,
+    addr: str = "0.0.0.0",
+) -> Optional[PrometheusMetricsServer]:
+    """Start a Prometheus HTTP server when configured, logging bind errors without failing the run."""
+    if metrics_config is None:
+        return None
+    server = PrometheusMetricsServer(registry, port=metrics_config.port, addr=addr)
+    try:
+        server.start()
+        logger.info("Runtime metrics served at http://%s:%d/metrics", addr, server.bound_port)
+        return server
+    except OSError as exc:
+        logger.error(
+            "Could not start the runtime metrics endpoint on port %d: %s. The run continues without it. "
+            "Set observability.metrics.port to choose another port.",
+            metrics_config.port,
+            exc,
+        )
+        return None
+
+
+async def linger_runtime_metrics_async(
+    server: Optional[PrometheusMetricsServer],
+    linger_seconds: float,
+    run_end_mono: float,
+    *,
+    mono_fn: Callable[[], float] = time.perf_counter,
+) -> None:
+    """Keep the runtime metrics endpoint up until ``linger_seconds`` after ``run_end_mono``, then stop it."""
+    if server is None:
+        return
+    try:
+        remaining = (run_end_mono + linger_seconds) - mono_fn()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        server.stop()
 
 
 def max_stage_requests(config: Config) -> int:

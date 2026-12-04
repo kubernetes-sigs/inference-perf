@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import queue
 import socket
@@ -80,6 +81,8 @@ from inference_perf.distributed.factory import (
     build_datagen,
     build_model_server_client,
     deserialize_resolved_config,
+    linger_runtime_metrics_async,
+    start_runtime_metrics_server,
 )
 from inference_perf.distributed.manifest import PinnedManifest, verify_pinned_manifest
 from inference_perf.distributed.proto import distributed_pb2 as pb
@@ -91,6 +94,14 @@ from inference_perf.distributed.sharding import (
     derive_worker_seed,
 )
 from inference_perf.metrics.request_collector import RequestMetricCollector
+from inference_perf.observability.metrics import (
+    MetricsHub,
+    PrometheusMetricsServer,
+    RunContext,
+    StageContext,
+    WorkerContext,
+    build_metrics,
+)
 from inference_perf.utils import CustomTokenizer
 
 logger = logging.getLogger(__name__)
@@ -169,6 +180,13 @@ def _calibrate_metric_timestamps(
         resp.tool_chunk_times = [stage_clock.to_calibrated_seconds(t + client_mono_shift) for t in resp.tool_chunk_times]
 
 
+def _timed_compress_sealed_chunk(sealed: SealedChunkBuffer) -> tuple[ClosedArtifactChunk, float]:
+    """Compress a sealed chunk and return ``(closed_chunk, compress_duration_sec)``."""
+    t0 = time.perf_counter()
+    chunk = compress_sealed_chunk(sealed)
+    return chunk, time.perf_counter() - t0
+
+
 class DistributedWorkerMetricCollector(RequestMetricCollector):
     """Per-worker collector that compacts records inline and offloads chunk gzip/SHA-256 to a C-only thread.
 
@@ -187,6 +205,7 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
         on_chunk_ready: Callable[[ClosedArtifactChunk], None],
         on_compaction_error: Optional[Callable[[Exception], None]] = None,
         mono_fn: Callable[[], float] = time.perf_counter,
+        metrics_hub: Optional[MetricsHub] = None,
     ) -> None:
         super().__init__()
         self._tokenizer = tokenizer
@@ -195,6 +214,7 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
         self._on_chunk_ready = on_chunk_ready
         self._on_compaction_error = on_compaction_error
         self._mono_fn = mono_fn
+        self._metrics_hub = metrics_hub
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stage_clock: Optional[StageClock] = None
@@ -222,7 +242,9 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
     def _submit_sealed_chunk(self, chunk_writer: GzipChunkWriter, sealed: SealedChunkBuffer) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
-            chunk = compress_sealed_chunk(sealed)
+            chunk, compress_sec = _timed_compress_sealed_chunk(sealed)
+            if self._metrics_hub is not None:
+                self._metrics_hub.on_chunk_compressed(compress_sec)
             chunk_writer.record_closed_chunk(chunk)
             self._on_chunk_ready(chunk)
             return
@@ -232,7 +254,9 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
 
         async def _compress_and_deliver() -> None:
             try:
-                chunk = await loop.run_in_executor(executor, compress_sealed_chunk, sealed)
+                chunk, compress_sec = await loop.run_in_executor(executor, _timed_compress_sealed_chunk, sealed)
+                if self._metrics_hub is not None:
+                    self._metrics_hub.on_chunk_compressed(compress_sec)
                 if prev_task is not None:
                     await prev_task
                 chunk_writer.record_closed_chunk(chunk)
@@ -304,6 +328,24 @@ class DistributedWorkerMetricCollector(RequestMetricCollector):
             self._tokenizer,
             use_server_output_tokens=self._use_server_output_tokens,
         )
+        if self._metrics_hub is not None:
+            obs_series: dict[str, float] = {"schedule_delay": schedule_delay}
+            if metric.error is None:
+                obs_series["prompt_tokens"] = float(compact.input_tokens)
+                obs_series["output_tokens"] = float(compact.effective_output_tokens)
+                obs_series["latency"] = compact.request_latency
+                if compact.ttft is not None:
+                    obs_series["ttft"] = compact.ttft
+                if compact.tpot is not None:
+                    obs_series["tpot"] = compact.tpot
+                if compact.ntpot is not None:
+                    obs_series["ntpot"] = compact.ntpot
+            self._metrics_hub.observe_request(
+                metric,
+                series=obs_series,
+                output_tokens=compact.effective_output_tokens if metric.error is None else 0,
+                end_time_wall=compact.end_time,
+            )
         if self._chunk_writer is not None:
             sealed = self._chunk_writer.append_and_seal(compact)
             if sealed is not None:
@@ -393,14 +435,23 @@ class DistributedWorker:
         self,
         distributed_config: DistributedConfig,
         *,
+        initial_config: Optional[Config] = None,
         wall_ns_fn: Callable[[], int] = time.time_ns,
         mono_fn: Callable[[], float] = time.perf_counter,
         mock_latency: float = 0.0,
+        metrics_hub: Optional[MetricsHub] = None,
+        auto_stop_metrics: bool = True,
     ) -> None:
         self.distributed_config = distributed_config
+        self._initial_config = initial_config
         self._wall_ns_fn = wall_ns_fn
         self._mono_fn = mono_fn
         self._mock_latency = mock_latency
+        self.metrics_hub: Optional[MetricsHub] = metrics_hub
+        self._metrics_server: Optional[PrometheusMetricsServer] = None
+        self._metrics_started = False
+        self._metrics_linger_sec = 0.0
+        self._auto_stop_metrics = auto_stop_metrics
 
         hostname = socket.gethostname()
         pid = os.getpid()
@@ -460,6 +511,67 @@ class DistributedWorker:
         self._stub: Optional[pb_grpc.DistributedLoadGenStub] = None
         self._active_call: Optional[grpc.aio.StreamStreamCall[pb.WorkerMessage, pb.CoordinatorMessage]] = None
 
+    @property
+    def metrics_bound_port(self) -> Optional[int]:
+        """TCP port the worker's runtime ``/metrics`` endpoint is bound to, if started."""
+        if self._metrics_server is None:
+            return None
+        return self._metrics_server.bound_port
+
+    def stop_metrics_server(self) -> None:
+        """Stop the worker's runtime ``/metrics`` HTTP server if running."""
+        if self._metrics_server is not None:
+            self._metrics_server.stop()
+            self._metrics_server = None
+
+    def _requests_by_phase(self) -> dict[str, int]:
+        waiting = max(0, self._in_flight - self._streaming)
+        return {
+            "waiting": waiting,
+            "streaming": self._streaming,
+            "queued": self._compute_queued_count(),
+        }
+
+    def _worker_fenced_gauge(self) -> int:
+        return 1 if self._fenced_event.is_set() else 0
+
+    def _lease_remaining_seconds(self) -> float:
+        if self._fenced_event.is_set() or math.isinf(self._lease_deadline_mono):
+            return 0.0
+        return max(0.0, self._lease_deadline_mono - self._mono_fn())
+
+    def _upload_queue_depth(self) -> int:
+        return self._upload_queue.qsize()
+
+    def _ensure_metrics_started(self, cfg: Config) -> None:
+        if self._metrics_started:
+            return
+        worker_cfg = cfg.model_copy(update={"distributed": self.distributed_config})
+        if self.metrics_hub is None and worker_cfg.observability.metrics is None:
+            self._metrics_started = True
+            return
+        self._metrics_started = True
+        if self.metrics_hub is None:
+            self.metrics_hub = build_metrics(worker_cfg)
+        self._metrics_server = start_runtime_metrics_server(
+            self.metrics_hub.registry,
+            worker_cfg.observability.metrics,
+        )
+        self._metrics_linger_sec = (
+            worker_cfg.observability.metrics.linger_seconds if worker_cfg.observability.metrics is not None else 0.0
+        )
+        self.metrics_hub.on_run_start(
+            RunContext(
+                config=worker_cfg,
+                requests_by_phase=self._requests_by_phase,
+                worker=WorkerContext(
+                    fenced=self._worker_fenced_gauge,
+                    lease_remaining_seconds=self._lease_remaining_seconds,
+                    upload_queue_depth=self._upload_queue_depth,
+                ),
+            )
+        )
+
     def _enqueue_msg(self, msg: pb.WorkerMessage) -> None:
         msg.run_id = self.run_id
         msg.worker_rank = self.worker_rank
@@ -491,8 +603,12 @@ class DistributedWorker:
                 return
             try:
                 await self._upload_single_chunk(chunk)
+                if self.metrics_hub is not None:
+                    self.metrics_hub.on_chunk_uploaded(chunk.stage_id, chunk.byte_size)
             except Exception as exc:
                 self._upload_error = exc
+                if self.metrics_hub is not None:
+                    self.metrics_hub.on_chunk_upload_failed(chunk.stage_id)
                 logger.error("[Worker %d] failed uploading chunk %s: %s", self.worker_rank, chunk.chunk_id, exc)
                 self._trigger_fence()
             finally:
@@ -542,6 +658,7 @@ class DistributedWorker:
             on_chunk_ready=self._on_chunk_closed,
             on_compaction_error=self._on_compaction_error,
             mono_fn=self._mono_fn,
+            metrics_hub=self.metrics_hub,
         )
         # Coordinator already verified readiness and resolved model_name + tokenizer,
         # so workers skip /v1/models probing unless running against MockModelServerClient.
@@ -785,6 +902,9 @@ class DistributedWorker:
         self._skipped = 0
         self._stage_scheduled_monos = [stage_clock.local_mono_for_offset(r.offset_sec) for r in scheduled]
         self._fast_telemetry = has_measured_stop or has_breakers
+        stage_ctx = StageContext(stage_id=stage_id, worker_planned_requests=len(scheduled))
+        if self.metrics_hub is not None:
+            self.metrics_hub.on_stage_start(stage_ctx)
 
         max_conc = self.config.load.worker_max_concurrency
         semaphore: Optional[asyncio.Semaphore] = asyncio.Semaphore(max_conc) if max_conc > 0 else None
@@ -976,6 +1096,8 @@ class DistributedWorker:
         finally:
             self._fast_telemetry = False
             self._stage_scheduled_monos = []
+            if self.metrics_hub is not None:
+                self.metrics_hub.on_stage_end(stage_ctx)
 
     async def _execute_session_stage(self, stage_id: int) -> None:
         assert self.config is not None
@@ -1013,6 +1135,9 @@ class DistributedWorker:
         self._skipped = 0
         self._active_sessions.clear()
         self._fast_telemetry = has_breakers
+        stage_ctx = StageContext(stage_id=stage_id)
+        if self.metrics_hub is not None:
+            self.metrics_hub.on_stage_start(stage_ctx)
 
         max_conc = self.config.load.worker_max_concurrency
         semaphore: Optional[asyncio.Semaphore] = asyncio.Semaphore(max_conc) if max_conc > 0 else None
@@ -1305,6 +1430,8 @@ class DistributedWorker:
             )
         finally:
             self._fast_telemetry = False
+            if self.metrics_hub is not None:
+                self.metrics_hub.on_stage_end(stage_ctx)
 
     async def run(self) -> None:
         """Connect to the coordinator and run until clean Shutdown, AbortRun, or lease fence.
@@ -1323,6 +1450,11 @@ class DistributedWorker:
             ("grpc.keepalive_timeout_ms", 3_000),
             ("grpc.keepalive_permit_without_calls", 1),
         ]
+        if self._initial_config is not None and (
+            self._initial_config.observability.metrics is not None or self.metrics_hub is not None
+        ):
+            self._ensure_metrics_started(self._initial_config)
+
         connect_deadline = self._mono_fn() + self.distributed_config.startup_timeout_sec
         retry_backoff_sec = 0.2
         attempt = 0
@@ -1379,6 +1511,7 @@ class DistributedWorker:
                             self._shared_artifact_dir = Path(ack.shared_artifact_dir) if ack.shared_artifact_dir else None
                             self._api_key = ack.api_key or None
                             self.config = deserialize_resolved_config(ack.resolved_config_json)
+                            self._ensure_metrics_started(self.config)
                             self.pinned_manifest = PinnedManifest.from_json(ack.pinned_manifest_json)
                             self._lease_deadline_mono = self._mono_fn() + max(self._lease_ttl_sec, 10.0)
                             watchdog_task = asyncio.create_task(self._lease_watchdog())
@@ -1508,6 +1641,16 @@ class DistributedWorker:
                 break
             await asyncio.sleep(min(retry_backoff_sec, remaining))
             retry_backoff_sec = min(retry_backoff_sec * 1.5, 2.0)
+
+        run_end_mono = self._mono_fn()
+        if self._auto_stop_metrics and self._metrics_server is not None:
+            await linger_runtime_metrics_async(
+                self._metrics_server,
+                self._metrics_linger_sec,
+                run_end_mono,
+                mono_fn=self._mono_fn,
+            )
+            self._metrics_server = None
 
         if self._fenced_event.is_set():
             reason = self._abort_reason or "Worker fenced due to lease expiration or coordinator abort."
