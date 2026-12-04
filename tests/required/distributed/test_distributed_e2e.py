@@ -833,3 +833,75 @@ async def test_worker_startup_retry_times_out_when_coordinator_unreachable() -> 
         await asyncio.wait_for(worker.run(), timeout=5.0)
     elapsed = time.monotonic() - t0
     assert 0.4 <= elapsed < 3.0
+
+
+# Runs a 10-session SyntheticAgentic replay across 2 workers with asymmetric latency (slow=180 ms vs. fast=5 ms per turn).
+# Expects all 10 sessions (20 requests) to complete and dynamic least-loaded assignment to route strictly more work to the faster worker.
+async def test_session_replay_dynamic_scheduling_absorbs_asymmetric_worker_speed(
+    tmp_path: Path, test_tokenizer_dir: str
+) -> None:
+    cfg = Config(
+        api=APIConfig(type=APIType.Chat, streaming=False),
+        data=DataConfig(
+            type=DataGenType.SyntheticAgentic,
+            synthetic_agentic=SyntheticAgenticConfig(
+                num_sessions=10,
+                input_tokens_per_turn=Distribution(type=DistributionType.FIXED, mean=16),
+                output_tokens_per_turn=Distribution(type=DistributionType.FIXED, mean=4),
+                turns_per_session=Distribution(type=DistributionType.FIXED, mean=2),
+                shared_system_prompt_len=8,
+                tool_loop_depth=Distribution(type=DistributionType.FIXED, mean=0),
+                tool_call_latency_sec=Distribution(type=DistributionType.FIXED, mean=0.0),
+                user_think_time_sec=Distribution(type=DistributionType.FIXED, mean=0.0),
+            ),
+        ),
+        load=LoadConfig(
+            type=LoadType.TRACE_SESSION_REPLAY,
+            base_seed=109,
+            stages=[TraceSessionReplayLoadStage(concurrent_sessions=4, num_sessions=10)],
+        ),
+        tokenizer=CustomTokenizerConfig(pretrained_model_name_or_path=test_tokenizer_dir),
+        server=ModelServerClientConfig(type=ModelServerType.MOCK, base_url="http://mock"),
+        report=ReportConfig(
+            request_lifecycle=RequestLifecycleMetricsReportConfig(summary=True, per_stage=True),
+            session_lifecycle=SessionLifecycleReportConfig(summary=True, per_stage=True),
+        ),
+        storage=StorageConfig(local_storage=StorageConfigBase(path=str(tmp_path / "asym_reports"))),
+        distributed=DistributedConfig(
+            role=DistributedRole.COORDINATOR,
+            coordinator_address="127.0.0.1:0",
+            num_workers=2,
+            start_lead_time_sec=0.3,
+            heartbeat_interval_sec=0.2,
+            lease_ttl_sec=5.0,
+        ),
+    )
+
+    coord = DistributedCoordinator(cfg, artifact_dir=tmp_path / "asym_artifacts")
+    port = await coord.start()
+    slow_worker = DistributedWorker(
+        DistributedConfig(role=DistributedRole.WORKER, coordinator_address=f"127.0.0.1:{port}", worker_id="slow-worker"),
+        mock_latency=0.18,
+    )
+    fast_worker = DistributedWorker(
+        DistributedConfig(role=DistributedRole.WORKER, coordinator_address=f"127.0.0.1:{port}", worker_id="fast-worker"),
+        mock_latency=0.005,
+    )
+    worker_tasks = [asyncio.create_task(slow_worker.run()), asyncio.create_task(fast_worker.run())]
+    result = await coord.wait_and_run()
+    await asyncio.gather(*worker_tasks)
+
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["status"] == "COMPLETED"
+    assert manifest["stage_accounting"]["0"]["completed_sessions"] == 10
+
+    rank_by_id = {str(w["worker_id"]): int(w["worker_rank"]) for w in manifest["workers"]}
+    counts_by_rank: dict[int, int] = {0: 0, 1: 0}
+    for chunk in manifest["chunks"]:
+        counts_by_rank[int(chunk["worker_rank"])] += int(chunk["record_count"])
+
+    slow_reqs = counts_by_rank[rank_by_id["slow-worker"]]
+    fast_reqs = counts_by_rank[rank_by_id["fast-worker"]]
+    assert slow_reqs + fast_reqs == 20
+    assert slow_reqs >= 2
+    assert fast_reqs > slow_reqs
