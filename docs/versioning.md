@@ -18,7 +18,7 @@ long-term compatibility guarantee. Even so, minor and patch bumps keep clear mea
 read the changelog without surprises:
 
 - **`0.Y.0` (minor):** Cut from `main` whenever the diff since the previous tag includes any new
-  feature, deprecation, new or updated runtime dependency, config or report schema addition, or
+  feature, deprecation, new runtime dependency, config or report schema addition, or
   metric and default-behavior change. Routine minor cuts ship whatever is merged and green on
   `main`; unfinished subprojects span multiple minors and are never a reason to tag a feature cut
   as a patch.
@@ -141,6 +141,11 @@ computes the proposed next version by taking the highest level triggered:
   tag, or any `0.Y.0` cut from `main` pre-1.0.
 - **Patch (`X.Y.(Z+1)`):** Only `kind/bug` (plus optional `kind/cleanup` or `kind/documentation`)
   cherry-picked onto `release-vX.Y`, with both Tier 1 and Tier 2 checks passing.
+
+Updates to existing runtime dependency pins follow PR `kind/*` intent: bug-fix or CVE pin bumps
+(`kind/bug`) are permitted in patch releases on `release-vX.Y`, while feature-enabling upgrades
+(`kind/feature`) trigger a minor release. Changed pins are still surfaced in the Draft Release
+notes for reviewer visibility.
 
 Automated workflows prepare a Draft GitHub Release showing the proposed tag right above the full
 changelog; they never auto-publish to PyPI or quay.io on a timer. A maintainer always reviews the
