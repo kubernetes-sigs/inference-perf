@@ -11,12 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
+import math
 from enum import Enum
 from typing import Optional, Union
 
 from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
 
-from inference_perf.config.common import Distribution, StrictBaseModel, check_whole_number
+from inference_perf.config.common import Distribution, IOLengthValue, LengthValue, StrictBaseModel, check_whole_number
 from inference_perf.config.datagen.multimodal import SyntheticMultimodalDatagenConfig
 from inference_perf.config.datagen.replay import (
     ConversationReplayConfig,
@@ -27,6 +29,9 @@ from inference_perf.config.datagen.replay import (
     TraceConfig,
 )
 from inference_perf.config.datagen.visionarena import VisionArenaConfig
+
+
+logger = logging.getLogger(__name__)
 
 
 class DataGenType(Enum):
@@ -64,20 +69,20 @@ class SharedPrefix(StrictBaseModel):
         description="Number of prompts generated per shared system prompt.",
     )
 
-    system_prompt_len: Union[int, Distribution, str] = Field(
+    system_prompt_len: LengthValue = Field(
         default=100,
-        description="Length of the shared system prompt in tokens: a fixed value, a distribution,"
-        " or an expression string like 'floor(Uniform(256, 768))'. At least 0.",
+        description="Length of the shared system prompt in tokens: a fixed value or an expression string"
+        " like 'floor(Uniform(256, 768))'. At least 0.",
     )
-    question_len: Union[int, Distribution, str] = Field(
+    question_len: LengthValue = Field(
         default=50,
-        description="Length of the question part in tokens: a fixed value, a distribution,"
-        " or an expression string like 'floor(Uniform(256, 768))'. At least 1.",
+        description="Length of the question part in tokens: a fixed value or an expression string"
+        " like 'floor(Uniform(256, 768))'. At least 1.",
     )
-    output_len: Union[int, Distribution, str] = Field(
+    output_len: LengthValue = Field(
         default=50,
-        description="Requested output length in tokens: a fixed value, a distribution,"
-        " or an expression string like 'floor(Uniform(256, 768))'. At least 1.",
+        description="Requested output length in tokens: a fixed value or an expression string"
+        " like 'floor(Uniform(256, 768))'. At least 1.",
     )
     max_model_len: Optional[int] = Field(
         default=None,
@@ -89,13 +94,19 @@ class SharedPrefix(StrictBaseModel):
     )
     seed: Optional[int] = Field(default=None, description="Random seed for reproducible prompt generation.")
 
-    # Legacy distribution fields — kept for backward compatibility.
-    # Prefer using inline distribution syntax on question_len/output_len instead.
-    question_distribution: Optional[Distribution] = Field(
-        default=None, description="Legacy question length distribution. Prefer an inline distribution on 'question_len'."
+    # Deprecated aliases: folded into question_len/output_len on load and
+    # left as None, removed together with the distribution block.
+    question_distribution: Optional[LengthValue] = Field(
+        default=None,
+        deprecated="Set 'question_len' instead.",
+        description="Deprecated: set 'question_len' to an expression string instead, like 'floor(Uniform(256, 768))'."
+        " At least 1.",
     )
-    output_distribution: Optional[Distribution] = Field(
-        default=None, description="Legacy output length distribution. Prefer an inline distribution on 'output_len'."
+    output_distribution: Optional[LengthValue] = Field(
+        default=None,
+        deprecated="Set 'output_len' instead.",
+        description="Deprecated: set 'output_len' to an expression string instead, like 'floor(Uniform(256, 768))'."
+        " At least 1.",
     )
 
     enable_multi_turn_chat: bool = Field(
@@ -108,31 +119,62 @@ class SharedPrefix(StrictBaseModel):
 
     @field_validator("system_prompt_len", mode="after")
     @classmethod
-    def validate_system_prompt_len(cls, value: Union[int, Distribution, str]) -> Union[int, Distribution, str]:
+    def validate_system_prompt_len(cls, value: Union[int, str]) -> Union[int, str]:
         check_whole_number(value, 0)
         return value
 
-    @field_validator("question_len", "output_len", mode="after")
+    @field_validator("question_len", "output_len", "question_distribution", "output_distribution", mode="after")
     @classmethod
-    def validate_lengths(cls, value: Union[int, Distribution, str]) -> Union[int, Distribution, str]:
+    def validate_lengths(cls, value: Optional[Union[int, str]]) -> Optional[Union[int, str]]:
         check_whole_number(value, 1)
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def fold_legacy_distribution_aliases_before(cls, data: object) -> object:
+        # Check conflicts before field-level legacy block rewriting turns an inline
+        # block (such as {type: fixed, mean: 50}) into a bare int, and fold any
+        # legacy alias directly into its target field so users get one warning
+        # pointing at question_len/output_len rather than two contradictory ones.
+        if not isinstance(data, dict):
+            return data
+        from inference_perf.utils.numeric.distribution import compile_legacy_distribution
+
+        updated: Optional[dict[object, object]] = None
+        for alias, field in (("question_distribution", "question_len"), ("output_distribution", "output_len")):
+            raw_alias = data.get(alias)
+            if raw_alias is None:
+                continue
+            raw_field = data.get(field)
+            if raw_field is not None and not (isinstance(raw_field, int) and not isinstance(raw_field, bool)):
+                raise ValueError(
+                    f"Cannot specify both inline distribution on '{field}' and legacy '{alias}'. Use one or the other."
+                )
+            if isinstance(raw_alias, (dict, Distribution)):
+                block = raw_alias if isinstance(raw_alias, Distribution) else Distribution.model_validate(raw_alias)
+                replacement: object = compile_legacy_distribution(block, integer=True, io=False)
+                if block.total_count is not None:
+                    logger.warning(
+                        "%s.total_count is ignored: the number of values to pre-generate is derived from the load stages.",
+                        alias,
+                    )
+            else:
+                replacement = raw_alias
+            shown = f'"{replacement}"' if isinstance(replacement, str) else str(replacement)
+            logger.warning(
+                "shared_prefix.%s is deprecated and will be removed in a future release. Set `%s: %s` instead.",
+                alias,
+                field,
+                shown,
+            )
+            if updated is None:
+                updated = dict(data)
+            updated[field] = replacement
+            updated[alias] = None
+        return data if updated is None else updated
+
     @model_validator(mode="after")
-    def validate_no_ambiguous_distributions(self) -> "SharedPrefix":
-        # A plain int is the only question_len/output_len form the legacy
-        # fields may accompany; an inline distribution or expression string
-        # would silently lose to them otherwise.
-        if not isinstance(self.question_len, int) and self.question_distribution is not None:
-            raise ValueError(
-                "Cannot specify both inline distribution on 'question_len' and legacy 'question_distribution'."
-                " Use one or the other."
-            )
-        if not isinstance(self.output_len, int) and self.output_distribution is not None:
-            raise ValueError(
-                "Cannot specify both inline distribution on 'output_len' and legacy 'output_distribution'."
-                " Use one or the other."
-            )
+    def fold_legacy_distribution_aliases(self) -> "SharedPrefix":
         return self
 
 
@@ -154,17 +196,17 @@ class DataConfig(StrictBaseModel):
         description="Path to a text file to use as the prompt tokenization corpus instead of the default hardcoded sonnet",
     )
 
-    input_distribution: Optional[Union[Distribution, str]] = Field(
+    input_distribution: Optional[IOLengthValue] = Field(
         default=None,
-        description="Input (prompt) length distribution in tokens: a distribution, or (for the 'synthetic' and"
-        " 'random' types) an expression string like 'floor(Uniform(256, 768))'. At least 1. Dataset types use the distribution's"
-        " min/max as filter bounds.",
+        description="Input (prompt) length in tokens: a fixed value or an expression string like"
+        " 'floor(Uniform(256, 768))'. At least 1. The 'synthetic' and 'random' types sample prompt lengths"
+        " from it; dataset types use its provable bounds as token filter bounds.",
     )
-    output_distribution: Optional[Union[Distribution, str]] = Field(
+    output_distribution: Optional[IOLengthValue] = Field(
         default=None,
-        description="Output length distribution in tokens: a distribution, or (for the 'synthetic' and"
-        " 'random' types) an expression string like 'floor(Uniform(256, 768))'. At least 1. Dataset types use the distribution's"
-        " min/max as filter bounds.",
+        description="Output length in tokens: a fixed value or an expression string like"
+        " 'floor(Uniform(256, 768))'. At least 1. The 'synthetic' and 'random' types sample output lengths"
+        " from it; dataset types use its provable bounds as token filter bounds.",
     )
     shared_prefix: Optional[SharedPrefix] = Field(
         default=None, description="Shared prefix generator settings. Only used by the 'shared_prefix' type."
@@ -212,25 +254,70 @@ class DataConfig(StrictBaseModel):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def rewrite_dataset_legacy_filter_blocks(cls, data: object) -> object:
+        # Dataset generators only ever used a legacy IO block's [min, max] as
+        # token filter bounds, ignoring its type/mean/std_dev. Compile those
+        # blocks to an expression preserving [min, max] before IOLengthValue's
+        # field validator runs (which enforces generate_distribution's mean-in-
+        # bounds rule for synthetic/random and collapses fixed/zero-spread blocks
+        # to a single number).
+        if not isinstance(data, dict):
+            return data
+        raw_type = data.get("type", DataGenType.Mock)
+        if raw_type in (DataGenType.Synthetic, DataGenType.Random, DataGenType.Synthetic.value, DataGenType.Random.value):
+            return data
+
+        updated: Optional[dict[object, object]] = None
+        for name in ("input_distribution", "output_distribution"):
+            raw = data.get(name)
+            if not isinstance(raw, (dict, Distribution)):
+                continue
+            block = raw if isinstance(raw, Distribution) else Distribution.model_validate(raw)
+            replacement: Union[int, str] = block.min if block.min == block.max else f"floor(Uniform({block.min}, {block.max}))"
+            shown = f'"{replacement}"' if isinstance(replacement, str) else str(replacement)
+            logger.warning(
+                "%s: the distribution block is deprecated and will be removed in a future release. Replace it with `%s: %s`.",
+                name,
+                name,
+                shown,
+            )
+            if block.total_count is not None:
+                logger.warning(
+                    "%s.total_count is ignored: the number of values to pre-generate is derived from the load stages.",
+                    name,
+                )
+            if updated is None:
+                updated = dict(data)
+            updated[name] = replacement
+        return data if updated is None else updated
+
     @field_validator("input_distribution", "output_distribution", mode="after")
     @classmethod
-    def validate_distribution_expressions(
-        cls, value: Optional[Union[Distribution, str]]
-    ) -> Optional[Union[Distribution, str]]:
+    def validate_distribution_expressions(cls, value: Optional[Union[int, str]]) -> Optional[Union[int, str]]:
         check_whole_number(value, 1)
         return value
 
     @model_validator(mode="after")
-    def validate_expression_distribution_scope(self) -> "DataConfig":
-        # Dataset generators use input/output_distribution min/max as filter
-        # bounds, which an expression string does not carry; only the
-        # generators that sample lengths from the field can take one.
-        if isinstance(self.input_distribution, str) or isinstance(self.output_distribution, str):
-            if self.type not in (DataGenType.Synthetic, DataGenType.Random):
+    def validate_dataset_filter_bounds(self) -> "DataConfig":
+        # Dataset generators use input/output_distribution as token filter
+        # bounds, so for them the value has to be provably bounded on both
+        # sides; only the generators that sample lengths from the field can
+        # take an open-ended expression.
+        if self.type in (DataGenType.Synthetic, DataGenType.Random):
+            return self
+        from inference_perf.utils.numeric.distribution import value_bounds
+
+        for name in ("input_distribution", "output_distribution"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            low, high = value_bounds(value)
+            if math.isinf(low) or math.isinf(high):
                 raise ValueError(
-                    f"An expression string for input_distribution/output_distribution is only supported by the"
-                    f" 'synthetic' and 'random' data generators; type '{self.type.value}' uses the distribution's"
-                    f" min/max bounds, which an expression does not define."
+                    f"{name} {value!r} is used by the '{self.type.value}' data generator as token filter bounds, so it"
+                    f" must be provably bounded on both sides, e.g. 'floor(Uniform(10, 1024))' or 'Min(Max({value}, 10), 1024)'."
                 )
         return self
 

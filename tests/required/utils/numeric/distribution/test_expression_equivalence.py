@@ -30,6 +30,7 @@ import pytest
 
 from inference_perf.config import Distribution, DistributionType
 from inference_perf.utils.numeric.distribution import (
+    compile_legacy_distribution,
     distribution_to_expression,
     generate_distribution,
     sample_from_distribution,
@@ -155,13 +156,17 @@ class TestSampleLengths:
         result = sample_lengths(42, 5)
         assert result.tolist() == [42, 42, 42, 42, 42]
 
-    # A Distribution routes through sample_from_distribution: same config and
-    # seed give the identical array either way.
-    def test_distribution_matches_sample_from_distribution(self) -> None:
+    # A legacy block compiled through compile_legacy_distribution samples the
+    # same distribution sample_from_distribution did: Normal(100, 10) clipped
+    # to [0, 1000], so 5000 draws of each land within 1 token in mean and std.
+    def test_compiled_block_matches_sample_from_distribution(self) -> None:
         config = Distribution(type=DistributionType.NORMAL, mean=100.0, min=0, max=1000, std_dev=10.0)
-        via_lengths = sample_lengths(config, 100, np.random.default_rng(12))
-        direct = sample_from_distribution(config, 100, np.random.default_rng(12))
-        np.testing.assert_array_equal(via_lengths, direct)
+        compiled = compile_legacy_distribution(config)
+        assert compiled == "floor(Min(Max(Normal(100, 10), 0), 1000) + 1/2)"
+        via_lengths = sample_lengths(compiled, 5000, np.random.default_rng(12))
+        direct = sample_from_distribution(config, 5000, np.random.default_rng(12))
+        assert abs(via_lengths.mean() - direct.mean()) < 1.0
+        assert abs(via_lengths.std() - direct.std()) < 1.0
 
     # An integer-valued expression string samples as written: floor(Uniform(10, 20))
     # draws are integers in [10, 20], and no bound is clamped on top
@@ -391,13 +396,14 @@ class TestFractionalModeEquivalence:
             assert actual.min() >= 1.0 and actual.max() <= 5.0
             assert abs(float(actual.mean()) - 3.0) < 0.05
 
-    # Fractional sample_values matches sample_from_distribution for all non-fixed
-    # types, while FIXED stays unclamped so default min=10 never clips sub-second waits.
+    # Fractional sample_values over compiled legacy blocks matches sample_from_distribution
+    # for non-fixed types, while FIXED stays unclamped so default min=10 never clips sub-second waits.
     def test_fractional_sample_values_fixed_unclamped_and_others_match(self) -> None:
-        fixed = Distribution(type=DistributionType.FIXED, mean=0.25)
+        fixed = compile_legacy_distribution(Distribution(type=DistributionType.FIXED, mean=0.25), integer=False)
         np.testing.assert_array_equal(sample_values(fixed, 4, np.random.default_rng(0), integer=False), np.full(4, 0.25))
         uniform = Distribution(type=DistributionType.UNIFORM, min=1, max=5, mean=3.0)
-        via_values = sample_values(uniform, 50, np.random.default_rng(51), integer=False)
+        compiled_uniform = compile_legacy_distribution(uniform, integer=False)
+        via_values = sample_values(compiled_uniform, 50, np.random.default_rng(51), integer=False)
         direct = sample_from_distribution(uniform, 50, np.random.default_rng(51), integer=False)
         np.testing.assert_array_equal(via_values, direct)
 

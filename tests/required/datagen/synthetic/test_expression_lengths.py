@@ -30,12 +30,11 @@ from inference_perf.config import (
     APIType,
     DataConfig,
     DataGenType,
-    Distribution,
     EmbeddingsConfig,
     RerankConfig,
     SharedPrefix,
 )
-from inference_perf.datagen.datagen_utils import effective_sample_count, pregenerate_lengths
+from inference_perf.datagen.datagen_utils import pregenerate_lengths
 from inference_perf.datagen.synthetic.random_datagen import RandomDataGenerator
 from inference_perf.datagen.synthetic.shared_prefix_datagen import SharedPrefixDataGenerator
 from inference_perf.datagen.synthetic.synthetic_datagen import SyntheticDataGenerator
@@ -204,20 +203,6 @@ class TestSharedPrefixExpressionLengths:
             )
 
         assert build().prompts == build().prompts
-
-
-# effective_sample_count picks the larger of run_count and distribution.total_count in both orderings,
-# and rejects when neither is provided.
-def test_effective_sample_count_picks_larger_floor() -> None:
-    dist_small = Distribution(min=10, max=100, mean=50, std_dev=10, total_count=5)
-    dist_large = Distribution(min=10, max=100, mean=50, std_dev=10, total_count=50)
-    dist_none = Distribution(min=10, max=100, mean=50, std_dev=10, total_count=None)
-    assert effective_sample_count(20, dist_small) == 20
-    assert effective_sample_count(20, dist_large) == 50
-    assert effective_sample_count(None, dist_small) == 5
-    assert effective_sample_count(20, dist_none) == 20
-    with pytest.raises(ValueError, match="total_count"):
-        effective_sample_count(None, dist_none)
 
 
 # pregenerate_lengths scales expression counts by per_request (e.g. embeddings batch size 3 -> 4*3=12 values).

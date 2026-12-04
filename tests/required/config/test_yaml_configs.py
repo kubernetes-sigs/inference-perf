@@ -31,18 +31,22 @@ Note that (2) only has teeth because the config models set `extra="forbid"` (see
 stale config would validate cleanly while quietly losing the setting it meant to apply.
 """
 
+import math
+import re
 import subprocess
+import typing
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 import yaml
 
-from inference_perf.config import DataGenType, Distribution, read_config
-from inference_perf.utils.numeric.distribution import generate_distribution, sample_values
+from inference_perf.config import DataGenType, read_config
+from inference_perf.config.common import LegacyDistributionBlock
+from inference_perf.utils.numeric.distribution import sample_values, value_bounds
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -150,45 +154,174 @@ def test_every_tracked_yaml_is_classified(rel_path: str) -> None:
     )
 
 
-# Walk a validated Pydantic model and collect every (field_path, Distribution) pair inside it.
-def _collect_distributions(model: BaseModel, prefix: str = "") -> List[tuple[str, Distribution]]:
-    found: List[tuple[str, Distribution]] = []
-    for name in type(model).model_fields:
+# Return the LegacyDistributionBlock marker carried by a config field annotation, if any.
+def _legacy_marker(annotation: object, metadata: List[object]) -> Optional[LegacyDistributionBlock]:
+    for item in metadata:
+        if isinstance(item, LegacyDistributionBlock):
+            return item
+    if typing.get_origin(annotation) is typing.Annotated:
+        inner, *extras = typing.get_args(annotation)
+        return _legacy_marker(inner, list(extras))
+    for arg in typing.get_args(annotation):
+        found = _legacy_marker(arg, [])
+        if found is not None:
+            return found
+    return None
+
+
+# Walk a validated Pydantic model and collect every (field_path, value, integer) for expression-capable fields.
+def _collect_expression_values(model: BaseModel, prefix: str = "") -> List[Tuple[str, Union[int, float, str], bool]]:
+    found: List[Tuple[str, Union[int, float, str], bool]] = []
+    for name, info in type(model).model_fields.items():
+        if info.deprecated:
+            continue
         value = getattr(model, name)
         path = f"{prefix}.{name}" if prefix else name
-        if isinstance(value, Distribution):
-            found.append((path, value))
+        marker = _legacy_marker(info.annotation, list(info.metadata))
+        if marker is not None and isinstance(value, (int, float, str)) and not isinstance(value, bool):
+            found.append((path, value, marker.integer))
         elif isinstance(value, BaseModel):
-            found.extend(_collect_distributions(value, path))
+            found.extend(_collect_expression_values(value, path))
         elif isinstance(value, list):
             for idx, item in enumerate(value):
                 if isinstance(item, BaseModel):
-                    found.extend(_collect_distributions(item, f"{path}[{idx}]"))
+                    found.extend(_collect_expression_values(item, f"{path}[{idx}]"))
     return found
 
 
 # Smoke-test every real config YAML in the repo against the expression-backed distribution samplers:
-# every Distribution configured in examples/ and workload-catalog/ compiles and draws finite samples.
+# every expression/number configured in examples/, workload-catalog/, and e2e/ compiles and draws finite samples.
 @pytest.mark.parametrize("rel_path", CONFIG_YAML)
 def test_config_yaml_distributions_sample_cleanly(rel_path: str) -> None:
     cfg = read_config(str(REPO_ROOT / rel_path))
     rng = np.random.default_rng(0)
     io_paths = {"data.input_distribution", "data.output_distribution"}
-    fractional_suffixes = (".insertion_point", ".tool_call_latency_sec", ".user_think_time_sec")
 
-    for path, dist in _collect_distributions(cfg):
-        if path in io_paths and cfg.data.type in (DataGenType.Synthetic, DataGenType.Random):
-            if cfg.data.type == DataGenType.Synthetic and cfg.data.multimodal is not None:
-                draws = sample_values(dist, 5, rng, integer=True)
-            else:
-                draws = generate_distribution(
-                    dist.min, dist.max, dist.mean, dist.std_dev, 5, dist_type=dist.type, rng=rng
-                ).astype(np.float64)
-        elif path in io_paths:
-            # Dataset types (shareGPT, etc.) only read min/max as filter bounds, not as a sampler.
+    for path, value, integer in _collect_expression_values(cfg):
+        if path in io_paths and cfg.data.type not in (DataGenType.Synthetic, DataGenType.Random):
+            # Dataset types (shareGPT, etc.) read provable bounds as a length filter, not as a sampler.
+            lo, hi = value_bounds(value)
+            assert np.isfinite(lo) and np.isfinite(hi) and lo <= hi, f"{rel_path}:{path} has invalid filter bounds {(lo, hi)}"
             continue
-        elif path.endswith(fractional_suffixes):
-            draws = sample_values(dist, 5, rng, integer=False)
-        else:
-            draws = sample_values(dist, 5, rng, integer=True)
+        draws = sample_values(value, 5, rng, integer=integer)
         assert len(draws) == 5 and np.all(np.isfinite(draws)), f"{rel_path}:{path} produced non-finite draws"
+
+
+class _CatalogFieldSpec(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    min: float
+    max: float
+    mean: float
+    standard_deviation: float
+
+
+class _CatalogConfigJson(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    multi_turn: bool
+    system_prompt: _CatalogFieldSpec
+    number_of_turns: _CatalogFieldSpec
+    input_sequence_length: _CatalogFieldSpec
+    input_sequence_length_per_turn: _CatalogFieldSpec
+    output_sequence_length: _CatalogFieldSpec
+    time_between_turns: _CatalogFieldSpec
+
+
+_LOGNORMAL_CALL_RE = re.compile(r"LogNormal\(\s*([^,\s]+)\s*,\s*([^)\s]+)\s*\)")
+_NORMAL_CALL_RE = re.compile(r"Normal\(\s*([^,\s]+)\s*,\s*([^)\s]+)\s*\)")
+
+# Existing catalog overrides where inference-perf.yaml intentionally caps below config.json max.
+_CATALOG_MAX_OVERRIDES: Dict[Tuple[str, str], float] = {
+    ("code-generation", "tool_call_latency_sec"): 100.0,
+}
+
+
+def _workload_catalog_conversation_replay_dirs() -> List[str]:
+    catalog_root = REPO_ROOT / "workload-catalog"
+    found: List[str] = []
+    for entry in sorted(catalog_root.iterdir()):
+        if not entry.is_dir():
+            continue
+        cfg_yaml = entry / "inference-perf.yaml"
+        cfg_json = entry / "config.json"
+        if not (cfg_yaml.exists() and cfg_json.exists()):
+            continue
+        cfg = read_config(str(cfg_yaml))
+        if cfg.data.conversation_replay is not None:
+            found.append(entry.name)
+    return found
+
+
+CATALOG_CONVERSATION_REPLAY = _workload_catalog_conversation_replay_dirs()
+
+
+def test_workload_catalog_conversation_replay_discovered() -> None:
+    """Guard against catalog moment verification silently skipping entries."""
+    assert len(CATALOG_CONVERSATION_REPLAY) >= 6
+
+
+@pytest.mark.parametrize("catalog_name", CATALOG_CONVERSATION_REPLAY)
+def test_workload_catalog_expressions_match_config_json(catalog_name: str) -> None:
+    """Every migrated workload-catalog expression matches its config.json moments and bounds."""
+    entry_dir = REPO_ROOT / "workload-catalog" / catalog_name
+    spec = _CatalogConfigJson.model_validate_json((entry_dir / "config.json").read_text())
+    cfg = read_config(str(entry_dir / "inference-perf.yaml"))
+    cr = cfg.data.conversation_replay
+    assert cr is not None
+
+    assert cr.shared_system_prompt_len == spec.system_prompt.mean
+
+    field_pairs: List[Tuple[str, Optional[Union[int, float, str]], _CatalogFieldSpec]] = [
+        ("turns_per_conversation", cr.turns_per_conversation, spec.number_of_turns),
+        ("output_tokens_per_turn", cr.output_tokens_per_turn, spec.output_sequence_length),
+    ]
+    if spec.multi_turn:
+        field_pairs.extend(
+            [
+                ("dynamic_system_prompt_len", cr.dynamic_system_prompt_len, spec.input_sequence_length),
+                ("input_tokens_per_turn", cr.input_tokens_per_turn, spec.input_sequence_length_per_turn),
+                ("tool_call_latency_sec", cr.tool_call_latency_sec, spec.time_between_turns),
+            ]
+        )
+    else:
+        field_pairs.append(("input_tokens_per_turn", cr.input_tokens_per_turn, spec.input_sequence_length))
+
+    for field_name, value, target in field_pairs:
+        assert value is not None, f"{catalog_name}.{field_name} is missing"
+        expected_max = _CATALOG_MAX_OVERRIDES.get((catalog_name, field_name), target.max)
+
+        if isinstance(value, (int, float)):
+            assert math.isclose(float(value), target.mean, rel_tol=1e-9), (
+                f"{catalog_name}.{field_name}: fixed value {value} != {target.mean}"
+            )
+            continue
+
+        lo, hi = value_bounds(value)
+        assert math.isclose(lo, target.min, rel_tol=1e-9) and math.isclose(hi, expected_max, rel_tol=1e-9), (
+            f"{catalog_name}.{field_name}: bounds {(lo, hi)} != {(target.min, expected_max)}"
+        )
+
+        if lognormal := _LOGNORMAL_CALL_RE.search(value):
+            mu, sigma = float(lognormal.group(1)), float(lognormal.group(2))
+            implied_mean = math.exp(mu + sigma**2 / 2.0)
+            implied_std = implied_mean * math.sqrt(math.expm1(sigma**2))
+            assert math.isclose(implied_mean, target.mean, rel_tol=0.002), (
+                f"{catalog_name}.{field_name}: LogNormal({mu}, {sigma}) mean {implied_mean:.3f} != {target.mean}"
+            )
+            assert math.isclose(implied_std, target.standard_deviation, rel_tol=0.002), (
+                f"{catalog_name}.{field_name}: LogNormal({mu}, {sigma}) std {implied_std:.3f} != {target.standard_deviation}"
+            )
+        elif normal := _NORMAL_CALL_RE.search(value):
+            mean, std = float(normal.group(1)), float(normal.group(2))
+            assert math.isclose(mean, target.mean, rel_tol=1e-9), (
+                f"{catalog_name}.{field_name}: Normal mean {mean} != {target.mean}"
+            )
+            assert math.isclose(std, target.standard_deviation, rel_tol=1e-9), (
+                f"{catalog_name}.{field_name}: Normal std {std} != {target.standard_deviation}"
+            )
+        elif "Uniform(" in value:
+            # Uniform bounds were already verified above.
+            pass
+        else:
+            pytest.fail(f"{catalog_name}.{field_name}: unrecognized distribution expression {value!r}")
