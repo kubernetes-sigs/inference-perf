@@ -24,6 +24,7 @@ from inference_perf.apis.request_phase import notify_first_token
 from inference_perf.config import LoadConfig, LoadType, StandardLoadStage
 from inference_perf.datagen import DataGenerator
 from inference_perf.loadgen.load_generator import LoadGenerator
+from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
 from inference_perf.utils.request_queue import RequestQueue
 
 
@@ -170,7 +171,7 @@ class TestRunStageSchedule(unittest.IsolatedAsyncioTestCase):
                 skipped_requests_counter=mp.Value("i", 0),
                 request_phase=MagicMock(),
                 cancel_signal=MagicMock(),
-                concurrency_level=concurrency_level,
+                concurrency=ConcurrencySchedule(concurrency_level) if concurrency_level is not None else None,
             )
 
     # A rate stage of 4 requests whose workers send nothing. Expects all 4 queued once their send times

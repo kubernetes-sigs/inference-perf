@@ -988,6 +988,7 @@ def summarize_requests(
     tokenizer: Optional[CustomTokenizer] = None,
     use_server_output_tokens: bool = False,
     max_error_messages: int = 100,
+    stage_concurrency_expression: Optional[str] = None,
 ) -> ResponsesSummary:
     all_successful: List[RequestLifecycleMetric] = [x for x in metrics if x.error is None]
     all_cancelled: List[RequestLifecycleMetric] = [x for x in metrics if is_stage_teardown_cancelled(x.error)]
@@ -1022,7 +1023,14 @@ def summarize_requests(
             "requested_rate": stage_rate,
             "achieved_rate": achieved_rate,
         }
-        if stage_concurrency is not None:
+        if stage_concurrency_expression is not None:
+            # A varying level has no single fixed concurrency; record its peak
+            # and expression separately so fixed-concurrency consumers do not
+            # misread the peak as a steady-state level.
+            load_summary["concurrency_expression"] = stage_concurrency_expression
+            if stage_concurrency is not None:
+                load_summary["peak_concurrency"] = stage_concurrency
+        elif stage_concurrency is not None:
             load_summary["concurrency"] = stage_concurrency
 
     # --- Pre-calculate Metrics for all successful requests ---
@@ -1392,6 +1400,7 @@ class ReportGenerator:
                             tokenizer=tokenizer,
                             use_server_output_tokens=use_server_output_tokens,
                             max_error_messages=max_error_messages,
+                            stage_concurrency_expression=runtime_parameters.stages[stage_id].concurrency_expression,
                         ).model_dump(),
                     )
                 else:
