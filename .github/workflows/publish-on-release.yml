@@ -3,6 +3,13 @@ on:
   push:
     tags:
       - 'v*.*.*'  # Matches semantic versioning tags like v1.0.0
+  workflow_call:
+    inputs:
+      tag_name:
+        description: 'Release tag to verify and publish (e.g. v0.8.0)'
+        required: true
+        type: string
+
 permissions:
   contents: write
   issues: read
@@ -18,6 +25,7 @@ jobs:
   verify-tag:
     runs-on: ubuntu-latest
     outputs:
+      tag_name: ${{ steps.verify.outputs.tag_name }}
       is_prerelease: ${{ steps.verify.outputs.is_prerelease }}
       is_latest: ${{ steps.verify.outputs.is_latest }}
       pep440_version: ${{ steps.verify.outputs.pep440_version }}
@@ -25,76 +33,34 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.tag_name || github.ref }}
           fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      - name: Verify release tag against artifacts, branch rules, and PR labels
+      - name: Verify release tag against SemVer, branch rules, and PR labels
         id: verify
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
         run: |
+          echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
           python scripts/release_version.py verify \
-            --tag "${GITHUB_REF#refs/tags/}" \
+            --tag "${TAG_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --github-output "${GITHUB_OUTPUT}"
 
-  build-and-publish:
-    needs: verify-tag
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      with:
-        fetch-depth: 0  # Get full history for changelog
-
-    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-      with:
-        python-version: '3.13'
-
-    - name: Set env variable for tag name
-      run: echo "RELEASE_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
-
-    - name: Set image name
-      run: echo "IMAGE_NAME=quay.io/inference-perf/inference-perf" >> $GITHUB_ENV
-
-    - name: Generate changelog
-      id: github_release
-      uses: mikepenz/release-changelog-builder-action@162edb95b1a57c11bf799b62984a91983395c738 # v3
-      with:
-        configuration: ".github/changelog-config.json"
-        ignorePreReleases: false
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Render release body and preserve Draft Release summary
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RELEASE_CHANGELOG: ${{ steps.github_release.outputs.changelog }}
-        RELEASE_CONTRIBUTORS: ${{ steps.github_release.outputs.contributors }}
-      run: |
-        python scripts/release_version.py render-release-body \
-          --tag "${RELEASE_VERSION}" \
-          --repo "${GITHUB_REPOSITORY}" \
-          --output "${RUNNER_TEMP}/release_body.md"
-
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-      with:
-        name: ${{ env.RELEASE_VERSION }}
-        body_path: ${{ runner.temp }}/release_body.md
-        prerelease: ${{ needs.verify-tag.outputs.is_prerelease }}
-        make_latest: ${{ needs.verify-tag.outputs.is_latest }}
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   python-package:
-    needs: [verify-tag, build-and-publish]  # Run after the release is created
+    needs: verify-tag
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ['3.13']
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@0ae58361cdfd39e2950bed97a1e26aa20c3d8955 # v4
@@ -106,14 +72,25 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --upgrade build twine
 
-      - name: Verify pyproject.toml version matches tag
+      - name: Build package
+        run: python -m build
+
+      - name: Verify built wheel version matches tag
         env:
           EXPECTED_VERSION: ${{ needs.verify-tag.outputs.pep440_version }}
         run: |
-          python -c 'import os, pathlib, tomllib; actual = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]; expected = os.environ["EXPECTED_VERSION"]; assert actual == expected, f"Expected {expected}, got {actual}"'
-
-      - name: Build package
-        run: python -m build
+          python -c '
+          import email.parser, glob, os, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              meta_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+              msg = email.parser.Parser().parsestr(zf.read(meta_name).decode("utf-8"))
+          actual = msg["Version"]
+          expected = os.environ["EXPECTED_VERSION"]
+          assert actual == expected, f"Wheel version {actual!r} != expected {expected!r}"
+          '
+          python -m twine check dist/*
 
       - name: Publish package to PyPI
         env:
@@ -122,10 +99,12 @@ jobs:
         run: python -m twine upload dist/*.whl dist/*.tar.gz
 
   docker:
-    needs: [verify-tag, build-and-publish]  # Run after the release is created
+    needs: verify-tag
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -140,9 +119,9 @@ jobs:
       - name: Set image name and tags
         env:
           IS_LATEST: ${{ needs.verify-tag.outputs.is_latest }}
+          TAG_VERSION: ${{ needs.verify-tag.outputs.tag_name }}
         run: |
           IMAGE_NAME="quay.io/inference-perf/inference-perf"
-          TAG_VERSION="${GITHUB_REF#refs/tags/}"
           DOCKER_TAGS="${IMAGE_NAME}:${TAG_VERSION}"
           if [[ "${IS_LATEST}" == "true" ]]; then
             DOCKER_TAGS="${DOCKER_TAGS},${IMAGE_NAME}:latest"
@@ -166,6 +145,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.DOCKER_TAGS }}
+          build-args: |
+            VERSION=${{ needs.verify-tag.outputs.pep440_version }}
           labels: |
             org.opencontainers.image.title=inference-perf
             org.opencontainers.image.description=GenAI inference performance benchmarking tool
@@ -182,33 +163,88 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
 
       - name: Set up Helm
         uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
 
       - name: Package Helm Chart
-        shell: bash
+        env:
+          CHART_VERSION: ${{ needs.verify-tag.outputs.semver_version }}
+          TAG_VERSION: ${{ needs.verify-tag.outputs.tag_name }}
         run: |
           mkdir -p helm-releases
-          # Remove 'v' prefix from version
-          CHART_VERSION=${GITHUB_REF#refs/tags/v}
-          helm package deploy/inference-perf -d helm-releases --version $CHART_VERSION --app-version ${{ github.ref_name }}
+          helm package deploy/inference-perf -d helm-releases --version "${CHART_VERSION}" --app-version "${TAG_VERSION}"
 
       - name: Push Helm chart to OCI registry
         env:
           IS_LATEST: ${{ needs.verify-tag.outputs.is_latest }}
+          CHART_VERSION: ${{ needs.verify-tag.outputs.semver_version }}
         run: |
           # Login to Quay.io Helm registry
           echo "${{ secrets.QUAY_PASSWORD }}" | helm registry login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
 
           OCI_BASE_URL="oci://quay.io/inference-perf/charts"
           OCI_CHART_REPO="oci://quay.io/inference-perf/charts/inference-perf"
-          CHART_VERSION=${GITHUB_REF#refs/tags/v} # Remove 'v' prefix from version
 
           echo "Pushing Helm chart ${CHART_VERSION} to ${OCI_BASE_URL}"
-          helm push helm-releases/inference-perf-${CHART_VERSION}.tgz ${OCI_BASE_URL}
+          helm push "helm-releases/inference-perf-${CHART_VERSION}.tgz" "${OCI_BASE_URL}"
 
           if [[ "${IS_LATEST}" == "true" ]]; then
             echo "Tagging Helm chart ${CHART_VERSION} as latest..."
             helm registry copy "${OCI_CHART_REPO}:${CHART_VERSION}" "${OCI_CHART_REPO}:latest"
           fi
+
+  # Publish the public GitHub Release only after PyPI and Docker succeed so a
+  # failed artifact upload never leaves a live release pointing at missing images
+  # or wheels. helm-chart stays outside needs until #750 (quay.io 401) is fixed.
+  build-and-publish:
+    needs: [verify-tag, python-package, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 0  # Get full history for changelog
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+
+      - name: Set env variable for tag name
+        env:
+          TAG_NAME: ${{ needs.verify-tag.outputs.tag_name }}
+        run: echo "RELEASE_VERSION=${TAG_NAME}" >> "$GITHUB_ENV"
+
+      - name: Generate changelog
+        id: github_release
+        uses: mikepenz/release-changelog-builder-action@162edb95b1a57c11bf799b62984a91983395c738 # v3
+        with:
+          configuration: ".github/changelog-config.json"
+          toTag: ${{ env.RELEASE_VERSION }}
+          ignorePreReleases: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Render release body and preserve Draft Release summary
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_CHANGELOG: ${{ steps.github_release.outputs.changelog }}
+          RELEASE_CONTRIBUTORS: ${{ steps.github_release.outputs.contributors }}
+        run: |
+          python scripts/release_version.py render-release-body \
+            --tag "${RELEASE_VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --output "${RUNNER_TEMP}/release_body.md"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ env.RELEASE_VERSION }}
+          name: ${{ env.RELEASE_VERSION }}
+          body_path: ${{ runner.temp }}/release_body.md
+          prerelease: ${{ needs.verify-tag.outputs.is_prerelease }}
+          make_latest: ${{ needs.verify-tag.outputs.is_latest }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

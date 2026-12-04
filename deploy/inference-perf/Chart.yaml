@@ -2,5 +2,7 @@ apiVersion: v2
 name: inference-perf
 description: A Helm chart for running inference-perf benchmarking tool
 type: application
-version: 0.7.1
-appVersion: "v0.7.1"
+# Packaged release versions are set from the git tag via `helm package --version --app-version`
+# in publish-on-release.yml; main defaults to the :main dev image for raw git checkouts.
+version: 0.0.0-dev
+appVersion: "main"

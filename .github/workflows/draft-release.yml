@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'release-v*'
   workflow_dispatch:
 
 permissions:
@@ -12,7 +13,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: draft-release
+  group: draft-release-${{ github.ref_name }}
   cancel-in-progress: true
 
 # explicit bash runs every step with -eo pipefail, so a pipe can't swallow a
@@ -38,4 +39,5 @@ jobs:
           python scripts/release_version.py plan \
             --repo "${GITHUB_REPOSITORY}" \
             --head HEAD \
+            --target-branch "${GITHUB_REF_NAME}" \
             --sync-draft

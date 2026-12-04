@@ -10,6 +10,10 @@ RUN pip install --no-cache-dir pdm
 
 WORKDIR /workspace
 
+# Build version passed from CI (git metadata is not copied into the build context).
+ARG VERSION=0.0.0.dev0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
+
 # Copy dependency files
 COPY pyproject.toml pdm.lock ./
 
