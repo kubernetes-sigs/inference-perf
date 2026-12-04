@@ -74,6 +74,19 @@ def effective_sample_count(run_count: Optional[int], distribution: Distribution)
 _REPLACEMENT_CHAR = "\ufffd"
 
 
+def strip_trailing_partial_char(text: str) -> str:
+    """Remove U+FFFD characters from the end of ``text``.
+
+    Decoded random token ids can end with an id that holds only part of a multi-byte
+    character, which decodes to U+FFFD. Some servers mishandle a prompt that ends this
+    way. Stripping needs no new sample, so it leaves a seeded generator's random stream
+    untouched. A text made only of U+FFFD is returned unchanged, so that a non-empty
+    text never becomes empty.
+    """
+    stripped = text.rstrip(_REPLACEMENT_CHAR)
+    return stripped if stripped else text
+
+
 def init_vocab_sampling(tokenizer: CustomTokenizer) -> Tuple[int, Set[int], np.ndarray]:
     """Resolve a tokenizer's vocab size and build the valid-token-id pool for random sampling.
 
