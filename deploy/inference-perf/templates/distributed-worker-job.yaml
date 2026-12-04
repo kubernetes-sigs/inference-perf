@@ -34,6 +34,12 @@ spec:
         {{- include "inference-perf.selectorLabels" . | nindent 8 }}
         app: inference-perf
         app.kubernetes.io/component: worker
+{{- if include "inference-perf.annotationsEnabled" . }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ include "inference-perf.metricsPort" . | quote }}
+        prometheus.io/path: /metrics
+{{- end }}
     spec:
       restartPolicy: Never
       {{- with .Values.job.serviceAccountName }}
@@ -43,20 +49,22 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if $worker.affinity }}
+      {{- with $worker.affinity }}
       affinity:
-        {{- toYaml $worker.affinity | nindent 8 }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $worker.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml $worker.topologySpreadConstraints | nindent 8 }}
       {{- else if $spread }}
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels:
-                    {{- include "inference-perf.selectorLabels" . | nindent 20 }}
-                    app.kubernetes.io/component: worker
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "inference-perf.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: worker
       {{- end }}
       {{- with $worker.tolerations }}
       tolerations:
@@ -89,6 +97,12 @@ spec:
             - "--distributed.shared_artifact_dir"
             - {{ $sharedMount | quote }}
             {{- end }}
+{{- if eq (include "inference-perf.metricsEnabled" .) "true" }}
+          ports:
+            - name: metrics
+              containerPort: {{ include "inference-perf.metricsPort" . }}
+              protocol: TCP
+{{- end }}
           env:
             - name: POD_NAME
               valueFrom:
