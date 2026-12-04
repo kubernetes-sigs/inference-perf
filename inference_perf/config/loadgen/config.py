@@ -18,7 +18,7 @@ from enum import Enum
 from typing import List, Optional, Sequence, Union
 
 from inference_perf.config.common import StrictBaseModel
-from pydantic import ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from inference_perf.config.datagen.replay import TraceConfig
 from inference_perf.utils.cpu_count import default_cpu_count
@@ -372,10 +372,23 @@ class TrafficClass(StrictBaseModel):
         description="Labels attached to request metrics for grouping (e.g. --analyze-group-by-labels).",
     )
 
+    @field_validator("weight", mode="before")
+    @classmethod
+    def reject_bool_weight(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("traffic_classes[].weight must be a number, not a boolean")
+        return value
+
     @model_validator(mode="after")
-    def validate_weight(self) -> "TrafficClass":
+    def validate_traffic_class(self) -> "TrafficClass":
         if not math.isfinite(self.weight):
             raise ValueError("traffic_classes[].weight must be finite")
+        seen_headers: set[str] = set()
+        for key in self.headers:
+            lower = key.lower()
+            if lower in seen_headers:
+                raise ValueError(f"Duplicate header key in traffic class (case-insensitive): '{key}'")
+            seen_headers.add(lower)
         return self
 
 
@@ -498,7 +511,13 @@ class LoadConfig(StrictBaseModel):
             if total != 1.0:
                 raise ValueError("MultiLoRA traffic split in load config does not add up to 1.0")
 
-        if self.traffic_classes is not None and len(self.traffic_classes) == 0:
-            raise ValueError("load.traffic_classes must be non-empty when set")
+        if self.type == LoadType.BATCH and self.traffic_classes is not None:
+            raise ValueError("Cannot have traffic_classes with BATCH load type")
+
+        if self.traffic_classes is not None:
+            if len(self.traffic_classes) == 0:
+                raise ValueError("load.traffic_classes must be non-empty when set")
+            if not math.isfinite(sum(tc.weight for tc in self.traffic_classes)):
+                raise ValueError("Sum of load.traffic_classes weights must be finite")
 
         return self

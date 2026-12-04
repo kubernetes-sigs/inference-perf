@@ -385,11 +385,12 @@ load:
 - **Sampling & determinism:** Weights are relative (any positive finite floats; they do not need to sum to `1.0`).
   Sampling uses a dedicated PRNG seeded from `load.base_seed` in the load generator so the same seed assigns the same
   sequence of traffic classes regardless of `num_workers`.
-- **Header precedence:** Static `api.headers` < sampled `traffic_classes[].headers` < per-request `data.headers`
-  (case-insensitive override). Header values in `traffic_classes[].headers` are subject to the same credential
-  redaction as `api.headers` when config is saved to reports.
-- **Label precedence & grouping:** Sampled `traffic_classes[].labels` < per-request `data.labels`. Labels are
-  recorded in `per_request_lifecycle_metrics.json` (`info.labels`) and work directly with
+- **Header precedence:** Static `api.headers` < sampled `traffic_classes[].headers` < per-request headers emitted by a
+  data generator or trace (for example OTel trace replay), with case-insensitive override. Header values in
+  `traffic_classes[].headers` are subject to the same credential redaction as `api.headers` across startup logs,
+  saved reports, and reload validation (see [Credentials](#credentials)).
+- **Label precedence & grouping:** Sampled `traffic_classes[].labels` < per-request labels emitted by a data generator
+  or trace. Labels are recorded in `per_request_lifecycle_metrics.json` (`info.labels`) and work directly with
   `--analyze-group-by-labels` (for example `--analyze-group-by-labels tenant`) to slice latency, throughput, and
   per-class SLO attainment / goodput (including headers matched by `api.slo_request_latency_header`).
 
@@ -484,7 +485,7 @@ timings of their own.
   uploads and downloads included. Unset, aiohttp's default of 5 minutes per call applies, so raise it for
   large files.
 - The Batch API calls are made from the main process, so `num_workers` and `worker_max_concurrency` do not
-  apply. `sweep` and `lora_traffic_split` are not supported.
+  apply. `sweep`, `lora_traffic_split` and `traffic_classes` are not supported.
 - A job that fails, for example on a refused call or a dropped connection, fails its stage, and the other
   jobs and stages go on. Polls are not retried, so one failed poll ends its job. Each batch's id is logged
   when it is created, so a batch left running can be found on the server.
@@ -743,7 +744,7 @@ that server's environment rather than a portable one.
 
 ### Credentials
 
-A config can carry a credential in five places: `server.api_key`, `tokenizer.token`, an authentication header under `api.headers`, `metrics.prometheus.bearer_token`, and an authentication header under `metrics.prometheus.headers`.
+A config can carry a credential in six places: `server.api_key`, `tokenizer.token`, an authentication header under `api.headers`, an authentication header under `load.traffic_classes[].headers`, `metrics.prometheus.bearer_token`, and an authentication header under `metrics.prometheus.headers`.
 
 A run renders its config twice, to the log at startup and to `config.yaml` in the report bundle. Both copies replace these values with `[REDACTED]`, so pod logs and reports uploaded to GCS or S3 do not carry keys. The requests themselves still use the real values.
 

@@ -30,10 +30,9 @@ from inference_perf.analysis.label_slices import LABEL_SLICES_FILENAME, analyze_
 from utils.absorber import AbsorberServer
 from utils.benchmark import run_benchmark_minimal
 from utils.net import get_free_port
-from utils.testdata import extract_tarball
+from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
 MODEL_NAME = "google/gemma-3-270m"
-MODEL_PATH = str(extract_tarball("e2e/testdata/models/google_gemma-3-270m.tar.gz"))
 
 
 @dataclass
@@ -53,8 +52,8 @@ class HeaderRecordingGateway(AbsorberServer):
 
 # Run 12 requests with two 50/50 traffic classes (urgent 0.02s SLO vs bulk 10s SLO) against a 0.15s server,
 # then run analyze_label_slices(["tenant"]) and verify per-tenant goodput and header/label correlation.
-@pytest.mark.asyncio
 async def test_traffic_classes_e2e_headers_and_label_slices() -> None:
+    model_path = str(extract_tarball(TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz"))
     async with HeaderRecordingGateway(port=get_free_port(), model=MODEL_NAME, response_delay_s=0.15) as gateway:
         result = await run_benchmark_minimal(
             {
@@ -100,7 +99,7 @@ async def test_traffic_classes_e2e_headers_and_label_slices() -> None:
                     "model_name": MODEL_NAME,
                     "wait_for": "none",
                 },
-                "tokenizer": {"pretrained_model_name_or_path": MODEL_PATH},
+                "tokenizer": {"pretrained_model_name_or_path": model_path},
                 "report": {
                     "request_lifecycle": {
                         "summary": True,
