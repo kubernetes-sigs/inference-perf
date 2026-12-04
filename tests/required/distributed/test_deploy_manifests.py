@@ -154,7 +154,14 @@ def test_plain_distributed_manifest_structure_and_cli_parsing(tmp_path: Path) ->
     assert coord_ann["prometheus.io/path"] == "/metrics"
     coord_pod = _as_map(coord_tpl["spec"], "coord.pod")
     assert coord_pod["restartPolicy"] == "Never"
-    assert "podAntiAffinity" in _as_map(coord_pod["affinity"], "coord.affinity")
+    coord_anti = _as_map(_as_map(coord_pod["affinity"], "coord.affinity")["podAntiAffinity"], "coord.anti")
+    coord_anti_term = _as_map(
+        _as_map(_as_list(coord_anti["preferredDuringSchedulingIgnoredDuringExecution"], "coord.pref")[0], "pref0")[
+            "podAffinityTerm"
+        ],
+        "coord.term",
+    )
+    coord_anti_sel = _as_map(_as_map(coord_anti_term["labelSelector"], "coord.ls")["matchLabels"], "coord.ml")
     coord_container = _as_map(_as_list(coord_pod["containers"], "coord.containers")[0], "coord.container")
     coord_args = _as_str_list(coord_container["args"], "coord.args")
     assert _arg_value(coord_args, "--observability.metrics.port") == "9464"
@@ -175,7 +182,9 @@ def test_plain_distributed_manifest_structure_and_cli_parsing(tmp_path: Path) ->
     assert worker_spec["parallelism"] == num_workers
     assert worker_spec["backoffLimit"] == 0
     worker_tpl = _as_map(worker_spec["template"], "worker.tpl")
-    worker_ann = _as_map(_as_map(worker_tpl["metadata"], "worker.tpl.meta")["annotations"], "worker.annotations")
+    worker_meta = _as_map(worker_tpl["metadata"], "worker.tpl.meta")
+    worker_labels = _as_map(worker_meta["labels"], "worker.labels")
+    worker_ann = _as_map(worker_meta["annotations"], "worker.annotations")
     assert worker_ann["prometheus.io/scrape"] == "true"
     assert worker_ann["prometheus.io/port"] == "9464"
     assert worker_ann["prometheus.io/path"] == "/metrics"
@@ -187,6 +196,12 @@ def test_plain_distributed_manifest_structure_and_cli_parsing(tmp_path: Path) ->
     assert spread0["maxSkew"] == 1
     assert spread0["topologyKey"] == "kubernetes.io/hostname"
     assert spread0["whenUnsatisfiable"] == "ScheduleAnyway"
+    spread_sel = _as_map(_as_map(spread0["labelSelector"], "spread.ls")["matchLabels"], "spread.ml")
+    # Both coordinator anti-affinity and worker topology spread selectors must match rendered worker pod labels.
+    assert {k: worker_labels.get(k) for k in coord_anti_sel} == coord_anti_sel
+    assert {k: coord_labels.get(k) for k in coord_anti_sel} != coord_anti_sel
+    assert {k: worker_labels.get(k) for k in spread_sel} == spread_sel
+    assert {k: coord_labels.get(k) for k in spread_sel} != spread_sel
     worker_container = _as_map(_as_list(worker_pod["containers"], "worker.containers")[0], "worker.container")
     worker_args = _as_str_list(worker_container["args"], "worker.args")
     assert _arg_value(worker_args, "--observability.metrics.port") == "9464"
@@ -266,7 +281,14 @@ def test_helm_distributed_renders_coordinator_service_and_indexed_workers(tmp_pa
     coord_labels = _as_map(coord_tpl_meta["labels"], "coord.labels")
     assert {k: coord_labels.get(k) for k in svc_selector} == svc_selector
     coord_pod = _as_map(coord_tpl["spec"], "coord.pod")
-    assert "podAntiAffinity" in _as_map(coord_pod["affinity"], "coord.affinity")
+    coord_anti = _as_map(_as_map(coord_pod["affinity"], "coord.affinity")["podAntiAffinity"], "coord.anti")
+    coord_anti_term = _as_map(
+        _as_map(_as_list(coord_anti["preferredDuringSchedulingIgnoredDuringExecution"], "coord.pref")[0], "pref0")[
+            "podAffinityTerm"
+        ],
+        "coord.term",
+    )
+    coord_anti_sel = _as_map(_as_map(coord_anti_term["labelSelector"], "coord.ls")["matchLabels"], "coord.ml")
     coord_container = _as_map(_as_list(coord_pod["containers"], "c")[0], "c0")
     coord_args = _as_str_list(coord_container["args"], "coord.args")
     assert _arg_value(coord_args, "--distributed.role") == "coordinator"
@@ -290,8 +312,15 @@ def test_helm_distributed_renders_coordinator_service_and_indexed_workers(tmp_pa
     worker_pod = _as_map(worker_tpl["spec"], "worker.pod")
     spread_list = _as_list(worker_pod["topologySpreadConstraints"], "worker.spread")
     assert len(spread_list) == 1
-    assert _as_map(spread_list[0], "worker.spread[0]")["maxSkew"] == 1
-    assert _as_map(spread_list[0], "worker.spread[0]")["whenUnsatisfiable"] == "ScheduleAnyway"
+    spread0 = _as_map(spread_list[0], "worker.spread[0]")
+    assert spread0["maxSkew"] == 1
+    assert spread0["whenUnsatisfiable"] == "ScheduleAnyway"
+    spread_sel = _as_map(_as_map(spread0["labelSelector"], "spread.ls")["matchLabels"], "spread.ml")
+    # Default scheduling selectors must match the rendered worker pods and not accidentally match the coordinator.
+    assert {k: worker_labels.get(k) for k in coord_anti_sel} == coord_anti_sel
+    assert {k: coord_labels.get(k) for k in coord_anti_sel} != coord_anti_sel
+    assert {k: worker_labels.get(k) for k in spread_sel} == spread_sel
+    assert {k: coord_labels.get(k) for k in spread_sel} != spread_sel
     worker_container = _as_map(_as_list(worker_pod["containers"], "wc")[0], "wc0")
     worker_ports = {
         str(_as_map(p, "wp")["name"]): _as_map(p, "wp")["containerPort"] for p in _as_list(worker_container["ports"], "wp")
@@ -449,6 +478,69 @@ def test_helm_distributed_metrics_annotations_and_null_gate() -> None:
         container = _as_map(_as_list(_as_map(tpl["spec"], "ps")["containers"], "cs")[0], "c0")
         port_names = [str(_as_map(p, "p")["name"]) for p in _as_list(container.get("ports") or [], "ports")]
         assert "metrics" not in port_names
+
+
+# Input: Helm scheduling overrides across two renders:
+#   1) coordinator inherits job.nodeSelector while worker overrides it, worker custom affinity coexists with default spreadAcrossNodes, and per-role tolerations;
+#   2) worker inherits job.nodeSelector while coordinator overrides it, custom coordinator.affinity replaces default anti-affinity, and custom worker.topologySpreadConstraints overrides default hostname spread.
+# Expects rendered coordinator and worker pod specs to preserve each inheritance and override rule cleanly.
+@_HELM_SKIP
+def test_helm_distributed_scheduling_overrides_and_inheritance() -> None:
+    docs_a = _render_docs(
+        "distributed.enabled=true",
+        "job.nodeSelector.pool=default-cpu",
+        "distributed.worker.nodeSelector.pool=worker-cpu",
+        "distributed.worker.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=arch",
+        "distributed.worker.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=In",
+        "distributed.worker.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]=amd64",
+        "distributed.coordinator.tolerations[0].key=loadgen",
+        "distributed.coordinator.tolerations[0].operator=Equal",
+        "distributed.coordinator.tolerations[0].value=coord",
+        "distributed.coordinator.tolerations[0].effect=NoSchedule",
+        "distributed.worker.tolerations[0].key=loadgen",
+        "distributed.worker.tolerations[0].operator=Equal",
+        "distributed.worker.tolerations[0].value=worker",
+        "distributed.worker.tolerations[0].effect=NoSchedule",
+    )
+    coord_a = _as_map(_as_map(_as_map(_find_doc(docs_a, "Job", "-coordinator")["spec"], "cs")["template"], "ct")["spec"], "cp")
+    worker_a = _as_map(_as_map(_as_map(_find_doc(docs_a, "Job", "-workers")["spec"], "ws")["template"], "wt")["spec"], "wp")
+
+    assert _as_map(coord_a["nodeSelector"], "coord.ns") == {"pool": "default-cpu"}
+    assert _as_map(worker_a["nodeSelector"], "worker.ns") == {"pool": "worker-cpu"}
+    # Custom worker affinity coexists with default hostname topologySpreadConstraints when spreadAcrossNodes=true.
+    assert "nodeAffinity" in _as_map(worker_a["affinity"], "worker.aff")
+    spread_a = _as_list(worker_a["topologySpreadConstraints"], "worker.spread")
+    assert len(spread_a) == 1
+    assert _as_map(spread_a[0], "spread[0]")["topologyKey"] == "kubernetes.io/hostname"
+    assert _as_map(_as_list(coord_a["tolerations"], "coord.tol")[0], "ct0")["value"] == "coord"
+    assert _as_map(_as_list(worker_a["tolerations"], "worker.tol")[0], "wt0")["value"] == "worker"
+
+    docs_b = _render_docs(
+        "distributed.enabled=true",
+        "job.nodeSelector.pool=default-cpu",
+        "distributed.coordinator.nodeSelector.pool=coord-cpu",
+        "distributed.coordinator.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=role",
+        "distributed.coordinator.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=In",
+        "distributed.coordinator.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]=coord",
+        "distributed.worker.topologySpreadConstraints[0].maxSkew=2",
+        "distributed.worker.topologySpreadConstraints[0].topologyKey=topology.kubernetes.io/zone",
+        "distributed.worker.topologySpreadConstraints[0].whenUnsatisfiable=DoNotSchedule",
+        "distributed.worker.topologySpreadConstraints[0].labelSelector.matchLabels.app=custom-worker",
+    )
+    coord_b = _as_map(_as_map(_as_map(_find_doc(docs_b, "Job", "-coordinator")["spec"], "cs")["template"], "ct")["spec"], "cp")
+    worker_b = _as_map(_as_map(_as_map(_find_doc(docs_b, "Job", "-workers")["spec"], "ws")["template"], "wt")["spec"], "wp")
+
+    assert _as_map(coord_b["nodeSelector"], "coord_b.ns") == {"pool": "coord-cpu"}
+    assert _as_map(worker_b["nodeSelector"], "worker_b.ns") == {"pool": "default-cpu"}
+    coord_b_aff = _as_map(coord_b["affinity"], "coord_b.aff")
+    assert "nodeAffinity" in coord_b_aff
+    assert "podAntiAffinity" not in coord_b_aff
+    spread_b = _as_list(worker_b["topologySpreadConstraints"], "worker_b.spread")
+    assert len(spread_b) == 1
+    spread_b0 = _as_map(spread_b[0], "spread_b[0]")
+    assert spread_b0["maxSkew"] == 2
+    assert spread_b0["topologyKey"] == "topology.kubernetes.io/zone"
+    assert spread_b0["whenUnsatisfiable"] == "DoNotSchedule"
 
 
 # Input: invalid distributed Helm overrides (numWorkers, port, unsupported v0 load modes, bad lease timing).
