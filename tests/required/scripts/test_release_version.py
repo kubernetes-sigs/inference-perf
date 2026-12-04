@@ -279,30 +279,58 @@ def test_changelog_config_maps_every_allowed_kind_label() -> None:
     assert raw.get("uncategorized_label"), f"{rv.CHANGELOG_CONFIG_PATH} must define uncategorized_label"
 
 
-# Check publish-on-release.yml wires verify-tag outputs, preserves draft summaries, gates :latest on is_latest, and avoids sed.
+# Check release workflows wire verify-tag, workflow_call, dynamic builds, atomic release order, cut-release.yml, and release-v* triggers.
 def test_release_workflows_enforce_verify_tag_and_preserve_latest() -> None:
     publish_release_text = (REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8")
     publish_release = yaml.safe_load(publish_release_text)
+    triggers = publish_release.get("on", publish_release.get(True, {}))
+    assert "workflow_call" in triggers
     jobs = publish_release["jobs"]
     assert "verify-tag" in jobs
-    assert {"is_prerelease", "is_latest", "pep440_version", "semver_version"} <= set(jobs["verify-tag"].get("outputs", {}))
+    assert {"tag_name", "is_prerelease", "is_latest", "pep440_version", "semver_version"} <= set(
+        jobs["verify-tag"].get("outputs", {})
+    )
     for gated_job in ("build-and-publish", "python-package", "docker", "helm-chart"):
         needs = jobs[gated_job].get("needs")
         needs_list = [needs] if isinstance(needs, str) else list(needs or [])
         assert "verify-tag" in needs_list, f"{gated_job} must depend on verify-tag"
+
+    # GitHub Release publishes only after PyPI and Docker succeed so broken uploads never leak a live release.
+    publish_needs = jobs["build-and-publish"].get("needs", [])
+    assert {"verify-tag", "python-package", "docker"} <= set(publish_needs)
 
     gh_release_steps = [
         step for step in jobs["build-and-publish"]["steps"] if "softprops/action-gh-release" in step.get("uses", "")
     ]
     assert len(gh_release_steps) == 1
     gh_with = gh_release_steps[0]["with"]
+    assert "tag_name" in gh_with
     assert "body_path" in gh_with
     assert "needs.verify-tag.outputs.is_prerelease" in str(gh_with.get("prerelease"))
     assert "needs.verify-tag.outputs.is_latest" in str(gh_with.get("make_latest"))
 
     assert "sed -i" not in publish_release_text
+    assert "fetch-depth" in json.dumps(jobs["python-package"])
+    assert "VERSION=" in json.dumps(jobs["docker"])
     assert "needs.verify-tag.outputs.is_latest" in json.dumps(jobs["docker"])
     assert "needs.verify-tag.outputs.is_latest" in json.dumps(jobs["helm-chart"])
+
+    cut_release = yaml.safe_load((REPO_ROOT / ".github/workflows/cut-release.yml").read_text(encoding="utf-8"))
+    cut_jobs = cut_release["jobs"]
+    assert {"plan-and-verify", "tag-and-branch", "publish"} <= set(cut_jobs)
+    assert cut_jobs["publish"].get("uses") == "./.github/workflows/publish-on-release.yml"
+
+    draft_release_text = (REPO_ROOT / ".github/workflows/draft-release.yml").read_text(encoding="utf-8")
+    assert "release-v*" in draft_release_text
+    assert "--target-branch" in draft_release_text
+
+    test_release_text = (REPO_ROOT / ".github/workflows/test-release.yml").read_text(encoding="utf-8")
+    assert "sed -i" not in test_release_text
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION" in test_release_text
+
+    for wf in ("format.yml", "unit_test.yml", "coverage.yml", "e2e_test-on-change.yml"):
+        wf_text = (REPO_ROOT / ".github/workflows" / wf).read_text(encoding="utf-8")
+        assert "release-v*" in wf_text, f"{wf} must run on release-v* branches for patch releases"
 
     publish_change = (REPO_ROOT / ".github/workflows/publish-on-change.yml").read_text(encoding="utf-8")
     # Dev push branch must not overwrite quay.io/inference-perf/inference-perf:latest.
@@ -547,3 +575,116 @@ def test_fetch_prs_for_commit_propagates_api_errors(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(rv, "_github_request", _fail_url)
     with pytest.raises(urllib.error.URLError):
         rv._fetch_prs_for_commit("kubernetes-sigs/inference-perf", "deadbeef", None, set())
+
+
+# Dynamic pyproject.toml version (setuptools-scm) is detected and allows verify_tag without static artifact mismatches.
+def test_has_dynamic_version_and_verify_tag_without_static_artifacts() -> None:
+    assert rv.has_dynamic_version('[project]\nname = "inference-perf"\ndynamic = ["version"]\n') is True
+    assert rv.has_dynamic_version('[project]\nname = "inference-perf"\nversion = "0.7.1"\n') is False
+    ev = rv.evaluate_release(rv.Version(0, 8, 0), [_pr(1200, rv.KIND_FEATURE)], rv.PackagingDiff())
+    assert rv.verify_tag(rv.Version(0, 9, 0), ev, None, on_release_branch=False) == []
+
+
+# Branch-scoped Draft Release markers isolate main from release-v0.8 drafts while still matching legacy main drafts.
+def test_branch_scoped_draft_markers_isolate_main_and_release_branches() -> None:
+    main_body = rv.merge_draft_body(None, "## Release Plan\nmain\n", target_branch="main")
+    patch_body = rv.merge_draft_body(None, "## Release Plan\npatch\n", target_branch="release-v0.8")
+    assert rv.is_managed_draft_for_branch(main_body, "main") is True
+    assert rv.is_managed_draft_for_branch(main_body, "release-v0.8") is False
+    assert rv.is_managed_draft_for_branch(patch_body, "release-v0.8") is True
+    assert rv.is_managed_draft_for_branch(patch_body, "main") is False
+
+    legacy_body = f"{rv.DRAFT_MARKER}\n\n## Summary\n\nLegacy note.\n\n{rv.DRAFT_BODY_MARKER}\nold\n"
+    assert rv.is_managed_draft_for_branch(legacy_body, "main") is True
+    assert rv.is_managed_draft_for_branch(legacy_body, "release-v0.8") is False
+    assert rv.extract_draft_summary(legacy_body) == "## Summary\n\nLegacy note."
+
+
+# check_ci_green requires the latest run per required workflow to succeed, accepting reruns and flagging missing or failed jobs.
+def test_check_ci_green_evaluates_latest_workflow_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    all_green = {
+        "workflow_runs": [
+            {"id": 10, "name": "Unit Tests", "status": "completed", "conclusion": "failure"},
+            {"id": 20, "name": "Unit Tests", "status": "completed", "conclusion": "success"},
+            {"id": 21, "name": "Python Linting and Type Checks", "status": "completed", "conclusion": "success"},
+            {"id": 22, "name": "Code Coverage", "status": "completed", "conclusion": "success"},
+            {"id": 23, "name": "E2E Test on change", "status": "completed", "conclusion": "success"},
+        ]
+    }
+    monkeypatch.setattr(rv, "_github_request", lambda _url, _tok: all_green)
+    assert rv.check_ci_green("kubernetes-sigs/inference-perf", "abcdef1234567", "tok") == []
+
+    missing_and_failed = {
+        "workflow_runs": [
+            {"id": 20, "name": "Unit Tests", "status": "completed", "conclusion": "failure"},
+            {"id": 21, "name": "Python Linting and Type Checks", "status": "in_progress", "conclusion": None},
+            {"id": 22, "name": "Code Coverage", "status": "completed", "conclusion": "success"},
+        ]
+    }
+    monkeypatch.setattr(rv, "_github_request", lambda _url, _tok: missing_and_failed)
+    errors = rv.check_ci_green("kubernetes-sigs/inference-perf", "abcdef1234567", "tok")
+    assert any("Unit Tests" in e and "not green" in e for e in errors)
+    assert any("Python Linting and Type Checks" in e and "not green" in e for e in errors)
+    assert any("E2E Test on change" in e and "no run" in e for e in errors)
+
+
+# check_no_critical_bugs blocks on open priority/critical-urgent issues while ignoring pull requests with that label.
+def test_check_no_critical_bugs_ignores_prs_and_blocks_open_issues(monkeypatch: pytest.MonkeyPatch) -> None:
+    only_pr = [{"number": 999, "title": "fix crash", "pull_request": {"url": "https://api.github.com/..."}}]
+    monkeypatch.setattr(rv, "_github_request", lambda _url, _tok: only_pr)
+    assert rv.check_no_critical_bugs("kubernetes-sigs/inference-perf", "tok") == []
+
+    with_issue = [
+        *only_pr,
+        {"number": 913, "title": "Run exits clean with missing requests"},
+    ]
+    monkeypatch.setattr(rv, "_github_request", lambda _url, _tok: with_issue)
+    errors = rv.check_no_critical_bugs("kubernetes-sigs/inference-perf", "tok")
+    assert len(errors) == 1
+    assert "#913" in errors[0]
+
+
+# check-ready resolves minor on main (create_release_branch=true), patch on release-v0.8 (false), and blocks on red CI or bad branch.
+def test_cmd_check_ready_handles_minor_patch_and_blockers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    minor_ev = rv.evaluate_release(rv.Version(0, 7, 1), [_pr(957, rv.KIND_FEATURE)], rv.PackagingDiff())
+    minor_plan = rv.PlanResult(
+        previous_tag="v0.7.1", head="abcdef1234567", evaluation=minor_ev, prs=[_pr(957, rv.KIND_FEATURE)]
+    )
+    monkeypatch.setattr(rv, "_git", lambda _root, *_args: "abcdef1234567\n")
+    monkeypatch.setattr(rv, "build_plan", lambda *_args, **_kwargs: minor_plan)
+    monkeypatch.setattr(
+        rv,
+        "_git_show_optional",
+        lambda _root, _rev, path: (
+            '[project]\nname = "inference-perf"\ndynamic = ["version"]\n' if path == rv.PYPROJECT_PATH else None
+        ),
+    )
+    monkeypatch.setattr(rv, "check_no_critical_bugs", lambda *_args: [])
+    monkeypatch.setattr(rv, "check_ci_green", lambda *_args: [])
+
+    out_main = tmp_path / "out_main.txt"
+    assert rv.main(["check-ready", "--branch", "main", "--github-output", str(out_main)]) == 0
+    written = dict(line.split("=", 1) for line in out_main.read_text(encoding="utf-8").splitlines())
+    assert written["target_tag"] == "v0.8.0"
+    assert written["create_release_branch"] == "true"
+    assert written["release_branch"] == "release-v0.8"
+
+    # Patch cut from release-v0.8 produces v0.8.1 and does not create a new release branch.
+    patch_ev = rv.evaluate_release(rv.Version(0, 8, 0), [_pr(1200, rv.KIND_BUG)], rv.PackagingDiff())
+    patch_plan = rv.PlanResult(previous_tag="v0.8.0", head="abcdef1234567", evaluation=patch_ev, prs=[_pr(1200, rv.KIND_BUG)])
+    monkeypatch.setattr(rv, "build_plan", lambda *_args, **_kwargs: patch_plan)
+    out_patch = tmp_path / "out_patch.txt"
+    assert rv.main(["check-ready", "--branch", "release-v0.8", "--github-output", str(out_patch)]) == 0
+    written_patch = dict(line.split("=", 1) for line in out_patch.read_text(encoding="utf-8").splitlines())
+    assert written_patch["target_tag"] == "v0.8.1"
+    assert written_patch["create_release_branch"] == "false"
+
+    # Unsupported branch or red CI blocks the cut.
+    assert rv.main(["check-ready", "--branch", "feature/foo"]) == 1
+    assert "unsupported branch" in capsys.readouterr().err
+
+    monkeypatch.setattr(rv, "check_ci_green", lambda *_args: ["Required CI workflow 'Unit Tests' is not green."])
+    assert rv.main(["check-ready", "--branch", "release-v0.8"]) == 1
+    assert "Unit Tests" in capsys.readouterr().err

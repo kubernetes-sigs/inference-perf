@@ -17,6 +17,8 @@ jobs:
         python-version: ['3.13']
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@0ae58361cdfd39e2950bed97a1e26aa20c3d8955 # v4
@@ -28,14 +30,16 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --upgrade build twine
 
-      - name: Update version for testing
+      - name: Compute dev version for TestPyPI
         run: |
           # TestPyPI rejects a re-upload of an existing file, so give every run its own
-          # dev version derived from the version currently in pyproject.toml.
-          BASE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          # dev version via SETUPTOOLS_SCM_PRETEND_VERSION without rewriting pyproject.toml.
+          LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*.*.*' 2>/dev/null || echo 'v0.0.0')
+          BASE_VERSION="${LAST_TAG#v}"
+          BASE_VERSION="${BASE_VERSION%%-*}"
           VERSION="${BASE_VERSION}.dev${{ github.run_number }}"
-          echo "Updating version to: $VERSION"
-          sed -i 's/version = ".*"/version = "'$VERSION'"/' pyproject.toml
+          echo "Using TestPyPI version: ${VERSION}"
+          echo "SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Build package
         run: python -m build

@@ -57,14 +57,25 @@ CHART_PATH = "deploy/inference-perf/Chart.yaml"
 CHANGELOG_CONFIG_PATH = ".github/changelog-config.json"
 
 DRAFT_MARKER = "<!-- inference-perf-draft-release -->"
+DRAFT_MARKER_RE = re.compile(r"<!--\s*inference-perf-draft-release(?::branch=[^\s>]+)?\s*-->")
 DRAFT_BODY_MARKER = "<!-- inference-perf-draft-release:body -->"
 DEFAULT_SUMMARY_PLACEHOLDERS: tuple[str, ...] = (
     "_Add a short summary of highlights and any measurement or behavior changes before cutting._",
     "_Merge the `pdm run prepare-release` version-bump PR before tagging so `verify-tag` passes._",
     "_Do not click Publish in the GitHub UI; merge `pdm run prepare-release` and push the tag with `git push` so `verify-tag` runs first._",
+    "_Do not click Publish in the GitHub UI; trigger the Cut Release workflow (Actions -> Cut Release) to verify, tag, and publish._",
+)
+
+CRITICAL_URGENT_LABEL = "priority/critical-urgent"
+REQUIRED_CI_WORKFLOWS: tuple[str, ...] = (
+    "Python Linting and Type Checks",
+    "Unit Tests",
+    "Code Coverage",
+    "E2E Test on change",
 )
 
 VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$")
+RELEASE_BRANCH_RE = re.compile(r"^release-v(\d+)\.(\d+)$")
 PEP440_PRERELEASE_RE = re.compile(r"^(alpha|a|beta|b|rc)\.?(\d+)$", re.IGNORECASE)
 PR_NUMBER_RE = re.compile(r"\(#(\d+)\)\s*$")
 REQ_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+")
@@ -281,6 +292,16 @@ def compute_packaging_diff(old_pyproject: str | None, new_pyproject: str | None)
     )
 
 
+def has_dynamic_version(pyproject_text: str) -> bool:
+    """Return True when pyproject.toml derives [project].version dynamically (e.g. via setuptools-scm)."""
+    pyproject_data = tomllib.loads(pyproject_text)
+    project = pyproject_data.get("project")
+    if not isinstance(project, dict):
+        return False
+    dynamic = project.get("dynamic")
+    return isinstance(dynamic, list) and "version" in dynamic and "version" not in project
+
+
 def parse_artifact_versions(pyproject_text: str, chart_text: str) -> ArtifactVersions:
     pyproject_data = tomllib.loads(pyproject_text)
     project = pyproject_data.get("project")
@@ -392,21 +413,24 @@ def classify_tag_bump(previous: Version, tag: Version) -> BumpLevel | None:
 def verify_tag(
     tag: Version,
     evaluation: ReleaseEvaluation,
-    artifacts: ArtifactVersions,
+    artifacts: ArtifactVersions | None,
     on_release_branch: bool,
     strict_labels: bool = False,
 ) -> list[str]:
-    """Validate a candidate release tag against artifact versions, SemVer progression, and PR metadata."""
+    """Validate a candidate release tag against optional static artifact versions, SemVer progression, and PR metadata."""
     errors: list[str] = []
 
-    if artifacts.pyproject_version != tag.pep440:
-        errors.append(
-            f"{PYPROJECT_PATH} version is {artifacts.pyproject_version!r}, expected {tag.pep440!r} for tag {tag.tag}."
-        )
-    if artifacts.chart_version != tag.semver:
-        errors.append(f"{CHART_PATH} version is {artifacts.chart_version!r}, expected {tag.semver!r} for tag {tag.tag}.")
-    if artifacts.chart_app_version != tag.tag:
-        errors.append(f"{CHART_PATH} appVersion is {artifacts.chart_app_version!r}, expected {tag.tag!r} for tag {tag.tag}.")
+    if artifacts is not None:
+        if artifacts.pyproject_version != tag.pep440:
+            errors.append(
+                f"{PYPROJECT_PATH} version is {artifacts.pyproject_version!r}, expected {tag.pep440!r} for tag {tag.tag}."
+            )
+        if artifacts.chart_version != tag.semver:
+            errors.append(f"{CHART_PATH} version is {artifacts.chart_version!r}, expected {tag.semver!r} for tag {tag.tag}.")
+        if artifacts.chart_app_version != tag.tag:
+            errors.append(
+                f"{CHART_PATH} appVersion is {artifacts.chart_app_version!r}, expected {tag.tag!r} for tag {tag.tag}."
+            )
 
     if tag.is_prerelease:
         if (tag.major, tag.minor, tag.patch) <= (
@@ -575,15 +599,48 @@ def render_draft_body(plan: PlanResult, config: ChangelogConfig, target_branch: 
     return "\n".join(lines) + "\n"
 
 
-def merge_draft_body(existing_body: str | None, generated_section: str) -> str:
+def draft_marker_for_branch(target_branch: str) -> str:
+    return f"<!-- inference-perf-draft-release:branch={target_branch} -->"
+
+
+def is_managed_draft_for_branch(body: str, target_branch: str) -> bool:
+    branch_marker = draft_marker_for_branch(target_branch)
+    if branch_marker in body:
+        return True
+    return target_branch == "main" and DRAFT_MARKER in body
+
+
+def is_allowed_release_branch(branch: str) -> bool:
+    return branch == "main" or bool(RELEASE_BRANCH_RE.match(branch))
+
+
+def resolve_cut_target(
+    branch: str,
+    evaluation: ReleaseEvaluation,
+    version_override: str | None = None,
+) -> tuple[Version | None, list[str]]:
+    """Resolve and validate the target tag for cutting from branch (main or release-vX.Y)."""
+    if not is_allowed_release_branch(branch):
+        return None, [f"Refusing to cut from unsupported branch {branch!r} (expected 'main' or 'release-vX.Y')."]
+    if version_override:
+        try:
+            return parse_version(version_override), []
+        except ValueError as exc:
+            return None, [str(exc)]
+    target = resolve_draft_tag(evaluation, target_branch=branch)
+    if target is None:
+        return None, [f"No user-facing changes since {evaluation.previous.tag}. Pass --version X.Y.Z to force a release cut."]
+    return target, []
+
+
+def merge_draft_body(existing_body: str | None, generated_section: str, target_branch: str = "main") -> str:
     """Preserve any human-written text above DRAFT_BODY_MARKER while replacing the auto-generated section."""
-    default_header = (
-        f"{DRAFT_MARKER}\n\n## Summary\n\n{DEFAULT_SUMMARY_PLACEHOLDERS[0]}\n{DEFAULT_SUMMARY_PLACEHOLDERS[2]}\n\n"
-    )
+    marker = draft_marker_for_branch(target_branch)
+    default_header = f"{marker}\n\n## Summary\n\n{DEFAULT_SUMMARY_PLACEHOLDERS[0]}\n{DEFAULT_SUMMARY_PLACEHOLDERS[3]}\n\n"
     if existing_body and DRAFT_BODY_MARKER in existing_body:
         header = existing_body.split(DRAFT_BODY_MARKER, 1)[0]
-        if DRAFT_MARKER not in header:
-            header = f"{DRAFT_MARKER}\n\n{header.lstrip()}"
+        header = DRAFT_MARKER_RE.sub("", header).lstrip()
+        header = f"{marker}\n\n{header}"
     else:
         header = default_header
     return f"{header.rstrip()}\n\n{DRAFT_BODY_MARKER}\n\n{generated_section.lstrip()}"
@@ -593,7 +650,7 @@ def extract_draft_summary(existing_body: str | None) -> str:
     """Extract human-written summary text above DRAFT_BODY_MARKER, ignoring untouched placeholders."""
     if not existing_body or DRAFT_BODY_MARKER not in existing_body:
         return ""
-    header = existing_body.split(DRAFT_BODY_MARKER, 1)[0].replace(DRAFT_MARKER, "")
+    header = DRAFT_MARKER_RE.sub("", existing_body.split(DRAFT_BODY_MARKER, 1)[0])
     cleaned_lines = [line for line in header.splitlines() if line.strip() not in DEFAULT_SUMMARY_PLACEHOLDERS]
     meaningful = [line.strip() for line in cleaned_lines if line.strip() and line.strip() != "## Summary"]
     if not meaningful:
@@ -846,9 +903,72 @@ def fetch_draft_summary(repo_slug: str, tag: Version, token: str | None) -> str:
         if item.get("tag_name") != tag.tag:
             continue
         body = item.get("body")
-        if isinstance(body, str) and DRAFT_MARKER in body:
+        if isinstance(body, str) and DRAFT_MARKER_RE.search(body):
             return extract_draft_summary(body)
     return ""
+
+
+def check_ci_green(
+    repo_slug: str,
+    head_sha: str,
+    token: str | None,
+    required_workflows: Sequence[str] = REQUIRED_CI_WORKFLOWS,
+) -> list[str]:
+    """Verify the latest GitHub Actions run for every required workflow on head_sha succeeded."""
+    raw = _github_request(
+        f"https://api.github.com/repos/{repo_slug}/actions/runs?head_sha={head_sha}&per_page=100",
+        token,
+    )
+    runs = raw.get("workflow_runs") if isinstance(raw, dict) else None
+    latest_by_name: dict[str, tuple[int, str, str | None]] = {}
+    if isinstance(runs, list):
+        for item in runs:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            run_id = item.get("id")
+            status = item.get("status")
+            conclusion = item.get("conclusion")
+            if not isinstance(name, str) or not isinstance(run_id, int) or not isinstance(status, str):
+                continue
+            prev = latest_by_name.get(name)
+            if prev is None or run_id > prev[0]:
+                latest_by_name[name] = (run_id, status, conclusion if isinstance(conclusion, str) else None)
+
+    errors: list[str] = []
+    for workflow in required_workflows:
+        entry = latest_by_name.get(workflow)
+        if entry is None:
+            errors.append(f"Required CI workflow {workflow!r} has no run on commit {head_sha[:7]}.")
+            continue
+        _, status, conclusion = entry
+        if status != "completed" or conclusion != "success":
+            errors.append(
+                f"Required CI workflow {workflow!r} is not green on commit {head_sha[:7]} "
+                f"(status={status!r}, conclusion={conclusion!r})."
+            )
+    return errors
+
+
+def check_no_critical_bugs(repo_slug: str, token: str | None) -> list[str]:
+    """Block cutting a release while any open priority/critical-urgent issue exists."""
+    raw = _github_request(
+        f"https://api.github.com/repos/{repo_slug}/issues?state=open&labels=priority%2Fcritical-urgent&per_page=30",
+        token,
+    )
+    if not isinstance(raw, list):
+        return []
+    blockers: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict) or "pull_request" in item:
+            continue
+        num = item.get("number")
+        title = item.get("title")
+        if isinstance(num, int) and isinstance(title, str):
+            blockers.append(f"#{num} ({title})")
+    if not blockers:
+        return []
+    return [f"Open {CRITICAL_URGENT_LABEL} issues block cutting a release: " + "; ".join(blockers[:5])]
 
 
 def sync_draft_release(
@@ -872,13 +992,13 @@ def sync_draft_release(
                 continue
             body = item.get("body")
             rel_id = item.get("id")
-            if isinstance(body, str) and DRAFT_MARKER in body and isinstance(rel_id, int):
+            if isinstance(body, str) and is_managed_draft_for_branch(body, target_branch) and isinstance(rel_id, int):
                 existing_id = rel_id
                 existing_body = body
                 break
 
     generated = render_draft_body(plan, config, target_branch=target_branch)
-    body_text = merge_draft_body(existing_body, generated)
+    body_text = merge_draft_body(existing_body, generated, target_branch=target_branch)
     payload: dict[str, object] = {
         "tag_name": draft_tag.tag,
         "target_commitish": target_branch,
@@ -915,7 +1035,7 @@ def _cmd_plan(args: argparse.Namespace, repo_root: Path) -> int:
         if not token:
             print("GITHUB_TOKEN is required for --sync-draft", file=sys.stderr)
             return 2
-        print(sync_draft_release(args.repo, plan, config, token))
+        print(sync_draft_release(args.repo, plan, config, token, target_branch=args.target_branch))
         return 0
     if args.json:
         ev = plan.evaluation
@@ -934,7 +1054,7 @@ def _cmd_plan(args: argparse.Namespace, repo_root: Path) -> int:
         }
         print(json.dumps(out, indent=2))
     else:
-        print(render_draft_body(plan, config))
+        print(render_draft_body(plan, config, target_branch=args.target_branch))
     return 0
 
 
@@ -949,11 +1069,17 @@ def _cmd_verify(args: argparse.Namespace, repo_root: Path) -> int:
         exclude_tag=tag,
     )
     pyproject_text = _git_show_optional(repo_root, head_sha, PYPROJECT_PATH)
-    chart_text = _git_show_optional(repo_root, head_sha, CHART_PATH)
-    if pyproject_text is None or chart_text is None:
-        print(f"Missing {PYPROJECT_PATH} or {CHART_PATH} at {head_sha}", file=sys.stderr)
+    if pyproject_text is None:
+        print(f"Missing {PYPROJECT_PATH} at {head_sha}", file=sys.stderr)
         return 1
-    artifacts = parse_artifact_versions(pyproject_text, chart_text)
+    if has_dynamic_version(pyproject_text):
+        artifacts: ArtifactVersions | None = None
+    else:
+        chart_text = _git_show_optional(repo_root, head_sha, CHART_PATH)
+        if chart_text is None:
+            print(f"Missing {CHART_PATH} at {head_sha}", file=sys.stderr)
+            return 1
+        artifacts = parse_artifact_versions(pyproject_text, chart_text)
     on_release_branch = (
         is_commit_on_release_branch(repo_root, head_sha, tag.release_branch) if not tag.is_prerelease else False
     )
@@ -986,6 +1112,70 @@ def _cmd_verify(args: argparse.Namespace, repo_root: Path) -> int:
         f"Verified {tag.tag} against {plan.previous_tag} "
         f"(required={plan.evaluation.required_bump.value}, prs={len(plan.prs)}, "
         f"prerelease={tag.is_prerelease}, latest={is_latest})."
+    )
+    return 0
+
+
+def _cmd_check_ready(args: argparse.Namespace, repo_root: Path) -> int:
+    head_sha = _git(repo_root, "rev-parse", args.head).strip()
+    plan = build_plan(repo_root, args.repo, head_sha, previous_tag_override=args.previous_tag)
+    target, errors = resolve_cut_target(args.branch, plan.evaluation, version_override=args.version)
+    if target is None:
+        print(f"Cannot cut release from {args.branch}:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    pyproject_text = _git_show_optional(repo_root, head_sha, PYPROJECT_PATH)
+    if pyproject_text is None:
+        print(f"Missing {PYPROJECT_PATH} at {head_sha}", file=sys.stderr)
+        return 1
+    if has_dynamic_version(pyproject_text):
+        artifacts: ArtifactVersions | None = None
+    else:
+        chart_text = _git_show_optional(repo_root, head_sha, CHART_PATH)
+        if chart_text is None:
+            print(f"Missing {CHART_PATH} at {head_sha}", file=sys.stderr)
+            return 1
+        artifacts = parse_artifact_versions(pyproject_text, chart_text)
+
+    on_release_branch = not target.is_prerelease and args.branch == target.release_branch
+    errors.extend(
+        verify_tag(
+            tag=target,
+            evaluation=plan.evaluation,
+            artifacts=artifacts,
+            on_release_branch=on_release_branch,
+            strict_labels=args.strict_labels,
+        )
+    )
+    token = _github_token()
+    errors.extend(check_no_critical_bugs(args.repo, token))
+    if not args.skip_ci_check:
+        errors.extend(check_ci_green(args.repo, head_sha, token))
+
+    if errors:
+        print(f"Release readiness check failed for {target.tag} on {args.branch}:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    create_release_branch = args.branch == "main" and not target.is_prerelease and target.patch == 0
+    if args.github_output:
+        output_lines = [
+            f"head_sha={head_sha}",
+            f"target_tag={target.tag}",
+            f"pep440_version={target.pep440}",
+            f"semver_version={target.semver}",
+            f"is_prerelease={'true' if target.is_prerelease else 'false'}",
+            f"create_release_branch={'true' if create_release_branch else 'false'}",
+            f"release_branch={target.release_branch}",
+        ]
+        with Path(args.github_output).open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(output_lines) + "\n")
+    print(
+        f"Ready to cut {target.tag} from {args.branch} ({head_sha[:7]}) against {plan.previous_tag} "
+        f"(create_release_branch={create_release_branch}, prs={len(plan.prs)})."
     )
     return 0
 
@@ -1072,6 +1262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_plan.add_argument("--repo", default="kubernetes-sigs/inference-perf", help="GitHub repository owner/name")
     p_plan.add_argument("--head", default="HEAD", help="Git revision to inspect (default: HEAD)")
     p_plan.add_argument("--previous-tag", help="Override the previous release tag instead of auto-detecting")
+    p_plan.add_argument("--target-branch", default="main", help="Target branch for draft release planning (default: main)")
     p_plan.add_argument("--json", action="store_true", help="Output plan as JSON")
     p_plan.add_argument("--sync-draft", action="store_true", help="Create or update the Draft GitHub Release")
 
@@ -1089,6 +1280,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--github-output",
         help="Optional GitHub Actions GITHUB_OUTPUT file path to write release metadata outputs",
     )
+
+    p_ready = sub.add_parser(
+        "check-ready",
+        help="Verify CI status, critical bugs, SemVer, and branch rules ahead of an automated release cut.",
+    )
+    p_ready.add_argument("--branch", default="main", help="Branch to cut from (main or release-vX.Y)")
+    p_ready.add_argument("--version", help="Optional explicit version override (e.g., 1.0.0 or 1.0.0-rc.1)")
+    p_ready.add_argument("--repo", default="kubernetes-sigs/inference-perf", help="GitHub repository owner/name")
+    p_ready.add_argument("--head", default="HEAD", help="Git revision to cut (default: HEAD)")
+    p_ready.add_argument("--previous-tag", help="Override the previous release tag instead of auto-detecting")
+    p_ready.add_argument("--strict-labels", action="store_true", help="Fail on unlabeled PRs even on minor or major cuts")
+    p_ready.add_argument("--skip-ci-check", action="store_true", help="Skip verifying required CI workflow runs")
+    p_ready.add_argument("--github-output", help="Optional GitHub Actions GITHUB_OUTPUT file path")
 
     p_render = sub.add_parser(
         "render-release-body",
@@ -1111,6 +1315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_plan(args, repo_root)
     if args.command == "verify":
         return _cmd_verify(args, repo_root)
+    if args.command == "check-ready":
+        return _cmd_check_ready(args, repo_root)
     if args.command == "render-release-body":
         return _cmd_render_release_body(args)
     return _cmd_prepare(args, repo_root)

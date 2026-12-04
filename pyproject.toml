@@ -1,6 +1,6 @@
 [project]
 name = "inference-perf"
-version = "0.7.1"
+dynamic = ["version"]
 description = "A GenAI inference performance benchmarking tool."
 authors = []
 dependencies = [
@@ -87,8 +87,11 @@ mutation = [
 ]
 
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools_scm]
+fallback_version = "0.0.0.dev0"
 
 [tool.pdm]
 distribution = true
@@ -120,7 +123,7 @@ check = {composite = ["check:format", "lint"], help = "Fast check: format (verif
 validate = {composite = ["check:format", "check:license", "lint", "type-check", "check:type-escapes", "check:cli-flags", "check:runtime-metrics"], help = "Full check: format (verify only), license headers, lint, type-check, type-escape ratchet, cli-flags and runtime-metrics doc sync"}
 setup = {shell = "pdm install && pre-commit install --config .pre-push-config.yaml && pre-commit install --config .pre-push-config.yaml --hook-type pre-push", help = "Install dependencies and git hooks"}
 
-"prepare-release" = {cmd = "python scripts/release_version.py prepare {args}", help = "Compute and bump pyproject.toml and Chart.yaml for the next release and print the Release PR body"}
+"release-plan" = {cmd = "python scripts/release_version.py plan {args}", help = "Compute the next release version and changelog locally from git history and PR labels"}
 "test" = {cmd = "pytest tests", help = "Run unit tests"}
 "test:picked" = {cmd = "pytest --picked", help = "Run tests in files changed since the last commit"}
 # Rewrites the validation-corpus goldens with current validator output; review
