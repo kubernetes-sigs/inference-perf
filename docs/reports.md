@@ -51,7 +51,13 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
     "throughput": {
       "requests_per_sec": 1.02,
       "total_tokens_per_sec": 676.12
-    }
+    },
+    "finish_reasons": {
+      "length": 478,
+      "stop": 2
+    },
+    "output_shortfalls": 2,
+    "ignore_eos_shortfalls": 0
   },
   "failures": {
     "count": 3,
@@ -102,7 +108,10 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
 ### Key Sections
 
 - **`load_summary`**: Details about the requested vs achieved load.
-- **`successes`**: Metrics for successful requests.
+- **`successes`**: Metrics for successful requests. Three fields describe whether those requests ran to the output length they asked for:
+  - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`). `length` and `max_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
+  - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.
+  - `ignore_eos_shortfalls`: how many of those shortfalls came from requests whose wire payload carried `ignore_eos: true` (Anthropic and Ollama requests never send `ignore_eos`, and replay turns that override `ignore_eos: false` per request are excluded). When this count is non-zero, `validation.json` emits a `summary.output_shortfalls` (and per-stage `per_stage.output_shortfalls`) warning and logs it, flagging that the server stopped early, ignored `ignore_eos`, or hit a context cap. Each per-request entry also records `max_tokens` and `ignore_eos` when carried by the request body, alongside `info.response_metrics.finish_reason`.
 - **`failures`**: Metrics for failed requests, including the per-label error breakdown. A request fails on a non-200 status, on a transport error, or on a 200 whose body is not a completion: a body or stream frame carrying a top-level `error` (label `inbanderror`, `error_msg` is the JSON of that body or frame), a unary body whose `choices` or `usage` is not shaped like a completion's (label `validationerror`, for example a choice with no `message` or `text`), or one with neither completion content nor `usage` (label `emptyresponseerror`). The body is kept as `response` in the per-request report in every case.
 
   The `by_label` keys and the `error_type` label on the runtime counter

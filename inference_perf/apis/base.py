@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from abc import abstractmethod
-from typing import Any, List, Optional
+from typing import Any, List, Mapping, Optional
 from aiohttp import ClientResponse
 from pydantic import BaseModel, Field, SerializeAsAny, SerializerFunctionWrapHandler, computed_field, model_serializer
 from inference_perf.payloads import Audios, Images, RequestBody, RequestMetrics, Videos
@@ -37,6 +37,12 @@ class ResponseMetrics(BaseModel):
     image: Optional[Images] = None
     video: Optional[Videos] = None
     audio: Optional[Audios] = None
+    # Why the server stopped generating, verbatim as it reported it: OpenAI's
+    # `finish_reason` (`stop`, `length`, `tool_calls`, ...), Anthropic's
+    # `stop_reason` (`end_turn`, `max_tokens`, ...), SGLang `/generate`'s
+    # `meta_info.finish_reason.type`, or Ollama's `done_reason`. None when the
+    # server did not report one.
+    finish_reason: Optional[str] = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_media(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -167,6 +173,14 @@ class RequestLifecycleMetric(BaseModel):
     response_data: Optional[str] = None
     info: InferenceInfo
     error: Optional[ErrorResponseInfo]
+    # The output token budget the request body asked for, so requested-versus-
+    # delivered output length is computable at report time. None when the body
+    # carried no budget (e.g. embeddings, rerank, or a trace that omitted one).
+    max_tokens: Optional[int] = None
+    # Whether the request body asked the server to ignore EOS. Read from the
+    # wire payload rather than the client config so APIs that do not send it
+    # (Anthropic) and replay turns that turn it off per request stay distinct.
+    ignore_eos: Optional[bool] = None
 
     ttft_slo_sec: Optional[float] = None
     tpot_slo_sec: Optional[float] = None
@@ -270,6 +284,16 @@ class InferenceAPIData(BaseModel):
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
     ) -> RequestBody:
         raise NotImplementedError
+
+    def requested_max_tokens(self, payload: Mapping[str, object]) -> Optional[int]:
+        """Output token budget carried by a request body built by this API, or None."""
+        value = payload.get("max_tokens")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def requested_ignore_eos(self, payload: Mapping[str, object]) -> Optional[bool]:
+        """Whether a request body built by this API asked to ignore EOS, or None if absent."""
+        value = payload.get("ignore_eos")
+        return value if isinstance(value, bool) else None
 
     @abstractmethod
     async def process_response(

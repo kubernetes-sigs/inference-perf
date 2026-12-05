@@ -566,9 +566,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
                     tpot = total_decode_time / num_decode_tokens if num_decode_tokens > 0 else 0
                     otel_response_info["time_per_output_token"] = tpot
 
-            # Add finish reason from extra_info if available
-            if "finish_reason" in info.extra_info:
-                otel_response_info["finish_reason"] = info.extra_info["finish_reason"]
+            if inner and inner.finish_reason is not None:
+                otel_response_info["finish_reason"] = inner.finish_reason
 
             # Extract input and output following GenAI semantic conventions
             try:
@@ -734,6 +733,12 @@ class openAIModelServerClientSession(ModelServerClientSession):
                 headers[session_token_header] = session_token
 
         request_data = json.dumps(payload)
+        # Keep what the wire payload actually asked for (not the client defaults),
+        # so requested-versus-delivered output length and ignore_eos shortfalls are
+        # accurate across APIs that omit ignore_eos (Anthropic), nest parameters
+        # (SGLang /generate), or override ignore_eos per request (trace replay).
+        requested_max_tokens = data.requested_max_tokens(payload)
+        requested_ignore_eos = data.requested_ignore_eos(payload)
 
         # Determine operation name based on API type
         if self.client.api_config.type == APIType.Chat:
@@ -1037,6 +1042,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
             response_data=response_content,
             info=info,
             error=error,
+            max_tokens=requested_max_tokens,
+            ignore_eos=requested_ignore_eos,
             start_time=start,
             end_time=end_time,
             scheduled_time=scheduled_time,

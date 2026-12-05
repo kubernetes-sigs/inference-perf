@@ -179,3 +179,65 @@ def test_token_count_mismatches_is_a_warning() -> None:
     result = _validate(reports)
     warnings = [f for f in result.all_warnings() if f.check == "summary.token_mismatches"]
     assert warnings and "3" in warnings[0].message
+
+
+# Nonzero ignore_eos_shortfalls (2 of 5, finish_reasons {"stop": 2, "length": 3},
+# plus 1 output client fallback) emits a summary.output_shortfalls warning naming
+# the counts, reasons, and fallback, with no errors.
+def test_ignore_eos_output_shortfalls_is_a_warning() -> None:
+    reports, contents = tampered(make_report_set(), SUMMARY_FILE)
+    contents["successes"]["output_shortfalls"] = 2
+    contents["successes"]["ignore_eos_shortfalls"] = 2
+    contents["successes"]["finish_reasons"] = {"length": 3, "stop": 2}
+    contents["successes"]["client_fallback_requests"]["output"] = 1
+
+    result = _validate(reports)
+    warnings = [f for f in result.all_warnings() if f.check == "summary.output_shortfalls"]
+    assert not result.all_errors()
+    assert len(warnings) == 1
+    assert warnings[0].message == (
+        "2 of 5 successful request(s) delivered fewer output tokens than max_tokens with ignore_eos set "
+        "(finish_reasons: length=3, stop=2); 1 request(s) used client-side output token counts; "
+        "the server may have stopped early, ignored ignore_eos, or hit a context cap "
+        "(set server.ignore_eos: false if early stops are expected)"
+    )
+
+
+# Shortfalls recorded without ignore_eos (output_shortfalls=3, ignore_eos_shortfalls=0)
+# are legitimate early stops and must emit no summary.output_shortfalls warning.
+def test_output_shortfalls_without_ignore_eos_is_clean() -> None:
+    reports, contents = tampered(make_report_set(), SUMMARY_FILE)
+    contents["successes"]["output_shortfalls"] = 3
+    contents["successes"]["ignore_eos_shortfalls"] = 0
+    contents["successes"]["finish_reasons"] = {"stop": 3, "length": 2}
+
+    result = _validate(reports)
+    assert not [f for f in result.all_warnings() if f.check == "summary.output_shortfalls"]
+    assert not result.all_errors()
+
+
+# When successes.count is absent, finish_reasons is empty or malformed (non-dict),
+# and client_fallback_requests.output is 0, a nonzero ignore_eos_shortfalls still
+# emits a clean warning without a count denominator or optional suffixes.
+def test_ignore_eos_shortfalls_warning_handles_minimal_summary() -> None:
+    from inference_perf.reportgen.summary.validation import output_shortfall_findings
+
+    cases: tuple[object, ...] = ({}, ["stop"])
+    for finish_reasons in cases:
+        findings = output_shortfall_findings(
+            SUMMARY_FILE,
+            {
+                "successes": {
+                    "ignore_eos_shortfalls": 2,
+                    "finish_reasons": finish_reasons,
+                    "client_fallback_requests": {"output": 0},
+                }
+            },
+            "summary.output_shortfalls",
+        )
+        assert len(findings) == 1
+        assert findings[0].message == (
+            "2 successful request(s) delivered fewer output tokens than max_tokens with ignore_eos set; "
+            "the server may have stopped early, ignored ignore_eos, or hit a context cap "
+            "(set server.ignore_eos: false if early stops are expected)"
+        )

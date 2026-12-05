@@ -77,11 +77,10 @@ class ParsedSSEStream(NamedTuple):
     # Covers tokens whose text never reaches the client: tool-call wrappers,
     # the end token, deltas a parser swallowed. Empty when no chunk carried ids.
     token_id_times: List[float]
-
-    # The server's stop reason for the whole stream, verbatim (OpenAI
-    # `choices[0].finish_reason`, Anthropic `delta.stop_reason`). None when no
-    # frame carried one. Replay uses this to tell a length-stopped turn from a
-    # complete one (#1072).
+    # The last non-null reason the server gave for ending generation (OpenAI
+    # `choices[0].finish_reason`, Anthropic `message_delta.delta.stop_reason`),
+    # verbatim. None when no frame carried one. Used by replay (#1072) and
+    # report/validation accounting (#655).
     finish_reason: Optional[str] = None
 
     @property
@@ -107,18 +106,21 @@ def chunk_token_id_count(data: Mapping[str, object]) -> int:
 
 
 def finish_reason_of(data: Mapping[str, object]) -> Optional[str]:
-    """The stop reason carried by one SSE frame or unary body, in either API's shape.
+    """The server's stated reason for ending generation carried by one parsed
+    body or stream frame, or None if this one carries none.
 
-    OpenAI puts it at ``choices[0].finish_reason`` on the final chunk and on a
-    unary body. Anthropic puts ``stop_reason`` on a unary message and on the
-    ``message_delta`` event's ``delta``. Absent, null and empty values return
-    None, so a frame that only changes usage never overwrites a real reason.
+    OpenAI-shaped payloads put it at ``choices[0].finish_reason`` (null on every
+    streamed chunk until the terminating one); Anthropic puts ``stop_reason`` on
+    the unary body and inside the ``message_delta`` event's ``delta``. Absent,
+    null, and empty values return None so a frame that only changes usage never
+    overwrites a real reason. The value is returned verbatim, so ``length`` and
+    ``max_tokens`` are the two spellings of "the requested budget was delivered".
     """
     choices = data.get("choices")
     if isinstance(choices, list) and choices:
         choice = choices[0]
-        if isinstance(choice, dict) and choice.get("finish_reason"):
-            return str(choice["finish_reason"])
+        if isinstance(choice, dict) and (reason := choice.get("finish_reason")):
+            return str(reason)
     for holder in (data, data.get("delta")):
         if isinstance(holder, dict) and holder.get("stop_reason"):
             return str(holder["stop_reason"])

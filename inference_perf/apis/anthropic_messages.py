@@ -23,7 +23,7 @@ from inference_perf.apis.base import InferenceAPIData, InferenceInfo, StreamedRe
 from inference_perf.apis.chat import ChatMessage
 from inference_perf.apis.image_parts import is_image_part, openai_image_to_part
 from inference_perf.apis.response_errors import InBandError, in_band_error
-from inference_perf.apis.streaming_parser import ParsedSSEStream, parse_sse_stream
+from inference_perf.apis.streaming_parser import ParsedSSEStream, finish_reason_of, parse_sse_stream
 from inference_perf.config import APIConfig, APIType
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -376,6 +376,7 @@ class AnthropicMessagesAPIData(InferenceAPIData):
                     output_tokens=output_len,
                     output_token_times=parsed.generated_chunk_times,
                     server_usage=server_usage,
+                    finish_reason=parsed.finish_reason,
                     reasoning_chunks=parsed.reasoning_chunks,
                     reasoning_chunk_times=parsed.reasoning_chunk_times,
                     tool_chunks=parsed.tool_chunks,
@@ -404,7 +405,9 @@ class AnthropicMessagesAPIData(InferenceAPIData):
             request_metrics=RequestMetrics(
                 text=Text(input_tokens=int(input_tokens) if input_tokens is not None else self._count_prompt_tokens(tokenizer))
             ),
-            response_metrics=UnaryResponseMetrics(output_tokens=output_len, server_usage=usage or None),
+            response_metrics=UnaryResponseMetrics(
+                output_tokens=output_len, server_usage=usage or None, finish_reason=finish_reason_of(data)
+            ),
             lora_adapter=lora_adapter,
             extra_info=extra_info,
         )

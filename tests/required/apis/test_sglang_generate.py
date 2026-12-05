@@ -23,7 +23,7 @@ import pytest
 from inference_perf.apis import RequestLifecycleMetric, SGLangGenerateAPIData, StreamedResponseMetrics, UnaryResponseMetrics
 from inference_perf.apis import sglang_generate
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError
-from inference_perf.apis.sglang_generate import parse_stream, server_usage, stream_state
+from inference_perf.apis.sglang_generate import finish_reason, parse_stream, server_usage, stream_state
 from inference_perf.config import APIConfig, APIType
 from inference_perf.reportgen.base import compute_request_latency_metrics, correct_streamed_response_metrics
 
@@ -389,3 +389,64 @@ async def test_lora_adapter_is_recorded(config: APIConfig) -> None:
     info = await SGLangGenerateAPIData(prompt="p").process_response(response, config, _tokenizer(), lora_adapter="a")
 
     assert info.lora_adapter == "a"
+
+
+# meta_info.finish_reason shapes: dict with type ("length", "stop"), bare string
+# ("abort"), empty string, missing type, null, and non-dict meta_info.
+@pytest.mark.parametrize(
+    "meta_info, expected",
+    [
+        ({"finish_reason": {"type": "length", "length": 16}}, "length"),
+        ({"finish_reason": {"type": "stop", "matched": 2}}, "stop"),
+        ({"finish_reason": "abort"}, "abort"),
+        ({"finish_reason": {"type": ""}}, None),
+        ({"finish_reason": {}}, None),
+        ({"finish_reason": None}, None),
+        ({"finish_reason": ""}, None),
+        ({}, None),
+        (None, None),
+        (["stop"], None),
+    ],
+    ids=["dict-length", "dict-stop", "bare-str", "empty-type", "missing-type", "null", "empty-str", "absent", "none", "list"],
+)
+def test_finish_reason_reads_meta_info(meta_info: object, expected: object) -> None:
+    assert finish_reason(meta_info) == expected
+
+
+# Streamed /generate with finish_reason {"type": "stop"} on a chunk followed by
+# a chunk whose meta_info carries no finish_reason: state keeps "stop" and
+# process_response records it. Unary /generate with {"type": "length"} records "length".
+async def test_process_response_records_finish_reason_streaming_and_unary() -> None:
+    chunks = [
+        b'data: {"text": "hi", "output_ids": [1], "meta_info": {"prompt_tokens": 2, "completion_tokens": 1, "finish_reason": {"type": "stop", "matched": 2}}}\n\n',
+        b'data: {"text": "hi", "output_ids": [1], "meta_info": {"prompt_tokens": 2, "completion_tokens": 1}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    streamed = await SGLangGenerateAPIData(prompt="p").process_response(_streamed(chunks), STREAMING, _tokenizer())
+    assert streamed.response_metrics is not None
+    assert streamed.response_metrics.finish_reason == "stop"
+
+    unary_body = {
+        "text": "ok",
+        "meta_info": {"prompt_tokens": 2, "completion_tokens": 1, "finish_reason": {"type": "length", "length": 1}},
+    }
+    unary = await SGLangGenerateAPIData(prompt="p").process_response(_unary(unary_body), UNARY, _tokenizer())
+    assert unary.response_metrics is not None
+    assert unary.response_metrics.finish_reason == "length"
+
+
+# SGLangGenerateAPIData reads max_new_tokens and ignore_eos from sampling_params:
+# valid values come back directly; non-dict sampling_params, bool max_new_tokens,
+# and non-bool ignore_eos return None.
+async def test_requested_max_tokens_and_ignore_eos_read_sampling_params() -> None:
+    data = SGLangGenerateAPIData(prompt="p", max_tokens=24)
+    body = await data.to_request_body("ignored-model", max_tokens=16, ignore_eos=True, streaming=True)
+
+    assert data.requested_max_tokens(body) == 24
+    assert data.requested_ignore_eos(body) is True
+    assert data.requested_ignore_eos({"sampling_params": {"ignore_eos": False}}) is False
+    assert data.requested_max_tokens({"sampling_params": {"max_new_tokens": True}}) is None
+    assert data.requested_max_tokens({"sampling_params": {"max_new_tokens": "16"}}) is None
+    assert data.requested_max_tokens({"sampling_params": "not-a-dict"}) is None
+    assert data.requested_ignore_eos({"sampling_params": {"ignore_eos": 1}}) is None
+    assert data.requested_ignore_eos({}) is None

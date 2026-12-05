@@ -192,6 +192,9 @@ class TestOllamaClient(BackendClientSuite):
         assert metric.info.request_metrics.text.input_tokens == 7
         assert metric.info.response_metrics.output_tokens == 5
         assert metric.info.response_metrics.server_usage == {"prompt_tokens": 7, "completion_tokens": 8}
+        assert metric.info.response_metrics.finish_reason == "length"
+        assert metric.max_tokens == client.max_completion_tokens
+        assert metric.ignore_eos is None
 
     # CHAT_TEXT streamed over /api/chat as NDJSON in 3 lines plus the done line -> 6 output words over 3 content
     # chunks, 12 prompt and 7 completion tokens from the done line, and the raw lines kept as the response.
@@ -217,6 +220,9 @@ class TestOllamaClient(BackendClientSuite):
         assert metric.info.response_metrics.output_tokens == 6
         assert len(metric.info.response_metrics.chunk_times) == 3
         assert metric.info.response_metrics.server_usage == {"prompt_tokens": 12, "completion_tokens": 7}
+        assert metric.info.response_metrics.finish_reason == "stop"
+        assert metric.max_tokens == client.max_completion_tokens
+        assert metric.ignore_eos is None
         assert metric.response_data == ndjson
 
 

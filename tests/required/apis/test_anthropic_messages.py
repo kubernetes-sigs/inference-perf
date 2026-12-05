@@ -148,6 +148,7 @@ async def test_anthropic_messages_process_response_reports_client_count_with_ser
     # the server's output_tokens stays in server_usage for provenance (#885).
     assert info.response_metrics.output_tokens == 2
     assert info.response_metrics.server_usage == {"input_tokens": 3, "output_tokens": 5}
+    assert info.response_metrics.finish_reason == "end_turn"
     assert info.extra_info["stop_reason"] == "end_turn"
 
 
@@ -193,6 +194,8 @@ async def test_anthropic_messages_streaming_preserves_usage_across_events() -> N
     # Client count ("hello back" -> 2), not the server's output_tokens=5 (#885).
     assert info.response_metrics.output_tokens == 2
     assert info.response_metrics.server_usage == {"input_tokens": 3, "output_tokens": 5}
+    # The message_delta event's stop_reason is the Anthropic spelling of finish_reason.
+    assert info.response_metrics.finish_reason == "end_turn"
     assert info.extra_info["output_text"] == "hello back"
     assert info.extra_info["output_message"] == {"role": "assistant", "content": "hello back"}
 
@@ -235,6 +238,7 @@ async def test_session_anthropic_messages_records_tool_use_for_replay() -> None:
     # Count the tool name and arguments; keep the server count separately.
     assert info.response_metrics.output_tokens == 3
     assert info.response_metrics.server_usage == {"input_tokens": 4, "output_tokens": 6}
+    assert info.response_metrics.finish_reason == "tool_use"
     assert registry.get_output_by_event_id("session_1:event_1") == ""
     assert registry.get_message_by_event_id("session_1:event_1") == {
         "role": "assistant",
@@ -293,6 +297,7 @@ async def test_session_anthropic_messages_streaming_records_tool_use_for_replay(
     assert info.response_metrics is not None
     assert info.response_metrics.output_tokens == 2
     assert info.response_metrics.server_usage == {"input_tokens": 4, "output_tokens": 6}
+    assert info.response_metrics.finish_reason == "tool_use"
     assert registry.get_output_by_event_id("session_1:event_1") == ""
     assert registry.get_message_by_event_id("session_1:event_1") == {
         "role": "assistant",
