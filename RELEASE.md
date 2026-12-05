@@ -4,34 +4,50 @@ Releases are tag-driven. Pushing a `vX.Y.Z` tag runs
 [`publish-on-release.yml`](.github/workflows/publish-on-release.yml), which creates the GitHub
 Release, publishes to PyPI, pushes the image to quay.io, and packages the Helm chart.
 
+## Versioning
+
+Follow [docs/versioning.md](docs/versioning.md) when choosing `vX.Y.Z`:
+
+- Cut `vX.Y.0` (and `v(X+1).0.0`) from `main`. Routine minor cuts do not use milestones; they ship
+  whatever is merged and green on `main`, held only by open `priority/critical-urgent` bugs.
+- Cut `vX.Y.Z` (`Z > 0`) bug-fix patches only from the `release-vX.Y` branch.
+- Reserve GitHub Milestones for major releases (`v1.0.0`, `v2.0.0`).
+
 ## 1. Before the cut
 
-1. Close the milestone. Every open item is either merged, deferred, or closed with reason.
+1. Confirm the target branch is ready to cut: no open `priority/critical-urgent` bugs and no
+   half-landed feature stack sitting on `main`. For a major release only, also verify every item in
+   the major milestone is closed or explicitly deferred.
+1. Review the commits merged since the previous tag and draft a short summary of features, metric
+   or default-behavior changes, and deprecations.
 1. Merge a PR bumping `version` in `pyproject.toml` and `version` and `appVersion` in
-   `deploy/inference-perf/Chart.yaml` to `X.Y.Z`.
-1. Optional: Label every PR that belongs in the changelog with one of the categories in
+   `deploy/inference-perf/Chart.yaml` to `X.Y.Z`. Include the scope summary (or link a Draft
+   GitHub Release with the changelog) in the PR body so the reviewer sees the version number right
+   next to what is shipping.
+1. Optional: Confirm PRs belonging in the changelog carry labels matching
    [`.github/changelog-config.json`](.github/changelog-config.json).
-1. Confirm the commit you will tag is green on `main`: linting and type checks, unit tests,
-   coverage, and `E2E Test on change`. Tag only a merged commit on `main`.
-1. Run [`test-release.yml`](.github/workflows/test-release.yml) by `workflow_dispatch` on `main`.
-   It builds the package and uploads it to TestPyPI under a dev version. Fix any failure before
-   tagging.
-1. Optional: Draft the summary of features, fixes, and improvements that goes above the generated
-   changelog.
+1. Confirm the commit you will tag is green on the target branch (`main` for minors and majors,
+   `release-vX.Y` for patches): linting and type checks, unit tests, coverage, and
+   `E2E Test on change`. Tag only a merged commit on that branch.
+1. Run [`test-release.yml`](.github/workflows/test-release.yml) by `workflow_dispatch` on the
+   target branch. It builds the package and uploads it to TestPyPI under a dev version. Fix any
+   failure before tagging.
 
 ## 2. Cut
 
-A maintainer with write access pushes the tag. There is no release PR.
+A maintainer with write access pushes the tag. For a minor or major cut from `main`:
 
 ```sh
 git fetch upstream
-git tag vX.Y.Z upstream/main
-git push upstream vX.Y.Z
-git push upstream upstream/main:refs/heads/release-vX.Y.Z   # one branch per release, at the tag
+git tag vX.Y.0 upstream/main
+git push upstream vX.Y.0
+git push upstream upstream/main:refs/heads/release-vX.Y   # minor branch for future vX.Y.Z patches
 ```
 
-Drafting and publishing a release in the GitHub UI creates the same tag and triggers the same
-workflow.
+For a patch cut (`vX.Y.Z`, `Z > 0`), cherry-pick fixes onto `release-vX.Y` first and tag that
+branch instead of `main`. Push tags from git rather than clicking Publish on a Draft Release in
+the GitHub UI, because publishing in the UI makes the GitHub Release public before release
+verification runs.
 
 ## 3. What the automation does
 
