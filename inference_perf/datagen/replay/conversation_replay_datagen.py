@@ -66,7 +66,7 @@ from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.utils.numeric.distribution import sample_values
 
 from ..base import DataGenerator, LazyLoadDataMixin
-from ..datagen_utils import check_output_leaves_prompt_budget
+from ..datagen_utils import check_output_leaves_prompt_budget, strip_trailing_partial_char
 
 logger = logging.getLogger(__name__)
 
@@ -465,14 +465,21 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
         return [int(v) for v in sample_values(dist, count, self.rng, integer=True)]
 
     def _generate_random_token_text(self, num_tokens: int, rng: Optional[np.random.Generator] = None) -> str:
-        """Generate random text that is approximately ``num_tokens`` long."""
+        """Generate random text that is approximately ``num_tokens`` long.
+
+        A sampled last id can hold only part of a multi-byte character and decode to
+        U+FFFD. Those trailing characters are stripped, because a completion prompt that
+        ends in one makes some servers return the prompt as output. Nothing is resampled:
+        the seed promise in ``_get_or_generate_shared_prompt`` needs the same draws from
+        the RNG as before.
+        """
         if num_tokens <= 0:
             return ""
         assert self.tokenizer is not None
         hf_tokenizer = self.tokenizer.get_tokenizer()
         use_rng = rng if rng is not None else self.rng
         token_ids = use_rng.integers(0, self.vocab_size, size=num_tokens).tolist()
-        return str(hf_tokenizer.decode(token_ids, skip_special_tokens=True))
+        return strip_trailing_partial_char(str(hf_tokenizer.decode(token_ids, skip_special_tokens=True)))
 
     def _build_conversations(self) -> None:
         """Pre-generate all conversation blueprints deterministically."""
