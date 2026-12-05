@@ -7,6 +7,7 @@ on:
     branches:
       - main
       - 'feature/**'
+      - 'release-v*'
     paths-ignore:
       - '**/*.md'
   pull_request:
