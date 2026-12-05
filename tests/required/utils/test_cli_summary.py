@@ -323,3 +323,174 @@ class TestCancelledColumn(unittest.TestCase):
 
         table = mock_console_print.call_args_list[0].args[0]
         self.assertEqual([column.header for column in table.columns], ["Stage", "Successes"])
+
+
+class TestSummaryExtraColumns(unittest.TestCase):
+    # Two request stages: stage 0 has goodput, TPOT, and server output_tokens; stage 1 omits them.
+    # Expects goodput and server-output columns to appear with formatted values on stage 0 and dashes on stage 1.
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_print_summary_table_goodput_tpot_and_server_output_columns(self, mock_console_print: MagicMock) -> None:
+        stage0 = ReportFile(
+            name="stage_0_lifecycle_metrics",
+            contents={
+                "load_summary": {"requested_rate": 10.0, "achieved_rate": 10.0},
+                "successes": {
+                    "count": 100,
+                    "latency": {
+                        "time_per_output_token": {"mean": 0.015, "median": 0.012, "p90": 0.025},
+                    },
+                    "throughput": {
+                        "requests_per_sec": 10.0,
+                        "input_tokens_per_sec": 500.0,
+                        "output_tokens_per_sec": 800.0,
+                        "total_tokens_per_sec": 1300.0,
+                    },
+                    "prompt_tokens": {"mean": 50.0, "median": 50.0, "p90": 60.0},
+                    "output_len": {"mean": 80.0, "median": 75.0, "p90": 95.0},
+                    "output_tokens": {"mean": 81.0, "median": 76.0, "p90": 96.0},
+                    "goodput_metrics": {
+                        "goodput_percentage": 92.5,
+                        "request_goodput": 9.25,
+                        "token_goodput": 740.0,
+                    },
+                },
+                "failures": {"count": 0},
+            },
+        )
+        stage1 = ReportFile(
+            name="stage_1_lifecycle_metrics",
+            contents={
+                "load_summary": {"requested_rate": 20.0, "achieved_rate": 19.0},
+                "successes": {"count": 90, "latency": {}, "throughput": {}},
+                "failures": {"count": 10},
+            },
+        )
+        print_summary_table([stage0, stage1])
+
+        summary_table = mock_console_print.call_args_list[0].args[0]
+        speed_table = mock_console_print.call_args_list[2].args[0]
+        token_table = mock_console_print.call_args_list[3].args[0]
+
+        summary_headers = [c.header for c in summary_table.columns]
+        self.assertIn("Goodput %", summary_headers)
+        self.assertIn("Req Goodput", summary_headers)
+        self.assertIn("Token Goodput", summary_headers)
+        self.assertEqual(list(summary_table.columns[-3].cells), ["92.5%", "-"])
+        self.assertEqual(list(summary_table.columns[-2].cells), ["9.2", "-"])
+        self.assertEqual(list(summary_table.columns[-1].cells), ["740.0", "-"])
+
+        self.assertEqual(list(speed_table.columns[1].cells), ["15.0", "-"])
+        self.assertEqual(list(speed_table.columns[2].cells), ["12.0", "-"])
+        self.assertEqual(list(speed_table.columns[3].cells), ["25.0", "-"])
+
+        token_headers = [c.header for c in token_table.columns]
+        self.assertIn("Out Mean\n(server)", token_headers)
+        self.assertEqual(list(token_table.columns[-3].cells), ["81.0", "-"])
+        self.assertEqual(list(token_table.columns[-2].cells), ["76.0", "-"])
+        self.assertEqual(list(token_table.columns[-1].cells), ["96.0", "-"])
+
+    # Two session stages with retries (one recovered, one unrecovered), KV cache hit rates (one missing),
+    # and TFUT none reasons. Expects Retries column, KV Cache table, and formatted TFUT reasons.
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_print_session_summary_tables_retries_kv_cache_and_tfut_reasons(self, mock_console_print: MagicMock) -> None:
+        stage0 = ReportFile(
+            name="stage_0_session_lifecycle_metrics",
+            contents={
+                "num_sessions": 4,
+                "num_sessions_completed": 4,
+                "num_sessions_succeeded": 4,
+                "num_sessions_failed": 0,
+                "total_events": 12,
+                "total_events_completed": 12,
+                "total_events_cancelled": 0,
+                "sessions_per_second": 0.5,
+                "total_retry_attempts": 3,
+                "total_retries_recovered": 2,
+                "kv_cache_hit_percent": 78.4,
+                "kv_cache_hit_per_session_percent": {"mean": 75.0, "median": 80.0, "p90": 95.0},
+                "sessions_with_cache_info": 4,
+                "sessions_with_tfut": 3,
+                "tfut_sec": {"mean": 1.2, "median": 1.1, "p90": 1.8},
+                "tfut_none_reasons": {"no_user_facing_turn": 1},
+            },
+        )
+        stage1 = ReportFile(
+            name="stage_1_session_lifecycle_metrics",
+            contents={
+                "num_sessions": 2,
+                "num_sessions_completed": 2,
+                "num_sessions_succeeded": 1,
+                "num_sessions_failed": 1,
+                "total_events": 6,
+                "total_events_completed": 4,
+                "total_events_cancelled": 2,
+                "sessions_per_second": 0.25,
+                "total_retry_attempts": 2,
+                "total_retries_recovered": 0,
+                "kv_cache_hit_percent": None,
+                "sessions_with_tfut": 0,
+                "tfut_none_reasons": {"truncated": 2},
+            },
+        )
+        print_session_summary_tables([stage0, stage1])
+
+        # 3 base tables + KV cache table + TFUT table = 5
+        self.assertEqual(mock_console_print.call_count, 5)
+        summary_table = mock_console_print.call_args_list[0].args[0]
+        cache_table = mock_console_print.call_args_list[3].args[0]
+        tfut_table = mock_console_print.call_args_list[4].args[0]
+
+        self.assertEqual(summary_table.columns[-1].header, "Retries (recovered)")
+        self.assertEqual(list(summary_table.columns[-1].cells), ["[green]3 (2)[/]", "[yellow]2 (0)[/]"])
+        self.assertEqual(list(cache_table.columns[1].cells), ["78.4", "N/A"])
+        self.assertEqual(list(cache_table.columns[2].cells), ["75.0", "N/A"])
+        self.assertEqual(list(tfut_table.columns[-1].cells), ["no_user_facing_turn: 1", "truncated: 2"])
+
+    # Two request stages + session reports covering Recorded Substitutions, Retried (recovered) color
+    # rules (recovered green, unrecovered yellow, zero green), and per-stage error label counts.
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_print_error_summary_table_retries_substitutions_and_labels(self, mock_console_print: MagicMock) -> None:
+        reports = [
+            ReportFile(
+                name="stage_0_lifecycle_metrics",
+                contents={
+                    "successes": {"count": 10},
+                    "failures": {"count": 1, "by_label": {"http_500": {"count": 1}}},
+                    "retries": {"requests_retried": 2, "recovered": 1},
+                },
+            ),
+            ReportFile(
+                name="stage_1_lifecycle_metrics",
+                contents={
+                    "successes": {"count": 8},
+                    "failures": {"count": 2, "by_label": {"timeout": {"count": 2}}},
+                    "retries": {"requests_retried": 3, "recovered": 0},
+                },
+            ),
+            ReportFile(
+                name="stage_2_lifecycle_metrics",
+                contents={
+                    "successes": {"count": 5},
+                    "failures": {"count": 0, "by_label": {}},
+                },
+            ),
+            ReportFile(
+                name="stage_0_session_lifecycle_metrics",
+                contents={"total_recorded_substitutions": {"count": 2}, "num_sessions_succeeded": 3, "failures": {}},
+            ),
+            ReportFile(
+                name="stage_1_session_lifecycle_metrics",
+                contents={"total_recorded_substitutions": 0, "num_sessions_succeeded": 2, "failures": {}},
+            ),
+        ]
+        print_error_summary_table(reports)
+
+        table = mock_console_print.call_args_list[0].args[0]
+        headers = [c.header for c in table.columns]
+        self.assertEqual(
+            headers, ["Stage", "Successes", "Recorded Substitutions", "Retried (recovered)", "http_500", "timeout"]
+        )
+        self.assertEqual(list(table.columns[2].cells), ["[yellow]2[/]", "[green]0[/]", "[green]0[/]"])
+        self.assertEqual(list(table.columns[3].cells), ["[green]2 (1)[/]", "[yellow]3 (0)[/]", "[green]0 (0)[/]"])
+        self.assertEqual(list(table.columns[4].cells), ["[red]1[/]", "[green]0[/]", "[green]0[/]"])
+        self.assertEqual(list(table.columns[5].cells), ["[green]0[/]", "[red]2[/]", "[green]0[/]"])
