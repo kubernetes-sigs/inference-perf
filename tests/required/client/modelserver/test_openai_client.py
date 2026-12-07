@@ -406,6 +406,8 @@ async def test_embeddings_request_round_trip(mock_client: MagicMock) -> None:
         "model": "embed-model",
         "usage": {"prompt_tokens": 4, "total_tokens": 4},
     }
+    # The size recorded is that of the body as received, vectors included.
+    assert metric.response_size_bytes == len(json.dumps(body).encode("utf-8"))
 
 
 @pytest.mark.asyncio

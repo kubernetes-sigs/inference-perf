@@ -1075,7 +1075,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
 
         # Only a successful body is stripped. A failed one is kept whole because it
         # carries the server's error message, including a 200 recorded as a failure.
+        response_size_bytes: Optional[int] = None
         if self.client.api_config.type == APIType.Embeddings and error is None:
+            # Measured first, so the reports can still give the size of what the server sent.
+            response_size_bytes = len(response_content.encode("utf-8"))
             response_content = _strip_embeddings_vectors(response_content)
 
         metric = RequestLifecycleMetric(
@@ -1084,6 +1087,7 @@ class openAIModelServerClientSession(ModelServerClientSession):
             request_session_id=data.request_session_id if isinstance(data.request_session_id, str) else None,
             request_data=request_data,
             response_data=response_content,
+            response_size_bytes=response_size_bytes,
             info=info,
             error=error,
             max_tokens=requested_max_tokens,
