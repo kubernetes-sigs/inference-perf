@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inference-perf-stack-record"
+version = "0.4.0"
+description = "Standalone zero-ML-dependency Stack Record capture, scrubbing, and validation package (Kubernetes, Docker, and out-of-band verbatim API payloads)"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "jsonschema>=4.0",
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+stack-record = "stack_record.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["stack_record*"]
+
+[tool.setuptools.package-data]
+stack_record = ["policies/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "e2e: Tier 1 live kind + Docker end-to-end discovery pinning tests (set STACK_RECORD_RUN_E2E=1)",
+]

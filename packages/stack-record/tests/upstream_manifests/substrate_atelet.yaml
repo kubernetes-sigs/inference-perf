@@ -1,0 +1,477 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# 1. Create Service Account
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: atelet
+  namespace: ate-system
+---
+# 2. Define Permissions
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: atelet
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: ["ate.dev"]
+  resources: ["csidriverconfigs"]
+  verbs: ["get", "list", "watch"]
+# SandboxConfigs are watched to write the runtimes of the configs local
+# workers use to each worker's sandbox runtimes file, with the default
+# runtime's assets fetched into the node's cache and linked under the
+# worker's directory (see cmd/atelet/worker_sandbox_syncer.go).
+- apiGroups: ["ate.dev"]
+  resources: ["sandboxconfigs"]
+  verbs: ["get", "list", "watch"]
+# WorkerPools are watched to find the SandboxConfig each local worker's pool
+# uses, whose versions atelet writes to the worker's sandbox runtimes file
+# (see cmd/atelet/worker_sandbox_syncer.go).
+- apiGroups: ["ate.dev"]
+  resources: ["workerpools"]
+  verbs: ["get", "list", "watch"]
+# Sync failures are reported as Warning Events on the worker pod
+# (see cmd/atelet/worker_sandbox_syncer.go).
+- apiGroups: ["events.k8s.io"]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+# ClusterTrustBundles referenced by SystemInfo trustBundle data sources are
+# resolved on the node: atelet reads them through an informer and projects
+# the sanitized PEM into actors (see cmd/atelet/trustbundle.go).
+- apiGroups: ["certificates.k8s.io"]
+  resources: ["clustertrustbundles"]
+  verbs: ["get", "watch", "list"]
+---
+# 3. Bind Identity to Permissions
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: atelet
+subjects:
+- kind: ServiceAccount
+  name: atelet
+  namespace: ate-system
+roleRef:
+  kind: ClusterRole
+  name: atelet
+  apiGroup: rbac.authorization.k8s.io
+---
+# 4. Namespaced Role for EndpointSlices
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: atelet-endpointslices
+  namespace: ate-system
+rules:
+- apiGroups: ["discovery.k8s.io"]
+  resources: ["endpointslices"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: atelet-endpointslices
+  namespace: ate-system
+subjects:
+- kind: ServiceAccount
+  name: atelet
+  namespace: ate-system
+roleRef:
+  kind: Role
+  name: atelet-endpointslices
+  apiGroup: rbac.authorization.k8s.io
+---
+# 5. Allow critical pods in ate-system
+# atelet runs at system-cluster-critical so the kubelet neither evicts it
+# under node pressure nor rejects its replacement. Only atelet frees what
+# substrate writes under /var/lib/ate, so a node can't recover from
+# DiskPressure without it. system-node-critical also shields atelet from the
+# kernel OOM killer, so switch to it only once atelet and objectstore-plugin
+# have memory limits.
+# Clusters whose ResourceQuota admission config sets limitedResources for the
+# critical classes, like GKE, admit those pods only in a namespace with a
+# quota scoped to their class. This quota allows both classes, and its limit
+# never blocks atelet.
+# https://kubernetes.io/docs/concepts/policy/resource-quotas/#limiting-priorityclass-consumption-by-default
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: atelet-critical-pods
+  namespace: ate-system
+spec:
+  hard:
+    pods: 1G
+  scopeSelector:
+    matchExpressions:
+    - scopeName: PriorityClass
+      operator: In
+      values: ["system-node-critical", "system-cluster-critical"]
+
+---
+# 6. Create DaemonSet
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: atelet
+  namespace: ate-system
+  labels:
+    app: atelet
+spec:
+  selector:
+    matchLabels:
+      app: atelet
+  template:
+    metadata:
+      labels:
+        app: atelet
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+    spec:
+      serviceAccountName: atelet
+      # Only atelet calls the Kubernetes API, so only it mounts the token
+      # (kube-api-access below).
+      automountServiceAccountToken: false
+      priorityClassName: system-cluster-critical
+      # Budget for the full shutdown sequence: --drain-delay (0 for atelet) +
+      # --drain-timeout (5m). Sized long because Checkpoint/Restore stream
+      # multi-GiB snapshots and must not be force-cancelled mid-upload. The sum
+      # must fit within terminationGracePeriodSeconds, plus slack for the force
+      # Stop() and the tracer/meter flush on exit.
+      terminationGracePeriodSeconds: 330
+      # atelet must run on every node a WorkerPool actor may schedule to.
+      # Node pools reserved for one sandbox class are tainted
+      # ate.dev/sandboxClass=<class>:NoSchedule per the convention in
+      # cmd/atecontroller/internal/controllers/workerpool_apply.go, which adds
+      # the matching toleration to every pool's worker pods. Tolerating the key
+      # with operator: Exists covers any current or future sandbox class value
+      # without needing another manifest edit.
+      tolerations:
+      - key: ate.dev/sandboxClass
+        operator: Exists
+        effect: NoSchedule
+      # GKE taints the nodes it creates for a ComputeClass with
+      # cloud.google.com/compute-class=<class>:NoSchedule and adds the matching
+      # toleration to pods that select the class, so a WorkerPool whose
+      # template.nodeSelector selects a ComputeClass runs its workers on those
+      # nodes.
+      # TODO(roycaihw): move this GKE-specific toleration into the GKE install
+      # overlay once the new installer lands (#2760).
+      - key: cloud.google.com/compute-class
+        operator: Exists
+        effect: NoSchedule
+      # The node object-store plugin moves external snapshots between this
+      # node and object storage and fetches sandbox assets for atelet, over a
+      # Unix socket in a pod-local emptyDir.
+      # A native sidecar (restartPolicy: Always) starts before atelet and stops
+      # after it, so uploads still in flight during atelet's drain finish.
+      # atelet starts only once the startup probe sees the plugin serving.
+      initContainers:
+      - name: objectstore-plugin
+        image: ko://go.ate.dev/substrate/cmd/objectstore-plugin
+        restartPolicy: Always
+        args:
+        - node
+        - --socket=/run/objectstore-plugin/node.sock
+        - --root=/var/lib/ate
+        - --asset-staging-dir=/var/lib/objectstore-plugin/asset-staging
+        # atelet's 8 GiB per-asset cap, so any asset fits. Each download
+        # reserves its object's size; ones past the capacity wait their turn.
+        # This bounds the asset-staging volume below.
+        - --asset-staging-capacity=8Gi
+        # The plugin listens on a Unix socket, which a gRPC probe cannot
+        # reach, and the image has no shell, so the binary checks itself.
+        startupProbe:
+          exec:
+            command:
+            - /ko-app/objectstore-plugin
+            - healthcheck
+            - --socket=/run/objectstore-plugin/node.sock
+          periodSeconds: 2
+          failureThreshold: 30
+        # Reads and writes snapshot and asset files under the /var/lib/ate
+        # hostPath as root, like atelet; needs no capabilities.
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsUser: 0
+          runAsGroup: 0
+          capabilities:
+            drop:
+            - ALL
+        # Same reservation as atelet and no limits: the plugin now does the
+        # zstd work atelet used to, and must not get less CPU for it.
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        env:
+        # Object storage settings for snapshot transfers and sandbox assets.
+        # Unset or "gcs" selects GCS with ambient credentials; "s3" with the
+        # AWS_* variables selects S3 (see the kind overlay). atelet has no
+        # storage settings of its own and exits if ATE_STORAGE_BACKEND is set
+        # on it.
+        - name: ATE_STORAGE_BACKEND
+          value: "gcs"
+        # On GCS each transfer runs on a token scoped to its actor, from the
+        # credential exchange the control sidecar serves on the ate-api-server
+        # Service. The plugin derives the exchange's address and certificate
+        # name from the pod's namespace, and verifies the certificate with the
+        # service DNS trust bundle mounted below. S3 never calls it.
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        envFrom:
+        - configMapRef:
+            name: ate-otel-config
+        volumeMounts:
+        # HostToContainer so we also see mounts made under /var/lib/ate after
+        # the pod starts, e.g. a snapshots disk or CSI volumes.
+        - name: ate-base
+          mountPath: /var/lib/ate
+          mountPropagation: HostToContainer
+        - name: objectstore-plugin
+          mountPath: /run/objectstore-plugin
+        - name: servicedns-ca
+          mountPath: /run/servicedns.podcert.ate.dev
+          readOnly: true
+        # Sandbox assets are downloaded here and verified against their sha256
+        # before the plugin copies them below /var/lib/ate. Only this container
+        # mounts it, so atelet never sees bytes it did not pin.
+        - name: asset-staging
+          mountPath: /var/lib/objectstore-plugin/asset-staging
+      containers:
+      - name: atelet
+        image: ko://go.ate.dev/substrate/cmd/atelet
+        args:
+        # Pull credentials come from the node's own kubelet credential provider
+        # plugin (mounted read-only below) rather than a cloud SDK compiled into
+        # atelet, so the same atelet authenticates to Artifact Registry on GKE
+        # and to ECR on EKS.
+        - --image-credential-provider-config=/run/image-credential-provider/config.yaml
+        - --image-credential-provider-bin-dir=/run/image-credential-provider/bin
+        - --grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem
+        - --client-ca-certs=/run/podidentity.podcert.ate.dev/trust-bundle.pem
+        - --ateapi-ca-file=/run/servicedns.podcert.ate.dev/trust-bundle.pem
+        # Graceful shutdown knobs. The sum must fit within
+        # terminationGracePeriodSeconds above.
+        - --drain-delay=0s
+        - --drain-timeout=5m
+        - --objectstore-plugin-socket=/run/objectstore-plugin/node.sock
+        # atelet does no mounts, netlink, device, or namespace operations (those
+        # live in the worker pod) — it only reads/writes the
+        # /var/lib/ate hostPath as root. These capabilities exist because
+        # atelet handles files that belong to other uids:
+        # - CHOWN: unpacking image layers into the image cache gives each entry
+        #   the owner its layer tar records, so image content owned by a
+        #   non-root user (a home directory, say) is theirs inside the actor.
+        # - DAC_OVERRIDE: emptying a directory a non-root actor created in its
+        #   0777 durable dir (owned by the actor's uid, typically 0755, so root
+        #   has no write access to it and resetActorDirs would fail after every
+        #   checkpoint), and removing, sizing, or hardlinking cached image
+        #   content that belongs to such a user.
+        # - FOWNER and FSETID: the unpack sets each file's mode and mtime after
+        #   its owner, because chown clears setuid and setgid. Doing that on a
+        #   file another user owns takes FOWNER, and keeping setgid for a group
+        #   root is not in takes FSETID (Debian's unix_chkpwd and chage are
+        #   setgid to shadow). Unpacking a hardlink to another user's symlink,
+        #   setuid file or setgid executable, and removing cached image content
+        #   from another user's directories, also take FOWNER. Without either,
+        #   unpacking such a layer fails.
+        # runAsUser is pinned explicitly rather than relying on the base image's
+        # default user.
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsUser: 0
+          runAsGroup: 0
+          capabilities:
+            drop:
+            - ALL
+            add:
+            - CHOWN
+            - DAC_OVERRIDE
+            - FOWNER
+            - FSETID
+        # Keep per-node reservations small; omit limits to allow usage to grow
+        # with the number of hosted actors.
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        - name: OTEL_RESOURCE_ATTRIBUTES
+          value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID),k8s.node.name=$(NODE_NAME),service.instance.id=$(POD_UID)
+        # OTLP exporter settings are shared by every control plane component;
+        # see manifests/ate-install/ate-otel-config.yaml.
+        envFrom:
+        - configMapRef:
+            name: ate-otel-config
+        ports:
+        - name: grpc
+          containerPort: 21998
+        - name: prometheus
+          containerPort: 9090
+          protocol: TCP
+        - name: health
+          containerPort: 9091
+          protocol: TCP
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: health
+          initialDelaySeconds: 5
+          periodSeconds: 2
+          failureThreshold: 3
+        # /healthz stays 200 while a terminating pod drains; /readyz turns 503,
+        # so liveness and readiness diverge correctly during shutdown.
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        volumeMounts:
+        # HostToContainer so we also see mounts made under /var/lib/ate after
+        # the pod starts, e.g. a snapshots disk or CSI volumes.
+        - name: ate-base
+          mountPath: /var/lib/ate
+          mountPropagation: HostToContainer
+        - name: objectstore-plugin
+          mountPath: /run/objectstore-plugin
+        - name: podidentity
+          mountPath: /run/podidentity.podcert.ate.dev
+        - name: servicedns-ca
+          mountPath: /run/servicedns.podcert.ate.dev
+          readOnly: true
+        - name: kubelet-plugins
+          mountPath: /var/lib/kubelet/plugins
+        - name: device-plugins
+          mountPath: /var/lib/kubelet/device-plugins
+        - name: host-dev
+          mountPath: /host/dev
+          readOnly: true
+        - name: image-credential-provider-bin
+          mountPath: /run/image-credential-provider/bin
+          readOnly: true
+        - name: image-credential-provider-config
+          mountPath: /run/image-credential-provider/config.yaml
+          readOnly: true
+        - name: kube-api-access
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+      volumes:
+      - name: objectstore-plugin
+        emptyDir: {}
+      # Holds asset downloads until they are verified.
+      # --asset-staging-capacity bounds its size.
+      - name: asset-staging
+        emptyDir: {}
+      - name: ate-base
+        hostPath:
+          path: /var/lib/ate
+          type: DirectoryOrCreate
+      # Mount Kubelet plugins directory to access CSI driver Unix domain sockets.
+      - name: kubelet-plugins
+        hostPath:
+          path: /var/lib/kubelet/plugins
+          type: DirectoryOrCreate
+      # atelet advertises host devices (e.g. /dev/kvm) to kubelet as extended
+      # resources so worker pods can be granted just those devices instead of
+      # running privileged. Registering requires talking to kubelet's socket in
+      # this directory and creating a plugin socket beside it.
+      - name: device-plugins
+        hostPath:
+          path: /var/lib/kubelet/device-plugins
+          type: DirectoryOrCreate
+      # Read-only view of the node's device nodes, used only to detect which
+      # ones exist (atelet's own /dev is the container's, and does not show
+      # /dev/kvm). Detection is all this grants: atelet's own cgroup device
+      # filter denies opening these.
+      - name: host-dev
+        hostPath:
+          path: /dev
+          type: Directory
+      # The kubelet's own credential provider bin dir and config; these paths
+      # are GKE's, other node distributions differ. The bin dir also holds the
+      # node's other kubelet-installed binaries -- the plugin contract is
+      # directory-scoped, so a narrower mount would have to hard-code the
+      # provider name and give up being cloud-agnostic.
+      - name: image-credential-provider-bin
+        hostPath:
+          path: /home/kubernetes/bin
+          type: DirectoryOrCreate
+      - name: image-credential-provider-config
+        hostPath:
+          path: /etc/srv/kubernetes/cri_auth_config.yaml
+          type: FileOrCreate
+      # Identity for mutual TLS with the ate-apiserver. atelet is not behind a
+      # Service, so it uses a podidentity (SPIFFE) cert rather than a servicedns
+      # serving cert (which requires DNS SANs it would not have); the
+      # clusterTrustBundle verifies the apiserver's client certificate.
+      - name: podidentity
+        projected:
+          sources:
+          - podCertificate:
+              signerName: podidentity.podcert.ate.dev/identity
+              keyType: ECDSAP256
+              credentialBundlePath: credential-bundle.pem
+          - clusterTrustBundle:
+              signerName: podidentity.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: live
+              path: trust-bundle.pem
+      - name: servicedns-ca
+        projected:
+          sources:
+          - clusterTrustBundle:
+              signerName: servicedns.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: live
+              path: trust-bundle.pem
+      - name: kube-api-access
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+              - key: ca.crt
+                path: ca.crt
+          - downwardAPI:
+              items:
+              - path: namespace
+                fieldRef:
+                  fieldPath: metadata.namespace

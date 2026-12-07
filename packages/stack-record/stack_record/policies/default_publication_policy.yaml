@@ -1,0 +1,69 @@
+# Default consumer-side publication policy for stack records.
+#
+# The record itself carries no verdicts. This file is one consumer's rule set, expressed as
+# data so that a results store can version it, publish it, and change it without changing
+# the record schema. The default is strict: every `allow_*` flag is false, and a consumer
+# that accepts (for example) autoscaling runs sets the matching flags.
+policy_version: "0.1"
+
+# Each flag permits one native fact observed after the first observation.
+# A Pod WatchEvent of type ADDED.
+allow_pod_added: false
+# A Pod WatchEvent of type DELETED, or a Pod whose metadata.deletionTimestamp became set.
+allow_pod_deleted: false
+# An object whose only change outside `status` is a field named `replicas`.
+allow_replicas_changed: false
+# Any other change outside `status` on an object without a controller owner, such an object
+# being added or deleted, or metadata.generation moving while the content is identical.
+allow_config_edits: false
+# A container status whose restartCount increased.
+allow_container_restarts: false
+# A Pod or Node whose Ready condition went from "True" to any other status.
+allow_readiness_loss: false
+# Ready is "True" in two consecutive observations but its lastTransitionTime moved.
+allow_readiness_transitions: false
+# A Job whose spec.suspend became true, or whose Suspended or Failed condition became "True".
+allow_job_suspension: false
+# A Kubernetes Event added or updated during the run whose reason the scrub policy withheld.
+allow_withheld_event_reasons: false
+
+# Container names whose restarts are not judged (for example a harness helper initContainer).
+ignored_container_names: []
+
+# Kubernetes Event reasons that disqualify a run when the Event is added or updated after
+# the first observation. Reasons are the constants emitted by the kubelet, the scheduler,
+# and the node controller. Only reasons the scrub policy publishes can be matched.
+disqualifying_event_reasons:
+  - OOMKilling
+  - OOMKilled
+  - SystemOOM
+  - Evicted
+  - Preempting
+  - Preempted
+  - TaintManagerEviction
+  - BackOff
+  - CrashLoopBackOff
+  - NodeNotReady
+  - FailedMount
+  - FailedAttachVolume
+  - FailedCreatePodSandBox
+
+# A Pod whose image reference was redacted (private registry) must have at least one
+# out_of_band entry whose target is that Pod, so its effective configuration is inspectable.
+require_runtime_config_for_private_images: true
+
+# Require that controller workloads from at least one system namespace were captured, and
+# stop tolerating failed reads in system namespaces.
+require_system_controllers: false
+
+# Kinds (as Kind.group) whose effective configuration is partly held outside the Kubernetes
+# API. A record containing one of them must carry at least one out_of_band payload.
+# Agent Substrate keeps ActorTemplates and EgressPolicies in its own API (ateapi).
+kinds_requiring_out_of_band:
+  - WorkerPool.ate.dev
+
+# Failed reads that do not block publication. Each entry is matched as a subset of the
+# read's authorization.k8s.io/v1 ResourceAttributes.
+tolerated_read_failures:
+  - verb: watch
+  - resource: events

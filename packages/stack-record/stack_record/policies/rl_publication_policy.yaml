@@ -1,0 +1,44 @@
+# Consumer-side publication policy for dynamic RL training and rollout runs.
+#
+# Unlike static serving benchmarks, RL runs legitimately spawn and tear down ephemeral
+# sandbox/environment Pods and adjust warm-pool replica counts while running. Real failure
+# signals (container restarts, OOMKills, CrashLoopBackOff, readiness loss on long-lived
+# workers, private images without /server_info, unreleased hardware) remain disqualifying.
+policy_version: "0.1-rl"
+
+allow_pod_added: true
+allow_pod_deleted: true
+allow_replicas_changed: true
+allow_config_edits: false
+allow_container_restarts: false
+allow_readiness_loss: false
+allow_readiness_transitions: true
+allow_job_suspension: false
+allow_withheld_event_reasons: false
+
+ignored_container_names: []
+
+disqualifying_event_reasons:
+  - OOMKilling
+  - OOMKilled
+  - SystemOOM
+  - Evicted
+  - Preempting
+  - Preempted
+  - TaintManagerEviction
+  - BackOff
+  - CrashLoopBackOff
+  - NodeNotReady
+  - FailedMount
+  - FailedAttachVolume
+  - FailedCreatePodSandBox
+
+require_runtime_config_for_private_images: true
+require_system_controllers: false
+
+kinds_requiring_out_of_band:
+  - WorkerPool.ate.dev
+
+tolerated_read_failures:
+  - verb: watch
+  - resource: events

@@ -1,0 +1,499 @@
+# Tier 1 kind e2e topologies:
+#   1. llmd-pd-e2e: Disaggregated llm-d P/D + EPP + Gateway/HTTPRoute/InferencePool +
+#                   mounted EndpointPickerConfig + --config ConfigMap + Secret canary +
+#                   unrelated noisy-neighbor Deployment (must be excluded by target_ref).
+#   2. rl-grpo-e2e: Multi-component RL namespace (JobSet + RayJob + vLLM rollout +
+#                   SandboxWarmPool + SandboxTemplate).
+#   3. dynamo-e2e:  NVIDIA Dynamo DynamoGraphDeployment + serving Deployment.
+#   4. Least-privilege RBAC: stack-record-reader SA with NO Secret and NO NetworkPolicy access.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llmd-pd-e2e
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rl-grpo-e2e
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dynamo-e2e
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: e2e-gke-l7-rilb
+spec:
+  controllerName: networking.gke.io/gateway
+---
+# --- Least-privilege read-only RBAC (NO secrets, NO networkpolicies) ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: stack-record-reader
+  namespace: llmd-pd-e2e
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: stack-record-e2e-readonly
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps", "persistentvolumeclaims", "nodes", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list"]
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get", "list"]
+  - apiGroups: ["scheduling.k8s.io"]
+    resources: ["priorityclasses"]
+    verbs: ["get", "list"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "httproutes", "gatewayclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["jobset.x-k8s.io"]
+    resources: ["jobsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["ray.io"]
+    resources: ["rayjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxwarmpools", "sandboxtemplates"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["dynamographdeployments"]
+    verbs: ["get", "list", "watch"]
+  # Deliberately OMITS: secrets (core), networkpolicies (networking.k8s.io)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: stack-record-e2e-readonly
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: stack-record-e2e-readonly
+subjects:
+  - kind: ServiceAccount
+    name: stack-record-reader
+    namespace: llmd-pd-e2e
+---
+# --- Topology 1: llmd-pd-e2e ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hf-secret-canary
+  namespace: llmd-pd-e2e
+type: Opaque
+stringData:
+  HF_TOKEN: "hf_CANARYSECRETTOKEN999999999"
+  DB_PASSWORD: "CANARY_SECRET_DB_PASSWORD"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: epp-config
+  namespace: llmd-pd-e2e
+data:
+  epp.yaml: |
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    plugins:
+      - type: prefix-cache-scorer
+      - type: kv-cache-utilization-scorer
+    schedulingProfiles:
+      - name: default
+        plugins:
+          - pluginRef: prefix-cache-scorer
+            weight: 3
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vllm-extra-cfg
+  namespace: llmd-pd-e2e
+data:
+  engine.yaml: |
+    enable_prefix_caching: true
+    swap_space: 4
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: unreferenced-secret-notes
+  namespace: llmd-pd-e2e
+data:
+  notes.txt: "CANARY_UNREFERENCED_CM_SHOULD_NOT_BE_PUBLISHED"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: llmd-gw
+  namespace: llmd-pd-e2e
+spec:
+  gatewayClassName: e2e-gke-l7-rilb
+  listeners:
+    - name: http
+      hostname: qwen3.e2e.internal
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: qwen3-route
+  namespace: llmd-pd-e2e
+spec:
+  parentRefs:
+    - name: llmd-gw
+      namespace: llmd-pd-e2e
+  hostnames:
+    - qwen3.e2e.internal
+  rules:
+    - backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: qwen3-pool
+          namespace: llmd-pd-e2e
+---
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: qwen3-pool
+  namespace: llmd-pd-e2e
+spec:
+  selector:
+    matchLabels:
+      llm-d.ai/model: qwen3-32b
+  extensionRef:
+    name: qwen3-epp-svc
+    portNumber: 9002
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen3-epp-svc
+  namespace: llmd-pd-e2e
+spec:
+  selector:
+    app.kubernetes.io/name: qwen3-epp
+  ports:
+    - name: grpc
+      port: 9002
+      targetPort: 9002
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen3-epp
+  namespace: llmd-pd-e2e
+  labels:
+    llm-d.ai/model: qwen3-32b
+    llm-d.ai/component: epp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: qwen3-epp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: qwen3-epp
+        llm-d.ai/model: qwen3-32b
+        llm-d.ai/component: epp
+    spec:
+      containers:
+        - name: epp
+          image: alpine:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - "sleep 3600 # --pool-name qwen3-pool --pool-namespace llmd-pd-e2e --config-file /etc/epp/epp.yaml"
+          volumeMounts:
+            - name: epp-cfg
+              mountPath: /etc/epp
+      volumes:
+        - name: epp-cfg
+          configMap:
+            name: epp-config
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen3-decode
+  namespace: llmd-pd-e2e
+  labels:
+    llm-d.ai/model: qwen3-32b
+    llm-d.ai/role: decode
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      llm-d.ai/model: qwen3-32b
+      llm-d.ai/role: decode
+  template:
+    metadata:
+      labels:
+        llm-d.ai/model: qwen3-32b
+        llm-d.ai/role: decode
+    spec:
+      containers:
+        - name: vllm
+          image: alpine:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - "sleep 3600 # vllm serve $MODEL --tensor-parallel-size $TP --max-model-len ${MAX_MODEL_LEN} --gpu-memory-utilization $GPU_MEM_UTIL --kv-cache-dtype=fp8 --block-size=16 --config /etc/vllm/engine.yaml --download-dir $CACHE_DIR --api-key $CUSTOM_API_KEY"
+          env:
+            - name: MODEL
+              value: "Qwen/Qwen3-32B"
+            - name: TP
+              value: "8"
+            - name: MAX_MODEL_LEN
+              value: "32768"
+            - name: GPU_MEM_UTIL
+              value: "0.92"
+            - name: VLLM_USE_V1
+              value: "1"
+            - name: VLLM_ATTENTION_BACKEND
+              value: "FLASHINFER"
+            - name: TORCH_COMPILE_DISABLE
+              value: "0"
+            - name: FLASHINFER_WORKSPACE_SIZE
+              value: "4294967296"
+            - name: TPU_NAME
+              value: "CANARY_TPU_SLICE_SECRET"
+            - name: VLLM_HOST_IP
+              value: "10.222.1.50"
+            - name: DYN_NAMESPACE
+              value: "CANARY_DYN_NS_SECRET"
+            - name: DYN_NATS_SERVER
+              value: "nats://nats.llmd-pd-e2e.svc.cluster.local:4222"
+            - name: CACHE_DIR
+              value: "/mnt/canary-private-cache"
+            - name: CUSTOM_API_KEY
+              value: "sk-canary-decode-key999999"
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-secret-canary
+                  key: HF_TOKEN
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: engine-cfg
+              mountPath: /etc/vllm
+      volumes:
+        - name: engine-cfg
+          configMap:
+            name: vllm-extra-cfg
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen3-prefill
+  namespace: llmd-pd-e2e
+  labels:
+    llm-d.ai/model: qwen3-32b
+    llm-d.ai/role: prefill
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      llm-d.ai/model: qwen3-32b
+      llm-d.ai/role: prefill
+  template:
+    metadata:
+      labels:
+        llm-d.ai/model: qwen3-32b
+        llm-d.ai/role: prefill
+    spec:
+      containers:
+        - name: vllm
+          image: alpine:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - "sleep 3600 # vllm serve Qwen/Qwen3-32B --tensor-parallel-size=4 --kv-cache-dtype=auto --block-size=32"
+          env:
+            - name: VLLM_USE_V1
+              value: "1"
+            - name: TORCH_CUDA_ARCH_LIST
+              value: "9.0"
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# Unrelated neighbor in the SAME namespace: target_ref capture MUST exclude this!
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: noisy-neighbor
+  namespace: llmd-pd-e2e
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: noisy-neighbor
+  template:
+    metadata:
+      labels:
+        app: noisy-neighbor
+    spec:
+      containers:
+        - name: neighbor
+          image: alpine:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c", "sleep 3600 # CANARY_NOISY_NEIGHBOR_ARG"]
+---
+# --- Topology 2: rl-grpo-e2e ---
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: grpo-trainer-e2e
+  namespace: rl-grpo-e2e
+spec:
+  replicatedJobs:
+    - name: trainer
+      replicas: 1
+      template:
+        spec:
+          template:
+            spec:
+              containers:
+                - name: trainer
+                  image: alpine:latest
+                  args:
+                    - "python3"
+                    - "-m"
+                    - "verl.trainer.main_ppo"
+                    - "algorithm.adv_estimator=grpo"
+                    - "--checkpoint-dir"
+                    - "gs://canary-secret-rl-bucket/ckpt"
+---
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: rl-rollout-e2e
+  namespace: rl-grpo-e2e
+spec:
+  entrypoint: "python3 rollout.py --rollout-n=8 --api-key=sk-canary-rayjob-secret999"
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: python-sandbox-tpl
+  namespace: rl-grpo-e2e
+spec:
+  podTemplate:
+    spec:
+      containers:
+        - name: sandbox
+          image: alpine:latest
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: code-exec-pool
+  namespace: rl-grpo-e2e
+spec:
+  replicas: 4
+  sandboxTemplateRef:
+    name: python-sandbox-tpl
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rl-vllm-rollout
+  namespace: rl-grpo-e2e
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rl-vllm-rollout
+  template:
+    metadata:
+      labels:
+        app: rl-vllm-rollout
+        jobset.sigs.k8s.io/jobset-name: grpo-trainer-e2e
+        jobset.sigs.k8s.io/replicatedjob-name: trainer
+        jobset.sigs.k8s.io/job-index: "0"
+    spec:
+      containers:
+        - name: vllm
+          image: alpine:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - "sleep 3600 # vllm serve Qwen/Qwen3-32B --tensor-parallel-size=4 --enable-sleep-mode"
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# --- Topology 3: dynamo-e2e ---
+apiVersion: nvidia.com/v1alpha1
+kind: DynamoGraphDeployment
+metadata:
+  name: dynamo-qwen3-e2e
+  namespace: dynamo-e2e
+spec:
+  services:
+    VllmDecodeWorker:
+      replicas: 1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dynamo-worker
+  namespace: dynamo-e2e
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      nvidia.com/dynamo-component-type: worker
+  template:
+    metadata:
+      labels:
+        nvidia.com/dynamo-component-type: worker
+    spec:
+      containers:
+        - name: worker
+          image: alpine:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - "sleep 3600 # dynamo-worker --model Qwen/Qwen3-32B --tensor-parallel-size=4"
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"

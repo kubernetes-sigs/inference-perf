@@ -1,0 +1,484 @@
+# Language-neutral, data-driven scrub and allowlist projection policy.
+# Every rule in this file is data: the record cites this file by version and sha256 digest.
+# Consumed by Python scrubbers and auditable directly by JS (Prism) and Go tools.
+policy_version: "0.3"
+
+# How withheld values are written (applies to every list below):
+# - A withheld value is replaced by an alias, `REDACTED_VALUE.<hex>`. The alias is HMAC-SHA256
+#   over the key the value sits under and the value, keyed by a random 256-bit key that exists
+#   only while the record is built. The same key and value give the same alias everywhere in
+#   one record. The same value under another key gives an unrelated alias. Aliases cannot be
+#   compared across records.
+# - A withheld label, annotation, or taint key is replaced by `REDACTED_KEY.<hex>`.
+# - Both forms are valid Kubernetes label keys and values, so scrubbed selectors still parse.
+# - A secret never gets an alias. It becomes a constant marker.
+
+# Node label keys (by prefix) whose values are published. A Node label outside this list keeps
+# its slot with an alias in place of its value (and of its key, unless the key is readable, see
+# public_metadata_key_prefixes). The same list decides nodeSelector and node affinity terms,
+# taint values, and toleration values.
+allowed_node_label_prefixes:
+  - kubernetes.io/arch
+  - kubernetes.io/os
+  - node.kubernetes.io/instance-type
+  - cloud.google.com/gke-accelerator
+  - cloud.google.com/gke-tpu-
+  - cloud.google.com/gke-nodepool-architecture
+  - cloud.google.com/gke-dpv2-
+  - cloud.google.com/gke-gvnic
+  - cloud.google.com/gke-network-
+  - cloud.google.com/gke-boot-disk
+  - cloud.google.com/gke-os-distribution
+  - cloud.google.com/gke-container-runtime
+  - cloud.google.com/gke-max-pods-per-node
+  - nvidia.com/
+  - amd.com/
+  - feature.node.kubernetes.io/
+  - ate.dev/
+
+allowed_node_info_fields:
+  - architecture
+  - containerRuntimeVersion
+  - kernelVersion
+  - kubeletVersion
+  - operatingSystem
+  - osImage
+
+# Label and annotation keys whose values are published on non-Node objects, and in label
+# selectors. Any other entry keeps its slot with a withheld value.
+allowed_k8s_metadata_keys:
+  - app.kubernetes.io/name
+  - app.kubernetes.io/component
+  - app.kubernetes.io/part-of
+  - app.kubernetes.io/version
+  - nvidia.com/workload-provider
+  - nvidia.com/dynamo-component-type
+  - nvidia.com/dynamo-discovery-backend
+  - llm-d.ai/role
+  - llm-d.ai/model
+  - llm-d.ai/guide
+  - llm-d.ai/component
+  - llm-d.ai/accelerator-variant
+  - llm-d.ai/accelerator-vendor
+  - llm-d.ai/inferenceServing
+  - ray.io/node-type
+  - ray.io/group
+  - serving.kserve.io/inferenceservice
+  - model.aibrix.ai/name
+  - leaderworkerset.sigs.k8s.io/exclusive-topology
+  - leaderworkerset.sigs.k8s.io/worker-index
+  - jobset.sigs.k8s.io/replicatedjob-name
+  - jobset.sigs.k8s.io/job-index
+  - ate.dev/sandboxClass
+  - ate.dev/api-access
+  - workload
+  - role
+  - gke-gcsfuse/volumes
+  - storageclass.kubernetes.io/is-default-class
+
+# Prefix allowlist for performance-relevant networking, storage, and accelerator Pod annotations/labels.
+allowed_k8s_metadata_prefixes:
+  - gke-gcsfuse/
+  - networking.gke.io/
+  - k8s.v1.cni.cncf.io/
+
+# Cluster-specific prefixes that are never readable: both the key and the value are withheld,
+# even when the key would otherwise count as public vocabulary.
+blocked_k8s_metadata_prefixes:
+  - gcluster.google.com/
+  - kueue.x-k8s.io/
+  - cloud.google.com/reservation-
+  - cloud.google.com/placement-policy-
+
+# Structured YAML kinds that are parsed, scrubbed as structure, and re-serialized inside mounted
+# ConfigMaps (comments are dropped). Other mounted keys keep their key with a withheld value,
+# unless a container passes them to a config-file flag or consumes them as an allowlisted
+# environment variable.
+allowed_configmap_yaml_kinds:
+  - EndpointPickerConfig
+
+# Environment variable names safe to retain in public Pod / ActorTemplate specs.
+allowed_public_env_keys:
+  - VLLM_USE_V1
+  - VLLM_ATTENTION_BACKEND
+  - VLLM_ENABLE_PREFIX_CACHING
+  - VLLM_MOE_CHUNK_SIZE
+  - VLLM_TPU_USING_PATHWAYS
+  - SGLANG_DP_SIZE
+  - NCCL_DEBUG
+  - CUDA_VISIBLE_DEVICES
+  - TPU_CHIPS_PER_HOST_BOUNDS
+  - TPU_MULTIHOST_BACKEND
+  - MODEL_IMPL_TYPE
+  - USE_MOE_EP_KERNEL
+  - NEW_MODEL_DESIGN
+  - DYN_KV_TRANSFER_BACKEND
+  - RAY_SERVE_ENABLE_QUEUE_LENGTH_CACHE
+  - MAX_TOKENS
+  - CONTEXT_LENGTH
+  - MODEL_NAME
+  - LIBTPU_INIT_ARGS
+
+# Engine/runtime env var prefixes permitted when NOT matching explicit_secret_key_substrings,
+# NOT in blocked_public_env_keys, and NOT sourced from secretKeyRef.
+allowed_public_env_prefixes:
+  - VLLM_
+  - SGLANG_
+  - TRTLLM_
+  - LMCACHE_
+  - DYN_
+  - NCCL_
+  - GLOO_
+  - TPU_
+  - JAX_
+  - XLA_
+  - RAY_SERVE_
+  - TORCH_
+  - FLASHINFER_
+
+# Identity-bearing env var names withheld even though they sit under an allowlisted prefix
+# (prevents leaking cluster hostnames, namespaces, TPU slice names, or Pod IPs).
+blocked_public_env_keys:
+  - TPU_NAME
+  - TPU_WORKER_HOSTNAMES
+  - DYN_NAMESPACE
+  - VLLM_HOST_IP
+  - VLLM_NIXL_SIDE_CHANNEL_HOST
+
+# Confidential tuning flags stripped even inside allowlisted env vars or args.
+# Organizations can supply additional internal flags via a private policy overlay.
+confidential_flag_tokens:
+  - confidential_tuning_flag
+
+# Property key patterns that always trigger secret redaction (excluding token metric names).
+explicit_secret_key_substrings:
+  - secret
+  - password
+  - passwd
+  - api_key
+  - apikey
+  - access_key
+  - private_key
+  - credential
+  - authorization
+  - cookie
+  - hf_token
+  - access_token
+  - refresh_token
+  - client_secret
+  - secret_key
+  - auth_token
+  - bearer_token
+  - server_key
+
+non_secret_token_metric_regex: "(?:^|_|-)(?:input|output|total|max|min|prompt|completion|per|num|count|izer|rate|mean|p50|p90|p99|time|latency|throughput|first|inter|cached|reasoning)(?:$|_|-)|tokenizer|tokens"
+
+# Dotted field paths where attribution emails are permitted. This is the default list of the
+# Prism piiScrubber.js plus `run.submitter`; a Prism deployment that should keep the submitter
+# has to add that path to its own allowEmailPaths option.
+allow_email_paths:
+  - run.submitter
+  - dco_signoff
+  - dco_signoff.signed_off_by
+  - github_author
+  - requested_reviewers
+
+# Defense-in-depth regex redactions over serialized string values.
+# `alias: true` marks an identifier (an address, URL, bucket, account, or path). Its marker then
+# carries a per-record alias, for example `<REDACTED_BUCKET_URI:9f2c41d07ab3>`, so two
+# occurrences of the same identifier can be recognised as the same. Patterns without the flag
+# match secrets and always produce the bare marker.
+sensitive_patterns:
+  - name: pem_private_key
+    regex: "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+    replacement: "<REDACTED_PRIVATE_KEY>"
+  - name: hf_token
+    regex: "\\bhf_[A-Za-z0-9]{10,}\\b"
+    replacement: "<REDACTED_HF_TOKEN>"
+  - name: bearer_or_api_token
+    regex: "\\b(?:sk-|ghp_|gho_|AIza|ya29\\.)[A-Za-z0-9_\\-\\.]{10,}\\b"
+    replacement: "<REDACTED_TOKEN>"
+  - name: gcp_service_account
+    regex: "\\b[A-Za-z0-9._\\-]+@(?:[a-z0-9\\-]+\\.iam\\.gserviceaccount\\.com|developer\\.gserviceaccount\\.com)\\b"
+    replacement: "<REDACTED_SERVICE_ACCOUNT>"
+    alias: true
+  - name: spiffe_id
+    regex: "spiffe://[^\\s'\"`,)}\\]+]+"
+    replacement: "<REDACTED_SPIFFE_ID>"
+    alias: true
+  - name: corp_internal_url
+    regex: "https?://[A-Za-z0-9._\\-]*corp\\.example\\.com[^\\s'\"`,)}\\]]*"
+    replacement: "<REDACTED_CORP_URL>"
+    alias: true
+  - name: email
+    regex: "\\b[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}\\b"
+    replacement: "<REDACTED_EMAIL>"
+    alias: true
+  - name: cloud_bucket
+    regex: "\\b(?:gs|s3|az)://[^\\s'\"`,)}\\]]+"
+    replacement: "<REDACTED_BUCKET_URI>"
+    alias: true
+  - name: airgapped_registry
+    regex: "\\b[a-z0-9][a-z0-9\\-\\.]+:[0-9]{2,5}/[A-Za-z0-9._\\-/]+/"
+    replacement: "<REDACTED_REGISTRY>/"
+    alias: true
+  # GKE pulls its system images from a mirror named after the cluster's location
+  # (`<location>-artifactregistry.gcr.io/gke-release/...`). The location is withheld, like the
+  # Node's region label. The rest of the reference is public and stays as written, so the same
+  # GKE version in two regions publishes the same image references and has the same stack hash.
+  - name: registry_mirror_location
+    regex: "(?<![A-Za-z0-9.\\-])[a-z][a-z0-9\\-]*(?=-artifactregistry\\.gcr\\.io/)"
+    replacement: "<REDACTED_LOCATION>"
+    alias: true
+  # A registry host followed by the project or account that owns the repository. The host must
+  # start the reference: `gcr.io/` inside `gke.gcr.io/` or `<location>-artifactregistry.gcr.io/`
+  # is part of another host name and is not matched.
+  - name: private_registry_prefix
+    regex: "(?<![A-Za-z0-9.\\-])(?:[a-z0-9\\-]+-docker\\.pkg\\.dev|(?:(?:us|eu|asia)\\.)?gcr\\.io|[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9\\-]+\\.amazonaws\\.com)/[A-Za-z0-9._\\-]+/"
+    replacement: "<REDACTED_REGISTRY>/"
+    alias: true
+  - name: internal_export_mount
+    regex: "/export/[A-Za-z0-9._\\-/]+"
+    replacement: "<REDACTED_MOUNT_PATH>"
+    alias: true
+  - name: internal_gcp_project
+    regex: "\\b(?:gcp|proj|project|internal-proj|staging-proj)[-_][a-z0-9\\-]*[a-z0-9]+\\b"
+    replacement: "<REDACTED_PROJECT>"
+    alias: true
+  - name: private_ipv4
+    regex: "\\b(?:10\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])|192\\.168)\\.\\d{1,3}\\.\\d{1,3}\\b"
+    replacement: "<REDACTED_PRIVATE_IP>"
+    alias: true
+  - name: http_url
+    regex: "https?://[^\\s'\"`,)}\\]]+"
+    replacement: "<REDACTED_URL>"
+    alias: true
+
+# Public release gate: native Node label values permitted in a published record.
+# Keys are the Node labels that identify accelerator hardware; values are compared verbatim
+# (no SKU normalization). A Node that carries one of these keys with any other value, or that
+# hosts a Pod requesting an extended resource without carrying any of these keys, is not publishable.
+public_node_label_values:
+  cloud.google.com/gke-accelerator:
+    - nvidia-h100-80gb
+    - nvidia-h200-141gb
+    - nvidia-b200
+    - nvidia-gb200
+    - nvidia-l4
+    - nvidia-tesla-a100
+  cloud.google.com/gke-tpu-accelerator:
+    - tpu-v5-lite-podslice
+    - tpu-v5p-slice
+    - tpu-v6e-slice
+
+# Unreleased hardware SKUs blocked unconditionally from public export.
+# Organizations can supply additional unreleased SKU names via a private policy overlay.
+blocked_hardware_substrings:
+  - example-unreleased-sku
+  - unreleased
+  - internal-only
+  - codename
+
+# Namespaces whose names are public platform or operator conventions. They are not
+# pseudonymized, and controller workloads inside them get the name-and-images projection.
+# The kubectl reader lists Deployments, DaemonSets and StatefulSets in exactly these namespaces.
+public_system_namespaces:
+  - kube-system
+  - lws-system
+  - gateway-system
+  - dynamo-system
+  - agent-sandbox-system
+  - kueue-system
+
+# Kubernetes Event.reason values that are published verbatim. An Event with any other reason is
+# still published, with the reason withheld. Event.message and Event.note are never published.
+# These are reason constants emitted by the kubelet, scheduler, and built-in controllers.
+allowed_event_reasons:
+  - Scheduled
+  - FailedScheduling
+  - Preempted
+  - Pulling
+  - Pulled
+  - Created
+  - Started
+  - Killing
+  - Failed
+  - BackOff
+  - CrashLoopBackOff
+  - Unhealthy
+  - ProbeWarning
+  - Preempting
+  - Evicted
+  - OOMKilling
+  - OOMKilled
+  - SystemOOM
+  - NodeReady
+  - NodeNotReady
+  - FailedMount
+  - FailedAttachVolume
+  - FailedCreatePodSandBox
+  - SandboxChanged
+  - FailedSync
+  - SuccessfulCreate
+  - SuccessfulDelete
+  - ScalingReplicaSet
+  - SuccessfulRescale
+  - TaintManagerEviction
+
+# StorageClass.parameters keys whose values are published. Every other parameter keeps its
+# key with a withheld marker (parameters routinely carry KMS key paths and project IDs).
+allowed_storageclass_parameter_keys:
+  - type
+  - csi.storage.k8s.io/fstype
+  - replication-type
+
+# Label, annotation, and taint key prefixes that are public vocabulary. An entry under one of
+# these prefixes that is not allowlisted keeps its key readable with an alias in place of its
+# value. Outside them the key is aliased too. One rule decides key readability in every field
+# that holds a label key: labels, annotations, selectors, node selectors and affinity, taints,
+# tolerations, topologyKey, and matchLabelKeys.
+public_metadata_key_prefixes:
+  - kubernetes.io/
+  - app.kubernetes.io/
+  - apps.kubernetes.io/
+  - batch.kubernetes.io/
+  - node.kubernetes.io/
+  - topology.kubernetes.io/
+  - statefulset.kubernetes.io/
+  - storageclass.kubernetes.io/
+  - node.cloudprovider.kubernetes.io/
+  - leaderworkerset.sigs.k8s.io/
+  - jobset.sigs.k8s.io/
+  - trainer.kubeflow.org/
+  - cloud.google.com/
+  - networking.gke.io/
+  - gke-gcsfuse/
+  - google.com/
+  - k8s.v1.cni.cncf.io/
+  - nvidia.com/
+  - amd.com/
+  - llm-d.ai/
+  - ray.io/
+  - serving.kserve.io/
+  - model.aibrix.ai/
+  - ate.dev/
+  - gateway.networking.k8s.io/
+  - inference.networking.k8s.io/
+  - inference.networking.x-k8s.io/
+  - seccomp.security.alpha.kubernetes.io/
+  - container.apparmor.security.beta.kubernetes.io/
+
+# Label and annotation keys whose value is, by the definition of the key, the name of another
+# object (key -> kind). The value is replaced with the pseudonym that object carries in its
+# own metadata.name, so the label can be matched to the object it names. A key missing from
+# this list is not a leak: its value still gets the per-key alias, it just cannot be matched to
+# the object. Sources: the Kubernetes "Well-Known Labels, Annotations and Taints" reference and
+# the LeaderWorkerSet labels reference.
+object_name_metadata_keys:
+  kubernetes.io/hostname: Node
+  kubernetes.io/metadata.name: Namespace
+  kubernetes.io/service-name: Service
+  batch.kubernetes.io/job-name: Job
+  job-name: Job
+  statefulset.kubernetes.io/pod-name: Pod
+  leaderworkerset.sigs.k8s.io/name: LeaderWorkerSet
+  leaderworkerset.sigs.k8s.io/leader-name: Pod
+  jobset.sigs.k8s.io/jobset-name: JobSet
+  # Set by the GKE Gateway controller on the objects it generates for an InferencePool.
+  networking.gke.io/inference-pool-name: InferencePool
+  networking.gke.io/service-name: Service
+  networking.gke.io/inference-extension-ref-name: Service
+
+# Label keys whose value is the UID of another object. The value is replaced with the same
+# pseudonym that UID carries in metadata.uid and in ownerReferences.
+object_uid_metadata_keys:
+  - batch.kubernetes.io/controller-uid
+  - controller-uid
+
+# PriorityClass names that Kubernetes itself defines. Any other priorityClassName is chosen by
+# a cluster administrator and is pseudonymized. The numeric priority stays in spec.priority.
+public_priority_class_names:
+  - system-cluster-critical
+  - system-node-critical
+
+# schedulerName values that are published. Any other scheduler name gets an alias.
+public_scheduler_names:
+  - default-scheduler
+
+# Labels and annotations omitted outright: rollout bookkeeping that differs between otherwise
+# identical stacks, or a copy of the applied manifest that can embed secrets. An entry ending
+# in "/" is a prefix.
+noise_annotation_keys:
+  - kubectl.kubernetes.io/last-applied-configuration
+  - kubectl.kubernetes.io/restartedAt
+  - deployment.kubernetes.io/revision
+  - kubernetes.io/change-cause
+  - meta.helm.sh/
+
+# Container flags whose value is a path to a mounted config file. The referenced ConfigMap
+# key is published as scrubbed structured text instead of being withheld.
+config_file_flags:
+  - --config
+  - --config-file
+  - --config-path
+  - --configfile
+  - --config-file-path
+  - --extra-engine-args-file
+  - --engine-config
+
+# Container flags whose value is always withheld (storage locations and identities).
+# Matched as a substring of the flag name, in both `--flag=value` and `--flag value` forms.
+redacted_value_flags:
+  - --download-dir
+  - --gcs
+  - --s3
+  - --snapshot-location
+  - --ingress-allowed-spiffe-ids
+
+# Container flags whose value is withheld only when it is a filesystem path or a URI. A model
+# identifier such as `Qwen/Qwen3-32B` passed to SGLang's `--model-path` stays readable.
+redacted_location_flags:
+  - --model-path
+  - --lora-path
+
+# Field names (case-insensitive) whose string values identify a cluster, host, account, or
+# storage location. The value is replaced in place by `<REDACTED_IDENTITY:alias>`; arrays keep
+# their length. Identifiers share one alias scope, so the same address or volume handle is
+# recognisable wherever it appears in a record. `serviceAccountName` becomes the pseudonym of
+# the ServiceAccount object instead.
+redacted_identity_keys:
+  - nodeName
+  - hostIP
+  - hostIPs
+  - podIP
+  - podIPs
+  - serviceAccountName
+  - serviceAccount
+  - providerID
+  - clusterIP
+  - clusterIPs
+  - externalIPs
+  - externalName
+  - loadBalancerIP
+  - bucketName
+  - volumeHandle
+
+# Scalar `status` fields published on non-Node objects. `conditions` (without `message`),
+# container statuses, and `capacity` are projected by fixed rules in addition to these.
+allowed_status_fields:
+  - phase
+  - reason
+  - qosClass
+  - startTime
+  - completionTime
+  - observedGeneration
+  - replicas
+  - readyReplicas
+  - availableReplicas
+  - updatedReplicas
+  - unavailableReplicas
+  - currentReplicas
+  - desiredReplicas
+  - active
+  - succeeded
+  - failed
