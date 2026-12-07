@@ -1,0 +1,118 @@
+{
+  "host_id": "h100-vm-us-central1-01",
+  "target_containers": ["vllm-qwen3-32b-tp8"],
+  "version": {
+    "Server": {
+      "Platform": {"Name": "Docker Engine - Community"},
+      "Version": "28.1.0",
+      "ApiVersion": "1.49"
+    }
+  },
+  "info": {
+    "ID": "ABCD:EFGH:1234:5678",
+    "Name": "h100-vm-us-central1-01.c.proj-bench-dev.internal",
+    "ServerVersion": "28.1.0",
+    "KernelVersion": "6.8.0-1018-gcp",
+    "OperatingSystem": "Ubuntu 24.04.1 LTS",
+    "OSType": "linux",
+    "Architecture": "x86_64",
+    "NCPU": 208,
+    "MemTotal": 1998249123840,
+    "DefaultRuntime": "nvidia",
+    "Runtimes": {
+      "nvidia": {"path": "nvidia-container-runtime"},
+      "runc": {"path": "runc"}
+    },
+    "DockerRootDir": "/mnt/disks/docker-data"
+  },
+  "containers": [
+    {
+      "Id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f60001",
+      "Created": "2026-12-07T09:50:00.000000000Z",
+      "Name": "/vllm-qwen3-32b-tp8",
+      "Image": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "Args": [
+        "serve",
+        "Qwen/Qwen3-32B",
+        "--tensor-parallel-size=8",
+        "--max-model-len=32768",
+        "--gpu-memory-utilization=0.92",
+        "--kv-cache-dtype=fp8",
+        "--block-size=16"
+      ],
+      "State": {"Status": "running", "Running": true, "Pid": 42191, "Restarting": false, "OOMKilled": false},
+      "Config": {
+        "Hostname": "a1b2c3d4e5f6",
+        "Image": "vllm/vllm-openai:v0.11.0",
+        "Entrypoint": ["vllm"],
+        "Cmd": [
+          "serve",
+          "Qwen/Qwen3-32B",
+          "--tensor-parallel-size=8",
+          "--max-model-len=32768",
+          "--gpu-memory-utilization=0.92",
+          "--kv-cache-dtype=fp8",
+          "--block-size=16"
+        ],
+        "Env": [
+          "VLLM_USE_V1=1",
+          "VLLM_ATTENTION_BACKEND=FLASHINFER",
+          "NCCL_DEBUG=WARN",
+          "TORCH_COMPILE_DISABLE=0",
+          "FLASHINFER_WORKSPACE_SIZE=4294967296",
+          "HF_TOKEN=hf_liveSecretToken1234567890",
+          "VLLM_HOST_IP=10.128.0.44",
+          "INTERNAL_OWNER=alice@example.com"
+        ],
+        "Labels": {
+          "org.opencontainers.image.title": "vllm-openai",
+          "org.opencontainers.image.version": "v0.11.0",
+          "com.nvidia.cuda.version": "12.8.1",
+          "internal.example.com/owner": "bench-team"
+        }
+      },
+      "HostConfig": {
+        "Binds": ["/mnt/local-ssd/hf-cache:/root/.cache/huggingface:rw"],
+        "NetworkMode": "bridge",
+        "IpcMode": "host",
+        "ShmSize": 68719476736,
+        "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}],
+        "DeviceRequests": [{"Driver": "nvidia", "Count": -1, "Capabilities": [["gpu"]]}]
+      },
+      "Mounts": [
+        {"Type": "bind", "Source": "/mnt/local-ssd/hf-cache", "Destination": "/root/.cache/huggingface", "RW": true}
+      ],
+      "NetworkSettings": {
+        "IPAddress": "172.17.0.2",
+        "Gateway": "172.17.0.1",
+        "MacAddress": "02:42:ac:11:00:02",
+        "Networks": {
+          "bridge": {"IPAddress": "172.17.0.2", "Gateway": "172.17.0.1", "MacAddress": "02:42:ac:11:00:02"}
+        }
+      }
+    }
+  ],
+  "images": [
+    {
+      "Id": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "RepoTags": ["vllm/vllm-openai:v0.11.0"],
+      "RepoDigests": ["vllm/vllm-openai@sha256:5555555555555555555555555555555555555555555555555555555555555555"],
+      "Architecture": "amd64",
+      "Os": "linux"
+    }
+  ],
+  "networks": [
+    {"Name": "bridge", "Id": "net-bridge-001", "Driver": "bridge", "Scope": "local"}
+  ],
+  "out_of_band": [
+    {
+      "request": {"method": "GET", "path": "/server_info"},
+      "response": {
+        "engine": "vllm",
+        "version": "0.11.0",
+        "model": "Qwen/Qwen3-32B",
+        "revision": "9216db5781bf21249d130ec9da846c4624c16137"
+      }
+    }
+  ]
+}

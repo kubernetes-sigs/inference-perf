@@ -1,0 +1,403 @@
+{
+  "kind": "stack-record",
+  "version": "0.3",
+  "run": {
+    "uid": "sr-golden-02_llmd_disaggregated_pd",
+    "eid": "exp-02_llmd_disaggregated_pd",
+    "cid": "cid-148276f6626e",
+    "time": {
+      "start": "2026-12-07T12:00:00Z",
+      "end": "2026-12-07T12:00:00Z"
+    }
+  },
+  "producer": {
+    "name": "stack-record",
+    "version": "0.4.0"
+  },
+  "stack_hash": "sha256:cc866911dde587a3776daeb2a300b732822b9ca27acf84608431e94a1800bfd8",
+  "anonymized": true,
+  "scrub_policy": {
+    "version": "0.3",
+    "digest": "sha256:f41029a2661006b89a8f10359141dc8d3b3c407c408e46251c191d5fc158dde0"
+  },
+  "kubernetes": {
+    "targets": [
+      {
+        "apiVersion": "inference.networking.k8s.io/v1",
+        "kind": "InferencePool",
+        "namespace": "ns-68124cf1a155",
+        "name": "inferencepool-2931734ad92a",
+        "uid": "uid-3ba05e179686"
+      }
+    ],
+    "observations": [
+      {
+        "time": "2026-12-07T12:00:00Z",
+        "server_version": {
+          "major": "1",
+          "minor": "32",
+          "gitVersion": "v1.32.2-gke.1297000",
+          "platform": "linux/amd64"
+        },
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "gateway.networking.k8s.io/v1",
+              "kind": "Gateway",
+              "metadata": {
+                "name": "gateway-0db088596e56",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-fb65b049ef4c"
+              },
+              "spec": {
+                "gatewayClassName": "gke-l7-rilb",
+                "listeners": [
+                  {
+                    "name": "http",
+                    "hostname": "host-13102ba7e4ee",
+                    "port": 80
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "gateway.networking.k8s.io/v1",
+              "kind": "HTTPRoute",
+              "metadata": {
+                "name": "httproute-c08a86e5d8cb",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-34f1bd1f4692"
+              },
+              "spec": {
+                "parentRefs": [
+                  {
+                    "name": "gateway-0db088596e56",
+                    "namespace": "ns-68124cf1a155"
+                  }
+                ],
+                "hostnames": [
+                  "host-13102ba7e4ee"
+                ],
+                "rules": [
+                  {
+                    "backendRefs": [
+                      {
+                        "group": "inference.networking.k8s.io",
+                        "kind": "InferencePool",
+                        "name": "inferencepool-2931734ad92a",
+                        "namespace": "ns-68124cf1a155"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "inference.networking.k8s.io/v1",
+              "kind": "InferencePool",
+              "metadata": {
+                "name": "inferencepool-2931734ad92a",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-3ba05e179686"
+              },
+              "spec": {
+                "selector": {
+                  "matchLabels": {
+                    "llm-d.ai/model": "qwen3-32b"
+                  }
+                },
+                "endpointPickerRef": {
+                  "name": "service-d491f87d0d17",
+                  "port": {
+                    "number": 9002
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Service",
+              "metadata": {
+                "name": "service-d491f87d0d17",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-48430bd205b4"
+              },
+              "spec": {
+                "selector": {
+                  "app.kubernetes.io/name": "qwen3-epp"
+                },
+                "ports": [
+                  {
+                    "name": "grpc",
+                    "port": 9002,
+                    "targetPort": 9002
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "ConfigMap",
+              "metadata": {
+                "name": "configmap-0c37cc875286",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-bf7ab1389457"
+              },
+              "data": {
+                "epp.yaml": "apiVersion: inference.networking.x-k8s.io/v1alpha1\nkind: EndpointPickerConfig\nplugins:\n- type: prefix-cache-scorer\n- type: pd-profile-handler\nschedulingProfiles:\n- name: prefill\n  plugins:\n  - pluginRef: prefix-cache-scorer\n    weight: 3\n- name: decode\n  plugins:\n  - pluginRef: prefix-cache-scorer\n    weight: 2\n"
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
+                "name": "pod-270093f572d3",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-2c84506a10ce",
+                "labels": {
+                  "app.kubernetes.io/name": "qwen3-epp",
+                  "llm-d.ai/component": "epp"
+                }
+              },
+              "spec": {
+                "nodeName": "node-7650ba17daa6",
+                "containers": [
+                  {
+                    "name": "epp",
+                    "image": "ghcr.io/llm-d/llm-d-inference-scheduler:v0.5.0",
+                    "args": [
+                      "--pool-name=inferencepool-2931734ad92a",
+                      "--pool-namespace=ns-68124cf1a155",
+                      "--config-file=/etc/epp/epp.yaml"
+                    ],
+                    "volumeMounts": [
+                      {
+                        "name": "epp-cfg",
+                        "mountPath": "/etc/epp"
+                      }
+                    ]
+                  }
+                ],
+                "volumes": [
+                  {
+                    "name": "epp-cfg",
+                    "configMap": {
+                      "name": "configmap-0c37cc875286"
+                    }
+                  }
+                ]
+              },
+              "status": {
+                "phase": "Running",
+                "conditions": [
+                  {
+                    "type": "Ready",
+                    "status": "True"
+                  }
+                ],
+                "containerStatuses": [
+                  {
+                    "name": "epp",
+                    "ready": true,
+                    "restartCount": 0,
+                    "image": "ghcr.io/llm-d/llm-d-inference-scheduler:v0.5.0",
+                    "imageID": "ghcr.io/llm-d/llm-d-inference-scheduler@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
+                "name": "pod-b9de54adc1c7",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-0b7296e85ccf",
+                "labels": {
+                  "llm-d.ai/model": "qwen3-32b",
+                  "llm-d.ai/role": "prefill"
+                }
+              },
+              "spec": {
+                "nodeName": "node-7650ba17daa6",
+                "containers": [
+                  {
+                    "name": "vllm",
+                    "image": "docker.io/vllm/vllm-openai:v0.11.0",
+                    "args": [
+                      "serve",
+                      "Qwen/Qwen3-32B",
+                      "--tensor-parallel-size=4",
+                      "--gpu-memory-utilization=0.85",
+                      "--kv-cache-dtype=auto",
+                      "--block-size=32",
+                      "--kv-transfer-config",
+                      "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_producer\"}"
+                    ],
+                    "env": [
+                      {
+                        "name": "VLLM_USE_V1",
+                        "value": "1"
+                      },
+                      {
+                        "name": "TORCH_CUDA_ARCH_LIST",
+                        "value": "9.0"
+                      }
+                    ],
+                    "resources": {
+                      "requests": {
+                        "nvidia.com/gpu": "4"
+                      }
+                    }
+                  }
+                ]
+              },
+              "status": {
+                "phase": "Running",
+                "conditions": [
+                  {
+                    "type": "Ready",
+                    "status": "True"
+                  }
+                ],
+                "containerStatuses": [
+                  {
+                    "name": "vllm",
+                    "ready": true,
+                    "restartCount": 0,
+                    "image": "docker.io/vllm/vllm-openai:v0.11.0",
+                    "imageID": "docker.io/vllm/vllm-openai@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
+                "name": "pod-3b2783a67511",
+                "namespace": "ns-68124cf1a155",
+                "uid": "uid-a63769e1eee9",
+                "labels": {
+                  "llm-d.ai/model": "qwen3-32b",
+                  "llm-d.ai/role": "decode"
+                }
+              },
+              "spec": {
+                "nodeName": "node-7650ba17daa6",
+                "containers": [
+                  {
+                    "name": "vllm",
+                    "image": "docker.io/vllm/vllm-openai:v0.11.0",
+                    "args": [
+                      "serve",
+                      "Qwen/Qwen3-32B",
+                      "--tensor-parallel-size=4",
+                      "--gpu-memory-utilization=0.92",
+                      "--kv-cache-dtype=fp8",
+                      "--block-size=16",
+                      "--kv-transfer-config",
+                      "{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_consumer\"}"
+                    ],
+                    "env": [
+                      {
+                        "name": "VLLM_USE_V1",
+                        "value": "1"
+                      },
+                      {
+                        "name": "FLASHINFER_WORKSPACE_SIZE",
+                        "value": "4294967296"
+                      },
+                      {
+                        "name": "VLLM_HOST_IP",
+                        "value": "REDACTED_VALUE.1733e15082b7"
+                      }
+                    ],
+                    "resources": {
+                      "requests": {
+                        "nvidia.com/gpu": "4"
+                      }
+                    }
+                  }
+                ]
+              },
+              "status": {
+                "phase": "Running",
+                "conditions": [
+                  {
+                    "type": "Ready",
+                    "status": "True"
+                  }
+                ],
+                "containerStatuses": [
+                  {
+                    "name": "vllm",
+                    "ready": true,
+                    "restartCount": 0,
+                    "image": "docker.io/vllm/vllm-openai:v0.11.0",
+                    "imageID": "docker.io/vllm/vllm-openai@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Node",
+              "metadata": {
+                "name": "node-7650ba17daa6",
+                "uid": "uid-9c7b65997728",
+                "labels": {
+                  "kubernetes.io/arch": "amd64",
+                  "kubernetes.io/os": "linux",
+                  "kubernetes.io/hostname": "node-7650ba17daa6",
+                  "node.kubernetes.io/instance-type": "a3-highgpu-8g",
+                  "cloud.google.com/gke-accelerator": "nvidia-h100-80gb"
+                }
+              },
+              "status": {
+                "capacity": {
+                  "nvidia.com/gpu": "8"
+                },
+                "nodeInfo": {
+                  "architecture": "amd64",
+                  "containerRuntimeVersion": "containerd://1.7.22",
+                  "kernelVersion": "6.1.100+",
+                  "kubeletVersion": "v1.32.2-gke.1297000",
+                  "operatingSystem": "linux",
+                  "osImage": "Container-Optimized OS from Google"
+                }
+              }
+            }
+          }
+        ],
+        "reads": []
+      }
+    ]
+  },
+  "out_of_band": []
+}

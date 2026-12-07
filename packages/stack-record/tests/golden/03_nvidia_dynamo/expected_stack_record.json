@@ -1,0 +1,200 @@
+{
+  "kind": "stack-record",
+  "version": "0.3",
+  "run": {
+    "uid": "sr-golden-03_nvidia_dynamo",
+    "eid": "exp-03_nvidia_dynamo",
+    "cid": "cid-1e0568369978",
+    "time": {
+      "start": "2026-12-07T12:00:00Z",
+      "end": "2026-12-07T12:00:00Z"
+    }
+  },
+  "producer": {
+    "name": "stack-record",
+    "version": "0.4.0"
+  },
+  "stack_hash": "sha256:65593dee973759369ddaa4c79ee005eb61135467d29499d9b192352d3a7f14eb",
+  "anonymized": true,
+  "scrub_policy": {
+    "version": "0.3",
+    "digest": "sha256:f41029a2661006b89a8f10359141dc8d3b3c407c408e46251c191d5fc158dde0"
+  },
+  "kubernetes": {
+    "targets": [],
+    "observations": [
+      {
+        "time": "2026-12-07T12:00:00Z",
+        "server_version": {
+          "major": "1",
+          "minor": "32",
+          "gitVersion": "v1.32.2-gke.1297000",
+          "platform": "linux/amd64"
+        },
+        "events": [
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "nvidia.com/v1alpha1",
+              "kind": "DynamoGraphDeployment",
+              "metadata": {
+                "name": "dynamographdeployment-cda0acdae239",
+                "namespace": "ns-e9a3e681916c",
+                "uid": "uid-558fdf6b5741"
+              },
+              "spec": {
+                "services": {
+                  "Frontend": {
+                    "replicas": 1
+                  },
+                  "VllmWorker": {
+                    "replicas": 1
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
+                "name": "pod-c6bbad9538cc",
+                "namespace": "ns-e9a3e681916c",
+                "uid": "uid-6d2caa2a1cbb",
+                "labels": {
+                  "nvidia.com/dynamo-component-type": "worker",
+                  "nvidia.com/dynamo-discovery-backend": "etcd"
+                },
+                "ownerReferences": [
+                  {
+                    "apiVersion": "nvidia.com/v1alpha1",
+                    "kind": "DynamoGraphDeployment",
+                    "name": "dynamographdeployment-cda0acdae239",
+                    "uid": "uid-558fdf6b5741",
+                    "controller": true
+                  }
+                ]
+              },
+              "spec": {
+                "nodeName": "node-61f0b3480133",
+                "containers": [
+                  {
+                    "name": "worker",
+                    "image": "nvcr.io/nvidia/ai-dynamo/vllm-runtime:0.5.0",
+                    "args": [
+                      "python3",
+                      "-m",
+                      "dynamo.vllm",
+                      "--model",
+                      "Qwen/Qwen3-32B",
+                      "--tensor-parallel-size=4"
+                    ],
+                    "env": [
+                      {
+                        "name": "DYN_KV_TRANSFER_BACKEND",
+                        "value": "nixl"
+                      },
+                      {
+                        "name": "DYN_NAMESPACE",
+                        "value": "REDACTED_VALUE.3fe6ba9a4863"
+                      },
+                      {
+                        "name": "DYN_NATS_SERVER",
+                        "value": "nats://service-8bb2085ad04f.ns-e9a3e681916c.svc.cluster.local:4222"
+                      },
+                      {
+                        "name": "NCCL_DEBUG",
+                        "value": "WARN"
+                      }
+                    ],
+                    "resources": {
+                      "requests": {
+                        "nvidia.com/gpu": "4"
+                      }
+                    }
+                  }
+                ]
+              },
+              "status": {
+                "phase": "Running",
+                "conditions": [
+                  {
+                    "type": "Ready",
+                    "status": "True"
+                  }
+                ],
+                "containerStatuses": [
+                  {
+                    "name": "worker",
+                    "ready": true,
+                    "restartCount": 0,
+                    "image": "nvcr.io/nvidia/ai-dynamo/vllm-runtime:0.5.0",
+                    "imageID": "nvcr.io/nvidia/ai-dynamo/vllm-runtime@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Service",
+              "metadata": {
+                "name": "service-8bb2085ad04f",
+                "namespace": "ns-e9a3e681916c",
+                "uid": "uid-9c7cc835e71b"
+              },
+              "spec": {
+                "selector": {
+                  "app.kubernetes.io/name": "nats"
+                },
+                "ports": [
+                  {
+                    "name": "client",
+                    "port": 4222
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "ADDED",
+            "object": {
+              "apiVersion": "v1",
+              "kind": "Node",
+              "metadata": {
+                "name": "node-61f0b3480133",
+                "uid": "uid-e27832ff8721",
+                "labels": {
+                  "kubernetes.io/arch": "amd64",
+                  "kubernetes.io/os": "linux",
+                  "kubernetes.io/hostname": "node-61f0b3480133",
+                  "node.kubernetes.io/instance-type": "a4-highgpu-8g",
+                  "cloud.google.com/gke-accelerator": "nvidia-b200"
+                }
+              },
+              "status": {
+                "capacity": {
+                  "nvidia.com/gpu": "8"
+                },
+                "nodeInfo": {
+                  "architecture": "amd64",
+                  "containerRuntimeVersion": "containerd://1.7.22",
+                  "kernelVersion": "6.6.72+",
+                  "kubeletVersion": "v1.32.2-gke.1297000",
+                  "operatingSystem": "linux",
+                  "osImage": "Container-Optimized OS from Google"
+                }
+              }
+            }
+          }
+        ],
+        "reads": []
+      }
+    ]
+  },
+  "out_of_band": []
+}

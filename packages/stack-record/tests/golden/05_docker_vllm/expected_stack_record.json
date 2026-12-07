@@ -1,0 +1,236 @@
+{
+  "kind": "stack-record",
+  "version": "0.3",
+  "run": {
+    "uid": "sr-golden-05_docker_vllm",
+    "eid": "exp-05_docker_vllm",
+    "cid": "cid-d35a7e0ab29f",
+    "time": {
+      "start": "2026-12-07T12:00:00Z",
+      "end": "2026-12-07T12:00:00Z"
+    }
+  },
+  "producer": {
+    "name": "stack-record",
+    "version": "0.4.0"
+  },
+  "stack_hash": "sha256:a9ef975c455c387a218fa30ed475ae1835a9f85664a8ffcfb1ab47b46d49138b",
+  "anonymized": true,
+  "scrub_policy": {
+    "version": "0.3",
+    "digest": "sha256:f41029a2661006b89a8f10359141dc8d3b3c407c408e46251c191d5fc158dde0"
+  },
+  "docker": {
+    "targets": [
+      {
+        "id": "docker_container_id-abedb85a8451",
+        "name": "docker_container_name-51dba404589b",
+        "image": "vllm/vllm-openai:v0.11.0"
+      }
+    ],
+    "observations": [
+      {
+        "time": "2026-12-07T12:00:00Z",
+        "version": {
+          "Server": {
+            "Platform": {
+              "Name": "Docker Engine - Community"
+            },
+            "Version": "28.1.0",
+            "ApiVersion": "1.49"
+          }
+        },
+        "info": {
+          "ID": "docker_host_id-6c7a58f55e4d",
+          "Name": "hostname-f344bb433e46",
+          "ServerVersion": "28.1.0",
+          "KernelVersion": "6.8.0-1018-gcp",
+          "OperatingSystem": "Ubuntu 24.04.1 LTS",
+          "OSType": "linux",
+          "Architecture": "x86_64",
+          "NCPU": 208,
+          "MemTotal": 1998249123840,
+          "DefaultRuntime": "nvidia",
+          "Runtimes": {
+            "nvidia": {
+              "path": "nvidia-container-runtime"
+            },
+            "runc": {
+              "path": "runc"
+            }
+          },
+          "DockerRootDir": "docker_root_dir-c834c57e3f9e"
+        },
+        "containers": [
+          {
+            "Id": "docker_container_id-abedb85a8451",
+            "Created": "2026-12-07T09:50:00.000000000Z",
+            "Name": "/docker_container_name-51dba404589b",
+            "Image": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "Args": [
+              "serve",
+              "Qwen/Qwen3-32B",
+              "--tensor-parallel-size=8",
+              "--max-model-len=32768",
+              "--gpu-memory-utilization=0.92",
+              "--kv-cache-dtype=fp8",
+              "--block-size=16"
+            ],
+            "State": {
+              "Status": "running",
+              "Running": true,
+              "Pid": 42191,
+              "Restarting": false,
+              "OOMKilled": false
+            },
+            "Config": {
+              "Hostname": "hostname-c50ebc3d1585",
+              "Image": "vllm/vllm-openai:v0.11.0",
+              "Entrypoint": [
+                "vllm"
+              ],
+              "Cmd": [
+                "serve",
+                "Qwen/Qwen3-32B",
+                "--tensor-parallel-size=8",
+                "--max-model-len=32768",
+                "--gpu-memory-utilization=0.92",
+                "--kv-cache-dtype=fp8",
+                "--block-size=16"
+              ],
+              "Env": [
+                "VLLM_USE_V1=1",
+                "VLLM_ATTENTION_BACKEND=FLASHINFER",
+                "NCCL_DEBUG=WARN",
+                "TORCH_COMPILE_DISABLE=0",
+                "FLASHINFER_WORKSPACE_SIZE=4294967296",
+                "HF_TOKEN=<REDACTED_SECRET>",
+                "VLLM_HOST_IP=env:VLLM_HOST_IP-eb524cc43ab5",
+                "INTERNAL_OWNER=env:INTERNAL_OWNER-c3c4d516ded5"
+              ],
+              "Labels": {
+                "org.opencontainers.image.title": "vllm-openai",
+                "org.opencontainers.image.version": "v0.11.0",
+                "com.nvidia.cuda.version": "12.8.1",
+                "REDACTED_KEY.b0b18cf9397a": "REDACTED_VALUE.14a73aa7376e"
+              }
+            },
+            "HostConfig": {
+              "Binds": [
+                "mount_source-76c96cfe8ecb:/root/.cache/huggingface:rw"
+              ],
+              "NetworkMode": "bridge",
+              "IpcMode": "host",
+              "ShmSize": 68719476736,
+              "Ulimits": [
+                {
+                  "Name": "memlock",
+                  "Soft": -1,
+                  "Hard": -1
+                }
+              ],
+              "DeviceRequests": [
+                {
+                  "Driver": "nvidia",
+                  "Count": -1,
+                  "Capabilities": [
+                    [
+                      "gpu"
+                    ]
+                  ]
+                }
+              ]
+            },
+            "Mounts": [
+              {
+                "Type": "bind",
+                "Source": "mount_source-76c96cfe8ecb",
+                "Destination": "/root/.cache/huggingface",
+                "RW": true
+              }
+            ],
+            "NetworkSettings": {
+              "IPAddress": "docker:IPAddress-6dc674f80a0e",
+              "Gateway": "docker:Gateway-01d90d008425",
+              "MacAddress": "docker:MacAddress-20f6dc437410",
+              "Networks": {
+                "bridge": {
+                  "IPAddress": "docker:IPAddress-6dc674f80a0e",
+                  "Gateway": "docker:Gateway-01d90d008425",
+                  "MacAddress": "docker:MacAddress-20f6dc437410"
+                }
+              }
+            }
+          }
+        ],
+        "images": [
+          {
+            "Id": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "RepoTags": [
+              "vllm/vllm-openai:v0.11.0"
+            ],
+            "RepoDigests": [
+              "vllm/vllm-openai@sha256:5555555555555555555555555555555555555555555555555555555555555555"
+            ],
+            "Architecture": "amd64",
+            "Os": "linux"
+          }
+        ],
+        "networks": [
+          {
+            "Name": "bridge",
+            "Id": "docker_network_id-b133aa343a57",
+            "Driver": "bridge",
+            "Scope": "local"
+          }
+        ],
+        "reads": [
+          {
+            "path": "/version",
+            "ok": true
+          },
+          {
+            "path": "/info",
+            "ok": true
+          },
+          {
+            "path": "/containers/json",
+            "ok": true
+          },
+          {
+            "path": "/containers/{id}/json",
+            "ok": true
+          },
+          {
+            "path": "/images/{id}/json",
+            "ok": true
+          },
+          {
+            "path": "/networks/{id}",
+            "ok": true
+          }
+        ]
+      }
+    ]
+  },
+  "out_of_band": [
+    {
+      "target": {
+        "kind": "DockerContainer",
+        "id": "id-83f1d5ffee7a",
+        "name": "name-40806d4d2b53",
+        "image": "vllm/vllm-openai:v0.11.0"
+      },
+      "request": {
+        "method": "GET",
+        "path": "/server_info"
+      },
+      "response": {
+        "engine": "vllm",
+        "version": "0.11.0",
+        "model": "Qwen/Qwen3-32B",
+        "revision": "9216db5781bf21249d130ec9da846c4624c16137"
+      }
+    }
+  ]
+}

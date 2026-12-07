@@ -1,0 +1,264 @@
+# Golden Example 02: Disaggregated llm-d Prefill/Decode + Endpoint Picker (EPP)
+# Target: InferencePool/llmd-prod/qwen3-pool
+# Demonstrates: target-rooted graph traversal across Gateway -> HTTPRoute -> InferencePool
+# -> EPP Service/Pod/EndpointPickerConfig + distinct Prefill and Decode Pods, while
+# excluding an unrelated noisy-neighbor Deployment in the same namespace.
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gke-prod-h100-pool-01
+  uid: uid-node-pd-01
+  labels:
+    kubernetes.io/arch: amd64
+    kubernetes.io/os: linux
+    kubernetes.io/hostname: gke-prod-h100-pool-01
+    node.kubernetes.io/instance-type: a3-highgpu-8g
+    cloud.google.com/gke-accelerator: nvidia-h100-80gb
+status:
+  capacity:
+    nvidia.com/gpu: "8"
+  nodeInfo:
+    architecture: amd64
+    containerRuntimeVersion: containerd://1.7.22
+    kernelVersion: 6.1.100+
+    kubeletVersion: v1.32.2-gke.1297000
+    operatingSystem: linux
+    osImage: Container-Optimized OS from Google
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: llmd-gw
+  namespace: llmd-prod
+  uid: uid-gw-pd-01
+spec:
+  gatewayClassName: gke-l7-rilb
+  listeners:
+    - name: http
+      hostname: qwen3.bench.internal
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: qwen3-route
+  namespace: llmd-prod
+  uid: uid-route-pd-01
+spec:
+  parentRefs:
+    - name: llmd-gw
+      namespace: llmd-prod
+  hostnames:
+    - qwen3.bench.internal
+  rules:
+    - backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: qwen3-pool
+          namespace: llmd-prod
+---
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: qwen3-pool
+  namespace: llmd-prod
+  uid: uid-pool-pd-01
+spec:
+  selector:
+    matchLabels:
+      llm-d.ai/model: qwen3-32b
+  endpointPickerRef:
+    name: qwen3-epp-svc
+    port:
+      number: 9002
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen3-epp-svc
+  namespace: llmd-prod
+  uid: uid-eppsvc-pd-01
+spec:
+  selector:
+    app.kubernetes.io/name: qwen3-epp
+  ports:
+    - name: grpc
+      port: 9002
+      targetPort: 9002
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen3-epp-config
+  namespace: llmd-prod
+  uid: uid-eppcm-pd-01
+data:
+  epp.yaml: |
+    # internal comment by alice@example.com
+    apiVersion: inference.networking.x-k8s.io/v1alpha1
+    kind: EndpointPickerConfig
+    plugins:
+      - type: prefix-cache-scorer
+      - type: pd-profile-handler
+    schedulingProfiles:
+      - name: prefill
+        plugins:
+          - pluginRef: prefix-cache-scorer
+            weight: 3
+      - name: decode
+        plugins:
+          - pluginRef: prefix-cache-scorer
+            weight: 2
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen3-epp-0
+  namespace: llmd-prod
+  uid: uid-epp-pod-01
+  labels:
+    app.kubernetes.io/name: qwen3-epp
+    llm-d.ai/component: epp
+spec:
+  nodeName: gke-prod-h100-pool-01
+  containers:
+    - name: epp
+      image: ghcr.io/llm-d/llm-d-inference-scheduler:v0.5.0
+      args:
+        - --pool-name=qwen3-pool
+        - --pool-namespace=llmd-prod
+        - --config-file=/etc/epp/epp.yaml
+      volumeMounts:
+        - name: epp-cfg
+          mountPath: /etc/epp
+  volumes:
+    - name: epp-cfg
+      configMap:
+        name: qwen3-epp-config
+status:
+  phase: Running
+  conditions:
+    - type: Ready
+      status: "True"
+  containerStatuses:
+    - name: epp
+      ready: true
+      restartCount: 0
+      image: ghcr.io/llm-d/llm-d-inference-scheduler:v0.5.0
+      imageID: ghcr.io/llm-d/llm-d-inference-scheduler@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen3-prefill-0
+  namespace: llmd-prod
+  uid: uid-prefill-pod-01
+  labels:
+    llm-d.ai/model: qwen3-32b
+    llm-d.ai/role: prefill
+spec:
+  nodeName: gke-prod-h100-pool-01
+  containers:
+    - name: vllm
+      image: docker.io/vllm/vllm-openai:v0.11.0
+      args:
+        - serve
+        - Qwen/Qwen3-32B
+        - --tensor-parallel-size=4
+        - --gpu-memory-utilization=0.85
+        - --kv-cache-dtype=auto
+        - --block-size=32
+        - --kv-transfer-config
+        - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+      env:
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: TORCH_CUDA_ARCH_LIST
+          value: "9.0"
+      resources:
+        requests:
+          nvidia.com/gpu: "4"
+status:
+  phase: Running
+  conditions:
+    - type: Ready
+      status: "True"
+  containerStatuses:
+    - name: vllm
+      ready: true
+      restartCount: 0
+      image: docker.io/vllm/vllm-openai:v0.11.0
+      imageID: docker.io/vllm/vllm-openai@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen3-decode-0
+  namespace: llmd-prod
+  uid: uid-decode-pod-01
+  labels:
+    llm-d.ai/model: qwen3-32b
+    llm-d.ai/role: decode
+spec:
+  nodeName: gke-prod-h100-pool-01
+  containers:
+    - name: vllm
+      image: docker.io/vllm/vllm-openai:v0.11.0
+      args:
+        - serve
+        - Qwen/Qwen3-32B
+        - --tensor-parallel-size=4
+        - --gpu-memory-utilization=0.92
+        - --kv-cache-dtype=fp8
+        - --block-size=16
+        - --kv-transfer-config
+        - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+      env:
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: FLASHINFER_WORKSPACE_SIZE
+          value: "4294967296"
+        - name: VLLM_HOST_IP
+          value: 10.200.1.99
+      resources:
+        requests:
+          nvidia.com/gpu: "4"
+status:
+  phase: Running
+  conditions:
+    - type: Ready
+      status: "True"
+  containerStatuses:
+    - name: vllm
+      ready: true
+      restartCount: 0
+      image: docker.io/vllm/vllm-openai:v0.11.0
+      imageID: docker.io/vllm/vllm-openai@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+---
+# Unrelated neighbor in the SAME namespace: excluded by target_ref capture.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: unrelated-neighbor-0
+  namespace: llmd-prod
+  uid: uid-neighbor-pod-01
+  labels:
+    app: unrelated-neighbor
+spec:
+  nodeName: gke-prod-h100-pool-01
+  containers:
+    - name: app
+      image: docker.io/library/busybox:1.36
+      args: ["sleep", "3600"]
+status:
+  phase: Running
+  conditions:
+    - type: Ready
+      status: "True"
+  containerStatuses:
+    - name: app
+      ready: true
+      restartCount: 0
+      image: docker.io/library/busybox:1.36
+      imageID: docker.io/library/busybox@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd

@@ -1,0 +1,102 @@
+# Golden Example 03: NVIDIA Dynamo disaggregated serving stack
+# Demonstrates: cross-stack CRD neutrality (DynamoGraphDeployment), DYN_NAMESPACE
+# identity redaction, and label-by-label Kubernetes DNS pseudonymization for NATS/etcd.
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gke-dynamo-b200-node-01
+  uid: uid-node-dyn-01
+  labels:
+    kubernetes.io/arch: amd64
+    kubernetes.io/os: linux
+    kubernetes.io/hostname: gke-dynamo-b200-node-01
+    node.kubernetes.io/instance-type: a4-highgpu-8g
+    cloud.google.com/gke-accelerator: nvidia-b200
+status:
+  capacity:
+    nvidia.com/gpu: "8"
+  nodeInfo:
+    architecture: amd64
+    containerRuntimeVersion: containerd://1.7.22
+    kernelVersion: 6.6.72+
+    kubeletVersion: v1.32.2-gke.1297000
+    operatingSystem: linux
+    osImage: Container-Optimized OS from Google
+---
+apiVersion: nvidia.com/v1alpha1
+kind: DynamoGraphDeployment
+metadata:
+  name: dynamo-qwen3-disagg
+  namespace: dynamo-bench
+  uid: uid-dgd-01
+spec:
+  services:
+    Frontend:
+      replicas: 1
+    VllmWorker:
+      replicas: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dynamo-nats
+  namespace: dynamo-bench
+  uid: uid-svc-nats-01
+spec:
+  selector:
+    app.kubernetes.io/name: nats
+  ports:
+    - name: client
+      port: 4222
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dynamo-vllm-worker-0
+  namespace: dynamo-bench
+  uid: uid-pod-dyn-01
+  labels:
+    nvidia.com/dynamo-component-type: worker
+    nvidia.com/dynamo-discovery-backend: etcd
+  ownerReferences:
+    - apiVersion: nvidia.com/v1alpha1
+      kind: DynamoGraphDeployment
+      name: dynamo-qwen3-disagg
+      uid: uid-dgd-01
+      controller: true
+spec:
+  nodeName: gke-dynamo-b200-node-01
+  containers:
+    - name: worker
+      image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:0.5.0
+      args:
+        - python3
+        - -m
+        - dynamo.vllm
+        - --model
+        - Qwen/Qwen3-32B
+        - --tensor-parallel-size=4
+      env:
+        - name: DYN_KV_TRANSFER_BACKEND
+          value: nixl
+        - name: DYN_NAMESPACE
+          value: dynamo-bench-private
+        - name: DYN_NATS_SERVER
+          value: nats://dynamo-nats.dynamo-bench.svc.cluster.local:4222
+        - name: NCCL_DEBUG
+          value: WARN
+      resources:
+        requests:
+          nvidia.com/gpu: "4"
+status:
+  phase: Running
+  conditions:
+    - type: Ready
+      status: "True"
+  containerStatuses:
+    - name: worker
+      ready: true
+      restartCount: 0
+      image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:0.5.0
+      imageID: nvcr.io/nvidia/ai-dynamo/vllm-runtime@sha256:2222222222222222222222222222222222222222222222222222222222222222

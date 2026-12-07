@@ -1,0 +1,138 @@
+# Golden Example 01: Single-node vLLM deployment on Kubernetes
+# Demonstrates: verbatim CLI args, shell-referenced $VAR env retention, allowlisted
+# runtime env vars, secret/identity redaction, and H100 Node hardware capture.
+---
+apiVersion: v1
+kind: Node
+metadata:
+  name: gke-bench-h100-node-01
+  uid: uid-node-h100-01
+  labels:
+    kubernetes.io/arch: amd64
+    kubernetes.io/os: linux
+    kubernetes.io/hostname: gke-bench-h100-node-01
+    topology.kubernetes.io/zone: us-central1-a
+    node.kubernetes.io/instance-type: a3-highgpu-8g
+    cloud.google.com/gke-accelerator: nvidia-h100-80gb
+    internal.example.com/owner: alice@example.com
+spec:
+  providerID: gce://proj-bench-dev/us-central1-a/gke-bench-h100-node-01
+status:
+  capacity:
+    nvidia.com/gpu: "8"
+  nodeInfo:
+    architecture: amd64
+    containerRuntimeVersion: containerd://1.7.22
+    kernelVersion: 6.1.100+
+    kubeletVersion: v1.32.2-gke.1297000
+    operatingSystem: linux
+    osImage: Container-Optimized OS from Google
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hf-credentials
+  namespace: bench-single-vllm
+  uid: uid-secret-hf-01
+type: Opaque
+stringData:
+  HF_TOKEN: hf_secretTokenMustNeverAppear12345
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-qwen3-svc
+  namespace: bench-single-vllm
+  uid: uid-svc-vllm-01
+spec:
+  clusterIP: 10.96.10.20
+  selector:
+    app.kubernetes.io/name: vllm-qwen3
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-qwen3
+  namespace: bench-single-vllm
+  uid: uid-dep-vllm-01
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vllm-qwen3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vllm-qwen3
+    spec:
+      containers:
+        - name: vllm
+          image: docker.io/vllm/vllm-openai:v0.11.0
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vllm-qwen3-7b9d4-abc12
+  namespace: bench-single-vllm
+  uid: uid-pod-vllm-01
+  labels:
+    app.kubernetes.io/name: vllm-qwen3
+  ownerReferences:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: vllm-qwen3
+      uid: uid-dep-vllm-01
+      controller: true
+spec:
+  nodeName: gke-bench-h100-node-01
+  containers:
+    - name: vllm
+      image: docker.io/vllm/vllm-openai:v0.11.0
+      command: ["/bin/bash", "-c"]
+      args:
+        - "exec vllm serve $MODEL --tensor-parallel-size $TP --max-model-len ${MAX_MODEL_LEN} --gpu-memory-utilization $GPU_MEM_UTIL --kv-cache-dtype=fp8 --block-size=16 --api-key $API_KEY"
+      env:
+        - name: MODEL
+          value: Qwen/Qwen3-32B
+        - name: TP
+          value: "8"
+        - name: MAX_MODEL_LEN
+          value: "32768"
+        - name: GPU_MEM_UTIL
+          value: "0.92"
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: VLLM_ATTENTION_BACKEND
+          value: FLASHINFER
+        - name: TORCH_COMPILE_DISABLE
+          value: "0"
+        - name: FLASHINFER_WORKSPACE_SIZE
+          value: "4294967296"
+        - name: VLLM_HOST_IP
+          value: 10.200.0.15
+        - name: API_KEY
+          value: sk-secret-must-redact-99999
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-credentials
+              key: HF_TOKEN
+      resources:
+        requests:
+          nvidia.com/gpu: "8"
+status:
+  phase: Running
+  podIP: 10.200.0.15
+  conditions:
+    - type: Ready
+      status: "True"
+  containerStatuses:
+    - name: vllm
+      ready: true
+      restartCount: 0
+      image: docker.io/vllm/vllm-openai:v0.11.0
+      imageID: docker.io/vllm/vllm-openai@sha256:1111111111111111111111111111111111111111111111111111111111111111
