@@ -299,3 +299,68 @@ def test_sample_lengths_rejects_int64_overflow_and_accepts_in_range() -> None:
         sample_lengths("10**19 * Binomial(1, 1/2)", 20, np.random.default_rng(0))
     max_safe = sample_lengths("2**63 - 1024", 2, np.random.default_rng(0))
     np.testing.assert_array_equal(max_safe, np.full(2, (1 << 63) - 1024, dtype=np.int_))
+
+
+# compile_legacy_distribution enforces mean < min on IO normal blocks, falls back for non-IO types
+# (poisson, skew_normal) when io=True, clamps and rounds degenerate std_dev=0 non-fixed blocks, and
+# collapses point non-IO uniforms (min == max) to a bare integer.
+def test_compile_legacy_distribution_edge_cases() -> None:
+    with pytest.raises(ValueError, match="Mean cannot be outside"):
+        compile_legacy_distribution(
+            Distribution(type=DistributionType.NORMAL, min=10, max=100, mean=5, std_dev=5),
+            integer=True,
+            io=True,
+        )
+
+    assert (
+        compile_legacy_distribution(Distribution(type=DistributionType.POISSON, min=1, max=20, mean=5), integer=True, io=True)
+        == "Min(Max(Poisson(5), 1), 20)"
+    )
+    skew_expr = compile_legacy_distribution(
+        Distribution(type=DistributionType.SKEW_NORMAL, min=10, max=200, mean=50, std_dev=10, skew=2.0),
+        integer=True,
+        io=True,
+    )
+    assert isinstance(skew_expr, str) and "Abs(Normal(0, 1))" in skew_expr
+
+    # Non-fixed zero-spread blocks round fractional means (unlike FIXED which truncates) and clamp to [min, max].
+    assert (
+        compile_legacy_distribution(
+            Distribution(type=DistributionType.NORMAL, min=1, max=100, mean=50.7, std_dev=0),
+            integer=True,
+            io=False,
+        )
+        == 51
+    )
+    assert (
+        compile_legacy_distribution(
+            Distribution(type=DistributionType.NORMAL, min=0, max=10, mean=0.8, std_dev=0),
+            integer=True,
+            io=False,
+        )
+        == 1
+    )
+    assert (
+        compile_legacy_distribution(
+            Distribution(type=DistributionType.NORMAL, min=10, max=100, mean=5, std_dev=0),
+            integer=True,
+            io=False,
+        )
+        == 10
+    )
+    assert (
+        compile_legacy_distribution(
+            Distribution(type=DistributionType.NORMAL, min=10, max=100, mean=150, std_dev=0),
+            integer=True,
+            io=False,
+        )
+        == 100
+    )
+    assert (
+        compile_legacy_distribution(
+            Distribution(type=DistributionType.UNIFORM, min=3, max=3),
+            integer=True,
+            io=False,
+        )
+        == 3
+    )

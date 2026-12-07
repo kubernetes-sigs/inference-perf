@@ -4684,3 +4684,22 @@ def test_remaining_expression_knobs_exercise_fanout_tools_and_compaction() -> No
     seg_map = dict(_principal_segments(g_compact))
     compacted = [eid for eid, types in seg_map.items() if eid != "synthN0:r0:principal" and types == []]
     assert compacted, f"expected expression-configured compaction to fire mid-session, got {seg_map}"
+
+
+# Zero tool_call_latency_sec and user_think_time_sec (as 0.0 or a legacy fixed-0 block) must stay
+# 0 ms rather than falling back to the 1 s / 10 s defaults via falsy `or`.
+@pytest.mark.parametrize("zero_spec", [0.0, {"type": "fixed", "mean": 0}])
+def test_zero_latency_and_think_time_do_not_fall_back_to_defaults(zero_spec: object) -> None:
+    cfg = _cfg(
+        turns_per_session=2,
+        tool_loop_depth=2,
+        tool_call_latency_sec=zero_spec,
+        user_think_time_sec=zero_spec,
+    )
+    g = build_graph_for_session(cfg, GENERIC_THEME, _word_tok(), session_index=0)
+    tool_turns = [ev for eid, ev in g.events.items() if ":t" in eid]
+    followup_principals = [ev for eid, ev in g.events.items() if eid.endswith(":principal") and ":r0:" not in eid]
+    assert tool_turns
+    assert followup_principals
+    assert all(ev.wait_ms == 0 for ev in tool_turns)
+    assert all(ev.wait_ms == 0 for ev in followup_principals)

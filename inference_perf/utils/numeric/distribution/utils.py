@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from math import log, log1p, sqrt
+from math import floor, log, log1p, sqrt
 from typing import TYPE_CHECKING, Literal, Optional, Union, cast, overload
 
 import numpy as np
@@ -94,9 +94,9 @@ def _distribution_key_to_expression(
         return f"LogNormal({mu!r}, {sqrt(sigma_sq)!r})"
 
     if dist_type == DistributionType.UNIFORM:
-        high = max_val + int(integer)
-        if min_val == high:
+        if min_val == max_val:
             return _num(min_val)
+        high = max_val + int(integer)
         return f"Uniform({_num(min_val)}, {_num(high)})"
 
     if dist_type == DistributionType.POISSON:
@@ -209,7 +209,10 @@ def compile_legacy_distribution(config: "Distribution", *, integer: bool = True,
 
     expression = _compile_expression(core)
     if expression.is_constant:
-        return constant(min(max(float(expression.sample()), config.min), config.max))
+        clamped = min(max(float(expression.sample()), config.min), config.max)
+        # Non-fixed zero-spread blocks rounded via np.round in the legacy samplers,
+        # matching floor(... + 1/2) when std_dev > 0; only FIXED truncates via int().
+        return floor(clamped + 0.5) if integer else float(clamped)
 
     bounds = expression.bounds
     lo, hi = bounds if bounds is not None else (float("-inf"), float("inf"))

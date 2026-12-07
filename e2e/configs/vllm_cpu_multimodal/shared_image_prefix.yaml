@@ -18,10 +18,10 @@ data:
   shared_prefix:
     num_groups: 2
     num_prompts_per_group: 3
-    system_prompt_len: { type: fixed, min: 32, max: 32, mean: 32 }
+    system_prompt_len: 32
     multimodal:
       image:
-        count: { type: fixed, min: 1, max: 1, mean: 1 }
+        count: 1
         insertion_point: 0.0
         resolutions:
         - resolution: { width: 64, height: 64 }

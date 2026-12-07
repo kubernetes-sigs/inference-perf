@@ -320,3 +320,7 @@ def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path)
     assert cfg_num.data.multimodal is not None and cfg_num.data.multimodal.image is not None
     assert cfg_num.data.multimodal.image.insertion_point == "0.5"
     assert sample_insertion_point(cfg_num.data.multimodal.image.insertion_point, np.random.default_rng(0)) == 0.5
+
+    # Non-optional LengthValue (field.metadata path in add_pydantic_args) also exposes nested legacy flags.
+    sp_nested = unflatten_dict(vars(parser.parse_args(["--data.shared_prefix.question_len.mean", "128"])))
+    assert sp_nested == {"data": {"shared_prefix": {"question_len": {"mean": 128.0}}}}

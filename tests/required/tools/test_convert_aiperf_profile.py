@@ -885,3 +885,14 @@ def test_extra_inputs_usage_error_names_the_position() -> None:
     message = str(exc_info.value)
     assert "--extra-inputs #1" in message
     assert "oops-no-colon" not in message
+
+
+# Fractional --osl in [0.5, 1.0) rounds to fixed length 1 when stddev == 0, while refusing when stddev > 0.
+def test_fractional_sub_one_osl_distinguishes_zero_and_positive_stddev() -> None:
+    fixed = convert(["--model", "m", "--endpoint-type", "completions", "--isl", "10", "--osl", "0.6"])
+    assert fixed.config is not None
+    assert fixed.config.data.output_distribution == 1
+
+    varying = convert(["--model", "m", "--endpoint-type", "completions", "--isl", "10", "--osl", "0.6", "--osl-stddev", "2"])
+    assert varying.config is None
+    assert any("--osl:" in item and "below 1" in item for item in varying.refusals), varying.refusals

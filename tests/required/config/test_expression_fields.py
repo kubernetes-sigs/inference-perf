@@ -231,3 +231,58 @@ def test_expression_config_json_and_pickle_roundtrip() -> None:
     via_pickle = pickle.loads(pickle.dumps(cfg))
     assert via_json == cfg
     assert via_pickle == cfg
+
+
+# String data.type "random" stays on the sampling path (preserving Normal compilation and
+# mean-in-bounds checks), while dataset types accept min=0 max-only filters and min==max point filters.
+def test_dataset_filter_and_random_string_type_legacy_blocks() -> None:
+    random_cfg = DataConfig.model_validate(
+        {
+            "type": "random",
+            "input_distribution": {"type": "normal", "min": 10, "max": 100, "mean": 50, "std_dev": 10},
+        }
+    )
+    assert random_cfg.input_distribution == "floor(Min(Max(Normal(50, 10), 10), 100) + 1/2)"
+    with pytest.raises(ValidationError, match="Mean cannot be outside"):
+        DataConfig.model_validate({"type": "random", "input_distribution": {"min": 10, "max": 100, "mean": 5}})
+
+    max_only = DataConfig(type=DataGenType.ShareGPT, input_distribution={"min": 0, "max": 1024})
+    assert max_only.input_distribution == "floor(Uniform(0, 1024))"
+    assert value_bounds(max_only.input_distribution) == (0.0, 1024.0)
+
+    point_filter = DataConfig(type=DataGenType.ShareGPT, input_distribution={"min": 64, "max": 64})
+    assert point_filter.input_distribution == 64
+    assert value_bounds(point_filter.input_distribution) == (64.0, 64.0)
+
+
+# SharedPrefix rejects boolean values on question_len alongside a legacy alias, and InsertionPoint
+# rejects legacy blocks whose mean is below min (not only above max).
+def test_legacy_conflict_bool_and_insertion_point_lower_mean_bound() -> None:
+    with pytest.raises(ValidationError, match="Cannot specify both"):
+        SharedPrefix.model_validate({"question_len": True, "question_distribution": {"type": "fixed", "mean": 50}})
+    with pytest.raises(ValidationError, match=r"mean must be within \[min, max\]"):
+        ImageDatagenConfig(insertion_point={"type": "normal", "min": 0, "max": 1, "mean": -0.5, "std_dev": 0.2})
+
+
+# total_count logs an ignored warning on non-alias fields (_rewrite_legacy_block and dataset
+# filters), and rejected legacy blocks emit no deprecation warning suggesting an invalid replacement.
+def test_total_count_warnings_and_no_warning_on_rejected_legacy_block(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        DataConfig(type=DataGenType.Synthetic, input_distribution={"type": "fixed", "mean": 50, "total_count": 200})
+    assert "input_distribution.total_count is ignored" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        DataConfig(type=DataGenType.ShareGPT, input_distribution={"min": 10, "max": 100, "total_count": 200})
+    assert "input_distribution.total_count is ignored" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValidationError):
+            ImageDatagenConfig(insertion_point={"type": "normal", "min": 0, "max": 5, "mean": 0.5, "std_dev": 0.2})
+        with pytest.raises(ValidationError):
+            SharedPrefix(question_distribution={"type": "fixed", "mean": 0})
+        with pytest.raises(ValidationError):
+            DataConfig(type=DataGenType.Synthetic, input_distribution={"type": "fixed", "mean": 0})
+    assert "Replace it with" not in caplog.text
+    assert "is deprecated" not in caplog.text

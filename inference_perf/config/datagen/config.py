@@ -18,7 +18,14 @@ from typing import Optional, Union
 
 from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
 
-from inference_perf.config.common import Distribution, IOLengthValue, LengthValue, StrictBaseModel, check_whole_number
+from inference_perf.config.common import (
+    Distribution,
+    IOLengthValue,
+    LengthValue,
+    PositiveLengthValue,
+    StrictBaseModel,
+    check_whole_number,
+)
 from inference_perf.config.datagen.multimodal import SyntheticMultimodalDatagenConfig
 from inference_perf.config.datagen.replay import (
     ConversationReplayConfig,
@@ -74,12 +81,12 @@ class SharedPrefix(StrictBaseModel):
         description="Length of the shared system prompt in tokens: a fixed value or an expression string"
         " like 'floor(Uniform(256, 768))'. At least 0.",
     )
-    question_len: LengthValue = Field(
+    question_len: PositiveLengthValue = Field(
         default=50,
         description="Length of the question part in tokens: a fixed value or an expression string"
         " like 'floor(Uniform(256, 768))'. At least 1.",
     )
-    output_len: LengthValue = Field(
+    output_len: PositiveLengthValue = Field(
         default=50,
         description="Requested output length in tokens: a fixed value or an expression string"
         " like 'floor(Uniform(256, 768))'. At least 1.",
@@ -96,13 +103,13 @@ class SharedPrefix(StrictBaseModel):
 
     # Deprecated aliases: folded into question_len/output_len on load and
     # left as None, removed together with the distribution block.
-    question_distribution: Optional[LengthValue] = Field(
+    question_distribution: Optional[PositiveLengthValue] = Field(
         default=None,
         deprecated="Set 'question_len' instead.",
         description="Deprecated: set 'question_len' to an expression string instead, like 'floor(Uniform(256, 768))'."
         " At least 1.",
     )
-    output_distribution: Optional[LengthValue] = Field(
+    output_distribution: Optional[PositiveLengthValue] = Field(
         default=None,
         deprecated="Set 'output_len' instead.",
         description="Deprecated: set 'output_len' to an expression string instead, like 'floor(Uniform(256, 768))'."
@@ -153,6 +160,7 @@ class SharedPrefix(StrictBaseModel):
             if isinstance(raw_alias, (dict, Distribution)):
                 block = raw_alias if isinstance(raw_alias, Distribution) else Distribution.model_validate(raw_alias)
                 replacement: object = compile_legacy_distribution(block, integer=True, io=False)
+                check_whole_number(replacement, 1)
                 if block.total_count is not None:
                     logger.warning(
                         "%s.total_count is ignored: the number of values to pre-generate is derived from the load stages.",
@@ -160,6 +168,7 @@ class SharedPrefix(StrictBaseModel):
                     )
             else:
                 replacement = raw_alias
+                check_whole_number(replacement, 1)
             shown = f'"{replacement}"' if isinstance(replacement, str) else str(replacement)
             logger.warning(
                 "shared_prefix.%s is deprecated and will be removed in a future release. Set `%s: %s` instead.",
@@ -172,10 +181,6 @@ class SharedPrefix(StrictBaseModel):
             updated[field] = replacement
             updated[alias] = None
         return data if updated is None else updated
-
-    @model_validator(mode="after")
-    def fold_legacy_distribution_aliases(self) -> "SharedPrefix":
-        return self
 
 
 class DataConfig(StrictBaseModel):
@@ -276,6 +281,7 @@ class DataConfig(StrictBaseModel):
                 continue
             block = raw if isinstance(raw, Distribution) else Distribution.model_validate(raw)
             replacement: Union[int, str] = block.min if block.min == block.max else f"floor(Uniform({block.min}, {block.max}))"
+            check_whole_number(replacement, 0)
             shown = f'"{replacement}"' if isinstance(replacement, str) else str(replacement)
             logger.warning(
                 "%s: the distribution block is deprecated and will be removed in a future release. Replace it with `%s: %s`.",
@@ -293,25 +299,22 @@ class DataConfig(StrictBaseModel):
             updated[name] = replacement
         return data if updated is None else updated
 
-    @field_validator("input_distribution", "output_distribution", mode="after")
-    @classmethod
-    def validate_distribution_expressions(cls, value: Optional[Union[int, str]]) -> Optional[Union[int, str]]:
-        check_whole_number(value, 1)
-        return value
-
     @model_validator(mode="after")
     def validate_dataset_filter_bounds(self) -> "DataConfig":
-        # Dataset generators use input/output_distribution as token filter
-        # bounds, so for them the value has to be provably bounded on both
-        # sides; only the generators that sample lengths from the field can
-        # take an open-ended expression.
-        if self.type in (DataGenType.Synthetic, DataGenType.Random):
-            return self
+        # Synthetic and random types sample token lengths (at least 1). Dataset
+        # generators use input/output_distribution as [min, max] token filter
+        # bounds, where min == 0 is valid for a max-only filter and both bounds
+        # must be provably finite.
+        is_sampling = self.type in (DataGenType.Synthetic, DataGenType.Random)
+        minimum = 1 if is_sampling else 0
         from inference_perf.utils.numeric.distribution import value_bounds
 
         for name in ("input_distribution", "output_distribution"):
             value = getattr(self, name)
             if value is None:
+                continue
+            check_whole_number(value, minimum)
+            if is_sampling:
                 continue
             low, high = value_bounds(value)
             if math.isinf(low) or math.isinf(high):

@@ -147,21 +147,26 @@ class LegacyDistributionBlock:
     """
 
     integer: bool
-    io: bool = False
 
 
 def _rewrite_legacy_block(
-    *, integer: bool, io: bool = False, mean_in_bounds: bool = False
+    *,
+    integer: bool,
+    io: bool = False,
+    mean_in_bounds: bool = False,
+    validate: Optional[Callable[[Union[int, float, str]], object]] = None,
 ) -> Callable[[object, ValidationInfo], object]:
     """A before-validator that turns a legacy distribution block into its expression value.
 
     A dict (from YAML or the nested CLI flags) or a Distribution instance is
     compiled through :func:`compile_legacy_distribution` and replaced by the
     result, so the model only ever holds a number or an expression string.
-    The warning shows the author the exact replacement to paste. With
-    ``mean_in_bounds`` a block whose mean falls outside its own ``[min, max]``
-    is rejected, as insertion_point always did, instead of compiling to a value
-    that would clamp every draw onto one bound.
+    The warning shows the author the exact replacement to paste, emitted only
+    after ``validate`` accepts the compiled value so rejected blocks never
+    suggest an invalid replacement. With ``mean_in_bounds`` a block whose mean
+    falls outside its own ``[min, max]`` is rejected, as insertion_point always
+    did, instead of compiling to a value that would clamp every draw onto one
+    bound.
     """
 
     def rewrite(value: object, info: ValidationInfo) -> object:
@@ -173,6 +178,8 @@ def _rewrite_legacy_block(
         if mean_in_bounds and block.type != DistributionType.UNIFORM and not block.min <= block.mean <= block.max:
             raise ValueError(f"{info.field_name} distribution mean must be within [min, max].")
         replacement = compile_legacy_distribution(block, integer=integer, io=io)
+        if validate is not None:
+            validate(replacement)
         field = info.field_name or "value"
         shown = f'"{replacement}"' if isinstance(replacement, str) else str(replacement)
         logger.warning(
@@ -191,12 +198,18 @@ def _rewrite_legacy_block(
     return rewrite
 
 
-# A whole-number config value (token lengths, counts): a bare int or an
-# expression string. A legacy distribution block is rewritten on load. Each
-# field checks the value against its own range with check_whole_number.
+# A whole-number config value (token lengths, counts) of at least 0: a bare int
+# or an expression string. A legacy distribution block is rewritten on load.
 LengthValue = Annotated[
     Union[int, str],
-    BeforeValidator(_rewrite_legacy_block(integer=True, io=False)),
+    BeforeValidator(_rewrite_legacy_block(integer=True, io=False, validate=lambda v: check_whole_number(v, 0))),
+    LegacyDistributionBlock(integer=True),
+]
+
+# A whole-number config value of at least 1.
+PositiveLengthValue = Annotated[
+    Union[int, str],
+    BeforeValidator(_rewrite_legacy_block(integer=True, io=False, validate=lambda v: check_whole_number(v, 1))),
     LegacyDistributionBlock(integer=True),
 ]
 
@@ -205,15 +218,15 @@ LengthValue = Annotated[
 # these two fields, which differ from every other field's.
 IOLengthValue = Annotated[
     Union[int, str],
-    BeforeValidator(_rewrite_legacy_block(integer=True, io=True)),
-    LegacyDistributionBlock(integer=True, io=True),
+    BeforeValidator(_rewrite_legacy_block(integer=True, io=True, validate=lambda v: check_whole_number(v, 1))),
+    LegacyDistributionBlock(integer=True),
 ]
 
 # A fractional config value (seconds): a bare number or an expression string,
 # checked with check_seconds.
 ScalarValue = Annotated[
     Union[float, str],
-    BeforeValidator(_rewrite_legacy_block(integer=False, io=False)),
+    BeforeValidator(_rewrite_legacy_block(integer=False, io=False, validate=check_seconds)),
     LegacyDistributionBlock(integer=False),
 ]
 
@@ -233,7 +246,7 @@ def _validate_insertion_point(value: Optional[Union[float, str]]) -> Optional[Un
 
 InsertionPoint = Annotated[
     Optional[Union[float, str]],
-    BeforeValidator(_rewrite_legacy_block(integer=False, mean_in_bounds=True)),
+    BeforeValidator(_rewrite_legacy_block(integer=False, mean_in_bounds=True, validate=_validate_insertion_point)),
     AfterValidator(_validate_insertion_point),
     LegacyDistributionBlock(integer=False),
 ]

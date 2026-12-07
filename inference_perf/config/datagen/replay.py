@@ -16,7 +16,14 @@ from typing import Any, Dict, List, Literal, Optional, Union, cast
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from inference_perf.config.common import LengthValue, ScalarValue, StrictBaseModel, check_seconds, check_whole_number
+from inference_perf.config.common import (
+    LengthValue,
+    PositiveLengthValue,
+    ScalarValue,
+    StrictBaseModel,
+    check_seconds,
+    check_whole_number,
+)
 
 # Sentinel for "do not clamp inter-event waits". The replay runtime clamps with
 # ``min(event.wait_ms, max_wait_ms)``, so disabling a cap means raising that
@@ -146,11 +153,15 @@ class ConversationReplayConfig(StrictBaseModel):
     dynamic_system_prompt_len: Optional[LengthValue] = Field(
         None, description="Per-conversation dynamic system prompt length distribution. At least 0."
     )
-    turns_per_conversation: Optional[LengthValue] = Field(
+    turns_per_conversation: Optional[PositiveLengthValue] = Field(
         None, description="Number of turns per conversation distribution. At least 1."
     )
-    input_tokens_per_turn: Optional[LengthValue] = Field(None, description="Input tokens per turn distribution. At least 1.")
-    output_tokens_per_turn: Optional[LengthValue] = Field(None, description="Output tokens per turn distribution. At least 1.")
+    input_tokens_per_turn: Optional[PositiveLengthValue] = Field(
+        None, description="Input tokens per turn distribution. At least 1."
+    )
+    output_tokens_per_turn: Optional[PositiveLengthValue] = Field(
+        None, description="Output tokens per turn distribution. At least 1."
+    )
     tool_call_latency_sec: Optional[ScalarValue] = Field(
         None,
         description=(
@@ -572,7 +583,7 @@ class ContextCompactionConfig(BaseModel):
     Both fields are required when the block is present.
     """
 
-    trigger_tokens: LengthValue = Field(
+    trigger_tokens: PositiveLengthValue = Field(
         ...,
         description=(
             "When a round's accumulated principal input (message content + advertised tool "
@@ -580,7 +591,7 @@ class ContextCompactionConfig(BaseModel):
             "summary block replacing the grown transcript. Sampled per session. At least 1."
         ),
     )
-    target_tokens: LengthValue = Field(
+    target_tokens: PositiveLengthValue = Field(
         ...,
         description=(
             "Size (tokens) of the summary block that replaces the transcript on compaction. "
@@ -611,11 +622,13 @@ class SyntheticAgenticConfig(SessionReplayConfig):
     # Required: load volume + per-turn token sizing (these drive the load, so the user
     # must choose them; there is no neutral default token profile).
     num_sessions: int = Field(..., gt=0, description="Number of sessions (load volume)")
-    input_tokens_per_turn: LengthValue = Field(..., description="per-turn input tokens. At least 1.")
-    output_tokens_per_turn: LengthValue = Field(..., description="per-turn output tokens (plain-text turns). At least 1.")
+    input_tokens_per_turn: PositiveLengthValue = Field(..., description="per-turn input tokens. At least 1.")
+    output_tokens_per_turn: PositiveLengthValue = Field(
+        ..., description="per-turn output tokens (plain-text turns). At least 1."
+    )
 
     # Structural/content shape: sensible defaults, override to shape the workload.
-    turns_per_session: LengthValue = Field(
+    turns_per_session: PositiveLengthValue = Field(
         default=1,
         description="N user turns to the root agent (each triggers one agent run); default 1 = autonomous single-turn. At least 1.",
     )

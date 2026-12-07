@@ -237,6 +237,7 @@ _CATALOG_MAX_OVERRIDES: Dict[Tuple[str, str], float] = {
 }
 
 
+# Discover every workload-catalog entry that pairs a conversation_replay YAML with config.json.
 def _workload_catalog_conversation_replay_dirs() -> List[str]:
     catalog_root = REPO_ROOT / "workload-catalog"
     found: List[str] = []
@@ -256,14 +257,14 @@ def _workload_catalog_conversation_replay_dirs() -> List[str]:
 CATALOG_CONVERSATION_REPLAY = _workload_catalog_conversation_replay_dirs()
 
 
+# Guard against catalog moment verification silently skipping entries.
 def test_workload_catalog_conversation_replay_discovered() -> None:
-    """Guard against catalog moment verification silently skipping entries."""
     assert len(CATALOG_CONVERSATION_REPLAY) >= 6
 
 
+# Every migrated workload-catalog expression matches its config.json moments and bounds.
 @pytest.mark.parametrize("catalog_name", CATALOG_CONVERSATION_REPLAY)
 def test_workload_catalog_expressions_match_config_json(catalog_name: str) -> None:
-    """Every migrated workload-catalog expression matches its config.json moments and bounds."""
     entry_dir = REPO_ROOT / "workload-catalog" / catalog_name
     spec = _CatalogConfigJson.model_validate_json((entry_dir / "config.json").read_text())
     cfg = read_config(str(entry_dir / "inference-perf.yaml"))
