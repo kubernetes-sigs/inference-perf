@@ -15,13 +15,13 @@ tokenizer:
   pretrained_model_name_or_path: OpenGVLab/InternVL3-1B-hf
 data:
   type: synthetic
-  input_distribution: { type: fixed, min: 32, max: 32, mean: 32 }
-  output_distribution: { type: fixed, min: 8, max: 8, mean: 8 }
+  input_distribution: 32
+  output_distribution: 8
   multimodal:
     # Several images per request: exercises multi-item batching in the
     # server, the path vLLM 0.26.0 CPU crashed on (fixed in 0.27).
     image:
-      count: { type: uniform, min: 2, max: 4 }
+      count: "floor(Uniform(2, 5))"
       insertion_point: 0.0
       resolutions:
         - resolution: { width: 64, height: 64 }

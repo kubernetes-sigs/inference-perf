@@ -324,6 +324,10 @@ def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path)
     assert cfg_num.data.multimodal.image.insertion_point == "0.5"
     assert sample_insertion_point(cfg_num.data.multimodal.image.insertion_point, np.random.default_rng(0)) == 0.5
 
+    # Non-optional LengthValue (field.metadata path in add_pydantic_args) also exposes nested legacy flags.
+    sp_nested = unflatten_dict(vars(parser.parse_args(["--data.shared_prefix.question_len.mean", "128"])))
+    assert sp_nested == {"data": {"shared_prefix": {"question_len": {"mean": 128.0}}}}
+
 
 # A run that reports stage 0's requests, its sessions and its batches prints one stage block, with the request report:
 # a harness that reads the block between "=== START_STAGE_0 ===" and "=== END_STAGE_0 ===" finds the report it knows.
