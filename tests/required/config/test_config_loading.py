@@ -716,7 +716,7 @@ def test_read_config_stop_condition_object_form() -> None:
 def test_stop_condition_config_pickles_and_json_round_trips() -> None:
     import pickle
 
-    from inference_perf.config import Config, LoadConfig, LoadType, StopConditionConfig
+    from inference_perf.config import LoadConfig, LoadType, StopConditionConfig
 
     cfg = Config(
         load=LoadConfig(
@@ -740,3 +740,14 @@ def test_stop_condition_config_pickles_and_json_round_trips() -> None:
     assert isinstance(j0, StandardLoadStage) and isinstance(j1, StandardLoadStage)
     assert j0.stop_condition == "t >= 30"
     assert j1.stop_settings == StopConditionConfig(condition="(t >= 60) | (errors >= 3)", hold=2)
+
+
+# An otel_trace_replay stage bounded by stop_condition '(t >= 1800) | (errors >= 10)' cycles its corpus the way a
+# duration stage does, so it gets the same checks: duplicate_sessions_target and concurrent_sessions 0 with no
+# session_rate are both rejected.
+def test_stop_condition_stage_gets_the_corpus_cycling_checks() -> None:
+    stage = {"concurrent_sessions": 4, "stop_condition": "(t >= 1800) | (errors >= 10)"}
+    with pytest.raises(ValueError, match="duplicate_sessions_target cannot be combined with"):
+        Config.model_validate(_replay_config({"duplicate_sessions_target": 100}, stage))
+    with pytest.raises(ValueError, match="concurrent_sessions: 0 cannot be combined with"):
+        Config.model_validate(_replay_config({}, {**stage, "concurrent_sessions": 0}))
