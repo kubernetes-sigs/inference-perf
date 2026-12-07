@@ -188,6 +188,37 @@ def _generate_plot(charts_to_generate: List[Dict[str, Any]], suptitle: str, outp
     plt.close(fig)
 
 
+def _current_run_stage_files(report_path: Path) -> List[Path]:
+    """Return the stage report files that belong to the latest run written to ``report_path``.
+
+    A run lists the reports it wrote in ``validation.json``. A fixed report path that is reused by a
+    run with fewer stages keeps the older stage files, which are not in that list, so they are left out
+    with a warning. A directory without a usable ``validation.json`` (an older run, or validation off)
+    falls back to every stage file in the directory.
+    """
+    stage_files = sorted(
+        path for path in report_path.glob("stage_*_lifecycle_metrics.json") if _STAGE_REPORT.fullmatch(path.name)
+    )
+    validation_file = report_path / "validation.json"
+    if not stage_files or not validation_file.is_file():
+        return stage_files
+    try:
+        with open(validation_file, "r") as f:
+            listed = set(json.load(f).get("reports", {}))
+    except (OSError, ValueError, AttributeError):
+        return stage_files
+    current = [path for path in stage_files if path.name in listed]
+    if not current:
+        return stage_files
+    stale = [path.name for path in stage_files if path.name not in listed]
+    if stale:
+        logger.warning(
+            f"Skipping {', '.join(stale)} in {report_path}: not in validation.json, so they are "
+            "left over from an earlier run that used the same report path."
+        )
+    return current
+
+
 def analyze_reports(
     report_dirs: List[str],
     analysis_dir: Optional[str] = None,
@@ -238,7 +269,7 @@ def analyze_reports(
 
         # Find stage lifecycle metrics files
         report_path = Path(report_dir)
-        stage_files = [path for path in report_path.glob("stage_*.json") if _STAGE_REPORT.fullmatch(path.name)]
+        stage_files = _current_run_stage_files(report_path)
 
         if not stage_files:
             logger.error(f"No stage lifecycle metrics files found in {report_dir}")

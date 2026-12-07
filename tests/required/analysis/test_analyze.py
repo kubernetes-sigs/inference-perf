@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
+from typing import TextIO
+
 import pytest
 from pathlib import Path
 from inference_perf.analysis.analyze import (
@@ -214,3 +217,61 @@ async def test_analyze_reports(tmp_path: Path, mock_report_data: ResponsesSummar
     assert _extract_throughput_metric(mock_report_data.successes["throughput"], "output_tokens_per_sec") == 64.23350089997027
     assert _extract_throughput_metric(mock_report_data.successes["throughput"], "total_tokens_per_sec") == 271.83536208261364
     assert _extract_throughput_metric(mock_report_data.successes["throughput"], "requests_per_sec") == 1.0171575756131475
+
+
+def _write_stage_reports(report_dir: Path, mock_report_data: ResponsesSummary, stages: list[int], listed: list[str]) -> None:
+    report_dir.mkdir()
+    for stage in stages:
+        (report_dir / f"stage_{stage}_lifecycle_metrics.json").write_text(mock_report_data.model_dump_json(), encoding="utf-8")
+    reports: dict[str, dict[str, list[str]]] = {name: {"warnings": [], "errors": []} for name in listed}
+    (report_dir / "validation.json").write_text(
+        json.dumps({"global": {"warnings": [], "errors": []}, "reports": reports}), encoding="utf-8"
+    )
+
+
+def _analyzed_stage_files(monkeypatch: pytest.MonkeyPatch, report_dir: Path) -> list[str]:
+    opened: list[str] = []
+    real_load = json.load
+
+    def recording_load(fp: TextIO) -> object:
+        opened.append(Path(fp.name).name)
+        return real_load(fp)
+
+    monkeypatch.setattr("inference_perf.analysis.analyze.json.load", recording_load)
+    analyze_reports([report_dir.as_posix()])
+    return sorted(name for name in opened if name.startswith("stage_"))
+
+
+def test_analyze_skips_stage_files_left_over_from_an_earlier_run(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A two-stage run, then a one-stage run into the same path: stage 1 is a leftover.
+    report_dir = tmp_path / "reports"
+    _write_stage_reports(
+        report_dir, mock_report_data, [0, 1], ["summary_lifecycle_metrics.json", "stage_0_lifecycle_metrics.json"]
+    )
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == ["stage_0_lifecycle_metrics.json"]
+
+
+def test_analyze_reads_every_stage_file_the_run_listed(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report_dir = tmp_path / "reports"
+    listed = ["stage_0_lifecycle_metrics.json", "stage_1_lifecycle_metrics.json"]
+    _write_stage_reports(report_dir, mock_report_data, [0, 1], listed)
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == listed
+
+
+def test_analyze_reads_all_stage_files_without_validation_json(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report_dir = tmp_path / "reports"
+    _write_stage_reports(report_dir, mock_report_data, [0, 1], [])
+    (report_dir / "validation.json").unlink()
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == [
+        "stage_0_lifecycle_metrics.json",
+        "stage_1_lifecycle_metrics.json",
+    ]
