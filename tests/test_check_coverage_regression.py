@@ -13,6 +13,7 @@
 # limitations under the License.
 import importlib.util
 import subprocess
+import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -130,3 +131,13 @@ def test_generate_baseline_falls_back_to_the_local_main_merge_base(
 
     assert "git merge-base main HEAD" in commands
     assert f"git worktree add -d {Path.cwd() / '.baseline_temp'} cafebabe" in commands
+
+
+# [tool.coverage.run].concurrency must keep "thread" beside "multiprocessing":
+# setting concurrency=["multiprocessing"] alone drops coverage.py's default
+# thread tracer, leaving threaded loaders and executor drains reported as 0% covered.
+def test_coverage_config_traces_both_subprocesses_and_threads() -> None:
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    concurrency = pyproject["tool"]["coverage"]["run"]["concurrency"]
+    assert "multiprocessing" in concurrency
+    assert "thread" in concurrency
