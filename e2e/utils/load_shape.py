@@ -22,6 +22,12 @@ Everything here works off the raw ``start_time`` / ``end_time`` pairs in
 ``summarize_requests`` prints, so the reconstruction is independent of
 reportgen and can be used to check reportgen's own derivation.
 
+A run of several stages is checked stage by stage, on the ``stage_id`` the
+report attributed each request to: the stage a request belongs to must be the
+stage whose rate it was sent at, and the stages must not overlap or run into
+each other. A run-wide average hides both failures, which is why the per-stage
+checks below do not reuse it.
+
 Limits, stated once so callers do not overclaim:
 
 - The timestamps are recorded by the client around its own send and receive,
@@ -34,8 +40,9 @@ Limits, stated once so callers do not overclaim:
 """
 
 import math
+import re
 from itertools import pairwise
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 # Piecewise-constant in-flight count: (segment start, segment end, in-flight).
 Segment = Tuple[float, float, int]
@@ -157,6 +164,136 @@ def assert_arrivals_spread(entries: Sequence[Dict[str, Any]], *, bins: int = 5) 
         f"requests are not spread over the send window: per-slice counts {counts}, "
         f"expected about {expected:.0f} each, worst slice is {error:.0%} off (tolerance {tolerance:.0%})"
     )
+
+
+def requests_by_stage(entries: Sequence[Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
+    """Group the per-request entries by the stage the report attributed them to.
+
+    Stages come back in ascending id order and each stage's requests sorted by
+    start time, so a caller can read the first and last send of every stage
+    without sorting again.
+
+    Refuses an entry with no ``stage_id``: lumping unattributed requests into
+    one group would let every per-stage assertion below pass on a run that
+    never attributed anything.
+    """
+    if not entries:
+        raise ValueError("no request entries")
+    by_stage: Dict[int, List[Dict[str, Any]]] = {}
+    for entry in entries:
+        stage_id = entry.get("stage_id")
+        if stage_id is None:
+            raise ValueError("request entry has no stage_id; per-stage load shape cannot be checked")
+        by_stage.setdefault(int(stage_id), []).append(entry)
+    for requests in by_stage.values():
+        requests.sort(key=lambda e: float(e["start_time"]))
+    return {stage_id: by_stage[stage_id] for stage_id in sorted(by_stage)}
+
+
+def assert_stage_rates(
+    entries: Sequence[Dict[str, Any]],
+    rates: Mapping[int, float],
+    *,
+    duration: float,
+    arrival: str,
+) -> None:
+    """Every stage must deliver its own configured rate, not a blend with a neighbour.
+
+    For each configured stage id, the requests attributed to it are checked
+    twice: there must be exactly ``int(rate * duration)`` of them, the count
+    loadgen plans for a time-bounded stage, and the rate recomputed from those
+    starts must sit within ``rate_tolerance`` of the stage's configured rate.
+
+    The count comes first because the rate alone cannot tell a stage that lost
+    requests to a neighbour from one that kept the right number over the wrong
+    span. A stage that inherits its predecessor's tail has the right count over
+    a longer span and reads slow here; one whose requests were attributed away
+    reads short. A run-wide rate can still look correct in both cases, which is
+    exactly what a per-stage check is for.
+
+    Assumes time-bounded stages: a stage cut short by a measured stop condition
+    legitimately sends fewer requests than its window plans.
+    """
+    by_stage = requests_by_stage(entries)
+    assert sorted(by_stage) == sorted(rates), (
+        f"the report covers stages {sorted(by_stage)}, configured stages are {sorted(rates)}"
+    )
+    for stage_id in sorted(rates):
+        stage_entries = by_stage[stage_id]
+        rate = rates[stage_id]
+        planned = int(rate * duration)
+        assert len(stage_entries) == planned, (
+            f"stage {stage_id} sent {len(stage_entries)} requests; {rate} req/s for {duration:g}s plans {planned}"
+        )
+        _, delivered = observed_send_rate(stage_entries)
+        tolerance = rate_tolerance(len(stage_entries), arrival)
+        error = abs(delivered - rate) / rate
+        assert error <= tolerance, (
+            f"stage {stage_id} delivered {delivered:.3f} req/s against its configured {rate} req/s "
+            f"({error:.1%} off, tolerance {tolerance:.1%} for n={len(stage_entries)}): "
+            f"the stage did not deliver its own load"
+        )
+
+
+def assert_stage_order(entries: Sequence[Dict[str, Any]]) -> None:
+    """No request of stage N may start after stage N+1's first request.
+
+    Stages run one after another, so any overlap means a request was dispatched
+    late or attributed to the wrong stage. Attribution comes from the report's
+    ``stage_id``, so this catches a misattribution that a run-wide rate check
+    would average away.
+    """
+    by_stage = requests_by_stage(entries)
+    for earlier, later in pairwise(by_stage):
+        last_start = float(by_stage[earlier][-1]["start_time"])
+        first_start = float(by_stage[later][0]["start_time"])
+        assert last_start <= first_start, (
+            f"stage {earlier} sent a request at {last_start}, after stage {later} sent its first at {first_start}"
+        )
+
+
+def assert_stage_gap(entries: Sequence[Dict[str, Any]], interval: float) -> None:
+    """The wire must stay quiet for at least ``interval`` seconds between stages.
+
+    The gap is measured from the last response end of stage N to the first send
+    of stage N+1: that is the dead time ``load.interval`` is meant to create.
+    loadgen only starts the sleep after the stage's teardown, so a slow tail
+    cannot eat into it, and skipping the sleep leaves only the fixed head start
+    a stage gets to fill its queue.
+
+    A non-positive interval is refused rather than passed: it would make the
+    check vacuous.
+    """
+    if interval <= 0:
+        raise ValueError(f"an inter-stage gap is meaningless for interval={interval}")
+    by_stage = requests_by_stage(entries)
+    for earlier, later in pairwise(by_stage):
+        last_end = max(float(e["end_time"]) for e in by_stage[earlier])
+        first_start = float(by_stage[later][0]["start_time"])
+        gap = first_start - last_end
+        assert gap >= interval, (
+            f"stage {later} started {gap:.3f}s after stage {earlier} ended, less than the configured {interval:g}s interval"
+        )
+
+
+_GENERATED_STAGES = re.compile(r"Generated load stages: \[([^\]]*)\]")
+
+
+def parse_generated_stage_rates(stdout: str) -> List[float]:
+    """The stage rates a sweep run logged generating, in stage order.
+
+    A sweep has no stages in its config: loadgen measures a saturation point,
+    derives the stages from it and logs them as ``Generated load stages:
+    [...]``. That line is the only record of what the run was configured to
+    deliver, so it is the reference a per-stage rate check has to use.
+    """
+    match = _GENERATED_STAGES.search(stdout)
+    if match is None:
+        raise ValueError("run did not log 'Generated load stages: [...]'")
+    rates = [float(part) for part in match.group(1).split(",") if part.strip()]
+    if not rates:
+        raise ValueError("sweep logged an empty stage list")
+    return rates
 
 
 def inflight_segments(entries: Sequence[Dict[str, Any]]) -> List[Segment]:
