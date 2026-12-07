@@ -46,6 +46,7 @@ from inference_perf.reportgen.base import (
     ReportGenerator,
     build_per_request_lifecycle_entry,
     compute_request_latency_metrics,
+    metric_from_per_request_entry,
     summarize_requests,
 )
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -114,6 +115,21 @@ def test_per_request_fields_can_omit_top_level_raw_fields() -> None:
     assert entry["start_time"] == 1.0
     assert entry["end_time"] == 2.0
     assert entry["error"] is None
+
+
+# A response stored stripped recorded 1000 bytes received. Written with response off, its entry
+# has response_size_bytes: 1000 and no response, and the metric read back from the entry
+# summarizes to a 1000-byte response. The entry of a response stored whole has no such key.
+def test_per_request_entry_keeps_the_recorded_response_size() -> None:
+    metric = _metric()
+    metric.response_size_bytes = 1000
+    entry = build_per_request_lifecycle_entry(metric, PerRequestFieldsConfig(response=False))
+
+    assert entry["response_size_bytes"] == 1000
+    assert "response" not in entry
+    read_back = summarize_requests([metric_from_per_request_entry(entry)], [50])
+    assert read_back.successes["response_size_bytes"]["mean"] == 1000
+    assert "response_size_bytes" not in build_per_request_lifecycle_entry(_metric(), PerRequestFieldsConfig())
 
 
 def test_per_request_fields_can_omit_response_chunks_without_mutating_metric() -> None:

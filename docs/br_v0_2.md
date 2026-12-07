@@ -59,16 +59,21 @@ populated with the BR0.2 percentile set (`p0p1, p1, p5, p10, p25, p50, p75,
 p90, p95, p99, p99p9`) and the unit annotations the schema validators
 require.
 
-The `requests` block also includes `request_size` in UTF-8 bytes and a `multimodal`
-block for recorded image, video, and audio measurements. Counts are distributions
-across successful requests, including zero for requests without that modality.
-Filesize, pixels, aspect ratio, video frames, and audio duration describe individual
-media instances. BR video pixels are summed across frames for each video, while
+The `requests` block also includes `request_size` and `response_size` in UTF-8 bytes
+and a `multimodal` block for recorded image, video, and audio measurements. Counts are
+distributions across successful requests, including zero for requests without that
+modality. Filesize, pixels, aspect ratio, video frames, and video and audio duration
+describe individual media instances. BR video pixels are summed across frames for each video, while
 the native lifecycle report records pixels per frame. Failed requests are excluded
-from these distributions.
+from these distributions. Media a response returns is reported with the same fields
+under `output_multimodal`, present only when some response returned media.
+`response_size` is the size of the body the server sent: for embeddings it counts
+the vectors, which the stored response leaves out.
 
 The `throughput` block includes `image_rate`, `video_rate`, and `audio_rate` for
-recorded modalities. Each rate is the successful media count divided by the same
+recorded modalities, and `output_image_rate`, `output_video_rate`, and
+`output_audio_rate` for media the responses returned. Each rate is the successful
+media count divided by the same
 first-send-to-last-completion window as the existing request and token rates,
 including failed requests when determining the window. Modalities with no recorded
 measurements are omitted; explicitly recorded zero counts remain zero. Rates are

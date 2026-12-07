@@ -243,6 +243,17 @@ def media_rate(payloads: List[Optional[Union[Images, Videos, Audios]]], total_ti
     return sum(payload.count for payload in payloads if payload is not None) / total_time if total_time > 0 else 0.0
 
 
+def response_size_bytes(metric: RequestLifecycleMetric) -> Optional[int]:
+    """The UTF-8 size of the response body as received, None when it is unknown.
+
+    It is unknown for a metric read back from a per-request entry that was written
+    without its response.
+    """
+    if isinstance(metric.response_size_bytes, int):
+        return metric.response_size_bytes
+    return len(metric.response_data.encode("utf-8")) if isinstance(metric.response_data, str) else None
+
+
 def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Optional[tuple[int, int]]:
     """Cached and total prompt tokens from a server ``usage`` dict.
 
@@ -1114,6 +1125,7 @@ def summarize_requests(
     valid_ttfo = [v for v in ttfo_values if v is not None]
 
     request_sizes = [len(x.request_data.encode("utf-8")) for x in all_successful]
+    response_sizes = [float(size) for x in all_successful if (size := response_size_bytes(x)) is not None]
     request_media = {
         modality: [getattr(s.info.request_metrics, modality) for s in all_successful] for modality in MEDIA_FIELDS
     }
@@ -1159,6 +1171,7 @@ def summarize_requests(
             "audios_per_sec": media_rate(request_media["audio"], total_time),
         },
         "request_size_bytes": summarize([float(x) for x in request_sizes], percentiles),
+        "response_size_bytes": summarize(response_sizes, percentiles),
         "image": summarize_media(request_media["image"], "image", percentiles),
         "video": summarize_media(request_media["video"], "video", percentiles),
         "audio": summarize_media(request_media["audio"], "audio", percentiles),
@@ -1261,6 +1274,10 @@ def build_per_request_lifecycle_entry(
 
     if fields.response:
         entry["response"] = metric.response_data
+    # Written whatever per_request_fields is: it is the only record of the size of a body
+    # that was stored stripped.
+    if isinstance(metric.response_size_bytes, int):
+        entry["response_size_bytes"] = metric.response_size_bytes
 
     if isinstance(metric.max_tokens, int):
         entry["max_tokens"] = metric.max_tokens

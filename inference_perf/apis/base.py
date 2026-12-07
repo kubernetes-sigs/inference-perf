@@ -191,6 +191,10 @@ class RequestLifecycleMetric(BaseModel):
     end_time: float
     request_data: str
     response_data: Optional[str] = None
+    # The UTF-8 size of the response body as received, set only when response_data
+    # no longer holds that body (a successful embeddings response is stored without
+    # its vectors). Otherwise the size is the size of response_data.
+    response_size_bytes: Optional[int] = None
     info: InferenceInfo
     error: Optional[ErrorResponseInfo]
     # The output token budget the request body asked for, so requested-versus-
