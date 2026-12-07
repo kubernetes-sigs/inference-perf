@@ -727,6 +727,10 @@ storage:
     addressing_style: null            # Optional: "auto" (default), "virtual", or "path".
 ```
 
+S3 report storage checks each key with `HeadObject` before uploading. It skips existing objects
+and uploads when the check returns `404 Not Found`. For other errors, such as `403 Forbidden`,
+it logs the failed check and skips that report without stopping the remaining uploads.
+
 ### Tokenizer
 
 Optional tokenizer configuration for specialized tokenization:
