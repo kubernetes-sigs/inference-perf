@@ -90,8 +90,8 @@ class PoissonLoadTimer(LoadTimer):
 
     def __init__(self, rate: Union[float, RateSchedule], duration: float) -> None:
         if isinstance(rate, RateSchedule):
-            # load.type is rejected next to a rate expression, so only a
-            # constant schedule gets here
+            # load.type: poisson rejects rate expressions, so only a constant
+            # schedule reaches this timer
             rate = rate.constant_rate
         self._rate = rate
         self._duration = duration

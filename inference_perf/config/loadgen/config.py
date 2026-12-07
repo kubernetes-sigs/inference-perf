@@ -177,7 +177,10 @@ class StandardLoadStage(LoadStage):
             # checked ahead of the bounds, so a random rate gets the rate's own message
             if isinstance(self.rate, str) and Expression(self.rate).is_random:
                 raise ValueError(random_rate_error(self.rate))
-            expression = Expression(self.rate, allow_random=False, minimum=0, duration=duration)
+            try:
+                expression = Expression(self.rate, allow_random=False, minimum=0, duration=duration)
+            except TypeError as exc:
+                raise ValueError(f"Rate {self.rate!r} is not real.") from exc
             self._rate_schedule = RateSchedule(expression, duration)
         assert self._rate_schedule is not None
         return self._rate_schedule
@@ -541,7 +544,7 @@ _STAGE_MODELS: dict[LoadType, type[LoadStage]] = {
 }
 
 
-def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage], *, type_was_set: bool = False) -> None:
+def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None:
     """Raise unless every stage is the model its load type takes.
 
     Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
@@ -562,11 +565,10 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage], *, type
                 f"Stage {i}: a rate expression has no effect under TRACE_REPLAY, "
                 "where the trace sets when each request is sent. Use a number."
             )
-        # load.type picks how a numeric rate is spaced. An expression is
-        # spaced by its own shape, so the two are not set together.
-        if isinstance(stage, StandardLoadStage) and isinstance(stage.rate, str) and type_was_set:
+        if load_type == LoadType.POISSON and isinstance(stage, StandardLoadStage) and isinstance(stage.rate, str):
             raise ValueError(
-                f"Stage {i}: load.type ({load_type.value}) cannot be set alongside a rate expression. Remove load.type."
+                f"Stage {i}: load.type (poisson) cannot be used alongside a rate expression. "
+                "Use load.type 'constant' or omit load.type."
             )
         # legal, since a stage may idle between two others, but worth saying out loud
         if (
@@ -662,7 +664,7 @@ class LoadConfig(StrictBaseModel):
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
 
         # Validate stage types match load type
-        _check_stage_types(self.type, self.stages, type_was_set="type" in self.model_fields_set)
+        _check_stage_types(self.type, self.stages)
 
         # Validate multilora traffic split adds up to 1.0 if present
         if self.lora_traffic_split is not None:

@@ -23,13 +23,21 @@ exactly as they did before rates could vary.
 
 from __future__ import annotations
 
+import logging
 import math
+import warnings
 from typing import Union
 
 import numpy as np
+import sympy
 from numpy.typing import NDArray
+from sympy.core.relational import Relational
 
 from inference_perf.utils.numeric.expression import Expression
+from inference_perf.utils.numeric.expression.expression import _T
+from inference_perf.utils.numeric.expression.sympy_types import SympyNode, SympyRelational
+
+logger = logging.getLogger(__name__)
 
 
 def random_rate_error(raw: Union[str, int, float]) -> str:
@@ -41,6 +49,118 @@ def random_rate_error(raw: Union[str, int, float]) -> str:
 # number of grid points so a very long stage can't allocate without bound.
 _GRID_STEP = 0.01
 _MAX_GRID_POINTS = 1_000_000
+_BREAKPOINT_EPS_REL = 1e-11
+_MAX_SOLVED_BREAKPOINTS = 10_000
+
+
+def _format_sub_one_total(total: float) -> str:
+    """Format a sub-1 request total with enough precision that it never rounds up to ``1``."""
+    for precision in (6, 12, 17):
+        formatted = f"{total:.{precision}g}"
+        if formatted != "1":
+            return formatted
+    return f"{total:.17g}"
+
+
+def _extract_finite_roots(solution: SympyNode, duration: float, roots: list[float]) -> None:
+    if isinstance(solution, sympy.FiniteSet):
+        if len(solution) > _MAX_SOLVED_BREAKPOINTS:
+            return
+        for item in solution:
+            try:
+                value = float(item.evalf())
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and 0.0 <= value <= duration:
+                roots.append(value)
+    elif isinstance(solution, sympy.Union):
+        for part in solution.args:
+            _extract_finite_roots(part, duration, roots)
+    elif isinstance(solution, sympy.Interval):
+        for endpoint in (solution.inf, solution.sup):
+            try:
+                value = float(endpoint.evalf())
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and 0.0 <= value <= duration:
+                roots.append(value)
+
+
+def _expression_breakpoints(rate: Expression, duration: float) -> list[float]:
+    """Find candidate discontinuity points of ``Piecewise`` and ``Heaviside`` atoms in ``[0, duration]``."""
+    expr = rate._expr
+    equations: list[object] = []
+    for rel in expr.atoms(Relational):
+        if isinstance(rel, SympyRelational):
+            equations.append(sympy.Add(rel.lhs, -rel.rhs))
+    for heaviside in expr.atoms(sympy.Heaviside):
+        if heaviside.args:
+            equations.append(heaviside.args[0])
+    if not equations:
+        return []
+
+    domain = sympy.Interval(0, sympy.Float(duration))
+    roots: list[float] = []
+    for eq in equations:
+        try:
+            solution = sympy.solveset(eq, _T, domain=domain)
+        except Exception:
+            continue
+        _extract_finite_roots(solution, duration, roots)
+    return sorted(set(roots))
+
+
+def _build_integration_grid(duration: float, breakpoints: list[float]) -> NDArray[np.float64]:
+    requested_points = max(math.ceil(duration / _GRID_STEP), 1) + 1
+    if requested_points > _MAX_GRID_POINTS:
+        actual_step = duration / (_MAX_GRID_POINTS - 1)
+        logger.warning(
+            "Rate schedule over %gs hits the %d-point integration cap; grid step widened from %gs to %.4gs.",
+            duration,
+            _MAX_GRID_POINTS,
+            _GRID_STEP,
+            actual_step,
+        )
+        points = _MAX_GRID_POINTS
+    else:
+        points = requested_points
+    base_grid = np.linspace(0.0, duration, points)
+    if not breakpoints:
+        return base_grid
+
+    # Augment the uniform grid with one-sided neighborhoods around every
+    # breakpoint and midpoints between consecutive breakpoints so step edges
+    # stay sharp and sub-grid intervals are still sampled for negativity.
+    anchors = sorted({0.0, duration, *breakpoints})
+    extra: list[float] = []
+    for idx, tb in enumerate(anchors):
+        extra.append(tb)
+        eps = _BREAKPOINT_EPS_REL * max(1.0, abs(tb))
+        if idx > 0:
+            left_gap = tb - anchors[idx - 1]
+            left_eps = min(eps, left_gap / 4.0)
+            if left_eps > 0.0:
+                extra.append(tb - left_eps)
+            extra.append((anchors[idx - 1] + tb) / 2.0)
+        if idx + 1 < len(anchors):
+            right_gap = anchors[idx + 1] - tb
+            right_eps = min(eps, right_gap / 4.0)
+            if right_eps > 0.0:
+                extra.append(tb + right_eps)
+    return np.unique(np.concatenate((base_grid, np.asarray(extra, dtype=np.float64))))
+
+
+def _evaluate_real(rate: Expression, t: Union[float, NDArray[np.float64]]) -> NDArray[np.float64]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", np.exceptions.ComplexWarning)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            try:
+                values = rate.evaluate(t)
+            except (TypeError, KeyError, np.exceptions.ComplexWarning) as exc:
+                raise ValueError(f"Rate {rate.raw!r} is not real.") from exc
+    if np.iscomplexobj(values):
+        raise ValueError(f"Rate {rate.raw!r} is not real.")
+    return values
 
 
 class RateSchedule:
@@ -51,9 +171,9 @@ class RateSchedule:
             random, and nonnegative over the window.
         duration: Length of the dispatch window in seconds.
 
-    A time-varying schedule covers the window and nothing past it: a time
-    after ``duration`` reads as ``duration``, and a count above the total
-    reads as the total.
+    A schedule covers the window and nothing past it: a time after
+    ``duration`` reads as ``duration``, a time before ``0`` reads as ``0``, and
+    a count above the total reads as the total.
     """
 
     def __init__(self, rate: Expression, duration: float) -> None:
@@ -65,12 +185,7 @@ class RateSchedule:
         self.duration = float(duration)
         self._constant: Union[float, None] = None
         if rate.is_constant:
-            try:
-                raw_constant = rate.evaluate(0.0)
-            except TypeError as exc:
-                raise ValueError(f"Rate {rate.raw!r} is not real.") from exc
-            if np.iscomplexobj(raw_constant):
-                raise ValueError(f"Rate {rate.raw!r} is not real.")
+            raw_constant = _evaluate_real(rate, 0.0)
             constant = float(raw_constant)
             if not math.isfinite(constant):
                 raise ValueError(f"Rate {rate.raw!r} is not finite.")
@@ -83,15 +198,9 @@ class RateSchedule:
             self._total = total
             return
 
-        points = min(max(math.ceil(self.duration / _GRID_STEP), 1) + 1, _MAX_GRID_POINTS)
-        self._grid = np.linspace(0.0, self.duration, points)
-        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            try:
-                values = rate.evaluate(self._grid)
-            except TypeError as exc:
-                raise ValueError(f"Rate {rate.raw!r} is not real.") from exc
-        if np.iscomplexobj(values):
-            raise ValueError(f"Rate {rate.raw!r} is not real.")
+        breakpoints = _expression_breakpoints(rate, self.duration)
+        self._grid = _build_integration_grid(self.duration, breakpoints)
+        values = _evaluate_real(rate, self._grid)
         if not bool(np.all(np.isfinite(values))):
             index = int(np.argmax(~np.isfinite(values)))
             raise ValueError(f"Rate {rate.raw!r} is not finite at t={float(self._grid[index]):g}.")
@@ -114,8 +223,8 @@ class RateSchedule:
         if self._total <= 0:
             return f"its rate {self.rate.raw!r} is zero for the whole stage"
         return (
-            f"its rate {self.rate.raw!r} adds up to {self._total:.3g} requests over {self.duration:g}s, "
-            "which is less than one request"
+            f"its rate {self.rate.raw!r} adds up to {_format_sub_one_total(self._total)} requests "
+            f"over {self.duration:g}s, which is less than one request"
         )
 
     @property
@@ -138,11 +247,12 @@ class RateSchedule:
     def expected_requests(self) -> int:
         """Requests a stage dispatches: the integral, truncated like ``int(rate * duration)``.
 
-        A numerically integrated total that lands a hair under a whole number
-        (49.99999999 for a ramp whose exact integral is 50) counts as that
-        number. A constant rate keeps the plain truncation it always had.
+        An expression whose total lands a hair under a whole number (e.g.
+        ``49.99999999`` for a ramp whose exact integral is ``50``, or ``1/49``
+        over ``49s``) counts as that number. A bare numeric rate keeps the
+        plain truncation it always had.
         """
-        if self._constant is not None:
+        if not self.is_expression:
             return int(self._total)
         return math.floor(self._total + 1e-9 * max(1.0, self._total))
 
@@ -150,6 +260,20 @@ class RateSchedule:
     def mean_rate(self) -> float:
         """Average requests per second over the window, the figure reports carry."""
         return self._total / self.duration
+
+    def mean_rate_until(self, elapsed: float) -> float:
+        """Average requests per second over ``[0, min(elapsed, duration)]``.
+
+        Used when a stage exits before its full window (measured stop
+        condition, timeout, circuit breaker, or signal) so reports record the
+        rate actually offered rather than the unreached tail of the schedule.
+        """
+        if self._constant is not None:
+            return self._constant
+        window = min(float(elapsed), self.duration)
+        if window <= 0.0:
+            return float(_evaluate_real(self.rate, 0.0))
+        return float(self.cumulative(window)) / window
 
     @property
     def is_expression(self) -> bool:
@@ -170,9 +294,9 @@ class RateSchedule:
 
     def cumulative(self, t: Union[float, NDArray[np.float64]]) -> NDArray[np.float64]:
         """Expected requests dispatched by stage time ``t``."""
-        times = np.asarray(t, dtype=np.float64)
+        times = np.clip(np.asarray(t, dtype=np.float64), 0.0, self.duration)
         if self._constant is not None:
-            return times * self._constant
+            return np.asarray(times * self._constant, dtype=np.float64)
         return np.asarray(np.interp(times, self._grid, self._cumulative), dtype=np.float64)
 
     def inverse(self, u: Union[float, NDArray[np.float64]]) -> NDArray[np.float64]:

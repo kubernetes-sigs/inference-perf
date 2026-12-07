@@ -50,8 +50,7 @@ MIN_PACE_RATIO = 2.5
 
 
 # One stage whose rate is the step above, for 8 seconds, on one worker with
-# mock prompts and no load.type, which is not set next to a rate expression.
-# Only base_url and model_path are filled in by the test.
+# mock prompts and default load.type. Only base_url and model_path are filled in.
 def _config(base_url: str, model_path: str) -> Dict[str, Any]:
     return {
         "api": {"type": "completion"},
@@ -87,8 +86,8 @@ async def test_rate_expression_sets_the_count_and_the_shape() -> None:
 
     assert result.reports is not None
     stage_report = result.reports["stage_0_lifecycle_metrics.json"]
-    # Trapezoid integration over a 0.01s grid adds half a step at the t=4 jump (140.125 / 8 = 17.515625).
-    assert stage_report["load_summary"]["requested_rate"] == pytest.approx(EXPECTED_MEAN_RATE, abs=0.05)
+    # Breakpoint sampling keeps the t=4 step exact (140 / 8 = 17.5).
+    assert stage_report["load_summary"]["requested_rate"] == pytest.approx(EXPECTED_MEAN_RATE, abs=1e-4)
     validation = result.reports["validation.json"]
     errors = validation["global"]["errors"] + [e for group in validation["reports"].values() for e in group["errors"]]
     assert errors == []

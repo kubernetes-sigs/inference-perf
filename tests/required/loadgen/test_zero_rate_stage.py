@@ -313,6 +313,32 @@ async def test_in_process_trace_replay_with_zero_rate_dispatches_trace(
     assert "sends zero requests" not in caplog.text
 
 
+# Multiprocess TRACE_REPLAY with rate=0 also suppresses the zero-request warning and does not
+# idle out the configured stage duration.
+@pytest.mark.timeout(60)
+async def test_worker_trace_replay_with_zero_rate_does_not_warn_or_idle(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    trace_file = tmp_path / "trace.csv"
+    trace_file.write_text(
+        "TIMESTAMP,ContextTokens,GeneratedTokens\n2024-01-01 00:00:00.000000,10,5\n2024-01-01 00:00:00.050000,10,5\n"
+    )
+    load_config = LoadConfig(
+        type=LoadType.TRACE_REPLAY,
+        trace=TraceConfig(file=str(trace_file), format=TraceFormat.AZURE_PUBLIC_DATASET),
+        stages=[StandardLoadStage(rate=0, duration=30)],
+        num_workers=1,
+        worker_max_concurrency=4,
+        stage_teardown_grace_seconds=5.0,
+    )
+    with caplog.at_level(logging.WARNING, logger="inference_perf.loadgen.load_generator"):
+        loadgen, _ = await _run(load_config)
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert info.end_time - info.start_time < 10.0
+    assert "sends zero requests" not in caplog.text
+
+
 # An in-process zero-rate stage exits immediately as INTERRUPTED when interrupt_sig is raised
 # during its idle window, rather than waiting out the full duration.
 @pytest.mark.timeout(30)

@@ -18,6 +18,7 @@ an expression is integrated over the stage window, the stage dispatches the
 integral's worth of requests, and the timers spread them by the rate.
 """
 
+import asyncio
 import os
 import pathlib
 import pickle
@@ -45,6 +46,7 @@ from inference_perf.datagen import DataGenerator
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
 from inference_perf.loadgen.load_generator import LoadGenerator
 from inference_perf.loadgen.load_timer import ConstantLoadTimer, LoadTimer, PoissonLoadTimer
+from inference_perf.metrics.request_collector import MultiprocessRequestMetricCollector, RequestMetricCollector
 from inference_perf.metrics.request_collector.local import LocalRequestMetricCollector
 from inference_perf.reportgen.base import ReportGenerator
 
@@ -188,28 +190,38 @@ def test_request_at_the_end_of_the_window_is_sent() -> None:
     assert list(ConstantLoadTimer(slow, 30.0).start_timer(initial=0.0))[-1] == 30.0
 
 
-# load.type cannot be set next to a rate expression. Stages of rate 4 and "t/10" under an explicit
-# constant, and under an explicit poisson, are rejected naming the stage and saying to remove load.type.
-@pytest.mark.parametrize("load_type", [LoadType.CONSTANT, LoadType.POISSON])
-def test_load_type_rejected_next_to_a_rate_expression(load_type: LoadType) -> None:
+# load.type: poisson cannot be used next to a rate expression, while load.type: constant
+# (explicit or omitted) is accepted alongside rate expressions.
+def test_load_type_rejected_only_for_poisson_next_to_a_rate_expression() -> None:
     stages = [StandardLoadStage(rate=4, duration=60), StandardLoadStage(rate="t/10", duration=60)]
-    message = f"Stage 1: load.type \\({load_type.value}\\) cannot be set alongside a rate expression. Remove load.type."
+    message = r"Stage 1: load\.type \(poisson\) cannot be used alongside a rate expression"
     with pytest.raises(ValidationError, match=message):
-        LoadConfig(type=load_type, stages=stages)
-
-
-# The rule reads what the config wrote, not the value: the same two stages with no load.type load
-# as constant, the default, and all-numeric stages still load under an explicit constant or poisson.
-def test_load_type_allowed_without_a_rate_expression() -> None:
-    stages = [StandardLoadStage(rate=4, duration=60), StandardLoadStage(rate="t/10", duration=60)]
+        LoadConfig(type=LoadType.POISSON, stages=stages)
+    assert LoadConfig(type=LoadType.CONSTANT, stages=stages).type == LoadType.CONSTANT
     assert LoadConfig(stages=stages).type == LoadType.CONSTANT
+
+
+# Config.model_validate(cfg.model_dump()) round-trips cleanly in both python and json modes
+# when a stage uses a rate expression.
+def test_rate_expression_config_round_trips_model_dump() -> None:
+    cfg = Config(load=LoadConfig(stages=[StandardLoadStage(rate="t/10", duration=60)]))
+    for mode in ("python", "json"):
+        restored = Config.model_validate(cfg.model_dump(mode=mode))
+        assert restored.load.type == LoadType.CONSTANT
+        assert len(restored.load.stages) == 1
+        assert isinstance(restored.load.stages[0], StandardLoadStage)
+        assert restored.load.stages[0].rate == "t/10"
+
+
+# All-numeric stages still load under an explicit constant or poisson load.type.
+def test_load_type_allowed_without_a_rate_expression() -> None:
     for load_type in (LoadType.CONSTANT, LoadType.POISSON):
         assert LoadConfig(type=load_type, stages=[StandardLoadStage(rate=4, duration=60)]).type == load_type
 
 
 # Writes a load block to a temporary YAML file with mock data and loads it through read_config,
 # the path the CLI takes, with any CLI overrides on top.
-def _read_load_config(load: dict[str, object], cli_overrides: dict[str, object] | None = None) -> LoadConfig:
+def _read_load_config(load: object, cli_overrides: dict[str, object] | None = None) -> LoadConfig:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
         yaml.dump({"data": {"type": "mock"}, "load": load}, tmp)
         tmp_path = tmp.name
@@ -219,30 +231,34 @@ def _read_load_config(load: dict[str, object], cli_overrides: dict[str, object] 
         os.remove(tmp_path)
 
 
-# A YAML file with rate "t" for 10s and no load.type loads through read_config: the defaults
-# read_config merges in do not count as the user setting load.type. The stage sends 50 requests
-# and the load type reads as constant.
-def test_read_config_rate_expression_without_load_type() -> None:
-    load = _read_load_config({"stages": [{"rate": "t", "duration": 10}]})
+# A YAML file with rate "t" for 10s loads through read_config with load.type omitted or set
+# explicitly to constant. The stage sends 50 requests and load.type reads as constant.
+@pytest.mark.parametrize(
+    "load_block",
+    [{"stages": [{"rate": "t", "duration": 10}]}, {"type": "constant", "stages": [{"rate": "t", "duration": 10}]}],
+)
+def test_read_config_rate_expression_accepts_default_and_constant(load_block: dict[str, object]) -> None:
+    load = _read_load_config(load_block)
     stage = load.stages[0]
     assert isinstance(stage, StandardLoadStage)
     assert stage.expected_requests == 50
     assert load.type == LoadType.CONSTANT
 
 
-# The same file with load.type: constant written out is rejected through read_config, and so is
-# the file without it when --load.type poisson comes from the CLI. Both name load.type.
-def test_read_config_rate_expression_rejects_a_written_load_type() -> None:
+# A rate expression under load.type: poisson is rejected through read_config whether set in YAML
+# or via CLI overrides. Malformed non-mapping load blocks raise ValidationError rather than TypeError.
+def test_read_config_rate_expression_rejects_poisson_and_malformed_load() -> None:
     stages = [{"rate": "t", "duration": 10}]
-    with pytest.raises(ValueError, match="Remove load.type"):
-        _read_load_config({"type": "constant", "stages": stages})
-    with pytest.raises(ValueError, match="Remove load.type"):
+    with pytest.raises(ValidationError, match="poisson"):
+        _read_load_config({"type": "poisson", "stages": stages})
+    with pytest.raises(ValidationError, match="poisson"):
         _read_load_config({"stages": stages}, {"load": {"type": "poisson"}})
+    with pytest.raises(ValidationError):
+        _read_load_config([])
 
 
 # A file with a numeric rate keeps the merged-in default and any load.type it writes: rate 4
-# with no load.type loads as constant with the default still merged in, and with
-# load.type: poisson as poisson.
+# with no load.type loads as constant, and with load.type: poisson as poisson.
 def test_read_config_numeric_rate_keeps_load_type() -> None:
     stages = [{"rate": 4, "duration": 10}]
     default = _read_load_config({"stages": stages})
@@ -252,7 +268,7 @@ def test_read_config_numeric_rate_keeps_load_type() -> None:
 
 
 # The POISSON timer takes a constant rate only: handed the ramp rate = t over 20s it raises,
-# since the config never pairs load.type with a rate expression.
+# since the config rejects load.type: poisson alongside a rate expression.
 def test_poisson_timer_refuses_a_varying_rate() -> None:
     with pytest.raises(ValueError, match="varies with t"):
         PoissonLoadTimer(StandardLoadStage(rate="t", duration=20).rate_schedule, 20.0)
@@ -273,9 +289,8 @@ async def test_in_process_run_reports_mean_rate() -> None:
     assert len(collector.get_metrics()) == 2
 
 
-# The config a report saves loads again. A file with rate "t" for 10s and rate 4 for 10s and no
-# load.type is loaded, its report config is written out the way a run writes it, and that file is
-# loaded: load.type is not in it, and the stages come back the same.
+# The config a report saves loads again. A file with rate "t" for 10s and rate 4 for 10s is
+# loaded, its report config is written out with load.type: constant, and that file reloads cleanly.
 def test_report_config_with_a_rate_expression_loads_again(tmp_path: pathlib.Path) -> None:
     source = tmp_path / "config.yaml"
     source.write_text(
@@ -283,7 +298,7 @@ def test_report_config_with_a_rate_expression_loads_again(tmp_path: pathlib.Path
     )
     config = read_config(str(source))
     saved = ReportGenerator(None, unittest.mock.Mock(), config).generate_config_report()
-    assert "type" not in saved.get_contents()["load"]
+    assert saved.get_contents()["load"]["type"] == "constant"
 
     written = tmp_path / saved.get_filename()
     with open(written, "w") as f:
@@ -325,8 +340,8 @@ async def test_in_process_run_sends_the_request_at_the_end_of_the_window() -> No
     assert len(collector.get_metrics()) == 4
 
 
-# Non-finite numeric and expression rates are rejected as ValidationError at config load instead
-# of leaking OverflowError or NaN conversion failures.
+# Non-finite and non-real numeric/expression rates are rejected as ValidationError at config load
+# instead of leaking TypeError, OverflowError, ComplexWarning, or NaN conversion failures.
 @pytest.mark.parametrize(
     ("rate", "duration"),
     [
@@ -337,6 +352,12 @@ async def test_in_process_run_sends_the_request_at_the_end_of_the_window() -> No
         ("1/(t - 5)**2", 10),
         ("2**t", 2000),
         ("sqrt(t - 5)", 10),
+        ("sqrt(-1)", 10),
+        ("I", 10),
+        ("log(-1)", 10),
+        ("1/0", 10),
+        ("zoo", 10),
+        ("1 + I*t", 10),
     ],
 )
 def test_non_finite_rate_rejected_at_config_load(rate: object, duration: int) -> None:
@@ -352,3 +373,109 @@ def test_rate_expression_stage_pickles_cleanly() -> None:
     restored = pickle.loads(pickle.dumps(stage))
     assert restored.expected_requests == 70
     assert restored.mean_rate == pytest.approx(7.0)
+
+
+# Early stop_condition termination on a time-varying ramp reports the mean rate over the elapsed
+# prefix [0, stop_condition_met_at] rather than the unreached fallback deadline, both in process
+# and with worker processes.
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("num_workers", [0, 1])
+async def test_early_stop_condition_reports_prefix_mean_rate(num_workers: int) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    # Full 10s mean rate is 50 req/s (500 requests); stopping at 3 completions finishes around ~0.8s (~4 req/s).
+    stage = StandardLoadStage(rate="10*t", stop_condition="(t >= 10) | (completed >= 3)")
+    loadgen = LoadGenerator(
+        datagen,
+        LoadConfig(stages=[stage], num_workers=num_workers, worker_max_concurrency=4, stage_teardown_grace_seconds=5.0),
+    )
+    collector: RequestMetricCollector = (
+        MultiprocessRequestMetricCollector() if num_workers > 0 else LocalRequestMetricCollector()
+    )
+    collector.add_observer(loadgen.observe_result)
+    async with collector.start():
+        try:
+            await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+        finally:
+            await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert info.stop_condition_met_at is not None
+    expected_prefix_rate = stage.rate_schedule.mean_rate_until(info.stop_condition_met_at)
+    assert info.rate == pytest.approx(expected_prefix_rate)
+    assert info.rate < 25.0
+
+
+# Early interrupt on a time-varying ramp also reports the prefix mean rate rather than the
+# full-duration mean rate.
+@pytest.mark.timeout(30)
+async def test_in_process_interrupt_reports_prefix_mean_rate() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(rate="10*t", duration=300)
+    loadgen = LoadGenerator(datagen, LoadConfig(stages=[stage], num_workers=0, worker_max_concurrency=4))
+    collector = LocalRequestMetricCollector()
+
+    async def trigger_interrupt() -> None:
+        await asyncio.sleep(0.5)
+        loadgen.interrupt_sig = True
+
+    task = asyncio.create_task(trigger_interrupt())
+    try:
+        await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    finally:
+        await task
+        await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "INTERRUPTED"
+    assert info.rate < 50.0
+
+
+# A rate expression that decays to zero before its deadline holds the stage open through its
+# quiet tail until duration elapses, both in process and with worker processes.
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("num_workers", [0, 1])
+async def test_decaying_rate_expression_holds_window_through_quiet_tail(num_workers: int) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    # 4 requests sent in [0, 1], then rate=0 on [1, 2].
+    stage = StandardLoadStage(rate="Max(0, 8 - 8*t)", duration=2)
+    loadgen = LoadGenerator(
+        datagen,
+        LoadConfig(stages=[stage], num_workers=num_workers, worker_max_concurrency=4, stage_teardown_grace_seconds=5.0),
+    )
+    collector = LocalRequestMetricCollector()
+    try:
+        await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    finally:
+        await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert info.rate == pytest.approx(stage.mean_rate)
+    # Worker mode includes the 1s dispatch lead-in before t=0.
+    min_elapsed = 3.0 if num_workers > 0 else 2.0
+    assert info.end_time - info.start_time >= min_elapsed - 0.05
+    if num_workers == 0:
+        assert len(collector.get_metrics()) == 4
+
+
+# A decaying rate expression that holds its quiet tail still exits early when a stop_condition
+# fires during the quiet tail instead of waiting out the fallback deadline.
+@pytest.mark.timeout(30)
+async def test_decaying_rate_expression_stops_early_during_quiet_tail() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    # 2 requests in [0, 0.5], quiet on [0.5, 30]; stops as soon as both complete and quiet ticks.
+    stage = StandardLoadStage(rate="Max(0, 8 - 16*t)", stop_condition="(t >= 30) | (since_last_completion >= 0.5)")
+    loadgen = LoadGenerator(datagen, LoadConfig(stages=[stage], num_workers=0, worker_max_concurrency=4))
+    collector = LocalRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    try:
+        await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    finally:
+        await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert info.stop_condition_met_at is not None
+    assert info.end_time - info.start_time < 5.0
+    assert len(collector.get_metrics()) == 2

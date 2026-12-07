@@ -316,7 +316,7 @@ load:
 
 #### Rate Expressions
 
-A stage's `rate` is a number, spaced as `load.type` says (constant or poisson), or an [expression](./expressions.md), set with no `load.type`. An expression may vary with stage time `t` and need not mention it: `"2 + 3"` is a rate of 5. The stage sends the rate integrated over its window, and reports carry the mean rate. The request count is the area under the rate over the stage, rounded down, with a small tolerance so that a ramp whose area works out to 50 sends 50 and not 49. A number schedules exactly as it always has.
+A stage's `rate` is a number, spaced as `load.type` says (constant or poisson), or an [expression](./expressions.md), used with `load.type: constant` (the default) or with `load.type` omitted. An expression may vary with stage time `t` and need not mention it: `"2 + 3"` is a rate of 5. The stage sends the rate integrated over its window, and reports carry the mean rate (averaged over the elapsed prefix if a stop condition, timeout, circuit breaker, or signal ends the stage early). Time-varying rates are integrated numerically on a 0.01 s grid (capped at 1,000,000 points, logging a warning if a stage past 10,000 s widens the step), with one-sided samples around `Piecewise` and `Heaviside` breakpoints so step edges stay sharp. The request count is the area under the rate over the stage, rounded down, with a small tolerance so that an expression whose area works out to 50 sends 50 and not 49. A number schedules exactly as it always has.
 
 <!-- checked-example -->
 ```yaml
@@ -352,9 +352,9 @@ A rate expression is sent at exact times, with no randomness: request 1 goes out
 | `t` | 10 | 1.414, 2.000, 2.449 | 10.000 |
 | `5 + t/2` | 60 | 0.198, 0.392, 0.583 | 60.000 |
 
-`load.type` is not set alongside a rate expression: leave it out. A config that sets `load.type` and gives any stage a rate expression is rejected when it loads.
+`load.type: constant` (the default) and omitting `load.type` are both accepted alongside a rate expression. `load.type: poisson` and `load.type: trace_replay` are rejected when any stage uses a rate expression.
 
-A rate of zero is legal, as a number or as an expression. A stage whose rate is zero for the whole stage sends zero requests, lasts its `duration` or `stop_condition` and reports a count of 0, so it works as a pause between two stages. A warning says the stage sends nothing, and why, when the config loads and when the stage runs. A rate that is zero for part of the stage, such as `Max(0, 20 - t/3)`, sends nothing during that part. A rate above zero that adds up to less than one request, such as `0.1` for 5 s, is treated the same way: the stage sends nothing, lasts its window, reports a count of 0 and logs a warning. A rate that is negative anywhere in the stage is rejected.
+A rate of zero is legal, as a number or as an expression. A stage whose rate is zero for the whole stage sends zero requests, lasts its `duration` or `stop_condition` and reports a count of 0, so it works as a pause between two stages. A warning says the stage sends nothing, and why, when the config loads and when the stage runs. A rate expression that decays to zero before the end of the stage, such as `Max(0, 20 - t/3)`, sends nothing during its quiet tail and still holds the stage open until its `duration` or `stop_condition`. A rate above zero that adds up to less than one request, such as `0.1` for 5 s, is treated the same way: the stage sends nothing, lasts its window, reports a count of 0 and logs a warning. A rate that is negative anywhere in the stage is rejected.
 
 | Rejected rate | Why |
 | --- | --- |

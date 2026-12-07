@@ -13,9 +13,12 @@
 # limitations under the License.
 """RateSchedule: a rate expression integrated over a stage window, and its inverse."""
 
+import logging
+
 import numpy as np
 import pytest
 
+from inference_perf.utils.numeric import rate_schedule as rate_schedule_mod
 from inference_perf.utils.numeric.expression import Expression
 from inference_perf.utils.numeric.rate_schedule import RateSchedule
 
@@ -137,7 +140,7 @@ def test_zero_schedule_inverse_raises() -> None:
 
 
 # Non-finite, complex, or overflowing rate expressions raise ValueError at schedule construction
-# instead of leaking OverflowError or NaN conversion errors.
+# instead of leaking OverflowError, KeyError, ComplexWarning, or NaN conversion errors.
 @pytest.mark.parametrize(
     ("rate", "duration", "match"),
     [
@@ -147,9 +150,82 @@ def test_zero_schedule_inverse_raises() -> None:
         ("2**t", 2000, "not finite|overflows"),
         ("sqrt(t - 5)", 10, "not finite"),
         ("sqrt(-1)", 10, "not real"),
+        ("I", 10, "not real"),
+        ("log(-1)", 10, "not real"),
+        ("1/0", 10, "not real"),
+        ("zoo", 10, "not real"),
+        ("1 + I*t", 10, "not real"),
+        ("sqrt(-1) + t", 10, "not real"),
         ("1e308", 10, "overflows"),
     ],
 )
 def test_non_finite_or_complex_rate_rejected(rate: str, duration: float, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         RateSchedule(Expression(rate, allow_random=False), duration)
+
+
+# Step discontinuities in Piecewise and Heaviside expressions are resolved with one-sided
+# breakpoint samples: a large step up schedules zero requests in the quiet window, a step down
+# keeps its exact request count, and a sub-grid negative interval is caught and rejected.
+def test_piecewise_and_heaviside_breakpoints_are_exact() -> None:
+    step_up = _schedule("Piecewise((0, t < 30), (1000, True))", 60)
+    assert step_up.expected_requests == 30000
+    assert float(step_up.send_times()[0]) >= 30.0
+
+    step_down = _schedule("Piecewise((20, t < 30), (2, True))", 60)
+    assert step_down.expected_requests == 660
+    assert step_down.total == pytest.approx(660.0)
+
+    heaviside = _schedule("2 + 18*Heaviside(t - 30)", 60)
+    assert heaviside.expected_requests == 660
+    assert heaviside.total == pytest.approx(660.0)
+
+    with pytest.raises(ValueError, match="outside the permitted range"):
+        _schedule("Piecewise((-100, (t > 1) & (t < 1.009)), (10, True))", 60)
+    with pytest.raises(ValueError, match="negative"):
+        RateSchedule(Expression("Piecewise((-100, (t > 1) & (t < 1.009)), (10, True))", allow_random=False), 60)
+
+
+# Constant string expressions get the same floating-point floor tolerance as varying expressions,
+# while bare numeric rates keep plain int truncation. Sub-1 totals never round up to "1" in warnings.
+def test_constant_string_floor_tolerance_and_sub_one_warning_precision() -> None:
+    assert _schedule("1/49", 49).expected_requests == 1
+    assert _schedule("0.29", 100).expected_requests == 29
+    assert _schedule("0.29 + 0*t", 100).expected_requests == 29
+    assert RateSchedule(Expression(0.29, allow_random=False, minimum=0, duration=100), 100).expected_requests == 28
+
+    sub_one_expr = _schedule("0.9996/10", 10)
+    assert sub_one_expr.expected_requests == 0
+    assert sub_one_expr.zero_requests_reason is not None
+    assert "0.9996" in sub_one_expr.zero_requests_reason
+    assert "adds up to 1 requests" not in sub_one_expr.zero_requests_reason
+
+    sub_one_float = RateSchedule(Expression(1 / 49, allow_random=False, minimum=0, duration=49), 49)
+    assert sub_one_float.expected_requests == 0
+    assert sub_one_float.zero_requests_reason is not None
+    assert "adds up to 1 requests" not in sub_one_float.zero_requests_reason
+
+
+# Constant and varying schedules clamp cumulative() to [0, duration] symmetrically, and
+# mean_rate_until() returns the average over [0, min(elapsed, duration)] for early exits.
+def test_cumulative_clamps_constant_and_mean_rate_until_averages_prefix() -> None:
+    const = _schedule("4", 10)
+    assert float(const.cumulative(15.0)) == 40.0
+    assert float(const.cumulative(-2.0)) == 0.0
+    assert const.mean_rate_until(0.0) == 4.0
+    assert const.mean_rate_until(3.0) == 4.0
+
+    ramp = _schedule("10*t", 300)
+    assert ramp.mean_rate_until(1.0) == pytest.approx(5.0)
+    assert ramp.mean_rate_until(300.0) == pytest.approx(1500.0)
+    assert ramp.mean_rate_until(400.0) == pytest.approx(1500.0)
+    assert ramp.mean_rate_until(0.0) == pytest.approx(0.0)
+
+
+# Hitting the grid point cap logs a warning reporting the widened grid step.
+def test_grid_point_cap_logs_warning(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(rate_schedule_mod, "_MAX_GRID_POINTS", 100)
+    with caplog.at_level(logging.WARNING, logger="inference_perf.utils.numeric.rate_schedule"):
+        schedule = _schedule("t", 10)
+    assert schedule.expected_requests == 50
+    assert "integration cap" in caplog.text
