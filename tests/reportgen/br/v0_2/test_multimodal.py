@@ -242,15 +242,97 @@ def test_video_without_resolution_stays_out_of_br_pixels(mixed_requests: list[Re
     assert video["frames"]["mean"] == pytest.approx(6)
 
 
-# The first request's response also returns an image. Expects no response media in
-# the report yet: v0.2.1 has no field for it and rejects unknown keys, which
-# _aggregate checks by validating the report it builds.
-def test_response_media_not_in_br_until_the_schema_declares_it(mixed_requests: list[RequestLifecycleMetric]) -> None:
+# Response media statistics mirror request media in output_multimodal and
+# throughput.output_*_rate, and match the native summarize_requests report.
+def test_response_media_statistics_and_rates_match_native_report(mixed_requests: list[RequestLifecycleMetric]) -> None:
+    mixed_requests[0].response_data = '{"media":"é"}'
+    mixed_requests[1].response_data = "{}"
     mixed_requests[0].info.response_metrics = UnaryResponseMetrics(
-        output_tokens=2, image=Images(count=1, instances=[Image(pixels=1, bytes=1, aspect_ratio=1)])
+        output_tokens=2,
+        image=Images(
+            count=2,
+            instances=[
+                Image(pixels=100, bytes=10, aspect_ratio=1),
+                Image(pixels=300, bytes=30, aspect_ratio=2),
+            ],
+        ),
+        video=Videos(
+            count=1,
+            instances=[
+                Video(pixels=200, bytes=20, aspect_ratio=1.5, frames=4, seconds=2.5),
+            ],
+        ),
+        audio=Audios(
+            count=2,
+            instances=[
+                Audio(bytes=100, seconds=1.0),
+                Audio(bytes=300, seconds=3.0),
+            ],
+        ),
     )
 
     aggregate = _aggregate(mixed_requests)
+    native = summarize_requests(mixed_requests, [50]).successes
 
+    sizes = [len((m.response_data or "").encode("utf-8")) for m in mixed_requests[:2]]
+    rs = aggregate["requests"]["response_size"]
+    assert rs["units"] == "bytes"
+    assert rs["mean"] == sum(sizes) / 2
+    assert rs["min"] == min(sizes)
+    assert rs["max"] == max(sizes)
+
+    out_mm = aggregate["requests"]["output_multimodal"]
+    assert out_mm["image"]["count"]["units"] == "count"
+    assert out_mm["image"]["count"]["mean"] == 1.0
+    assert out_mm["image"]["count"]["mean"] == native["output_image"]["count"]["mean"]
+    assert out_mm["image"]["filesize"]["mean"] == 20
+    assert out_mm["image"]["pixels"]["mean"] == 200
+    assert out_mm["image"]["aspect_ratio"]["mean"] == 1.5
+
+    assert out_mm["video"]["count"]["mean"] == 0.5
+    assert out_mm["video"]["filesize"]["mean"] == 20
+    assert out_mm["video"]["pixels"]["mean"] == 800
+    assert out_mm["video"]["frames"]["mean"] == 4
+    assert out_mm["video"]["duration"]["units"] == "s"
+    assert out_mm["video"]["duration"]["mean"] == 2.5
+    assert out_mm["video"]["duration"]["mean"] == native["output_video"]["seconds"]["mean"]
+
+    assert out_mm["audio"]["count"]["mean"] == 1
+    assert out_mm["audio"]["filesize"]["mean"] == 200
+    assert out_mm["audio"]["duration"]["mean"] == 2.0
+
+    tp = aggregate["throughput"]
+    assert tp["output_image_rate"] == {"units": "images/s", "mean": pytest.approx(2 / 30)}
+    assert tp["output_video_rate"] == {"units": "videos/s", "mean": pytest.approx(1 / 30)}
+    assert tp["output_audio_rate"] == {"units": "audios/s", "mean": pytest.approx(2 / 30)}
+    assert tp["output_image_rate"]["mean"] == native["throughput"]["output_images_per_sec"]
+    assert tp["output_video_rate"]["mean"] == native["throughput"]["output_videos_per_sec"]
+    assert tp["output_audio_rate"]["mean"] == native["throughput"]["output_audios_per_sec"]
+
+
+def test_response_media_omitted_for_text_only_and_none_response_data(
+    mixed_requests: list[RequestLifecycleMetric],
+) -> None:
+    text = mixed_requests[1]
+    text.response_data = None
+    aggregate = _aggregate([text])
+    assert "response_size" not in aggregate["requests"]
     assert "output_multimodal" not in aggregate["requests"]
-    assert not [key for key in aggregate["throughput"] if key.startswith("output_image")]
+    for modality in ("image", "video", "audio"):
+        assert f"output_{modality}_rate" not in aggregate["throughput"]
+
+
+def test_response_media_url_only_keeps_count_and_omits_unmeasured_stats(
+    mixed_requests: list[RequestLifecycleMetric],
+) -> None:
+    text = mixed_requests[1]
+    text.info.response_metrics = UnaryResponseMetrics(
+        output_tokens=0,
+        image=Images(count=1, instances=[Image()]),
+    )
+    aggregate = _aggregate([text])
+    image = aggregate["requests"]["output_multimodal"]["image"]
+    assert image["count"]["mean"] == 1
+    assert "filesize" not in image
+    assert "pixels" not in image
+    assert "aspect_ratio" not in image
