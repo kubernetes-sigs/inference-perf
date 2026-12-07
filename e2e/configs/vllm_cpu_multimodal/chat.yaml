@@ -21,9 +21,9 @@ data:
   shared_prefix:
     num_groups: 2
     num_prompts_per_group: 3
-    system_prompt_len: { type: fixed, min: 32, max: 32, mean: 32 }
-    question_len: { type: uniform, min: 16, max: 32 }
-    output_len: { type: uniform, min: 8, max: 16 }
+    system_prompt_len: 32
+    question_len: "floor(Uniform(16, 33))"
+    output_len: "floor(Uniform(8, 17))"
 load:
   type: constant
   stages:

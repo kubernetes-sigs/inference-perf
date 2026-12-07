@@ -244,11 +244,10 @@ def test_multimodal_config_parsing() -> None:
         assert config.data.multimodal is not None
         assert config.data.multimodal.image is not None
         assert config.data.multimodal.image.insertion_point == 0.5
-        # uniform blocks with min == max are rewritten to the expression they stood
-        # for: an integer uniform over [min, max + 1) clamped back to max.
-        assert config.data.multimodal.image.count == "floor(Min(Uniform(3, 4), 3) + 1/2)"
+        # uniform blocks with min == max collapse to that constant integer.
+        assert config.data.multimodal.image.count == 3
         assert config.data.multimodal.video is not None
-        assert config.data.multimodal.video.count == "floor(Min(Uniform(1, 2), 1) + 1/2)"
+        assert config.data.multimodal.video.count == 1
         assert config.data.multimodal.video.profiles is not None
         assert isinstance(config.data.multimodal.video.profiles, VideoProfile)
         assert config.data.multimodal.video.profiles.resolution == "1080p"

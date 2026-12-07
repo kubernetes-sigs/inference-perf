@@ -1701,7 +1701,7 @@ def build_graph_for_session(
                 InputSegment(type="unique", message_count=len(results), token_count=0, source_event_id=None),
             ]
             turn_id = f"{agent_prefix}:t{t}"
-            tool_latency = cfg.tool_call_latency_sec or _FB_TOOL_LATENCY
+            tool_latency = cfg.tool_call_latency_sec if cfg.tool_call_latency_sec is not None else _FB_TOOL_LATENCY
             turn_wait = int(sample_values(tool_latency, 1, child_rng(seed, *agent_seed_path, t, 3), integer=False)[0] * 1000)
             is_last_turn = t == k - 1
             turn_is_terminal = is_last_turn and not will_spawn
@@ -2164,7 +2164,7 @@ def build_graph_for_session(
         if r == 0:
             principal_wait = 0
         else:
-            think_dist = cfg.user_think_time_sec or _FB_USER_THINK
+            think_dist = cfg.user_think_time_sec if cfg.user_think_time_sec is not None else _FB_USER_THINK
             # Sample as a float and scale to ms BEFORE truncating to int, so a
             # fractional-second mean (e.g. 0.5s) doesn't collapse to 0/1s.
             principal_wait = int(sample_values(think_dist, 1, child_rng(seed, r, 2), integer=False)[0] * 1000)
