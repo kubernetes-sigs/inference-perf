@@ -30,7 +30,10 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from inference_perf.apis.base import ErrorResponseInfo, InferenceInfo, RequestLifecycleMetric
+from inference_perf.circuit_breaker.simple_breaker import SimpleCircuitBreaker
 from inference_perf.client.modelserver import MockModelServerClient
+from inference_perf.client.server_metrics import PerfRuntimeParameters
 from inference_perf.config import (
     APIConfig,
     APIType,
@@ -39,16 +42,22 @@ from inference_perf.config import (
     DataGenType,
     LoadConfig,
     LoadType,
+    ReportConfig,
+    RequestLifecycleMetricsReportConfig,
     StandardLoadStage,
     read_config,
 )
+from inference_perf.config.circuit_breaker import CircuitBreakerConfig, MetricsSpec, TriggerConsecutive
 from inference_perf.datagen import DataGenerator
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
-from inference_perf.loadgen.load_generator import LoadGenerator
+from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData
 from inference_perf.loadgen.load_timer import ConstantLoadTimer, LoadTimer, PoissonLoadTimer
 from inference_perf.metrics.request_collector import MultiprocessRequestMetricCollector, RequestMetricCollector
 from inference_perf.metrics.request_collector.local import LocalRequestMetricCollector
+from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import ReportGenerator
+from inference_perf.utils.mp_context import MP_CONTEXT
+from inference_perf.utils.request_queue import RequestQueue
 
 
 # Builds a LoadGenerator with no load.type around a mocked datagen, with the circuit-breaker lookup patched out.
@@ -202,7 +211,8 @@ def test_load_type_rejected_only_for_poisson_next_to_a_rate_expression() -> None
 
 
 # Config.model_validate(cfg.model_dump()) round-trips cleanly in both python and json modes
-# when a stage uses a rate expression.
+# when a stage uses a rate expression, and dict-based LoadConfig validation with explicit
+# type="constant" (as used by benchmark converters) succeeds as well.
 def test_rate_expression_config_round_trips_model_dump() -> None:
     cfg = Config(load=LoadConfig(stages=[StandardLoadStage(rate="t/10", duration=60)]))
     for mode in ("python", "json"):
@@ -211,6 +221,11 @@ def test_rate_expression_config_round_trips_model_dump() -> None:
         assert len(restored.load.stages) == 1
         assert isinstance(restored.load.stages[0], StandardLoadStage)
         assert restored.load.stages[0].rate == "t/10"
+
+    converted = LoadConfig.model_validate({"type": "constant", "stages": [{"rate": "5 + t/2", "duration": 60}]})
+    assert converted.type == LoadType.CONSTANT
+    assert isinstance(converted.stages[0], StandardLoadStage)
+    assert converted.stages[0].expected_requests == 1200
 
 
 # All-numeric stages still load under an explicit constant or poisson load.type.
@@ -478,4 +493,145 @@ async def test_decaying_rate_expression_stops_early_during_quiet_tail() -> None:
     assert info.status.name == "COMPLETED"
     assert info.stop_condition_met_at is not None
     assert info.end_time - info.start_time < 5.0
+    assert len(collector.get_metrics()) == 2
+
+
+# An open circuit breaker exits both an active ramp and a decaying quiet tail early as FAILED,
+# reporting the prefix mean rate rather than the unreached fallback duration mean.
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(("rate", "duration"), [("10*t", 300), ("Max(0, 8 - 16*t)", 30)])
+async def test_circuit_breaker_early_exit_reports_prefix_mean_rate(rate: str, duration: int) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(rate=rate, duration=duration)
+    loadgen = LoadGenerator(datagen, LoadConfig(stages=[stage], num_workers=0, worker_max_concurrency=4))
+    breaker = SimpleCircuitBreaker(
+        CircuitBreakerConfig(
+            name="delayed-breaker",
+            metrics=MetricsSpec(matches=["error != `null`"]),
+            triggers=[TriggerConsecutive(type="consecutive", threshold=1)],
+        )
+    )
+    loadgen.circuit_breakers = [breaker]
+    collector = LocalRequestMetricCollector()
+
+    async def trip_breaker() -> None:
+        await asyncio.sleep(0.7)
+        breaker.feed(
+            RequestLifecycleMetric(
+                scheduled_time=0.0,
+                start_time=0.0,
+                end_time=1.0,
+                request_data="prompt",
+                info=InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=10))),
+                error=ErrorResponseInfo(error_type="timeout", error_msg="boom"),
+            )
+        )
+
+    task = asyncio.create_task(trip_breaker())
+    try:
+        await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    finally:
+        await task
+        await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "FAILED"
+    assert info.end_time - info.start_time < 5.0
+    if rate == "10*t":
+        assert info.rate < 50.0
+
+
+# A multiprocess run_stage timeout on a time-varying ramp records TIMED_OUT and reports the
+# prefix mean rate over the timed-out window rather than the full duration mean.
+@pytest.mark.timeout(30)
+async def test_run_stage_timeout_reports_prefix_mean_rate() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(rate="10*t", duration=10)
+    loadgen = LoadGenerator(
+        datagen, LoadConfig(stages=[stage], num_workers=1, worker_max_concurrency=4, stage_teardown_grace_seconds=0.1)
+    )
+    request_queue: RequestQueue[RequestQueueData] = RequestQueue(1)
+    active_counter = MP_CONTEXT.Value("i", 0)
+    finished_counter = MP_CONTEXT.Value("i", 0)
+    skipped_counter = MP_CONTEXT.Value("i", 0)
+    request_phase = MP_CONTEXT.Event()
+    cancel_signal = MP_CONTEXT.Event()
+    await loadgen.run_stage(
+        stage_id=0,
+        rate=stage.rate_schedule,
+        duration=10.0,
+        request_queue=request_queue,
+        active_requests_counter=active_counter,
+        finished_requests_counter=finished_counter,
+        skipped_requests_counter=skipped_counter,
+        request_phase=request_phase,
+        cancel_signal=cancel_signal,
+        timeout=0.3,
+    )
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "TIMED_OUT"
+    assert info.rate < 25.0
+
+
+# An early-stopped ramp followed by a higher-rate stage passes CrossReportValidator without
+# triggering a false stage_rates warning from the unreached fallback deadline.
+@pytest.mark.timeout(30)
+async def test_early_stopped_ramp_followed_by_higher_stage_validates_cleanly() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stages = [
+        StandardLoadStage(rate="10*t", stop_condition="(t >= 300) | (completed >= 3)"),
+        StandardLoadStage(rate=20, duration=1),
+    ]
+    load_config = LoadConfig(interval=0, stages=stages, num_workers=0, worker_max_concurrency=8)
+    loadgen = LoadGenerator(datagen, load_config)
+    collector = LocalRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    try:
+        await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    finally:
+        await loadgen.stop()
+
+    config = Config(load=load_config)
+    generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=config)
+    runtime_parameters = PerfRuntimeParameters(
+        start_time=loadgen.stage_runtime_info[0].start_time,
+        duration=loadgen.stage_runtime_info[1].end_time - loadgen.stage_runtime_info[0].start_time,
+        model_server_metrics=unittest.mock.Mock(),
+        stages=loadgen.stage_runtime_info,
+    )
+    report_config = ReportConfig(
+        request_lifecycle=RequestLifecycleMetricsReportConfig(summary=True, per_stage=True, per_request=False),
+        prometheus=None,
+    )
+    reports = await generator.generate_reports(report_config, runtime_parameters)
+    validation = next(r for r in reports if r.get_filename() == "validation.json").get_contents()
+    stage_rate_warnings = [
+        w for w in validation["global"]["warnings"] if isinstance(w, dict) and w.get("check") == "stage_rates"
+    ]
+    assert stage_rate_warnings == []
+    assert loadgen.stage_runtime_info[0].rate < loadgen.stage_runtime_info[1].rate
+
+
+# A multiprocess expression stage whose in-flight requests finish after duration drains cleanly
+# without dropping requests or busy-spinning after idle_until passes.
+@pytest.mark.timeout(60)
+async def test_worker_expression_stage_drains_slow_requests_past_duration() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(rate="2", duration=1)
+    loadgen = LoadGenerator(
+        datagen,
+        LoadConfig(stages=[stage], num_workers=1, worker_max_concurrency=4, stage_teardown_grace_seconds=5.0),
+    )
+    collector = MultiprocessRequestMetricCollector()
+    async with collector.start():
+        try:
+            await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=1.2))
+        finally:
+            await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert info.dropped_requests == 0
     assert len(collector.get_metrics()) == 2

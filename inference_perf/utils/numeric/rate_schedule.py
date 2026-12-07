@@ -76,14 +76,6 @@ def _extract_finite_roots(solution: SympyNode, duration: float, roots: list[floa
     elif isinstance(solution, sympy.Union):
         for part in solution.args:
             _extract_finite_roots(part, duration, roots)
-    elif isinstance(solution, sympy.Interval):
-        for endpoint in (solution.inf, solution.sup):
-            try:
-                value = float(endpoint.evalf())
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(value) and 0.0 <= value <= duration:
-                roots.append(value)
 
 
 def _expression_breakpoints(rate: Expression, duration: float) -> list[float]:

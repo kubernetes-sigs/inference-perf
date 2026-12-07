@@ -229,3 +229,29 @@ def test_grid_point_cap_logs_warning(monkeypatch: pytest.MonkeyPatch, caplog: py
         schedule = _schedule("t", 10)
     assert schedule.expected_requests == 50
     assert "integration cap" in caplog.text
+
+
+# Breakpoint solving handles multi-root periodic and absolute-value conditions, out-of-window and
+# boundary roots, unsolvable relationals, tightly spaced breakpoints, and negative elapsed times.
+def test_breakpoint_solver_edge_cases_and_negative_elapsed() -> None:
+    periodic = _schedule("Piecewise((10, sin(t) > 0), (0, True))", 2 * np.pi)
+    assert periodic.total == pytest.approx(10 * np.pi, abs=1e-3)
+    assert periodic.expected_requests == 31
+
+    windowed = _schedule("Piecewise((10, Abs(t - 5) < 1), (0, True))", 10)
+    assert windowed.total == pytest.approx(20.0, abs=1e-4)
+    assert windowed.expected_requests == 20
+    assert float(windowed.send_times()[0]) >= 4.0
+    assert float(windowed.send_times()[-1]) <= 6.0
+
+    assert _schedule("Piecewise((10, t < 100), (20, True))", 10).expected_requests == 100
+    assert _schedule("Piecewise((10, t > 0), (0, True))", 5).expected_requests == 50
+
+    unsolvable = _schedule("Piecewise((10, exp(t) + t < 5), (20, True))", 5)
+    assert 50 < unsolvable.expected_requests < 100
+
+    tight = _schedule("Piecewise((0, (t > 1) & (t < 1 + 1e-12)), (10, True))", 10)
+    assert tight.expected_requests == 100
+
+    ramp = _schedule("5 + 10*t", 10)
+    assert ramp.mean_rate_until(-0.5) == pytest.approx(5.0)
