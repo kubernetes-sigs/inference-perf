@@ -38,6 +38,7 @@ load:
   # Cutting off teardown early drops in-flight completions at stage end.
   stage_teardown_grace_seconds: locked
   lora_traffic_split: locked
+  traffic_classes: locked
   base_seed: locked
 metrics: open
 report:
