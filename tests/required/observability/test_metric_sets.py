@@ -203,6 +203,21 @@ def test_workers_lost_counts_one_series_per_cause() -> None:
     assert _sample(hub, "inference_perf_workers_lost_total", stage="1", cause="RuntimeError") is None
 
 
+# Ends stage 0 with stop reason 'error_limit' and stage 1 with none. Expects one
+# stage_stops series on stage 0 at 1.0 under that reason, and no series for stage 1:
+# a stage that reports no reason must not create a zero sample.
+def test_stage_stops_counts_the_reason_a_stage_ended() -> None:
+    hub = _streaming_hub()
+    assert _sample(hub, "inference_perf_stage_stops_total", stage="0", reason="error_limit") is None
+
+    hub.on_stage_end(StageContext(stage_id=0, stop_reason=lambda: "error_limit"))
+    assert _sample(hub, "inference_perf_stage_stops_total", stage="0", reason="error_limit") == 1.0
+
+    hub.on_stage_end(StageContext(stage_id=1))
+    assert _sample(hub, "inference_perf_stage_stops_total", stage="1", reason="error_limit") is None
+    assert _sample(hub, "inference_perf_stage_stops_total", stage="1", reason="duration") is None
+
+
 # Ends one stage that lost two workers to the same cause. Expects the two deaths
 # to add up on a single series rather than overwrite each other.
 def test_workers_lost_accumulates_repeats_of_one_cause() -> None:
@@ -522,7 +537,7 @@ def test_spec_with_an_unknown_series_is_rejected() -> None:
 # "cause" is bounded the same way "error_type" is: an exception class name, a
 # signal name, or an exit code, never a message or an id. "modality" is one of
 # image, video or audio. "phase" is waiting or streaming.
-ALLOWED_LABELS = {"stage", "status", "error_type", "cause", "modality", "phase"}
+ALLOWED_LABELS = {"stage", "status", "error_type", "cause", "modality", "phase", "reason"}
 
 # A histogram observes one quantity per request or media instance, named by its
 # unit: a base unit (seconds, bytes) or a plain count of something (pixels, frames).

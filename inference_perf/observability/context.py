@@ -50,6 +50,10 @@ def _no_workers_lost() -> tuple[str, ...]:
     return ()
 
 
+def _no_stop_reason() -> Optional[str]:
+    return None
+
+
 @dataclass(frozen=True)
 class RunContext:
     """What ``on_run_start`` hooks may read: the static run config plus live
@@ -96,6 +100,13 @@ class StageContext:
     ``workers_lost`` reports one cause string per worker process that died
     during this stage, so it is only meaningful once the stage has ended. It
     stays empty for a run with no worker processes.
+
+    ``stop_reason`` reads why the stage ended, once it has: the name of the
+    ``stop_conditions`` entry that held, ``"stop_condition"`` for a single
+    ``stop_condition``, ``"duration"`` when a time-bounded stage ran to its
+    deadline, or the lowercase status of a stage that ended ``failed``,
+    ``timed_out`` or ``interrupted``. ``None`` for any other ending, such as a
+    stage that finished its request or session count.
     """
 
     stage_id: int
@@ -108,6 +119,7 @@ class StageContext:
     planned_duration_seconds: Optional[float] = None
     elapsed_seconds: Callable[[], float] = _no_time_elapsed
     workers_lost: Callable[[], "tuple[str, ...]"] = _no_workers_lost
+    stop_reason: Callable[[], Optional[str]] = _no_stop_reason
 
     @property
     def stage_label(self) -> str:

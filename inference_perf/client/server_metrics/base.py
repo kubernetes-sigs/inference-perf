@@ -57,6 +57,9 @@ class StageRuntimeInfo(BaseModel):
     # Stage seconds at which a stop condition over measured terms held and ended
     # the stage before its deadline; None when the stage ran to the deadline.
     stop_condition_met_at: Optional[float] = None
+    # The stop condition that held at stop_condition_met_at: a stop_conditions entry's
+    # name, or "stop_condition" for a stage with a single one. None when none held.
+    stop_condition_met_by: Optional[str] = None
     # Session-replay stages only: sessions still active (dispatched but not finished) or
     # pending (never dispatched) when the stage ended.
     sessions_not_completed_active: int = 0

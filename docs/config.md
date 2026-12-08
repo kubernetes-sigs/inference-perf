@@ -354,7 +354,26 @@ load:
 
 The last example is useful for catching misconfigurations such as wrong credentials early; when running against a cold-starting server with `server.wait_for: reachable` or `none`, guard it with a warmup window (for example `(t >= 60) & (avg_over_last(error, 20) >= 1)`) so startup 503s do not abort the stage.
 
-A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
+A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`, with `stop_condition_met_by` set to `stop_condition`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
+
+Several criteria in one `|` expression share one `hold`, and the log does not say which of them fired. `stop_conditions` takes a list of named conditions instead, each with its own `hold`, in place of `stop_condition`. `duration` is then optional and is the stage's ceiling. Without it, at least one entry must hold on time alone (e.g. `t >= 600`), and the earliest such time is the deadline. An entry over measured terms alone, such as `errors >= 10`, is valid, since the deadline ends the stage anyway. Every entry is evaluated on every evaluation. The first to hold on `hold` consecutive evaluations ends the stage; on the same evaluation the earlier entry in the list wins. Its name is logged and recorded as `stop_condition_met_by`. Names must be unique within a stage. `duration`, `stop_condition`, `failed`, `timed_out` and `interrupted` are reserved: `inference_perf_stage_stops_total` counts each stage that ends under a `reason` label, which is the entry's name, `stop_condition` for a single `stop_condition`, `duration` for a stage that runs to its deadline, or the lowercase status of a stage that ends abnormally.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: constant
+  stages:
+  - rate: 40
+    duration: 600                     # the ceiling
+    stop_conditions:
+    - name: ttft_slo_breach
+      condition: "(t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)"
+      hold: 3                         # debounce the windowed quantile
+    - name: stall_detected
+      condition: "(in_flight > 0) & (since_last_completion > 30)"
+    - name: error_limit
+      condition: "errors >= 10"
+```
 
 A `trace_session_replay` stage takes `stop_condition` too, in place of `duration` or `num_sessions`. At most one of the three is set. Reaching the condition stops admitting sessions and ends the stage COMPLETED, and sessions still running are recorded as truncated, the same as at a `duration` deadline. `_over_sent` windows are rejected on these stages, since a session's events are sent as the requests they wait on finish, not in the order they are queued.
 

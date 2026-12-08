@@ -28,7 +28,7 @@ import pytest
 
 from inference_perf.apis import InferenceInfo, RequestLifecycleMetric
 from inference_perf.client.modelserver import MockModelServerClient
-from inference_perf.client.server_metrics.base import StageRuntimeInfo
+from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.config import (
     APIConfig,
     APIType,
@@ -36,15 +36,18 @@ from inference_perf.config import (
     DataGenType,
     LoadConfig,
     LoadType,
+    NamedStopCondition,
     StandardLoadStage,
     StopConditionConfig,
 )
+from inference_perf.config.loadgen.config import ABNORMAL_STOP_REASONS
 from inference_perf.datagen import DataGenerator
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
-from inference_perf.loadgen.load_generator import LoadGenerator
+from inference_perf.loadgen.load_generator import LoadGenerator, StageLifecycleObserver, _stage_stop_reason
 from inference_perf.loadgen.load_timer import ConstantLoadTimer, PoissonLoadTimer
 from inference_perf.metrics.request_collector import MultiprocessRequestMetricCollector
 from inference_perf.metrics.request_collector.local import LocalRequestMetricCollector
+from inference_perf.observability.context import StageContext
 from inference_perf.payloads import RequestMetrics, Text
 
 
@@ -132,12 +135,16 @@ async def test_mp_run_completes_stop_condition_stage() -> None:
 # result is an error), with the load generator observing the collector as main wires it; returns the stage's
 # runtime info and how many results were recorded.
 async def _run_in_process_with_errors(
-    stage: StandardLoadStage, *, timeout: Optional[float] = 0.001, mock_latency: float = 0.01
+    stage: StandardLoadStage,
+    *,
+    timeout: Optional[float] = 0.001,
+    mock_latency: float = 0.01,
+    stage_observer: Optional[StageLifecycleObserver] = None,
 ) -> tuple[StageRuntimeInfo, int]:
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
     load_config = LoadConfig(type=LoadType.CONSTANT, stages=[stage], num_workers=0, worker_max_concurrency=4)
-    loadgen = LoadGenerator(datagen, load_config)
+    loadgen = LoadGenerator(datagen, load_config, stage_observer=stage_observer)
     collector = LocalRequestMetricCollector()
     collector.add_observer(loadgen.observe_result)
     client = MockModelServerClient(collector, api_config, timeout=timeout, mock_latency=mock_latency)
@@ -183,6 +190,128 @@ async def test_in_process_run_places_results_by_dispatch_order() -> None:
     assert info.status.name == "COMPLETED"
     assert info.stop_condition_met_at is not None and info.stop_condition_met_at < 5
     assert 5 <= count < 100, count
+
+
+# stop_conditions flow through the in-process run: at rate 50 with every request failing, under duration 10,
+# 'avg_over_last(latency, 5) > 60' (named slow) never holds and 'errors >= 5' (named error_limit) ends the stage
+# COMPLETED on the fifth failure; stop_condition_met_by names it.
+async def test_in_process_run_records_the_rule_that_held() -> None:
+    stage = StandardLoadStage(
+        rate=50,
+        duration=10,
+        stop_conditions=[
+            NamedStopCondition(name="slow", condition="avg_over_last(latency, 5) > 60"),
+            NamedStopCondition(name="error_limit", condition="errors >= 5"),
+        ],
+    )
+    info, count = await _run_in_process_with_errors(stage)
+    assert info.status.name == "COMPLETED"
+    assert info.stop_condition_met_at is not None and info.stop_condition_met_at < 5
+    assert info.stop_condition_met_by == "error_limit"
+    assert 5 <= count < 100, count
+
+
+# A stage that runs to its deadline has no stop_condition_met_by: rate 4 for 1s with 'errors >= 1' named
+# error_limit against a server that answers every request records all 4 requests and neither met_at nor met_by.
+async def test_in_process_run_to_deadline_has_no_rule() -> None:
+    stage = StandardLoadStage(
+        rate=4, duration=1, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 1")]
+    )
+    info, count = await _run_in_process_with_errors(stage, timeout=None)
+    assert (info.status.name, info.stop_condition_met_at, info.stop_condition_met_by) == ("COMPLETED", None, None)
+    assert count == 4
+
+
+# A single stop_condition that ends the stage is recorded as met by 'stop_condition'.
+async def test_in_process_run_single_condition_is_met_by_stop_condition() -> None:
+    stage = StandardLoadStage(rate=50, stop_condition="(t >= 10) | (errors >= 5)")
+    info, _ = await _run_in_process_with_errors(stage)
+    assert info.stop_condition_met_by == "stop_condition"
+
+
+# Keeps the stop reason each ended stage reports, read when the stage ends.
+class _StopReasons:
+    def __init__(self) -> None:
+        self.reasons: list[Optional[str]] = []
+
+    def on_stage_start(self, context: StageContext) -> None:
+        pass
+
+    def on_stage_end(self, context: StageContext) -> None:
+        self.reasons.append(context.stop_reason())
+
+
+# The stage that ends on its 'error_limit' entry (as in test_in_process_run_records_the_rule_that_held) reports
+# 'error_limit' as its stop reason when it ends.
+async def test_in_process_run_reports_the_rule_that_held_as_stop_reason() -> None:
+    stage = StandardLoadStage(
+        rate=50, duration=10, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    observer = _StopReasons()
+    await _run_in_process_with_errors(stage, stage_observer=observer)
+    assert observer.reasons == ["error_limit"]
+
+
+# A stage with a single measured stop_condition that holds reports 'stop_condition'.
+async def test_in_process_run_reports_a_single_condition_as_stop_reason() -> None:
+    observer = _StopReasons()
+    await _run_in_process_with_errors(
+        StandardLoadStage(rate=50, stop_condition="(t >= 10) | (errors >= 5)"), stage_observer=observer
+    )
+    assert observer.reasons == ["stop_condition"]
+
+
+# rate 4 for 1s with 'errors >= 1' named error_limit against a server that answers every request runs to its
+# deadline, so it reports 'duration'.
+async def test_in_process_run_to_deadline_reports_duration() -> None:
+    stage = StandardLoadStage(
+        rate=4, duration=1, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 1")]
+    )
+    observer = _StopReasons()
+    await _run_in_process_with_errors(stage, timeout=None, stage_observer=observer)
+    assert observer.reasons == ["duration"]
+
+
+# Builds the runtime info of a stage that ended with status, optionally met by a named rule.
+def _ended(status: StageStatus, met_by: Optional[str] = None) -> StageRuntimeInfo:
+    return StageRuntimeInfo(stage_id=0, rate=1.0, start_time=0.0, end_time=1.0, status=status, stop_condition_met_by=met_by)
+
+
+# FAILED, TIMED_OUT and INTERRUPTED report their lowercase names, time-bounded or not, and those are exactly the
+# names stop_conditions reserves for them.
+def test_stage_stop_reason_names_an_abnormal_status() -> None:
+    reasons = [
+        _stage_stop_reason(_ended(s), b)
+        for s in (StageStatus.FAILED, StageStatus.TIMED_OUT, StageStatus.INTERRUPTED)
+        for b in (True, False)
+    ]
+    assert reasons == ["failed", "failed", "timed_out", "timed_out", "interrupted", "interrupted"]
+    assert set(reasons) == set(ABNORMAL_STOP_REASONS)
+
+
+# A rule that held is the reason even when the teardown after it failed the stage.
+def test_stage_stop_reason_prefers_the_rule_that_held() -> None:
+    assert _stage_stop_reason(_ended(StageStatus.FAILED, met_by="error_limit"), True) == "error_limit"
+
+
+# A COMPLETED stage the runner says ran its time window to the end reports 'duration'.
+def test_stage_stop_reason_completed_time_window_is_duration() -> None:
+    assert _stage_stop_reason(_ended(StageStatus.COMPLETED), True) == "duration"
+
+
+# A COMPLETED stage that finished a request or session count, or ran out of corpus early, reports none.
+def test_stage_stop_reason_completed_without_a_time_window_is_none() -> None:
+    assert _stage_stop_reason(_ended(StageStatus.COMPLETED), False) is None
+
+
+# A stage with no runtime info yet reports no reason.
+def test_stage_stop_reason_without_runtime_info_is_none() -> None:
+    assert _stage_stop_reason(None, True) is None
+
+
+# A SKIPPED stage never ran, so it reports no reason.
+def test_stage_stop_reason_skipped_is_none() -> None:
+    assert _stage_stop_reason(_ended(StageStatus.SKIPPED), True) is None
 
 
 # The load generator passes the report's output-token rule to each stage's monitor.
@@ -264,6 +393,42 @@ async def test_mp_run_ends_on_measured_condition() -> None:
         assert info.status.name == "COMPLETED"
         assert info.stop_condition_met_at is not None
         assert info.dropped_requests is not None and info.dropped_requests > 0
+        assert 5 <= len(collector.get_metrics()) < 200, len(collector.get_metrics())
+    finally:
+        await loadgen.stop()
+
+
+# Multiprocess run, two workers at rate 20 for up to 10s, every request timing out: 'count_over_sent(error, 0, 5) >=
+# 5' named first_five_failed ends the stage, and the run records it as stop_condition_met_by.
+async def test_mp_run_records_the_rule_that_held() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(
+        rate=20,
+        duration=10,
+        stop_conditions=[
+            NamedStopCondition(name="slow", condition="avg_over_last(latency, 5) > 60"),
+            NamedStopCondition(name="first_five_failed", condition="count_over_sent(error, 0, 5) >= 5"),
+        ],
+    )
+    load_config = LoadConfig(
+        type=LoadType.CONSTANT,
+        interval=0.1,
+        stages=[stage],
+        num_workers=2,
+        worker_max_concurrency=4,
+        stage_teardown_grace_seconds=10.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    collector = MultiprocessRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    client = MockModelServerClient(collector, api_config, timeout=0.001, mock_latency=0.01)
+    try:
+        async with collector.start():
+            await loadgen.run(client)
+        info = loadgen.stage_runtime_info[0]
+        assert info.status.name == "COMPLETED"
+        assert info.stop_condition_met_by == "first_five_failed"
         assert 5 <= len(collector.get_metrics()) < 200, len(collector.get_metrics())
     finally:
         await loadgen.stop()

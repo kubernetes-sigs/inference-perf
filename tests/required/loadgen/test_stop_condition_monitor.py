@@ -32,6 +32,7 @@ from inference_perf.apis import (
     UnaryResponseMetrics,
 )
 from inference_perf.apis.base import stage_teardown_cancelled_error
+from inference_perf.config import NamedStopCondition, StandardLoadStage
 from inference_perf.loadgen.stop_condition import StopConditionMonitor
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import series_values
@@ -339,3 +340,106 @@ def test_tail_completion_or_tick_at_or_after_boundary_does_not_trigger_met_at() 
     monitor.tick(103.5)
     assert monitor.met_at is None
     assert monitor.values_when_met == {}
+
+
+# A monitor on stage 0 started at clock 100 for a stage with `stop_conditions` and `duration` 300.
+def _rules_monitor(*conditions: NamedStopCondition) -> StopConditionMonitor:
+    stage = StandardLoadStage(rate=10, duration=300, stop_conditions=list(conditions))
+    monitor = StopConditionMonitor(0, stage.predicate, rules=stage.stop_rules)
+    monitor.start(100.0)
+    return monitor
+
+
+# 'errors >= 2' (hold 1) and 'avg_over_last(latency, 1) > 0.5' (hold 3, named slow): two slow failures end the
+# stage at t=2 by error_limit, with only that rule's value recorded.
+def test_rules_record_which_rule_held() -> None:
+    monitor = _rules_monitor(
+        NamedStopCondition(name="slow", condition="avg_over_last(latency, 1) > 0.5", hold=3),
+        NamedStopCondition(name="error_limit", condition="errors >= 2"),
+    )
+    monitor.observe(_result(1.0, error=True), now=101.0)
+    assert (monitor.met_at, monitor.met_by) == (None, None)
+    monitor.observe(_result(1.0, error=True), now=102.0)
+    assert (monitor.met_at, monitor.met_by) == (2.0, "error_limit")
+    assert monitor.values_when_met == {"errors": 2.0}
+
+
+# Each rule keeps its own hold count: 'avg_over_last(latency, 1) > 0.5' with hold 2 is debounced, while
+# 'errors >= 1' with hold 1 is not. Slow successes at 101 and a fast one at 102 reset slow's count; a failure at
+# 103 ends the stage by error_limit at once.
+def test_rules_count_hold_independently() -> None:
+    monitor = _rules_monitor(
+        NamedStopCondition(name="slow", condition="avg_over_last(latency, 1) > 0.5", hold=2),
+        NamedStopCondition(name="error_limit", condition="errors >= 1"),
+    )
+    monitor.observe(_result(1.0), now=101.0)
+    monitor.observe(_result(0.1), now=102.0)
+    assert monitor.met_at is None
+    monitor.observe(_result(0.1, error=True), now=103.0)
+    assert monitor.met_at == 3.0
+    assert monitor.met_by == "error_limit"
+
+
+# Two slow successes in a row satisfy slow's hold 2 on the second, at t=2; error_limit never holds.
+def test_rules_hold_debounces_one_rule() -> None:
+    monitor = _rules_monitor(
+        NamedStopCondition(name="slow", condition="avg_over_last(latency, 1) > 0.5", hold=2),
+        NamedStopCondition(name="error_limit", condition="errors >= 1"),
+    )
+    monitor.observe(_result(1.0), now=101.0)
+    assert monitor.met_at is None
+    monitor.observe(_result(1.0), now=102.0)
+    assert monitor.met_at == 2.0
+    assert monitor.met_by == "slow"
+    assert monitor.values_when_met == {"avg_over_last(latency, 1)": pytest.approx(1.0)}
+
+
+# When two rules reach their hold on the same evaluation the earlier one in the list wins: one failed result
+# makes both 'completed >= 1' (listed first, named first) and 'errors >= 1' (named second) hold.
+def test_rules_tie_goes_to_the_earlier_rule() -> None:
+    monitor = _rules_monitor(
+        NamedStopCondition(name="first", condition="completed >= 1"),
+        NamedStopCondition(name="second", condition="errors >= 1"),
+    )
+    monitor.observe(_result(error=True), now=101.0)
+    assert monitor.met_at == 1.0
+    assert monitor.met_by == "first"
+
+
+# Rules that read the same term share one window: both 'avg_over_last(latency, 2) > 0.5' and
+# 'avg_over_last(latency, 2) > 0.9' read the stage state's single term, and the second ends the stage on two 1.0s
+# results while the first, listed later with hold 3, has not reached its hold.
+def test_rules_share_one_measured_state() -> None:
+    monitor = _rules_monitor(
+        NamedStopCondition(name="above_half", condition="avg_over_last(latency, 2) > 0.5", hold=3),
+        NamedStopCondition(name="above_point_nine", condition="avg_over_last(latency, 2) > 0.9"),
+    )
+    assert len(monitor.state.terms) == 1
+    monitor.observe(_result(1.0), now=101.0)
+    assert monitor.met_at is None
+    monitor.observe(_result(1.0), now=102.0)
+    assert monitor.met_at == 2.0
+    assert monitor.met_by == "above_point_nine"
+
+
+# A rule over a stall ends the stage on a tick, as a single condition does: '(in_flight > 0) &
+# (since_last_completion > 5)' named stalled holds at the tick at clock 106.
+def test_rules_tick_ends_a_stall() -> None:
+    monitor = _rules_monitor(
+        NamedStopCondition(name="error_limit", condition="errors >= 10"),
+        NamedStopCondition(name="stalled", condition="(in_flight > 0) & (since_last_completion > 5)"),
+    )
+    monitor.tick(105.0, phases=_phases(waiting=2))
+    assert monitor.met_at is None
+    monitor.tick(106.0, phases=_phases(waiting=2))
+    assert monitor.met_at == 6.0
+    assert monitor.met_by == "stalled"
+    assert monitor.values_when_met == {"in_flight": 2.0, "since_last_completion": 6.0}
+
+
+# A monitor built from one predicate has one rule named 'stop_condition', so met_by names it.
+def test_single_condition_is_met_by_stop_condition() -> None:
+    monitor = _monitor()
+    for second in (101.0, 102.0, 103.0):
+        monitor.observe(_result(error=True), now=second)
+    assert (monitor.met_at, monitor.met_by) == (3.0, "stop_condition")

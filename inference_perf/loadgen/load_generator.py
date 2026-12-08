@@ -47,6 +47,7 @@ from inference_perf.config import (
     TraceSessionReplayLoadStage,
     TrafficClass,
 )
+from inference_perf.config.loadgen.config import DURATION_STOP_REASON
 from asyncio import (
     CancelledError,
     Event,
@@ -151,6 +152,27 @@ _STAGE_STATUS_LOG_VERB: dict[StageStatus, str] = {
     StageStatus.TIMED_OUT: "timed out",
     StageStatus.INTERRUPTED: "interrupted",
 }
+
+# Statuses a stage ends with when nothing it was configured with ended it; reported by lowercase name.
+_ABNORMAL_STAGE_STATUSES = (StageStatus.FAILED, StageStatus.TIMED_OUT, StageStatus.INTERRUPTED)
+
+
+def _stage_stop_reason(info: Optional[StageRuntimeInfo], time_bounded: bool) -> Optional[str]:
+    """Why a finished stage ended, for StageContext.stop_reason; None before it has a runtime info.
+
+    The stop condition that held comes first, since it is what ended the window even when the
+    teardown after it failed the stage. A completed stage counts as run to its duration only when
+    the runner says it was bounded by time and ran the whole window.
+    """
+    if info is None:
+        return None
+    if info.stop_condition_met_by is not None:
+        return info.stop_condition_met_by
+    if info.status in _ABNORMAL_STAGE_STATUSES:
+        return info.status.name.lower()
+    if info.status == StageStatus.COMPLETED and time_bounded:
+        return DURATION_STOP_REASON
+    return None
 
 
 def _counter_value_nolock(counter: "Synchronized[int]") -> int:
@@ -1007,10 +1029,12 @@ class LoadGenerator:
         stop_monitor.tick(time.perf_counter(), self.requests_by_phase())
         if stop_monitor.met_at is None:
             return False
+        rule = stop_monitor.met_rule
         logger.info(
             "Stage %d: stop condition %r held at t=%.2fs with %s; ending the stage",
             stage_id,
-            stop_monitor.predicate.raw,
+            # a stop_conditions entry by its name; its compiled form also carries the deadline
+            stop_monitor.predicate.raw if rule is None or len(stop_monitor.rules) == 1 else rule.name,
             stop_monitor.met_at,
             stop_monitor.values_when_met,
         )
@@ -1023,7 +1047,8 @@ class LoadGenerator:
         predicate, settings = stage.predicate, stage.stop_settings
         if predicate is None or settings is None or not predicate.measured_symbols:
             return None
-        return StopConditionMonitor(stage_id, predicate, settings.hold, self.use_server_output_tokens)
+        rules = stage.stop_rules if isinstance(stage, StandardLoadStage) else None
+        return StopConditionMonitor(stage_id, predicate, settings.hold, self.use_server_output_tokens, rules=rules)
 
     async def _run_reported_stage(self, stage_id: int, runner: Awaitable[None]) -> None:
         """Run one stage so its observer sees exactly one start and one end, however the runner exits."""
@@ -1225,6 +1250,8 @@ class LoadGenerator:
         # worker_failures accumulates across the whole run, so remember where this
         # stage starts and report only what it loses.
         failures_before_stage = len(self.worker_failures)
+        # set after the loop when a duration-bounded stage ran out of corpus before its deadline
+        ran_short = False
         stage_context = StageContext(
             stage_id=stage_id,
             planned_sessions=effective_num_sessions,
@@ -1235,6 +1262,10 @@ class LoadGenerator:
             sessions_finished=lambda: len(completed_session_ids),
             sessions_skipped=lambda: skipped_session_count,
             workers_lost=lambda: tuple(f.cause_label() for f in self.worker_failures[failures_before_stage:]),
+            # read at stage end, once ran_short is settled: a stage that ran out of corpus did not run its window
+            stop_reason=lambda: _stage_stop_reason(
+                self.stage_runtime_info.get(stage_id), duration is not None and not ran_short
+            ),
         )
         self._stage_started(stage_context)
 
@@ -1572,6 +1603,7 @@ class LoadGenerator:
             stage_task.close()
             stage_task = None
         stop_condition_met_at = stop_monitor.met_at if stop_monitor is not None else None
+        stop_condition_met_by = stop_monitor.met_by if stop_monitor is not None else None
         self._stop_monitor = None
 
         # A duration-bounded stage that exited before its deadline ran out of corpus, so
@@ -1582,7 +1614,8 @@ class LoadGenerator:
         # is not the story. A measured stop condition that held ended it early on purpose.
         if duration is not None and stage_status == StageStatus.RUNNING and stop_condition_met_at is None:
             elapsed = time.perf_counter() - start_time
-            if elapsed < duration:
+            ran_short = elapsed < duration
+            if ran_short:
                 # Kept generic: weka_trace_replay grows its corpus with
                 # duplicate_sessions_target, and another non-cycling generator may size
                 # its corpus by some other setting.
@@ -1717,6 +1750,7 @@ class LoadGenerator:
             sessions_not_completed_active=sessions_not_completed_active,
             sessions_not_completed_pending=sessions_not_completed_pending,
             stop_condition_met_at=stop_condition_met_at,
+            stop_condition_met_by=stop_condition_met_by,
         )
         logger.info("Stage %d - session-based run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         self._stage_ended(stage_context)
@@ -1925,6 +1959,8 @@ class LoadGenerator:
             requests_finished=lambda: int(finished_requests_counter.value),
             requests_skipped=lambda: int(skipped_requests_counter.value),
             workers_lost=lambda: tuple(f.cause_label() for f in self.worker_failures[failures_before_stage:]),
+            # a standard stage runs a time window; a concurrent stage (the only caller with a level) a request count
+            stop_reason=lambda: _stage_stop_reason(self.stage_runtime_info.get(stage_id), concurrency_level is None),
         )
         if report_stage:
             self._stage_started(stage_context)
@@ -2029,6 +2065,7 @@ class LoadGenerator:
             dropped_requests=teardown.dropped_requests,
             dropped_requests_exact=teardown.dropped_requests_exact,
             stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
+            stop_condition_met_by=stop_monitor.met_by if stop_monitor is not None else None,
         )
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
@@ -2432,6 +2469,7 @@ class LoadGenerator:
                 stage_id=stage_id,
                 planned_requests=int(stage.rate * duration),
                 requests_finished=lambda: self._local_finished,
+                stop_reason=lambda: _stage_stop_reason(self.stage_runtime_info.get(stage_id), True),
             )
         )
         stage_task = progress.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
@@ -2516,6 +2554,7 @@ class LoadGenerator:
             status=stage_status,
             concurrency_level=None,
             stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
+            stop_condition_met_by=stop_monitor.met_by if stop_monitor is not None else None,
         )
 
     async def run_batch_stages(self, client: ModelServerClient) -> None:
