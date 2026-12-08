@@ -2218,13 +2218,15 @@ def merge_shards(args: argparse.Namespace) -> None:
     problems: list[str] = []
     for path in args.merge:
         shard = read_results(path)
-        if shard is None:
+        # a shard that ran writes at least one mutant (an empty shard refuses to run), so `{}` is a
+        # shard that never got as far as its results
+        if not shard:
             problems.append(f"`{path}` holds no shard results")
             continue
         if any(status == "not checked" for status in shard.values()):
             problems.append(f"`{path}` stopped before checking every mutant")
         results.update(shard)
-    if args.expect_shards is not None and len(args.merge) < args.expect_shards:
+    if len(args.merge) < args.expect_shards:
         problems.append(f"{args.expect_shards - len(args.merge)} of {args.expect_shards} shards wrote no results")
     budget_note = f"Partial night: {'; '.join(problems)}." if problems else ""
     summary = whole_package_report(results, budget_note, previous_surviving(args.previous_results))
@@ -2243,7 +2245,8 @@ def whole_package(args: argparse.Namespace) -> None:
     """Mutate every source file against the full unit suite and report survivors per module. Takes hours.
 
     A run the budget stops still reads what settled, reports it as a partial table, writes `--output`
-    and exits 1, so the workflow's step summary and artifact carry what the night reached.
+    and exits 1, so the workflow's step summary and artifact carry what the night reached. A `--shard`
+    run whose partial read failed leaves `--output` unwritten, so `--merge` reports the shard missing.
     """
     config: dict[str, Any] = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["mutmut"]
     workdir = Path(tempfile.mkdtemp(prefix="mutation-all-"))
@@ -2252,6 +2255,7 @@ def whole_package(args: argparse.Namespace) -> None:
     budget_note = ""
     shard = ""
     results: dict[str, str] = {}
+    unreadable = False
     try:
         export_working_tree(workdir)
         side = Side(tree=workdir, tests=unit_suite(workdir), pragmas_stripped=strip_no_mutate_pragmas(workdir))
@@ -2285,6 +2289,7 @@ def whole_package(args: argparse.Namespace) -> None:
                 # what broke instead of passing a short table off as everything the night settled
                 print(f"mutmut results failed after the budget stop (exit {read.returncode}):\n{read.stderr[-3000:]}")
                 budget_note += " Reading the partial results failed, so the table may be missing mutants."
+                unreadable = True
         for line in read.stdout.splitlines():
             mutant, sep, status = line.strip().rpartition(": ")
             if sep and "__mutmut_" in mutant:
@@ -2306,7 +2311,12 @@ def whole_package(args: argparse.Namespace) -> None:
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(summary)
-    Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
+    if shard and unreadable:
+        # a truncated table can hold no `not checked` entry, so the merge would take it as a complete
+        # shard; leaving --output unwritten makes the merge count this shard as missing instead
+        print(f"Not writing {args.output}: the shard's partial results could not be read in full.")
+    else:
+        Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
     if budget_note:
         if os.environ.get("GITHUB_ACTIONS"):
             print(f"::error title=Nightly mutation::{budget_note}")
@@ -2353,7 +2363,7 @@ def main() -> None:
         "--expect-shards",
         type=int,
         metavar="M",
-        help="With --merge: the number of shards, so a shard that wrote no file makes the night partial",
+        help="With --merge (required): the number of shards, so a shard that wrote no file makes the night partial",
     )
     args = parser.parse_args()
     merging = args.merge is not None
@@ -2363,6 +2373,8 @@ def main() -> None:
         parser.error("--shard and --merge are separate runs")
     if args.expect_shards is not None and not merging:
         parser.error("--expect-shards needs --merge")
+    if merging and (args.expect_shards is None or args.expect_shards < 1):
+        parser.error("--merge needs --expect-shards M with M of at least 1")
     global BUDGET
     BUDGET = Budget(args.budget_minutes)
     if args.all:

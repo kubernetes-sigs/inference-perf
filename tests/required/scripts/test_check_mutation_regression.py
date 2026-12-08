@@ -1577,8 +1577,9 @@ def test_shard_files_break_ties_on_path_and_shard_number(cmr: ModuleType) -> Non
     assert [cmr.shard_files(sizes, i, 3) for i in (1, 2, 3)] == [["a.py"], ["b.py"], ["c.py"]]
 
 
-# --shard or --merge without --all, both together, and --expect-shards without --merge are each a
-# usage error (exit 2) naming the rule, before anything runs.
+# --shard or --merge without --all, both together, --expect-shards without --merge, and --merge
+# without --expect-shards or with 0 shards are each a usage error (exit 2) naming the rule, before
+# anything runs.
 def test_shard_and_merge_flags_are_checked_before_anything_runs(
     cmr: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1587,6 +1588,8 @@ def test_shard_and_merge_flags_are_checked_before_anything_runs(
         (["--merge", "a.json"], "--shard and --merge need --all"),
         (["--all", "--shard", "1/2", "--merge", "a.json"], "--shard and --merge are separate runs"),
         (["--all", "--expect-shards", "2"], "--expect-shards needs --merge"),
+        (["--all", "--merge", "a.json"], "--merge needs --expect-shards M with M of at least 1"),
+        (["--all", "--merge", "--expect-shards", "0"], "--merge needs --expect-shards M with M of at least 1"),
     ):
         monkeypatch.setattr("sys.argv", ["check", *argv])
         with pytest.raises(SystemExit) as exited:
@@ -1652,6 +1655,31 @@ def test_whole_package_shard_with_no_files_fails_without_mutating(
     assert exited.value.code == 1
     assert not output.exists()
     assert "Shard 3 of 3 (0 of 2 source files) has nothing to mutate. Use fewer shards." in capsys.readouterr().out
+
+
+# Shard 1 of 1 runs out of budget and mutmut then exits 2 on the partial read with a one-line table
+# that holds no `not checked` entry. The shard exits 1 without writing --output, so the merge counts it
+# as a missing shard instead of reading the short table as a complete one.
+def test_whole_package_shard_writes_no_results_when_the_partial_read_fails(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--shard", "1/1", "--budget-minutes", "1", "--output", str(output)])
+
+    def exhausted(*a: object) -> tuple[str, bool]:
+        raise cmr.BudgetExhausted()
+
+    monkeypatch.setattr(cmr, "run_mutmut", exhausted)
+    partial = "inference_perf.m.x_f__mutmut_1: killed\n"
+    monkeypatch.setattr(cmr, "mutmut", lambda *a: subprocess.CompletedProcess([""], 2, partial, "truncated meta"))
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert not output.exists()
+    assert f"Not writing {output}: the shard's partial results could not be read in full." in capsys.readouterr().out
 
 
 # Writes one shard's --output file and returns its path.
@@ -1746,6 +1774,31 @@ def test_merge_names_a_stopped_shard_and_an_unreadable_one(
     assert f"`{stopped}` stopped before checking every mutant" in out
     assert f"`{broken}` holds no shard results" in out
     assert "2 mutants, 0 surviving, 1 not reached." in out
+
+
+# One shard's file holds an empty map, what a shard stopped before it read any results leaves, next
+# to a complete shard and a previous night of three survivors. The empty shard is named, the night is
+# partial with no delta (not a drop from 3 to 1), and the merge exits 1.
+def test_merge_counts_an_empty_shard_file_as_missing(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = shard_results(tmp_path, "1", {"inference_perf.a.x_f__mutmut_1": "survived"})
+    empty = shard_results(tmp_path, "2", {})
+    previous = tmp_path / "previous.json"
+    previous.write_text(
+        json.dumps({"p.x_f__mutmut_1": "survived", "p.x_f__mutmut_2": "survived", "p.x_f__mutmut_3": "survived"})
+    )
+    output = tmp_path / "mutation.json"
+    argv = ["check", "--all", "--merge", first, empty, "--expect-shards", "2", "--output", str(output)]
+    monkeypatch.setattr("sys.argv", [*argv, "--previous-results", str(previous)])
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    out = capsys.readouterr().out
+    assert f"Partial night: `{empty}` holds no shard results." in out
+    assert "(previous run:" not in out
 
 
 # No shard uploaded anything, so the workflow's glob passes no files: the merge still writes an
