@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import math
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 import requests
+from pydantic import BaseModel, Field, FiniteFloat, ValidationError
 from inference_perf.client.modelserver.metrics import BaseMetrics
 from inference_perf.config import PrometheusClientConfig
 from ..base import ServerMetricsClient, PerfRuntimeParameters, ModelServerMetrics
@@ -27,12 +29,36 @@ _PROMQL_METRIC_SELECTOR = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]*(?=\{)")
 logger = logging.getLogger(__name__)
 
 
+class PrometheusRangeSeries(BaseModel):
+    metric: dict[str, str]
+    values: list[tuple[FiniteFloat, str]] = Field(default_factory=list)
+    histograms: list[tuple[FiniteFloat, "_NativeHistogram"]] = Field(default_factory=list)
+
+
+class _NativeHistogram(BaseModel):
+    count: str
+    sum: str
+    buckets: list[tuple[int, str, str, str]] = Field(default_factory=list)
+
+
+class _RangeMatrix(BaseModel):
+    resultType: Literal["matrix"]
+    result: list[PrometheusRangeSeries]
+
+
+class _RangeResponse(BaseModel):
+    status: Literal["success"]
+    data: _RangeMatrix
+    warnings: list[str] = Field(default_factory=list)
+
+
 class PrometheusMetricsClient(ServerMetricsClient):
     def __init__(self, config: PrometheusClientConfig) -> None:
         if config:
             if not config.url:
                 raise Exception("prometheus url missing")
             self.query_url = config.url.unicode_string().rstrip("/") + "/api/v1/query"
+            self.range_query_url = self.query_url + "_range"
             logger.debug(f"Prometheus metrics client configured, querying metrics from '{self.query_url}'")
             self.scrape_interval = config.scrape_interval or 30
             self.bearer_token = config.bearer_token.get_secret_value() if config.bearer_token else None
@@ -236,6 +262,59 @@ class PrometheusMetricsClient(ServerMetricsClient):
                 return query_result
         logger.error("unexpected query result shape for query '%s': %s" % (query, response_obj))
         return None
+
+    def execute_range_query(
+        self, query: str, *, start: float, end: float, step: float
+    ) -> Optional[list[PrometheusRangeSeries]]:
+        """Read all matching labeled series, without rounding values or discarding histograms."""
+        if not math.isfinite(start) or not math.isfinite(end) or end < start:
+            raise ValueError("Prometheus range query requires finite, ordered timestamps")
+        if not math.isfinite(step) or step <= 0:
+            raise ValueError("Prometheus range query requires a finite, positive step")
+
+        params: dict[str, str | float] = {"query": query, "start": start, "end": end, "step": step}
+        try:
+            response = requests.get(
+                self.range_query_url, headers=self.get_headers(), params=params, verify=self.verify_ssl, timeout=30
+            )
+            response.raise_for_status()
+        except Exception as exc:
+            logger.error("Prometheus range query failed (%s)", type(exc).__name__)
+            return None
+        try:
+            result = _RangeResponse.model_validate_json(response.content, strict=True)
+        except ValidationError:
+            logger.error("Invalid Prometheus range response: expected a successful matrix")
+            return None
+        if result.warnings:
+            logger.warning("Prometheus range query returned %d warnings", len(result.warnings))
+        return result.data.result
+
+    def collect_server_time_series(self, runtime: PerfRuntimeParameters, step: float) -> Optional[list[PrometheusRangeSeries]]:
+        metadata = runtime.model_server_metrics
+        names = {name for _, metric in metadata for group in metric.candidate_names() for name in group}
+        if not names:
+            return []
+        # Include legacy underscore names without collapsing or duplicating labeled streams.
+        names.update(name.replace(":", "_") for name in tuple(names))
+        return self._collect_time_series(runtime, step, names, metadata.filters)
+
+    def collect_runner_time_series(
+        self, runtime: PerfRuntimeParameters, step: float, filters: list[str]
+    ) -> Optional[list[PrometheusRangeSeries]]:
+        from inference_perf.observability.metrics.registry import exposition_sample_names
+        from inference_perf.observability.metrics.sets import ALL_SPECS
+
+        names = {name for spec in ALL_SPECS for name in exposition_sample_names(spec)}
+        return self._collect_time_series(runtime, step, names, ",".join(filters))
+
+    def _collect_time_series(
+        self, runtime: PerfRuntimeParameters, step: float, names: set[str], filters: str
+    ) -> Optional[list[PrometheusRangeSeries]]:
+        # GMP rejects regex label matchers on __name__. The exact names are disjoint,
+        # so the union keeps every replica even when all their other labels match.
+        query = " or on(__name__) ".join(f"{name}{{{filters}}}" for name in sorted(names))
+        return self.execute_range_query(query, start=runtime.start_time, end=runtime.start_time + runtime.duration, step=step)
 
     def get_headers(self) -> dict[str, Any]:
         headers: dict[str, Any] = dict(self.extra_headers)

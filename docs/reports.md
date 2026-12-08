@@ -205,3 +205,37 @@ from splitting into one bucket per failure.
 Tool turns use a separate `tool_token_count_mismatches` counter with a 25% relative
 tolerance. See [tool-call output accounting](metrics.md#tool-call-output-accounting)
 for the counting, timing, and server-usage contract.
+
+## Prometheus time-series export
+
+With a Prometheus metrics client configured, enable `report.prometheus.raw_time_series`
+to write `server_prometheus_time_series.json` alongside any summary or stage reports.
+It contains the engine's declared series across the run, including each replica's
+labels, Unix evaluation timestamps in seconds, and Prometheus sample strings without
+rounding. Use `raw_time_series_interval` to set the step in seconds (the default is
+the configured scrape interval). Prometheus applies its normal range-query lookback
+and point limits; increase the step for long runs if the server rejects the query.
+
+To also write `runner_prometheus_time_series.json`, enable the runner's
+`observability.metrics` endpoint, configure Prometheus to scrape it, and identify
+this runner's target with `runtime_metric_filters`. Use matchers that uniquely select
+the benchmark runner, not a shared job with several concurrent runs.
+
+```yaml
+observability:
+  metrics:
+    port: 9464
+report:
+  prometheus:
+    raw_time_series: true
+    raw_time_series_interval: 15
+    runtime_metric_filters:
+      - 'job="inference-perf"'
+      - 'instance="bench-runner:9464"'
+```
+
+An empty query writes `[]`; a failed query does not write that source's artifact.
+BR v0.2 stage partials include supported server series when exactly one stream
+matches a field and has samples in that stage. Ambiguous or unmapped streams stay
+in the raw artifact. The server component links to that artifact when the output
+backends share the same filename prefix.

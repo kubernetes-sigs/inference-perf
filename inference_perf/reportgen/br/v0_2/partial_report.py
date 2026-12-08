@@ -40,7 +40,7 @@ from inference_perf.client.server_metrics import ModelServerMetrics
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 from .adapter import build_results
-from .schema import VERSION, Run, RunTime
+from .schema import VERSION, Run, RunTime, TimeSeriesResourceMetrics
 
 
 def generate_run_uid(stage_id: int) -> str:
@@ -72,6 +72,8 @@ def build_partial_report(
     sessions_not_completed: int = 0,
     server_metrics: Mapping[str, ModelServerMetrics] | None = None,
     dropped_requests: int | None = None,
+    server_time_series: Mapping[str, TimeSeriesResourceMetrics] | None = None,
+    server_raw_paths: Mapping[str, str] | None = None,
 ) -> Dict[str, Any]:
     """Build the inference-perf partial of a BR0.2 report for one stage.
 
@@ -119,6 +121,8 @@ def build_partial_report(
         sessions_not_completed=sessions_not_completed,
         server_metrics=server_metrics,
         dropped_requests=dropped_requests,
+        server_time_series=server_time_series,
+        server_raw_paths=server_raw_paths,
     )
 
     return {

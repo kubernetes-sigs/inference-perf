@@ -107,6 +107,15 @@ def exposition_name(spec: "MetricSpec[Any]") -> str:
     return spec.name
 
 
+def exposition_sample_names(spec: "MetricSpec[Any]") -> tuple[str, ...]:
+    """Names of the numeric series belonging to a declared metric family."""
+    if spec.metric_type is Histogram:
+        return tuple(f"{spec.name}_{suffix}" for suffix in ("bucket", "count", "sum", "created"))
+    if spec.metric_type is Counter:
+        return exposition_name(spec), f"{spec.name.removesuffix('_total')}_created"
+    return (exposition_name(spec),)
+
+
 def help_text(spec: "MetricSpec[Any]") -> str:
     """The HELP string a metric is exported with: its stability, then its docs.
 
