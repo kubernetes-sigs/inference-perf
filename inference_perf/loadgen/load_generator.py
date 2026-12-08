@@ -47,6 +47,7 @@ from inference_perf.config import (
     TraceSessionReplayLoadStage,
     TrafficClass,
 )
+from inference_perf.config.loadgen.config import DURATION_STOP_REASON
 from asyncio import (
     CancelledError,
     Event,
@@ -151,6 +152,27 @@ _STAGE_STATUS_LOG_VERB: dict[StageStatus, str] = {
     StageStatus.TIMED_OUT: "timed out",
     StageStatus.INTERRUPTED: "interrupted",
 }
+
+# Statuses a stage ends with when nothing it was configured with ended it; reported by lowercase name.
+_ABNORMAL_STAGE_STATUSES = (StageStatus.FAILED, StageStatus.TIMED_OUT, StageStatus.INTERRUPTED)
+
+
+def _stage_stop_reason(info: Optional[StageRuntimeInfo], time_bounded: bool) -> Optional[str]:
+    """Why a finished stage ended, for StageContext.stop_reason; None before it has a runtime info.
+
+    The stop condition that held comes first, since it is what ended the window even when the
+    teardown after it failed the stage. A completed stage counts as run to its duration only when
+    the runner says it was bounded by time and ran the whole window.
+    """
+    if info is None:
+        return None
+    if info.stop_condition_met_by is not None:
+        return info.stop_condition_met_by
+    if info.status in _ABNORMAL_STAGE_STATUSES:
+        return info.status.name.lower()
+    if info.status == StageStatus.COMPLETED and time_bounded:
+        return DURATION_STOP_REASON
+    return None
 
 
 def _counter_value_nolock(counter: "Synchronized[int]") -> int:
@@ -1228,6 +1250,8 @@ class LoadGenerator:
         # worker_failures accumulates across the whole run, so remember where this
         # stage starts and report only what it loses.
         failures_before_stage = len(self.worker_failures)
+        # set after the loop when a duration-bounded stage ran out of corpus before its deadline
+        ran_short = False
         stage_context = StageContext(
             stage_id=stage_id,
             planned_sessions=effective_num_sessions,
@@ -1238,6 +1262,10 @@ class LoadGenerator:
             sessions_finished=lambda: len(completed_session_ids),
             sessions_skipped=lambda: skipped_session_count,
             workers_lost=lambda: tuple(f.cause_label() for f in self.worker_failures[failures_before_stage:]),
+            # read at stage end, once ran_short is settled: a stage that ran out of corpus did not run its window
+            stop_reason=lambda: _stage_stop_reason(
+                self.stage_runtime_info.get(stage_id), duration is not None and not ran_short
+            ),
         )
         self._stage_started(stage_context)
 
@@ -1586,7 +1614,8 @@ class LoadGenerator:
         # is not the story. A measured stop condition that held ended it early on purpose.
         if duration is not None and stage_status == StageStatus.RUNNING and stop_condition_met_at is None:
             elapsed = time.perf_counter() - start_time
-            if elapsed < duration:
+            ran_short = elapsed < duration
+            if ran_short:
                 # Kept generic: weka_trace_replay grows its corpus with
                 # duplicate_sessions_target, and another non-cycling generator may size
                 # its corpus by some other setting.
@@ -1930,6 +1959,8 @@ class LoadGenerator:
             requests_finished=lambda: int(finished_requests_counter.value),
             requests_skipped=lambda: int(skipped_requests_counter.value),
             workers_lost=lambda: tuple(f.cause_label() for f in self.worker_failures[failures_before_stage:]),
+            # a standard stage runs a time window; a concurrent stage (the only caller with a level) a request count
+            stop_reason=lambda: _stage_stop_reason(self.stage_runtime_info.get(stage_id), concurrency_level is None),
         )
         if report_stage:
             self._stage_started(stage_context)
@@ -2438,6 +2469,7 @@ class LoadGenerator:
                 stage_id=stage_id,
                 planned_requests=int(stage.rate * duration),
                 requests_finished=lambda: self._local_finished,
+                stop_reason=lambda: _stage_stop_reason(self.stage_runtime_info.get(stage_id), True),
             )
         )
         stage_task = progress.open(STAGE_REQUESTS_BAR, stage=str(stage_id))

@@ -137,12 +137,12 @@ def test_standard_load_stage_stop_conditions_unique_names() -> None:
         )
 
 
-# An entry named 'duration' is rejected: that is the stop reason of a stage that runs to its deadline.
-def test_standard_load_stage_stop_conditions_reserve_duration() -> None:
-    with pytest.raises(ValueError, match="cannot use the name 'duration'"):
-        StandardLoadStage(
-            rate=10, duration=60, stop_conditions=[NamedStopCondition(name="duration", condition="errors >= 10")]
-        )
+# An entry named after a stop reason the run reports for a stage no entry ended ('duration', 'stop_condition',
+# 'failed', 'timed_out', 'interrupted') is rejected, each with its own name in the error.
+@pytest.mark.parametrize("name", ["duration", "stop_condition", "failed", "timed_out", "interrupted"])
+def test_standard_load_stage_stop_conditions_reserve_stop_reasons(name: str) -> None:
+    with pytest.raises(ValueError, match=f"cannot use the name '{name}'"):
+        StandardLoadStage(rate=10, duration=60, stop_conditions=[NamedStopCondition(name=name, condition="errors >= 10")])
 
 
 # stop_condition 't >= 60' together with a stop_conditions entry is rejected.

@@ -76,8 +76,14 @@ class StopRule:
     hold: int
 
 
-# The stop reason a stage that runs to its duration reports, so no stop_conditions entry may use it.
+# The stop reasons inference_perf_stage_stops_total reports for a stage that no stop_conditions entry
+# ended, so no entry may use one as its name: "duration" for a stage that ran to its deadline,
+# "stop_condition" for a stage's single stop_condition, and the lowercase StageStatus name of a stage
+# that ended abnormally.
 DURATION_STOP_REASON = "duration"
+SINGLE_STOP_REASON = "stop_condition"
+ABNORMAL_STOP_REASONS = ("failed", "timed_out", "interrupted")
+RESERVED_STOP_REASONS = (DURATION_STOP_REASON, SINGLE_STOP_REASON, *ABNORMAL_STOP_REASONS)
 
 
 def _compile_stop_conditions(conditions: Sequence[NamedStopCondition], duration: Optional[int]) -> List[StopRule]:
@@ -93,10 +99,11 @@ def _compile_stop_conditions(conditions: Sequence[NamedStopCondition], duration:
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         raise ValueError(f"stop_conditions names must be unique within a stage; repeated: {duplicates}.")
-    if DURATION_STOP_REASON in names:
+    reserved = [name for name in RESERVED_STOP_REASONS if name in names]
+    if reserved:
         raise ValueError(
-            f"stop_conditions cannot use the name {DURATION_STOP_REASON!r}: it is the stop reason of a stage "
-            "that runs to its duration."
+            f"stop_conditions cannot use the name {reserved[0]!r}: it is a stop reason the run reports for a stage "
+            f"no entry ended. Reserved names: {', '.join(RESERVED_STOP_REASONS)}."
         )
     deadlines = [float(duration)] if duration is not None else []
     errors: List[str] = []
@@ -162,7 +169,8 @@ class StandardLoadStage(LoadStage):
             "hold: 3}, {name: error_limit, condition: 'errors >= 10'}]. The first to hold ends the stage and "
             "its name is recorded as the stop reason; on the same evaluation the earlier entry wins. The stage "
             "ends by duration, if set, or by the earliest time an entry holds on time alone, so an entry over "
-            "measured terms only needs one of those. Names must be unique and cannot be 'duration'."
+            "measured terms only needs one of those. Names must be unique and cannot be 'duration', 'stop_condition', "
+            "'failed', 'timed_out' or 'interrupted'."
         ),
     )
 
@@ -259,7 +267,7 @@ class StandardLoadStage(LoadStage):
         deadline (see :func:`_compile_stop_conditions`).
         """
         if self.stop_conditions is None:
-            return [StopRule(name="stop_condition", predicate=self.predicate, hold=self.stop_settings.hold)]
+            return [StopRule(name=SINGLE_STOP_REASON, predicate=self.predicate, hold=self.stop_settings.hold)]
         source = (self.duration, *((c.name, c.condition, c.hold) for c in self.stop_conditions))
         if self._stop_rules is None or self._stop_rules_source != source:
             self._stop_rules = _compile_stop_conditions(self.stop_conditions, self.duration)

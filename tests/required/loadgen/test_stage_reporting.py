@@ -148,24 +148,30 @@ _SWEEP = SweepConfig(type=StageGenType.LINEAR, num_requests=4, num_stages=2, sta
 # stages, with start/end alternating per stage id in order. The session case is
 # 3 sessions across two open-ended stages: stage 0 takes all 3, stage 1 finds
 # the corpus exhausted. The sweep case skips the saturation probe and plants
-# the two stages it would generate.
+# the two stages it would generate. Each case also names the stop reason its
+# stages report: standard stages run to their duration, while a concurrent stage
+# finishing its requests and a session stage finishing its sessions report none.
 @pytest.mark.parametrize(
-    "load_config",
+    "load_config, reason",
     [
         pytest.param(
             LoadConfig(type=LoadType.CONSTANT, interval=0, stages=_TWO_STANDARD_STAGES, num_workers=0),
+            "duration",
             id="in-process",
         ),
         pytest.param(
             LoadConfig(type=LoadType.CONSTANT, interval=0, stages=_TWO_STANDARD_STAGES, num_workers=2),
+            "duration",
             id="multiprocess-constant",
         ),
         pytest.param(
             LoadConfig(type=LoadType.CONCURRENT, interval=0, stages=_concurrent_stages(), num_workers=2),
+            None,
             id="multiprocess-concurrent",
         ),
         pytest.param(
             LoadConfig(type=LoadType.CONSTANT, interval=0, stages=[], sweep=_SWEEP, num_workers=2),
+            "duration",
             id="sweep",
         ),
         pytest.param(
@@ -175,11 +181,14 @@ _SWEEP = SweepConfig(type=StageGenType.LINEAR, num_requests=4, num_stages=2, sta
                 stages=[TraceSessionReplayLoadStage(concurrent_sessions=1) for _ in range(2)],
                 num_workers=1,
             ),
+            None,
             id="session-exhausted-corpus",
         ),
     ],
 )
-async def test_every_visited_stage_starts_and_ends_once(load_config: LoadConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_every_visited_stage_starts_and_ends_once(
+    load_config: LoadConfig, reason: Optional[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     api_config = APIConfig(type=APIType.Completion)
     datagen: BaseGenerator
     if load_config.type == LoadType.TRACE_SESSION_REPLAY:
@@ -204,6 +213,10 @@ async def test_every_visited_stage_starts_and_ends_once(load_config: LoadConfig,
     assert recorder.events == [("start", 0), ("end", 0), ("start", 1), ("end", 1)]
     assert _sample(recorder, "inference_perf_stages") == 2
     assert _sample(recorder, "inference_perf_stages_completed") == 2
+    assert [c.stop_reason() for c in recorder.ended] == [reason, reason]
+    for stage_id in ("0", "1"):
+        stops = _sample(recorder, "inference_perf_stage_stops_total", {"stage": stage_id, "reason": "duration"})
+        assert stops == (1.0 if reason == "duration" else None)
 
 
 # 3 sessions across stages asking for 2, the rest, and the rest. Expects the

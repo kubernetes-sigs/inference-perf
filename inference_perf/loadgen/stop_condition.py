@@ -31,7 +31,7 @@ from typing import Deque, DefaultDict, Dict, List, Mapping, Optional, Sequence
 
 from inference_perf.apis import RequestLifecycleMetric
 from inference_perf.apis.base import is_stage_teardown_cancelled
-from inference_perf.config.loadgen.config import StopRule
+from inference_perf.config.loadgen.config import SINGLE_STOP_REASON, StopRule
 from inference_perf.reportgen.base import series_values
 from inference_perf.utils.numeric.expression import MeasuredState, Observation, Predicate
 
@@ -73,7 +73,7 @@ class StopConditionMonitor:
         self.use_server_output_tokens = use_server_output_tokens
         self.state = MeasuredState(predicate.terms, predicate.signals)
         self.rules: List[StopRule] = (
-            list(rules) if rules is not None else [StopRule(name="stop_condition", predicate=predicate, hold=hold)]
+            list(rules) if rules is not None else [StopRule(name=SINGLE_STOP_REASON, predicate=predicate, hold=hold)]
         )
         # Each rule numbers its terms itself; read them from the shared state's symbol for the same term.
         self._symbols: List[Dict[str, str]] = [self._shared_symbols(rule.predicate) for rule in self.rules]
