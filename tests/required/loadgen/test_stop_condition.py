@@ -36,6 +36,7 @@ from inference_perf.config import (
     DataGenType,
     LoadConfig,
     LoadType,
+    NamedStopCondition,
     StandardLoadStage,
     StopConditionConfig,
 )
@@ -185,6 +186,43 @@ async def test_in_process_run_places_results_by_dispatch_order() -> None:
     assert 5 <= count < 100, count
 
 
+# stop_conditions flow through the in-process run: at rate 50 with every request failing, under duration 10,
+# 'avg_over_last(latency, 5) > 60' (named slow) never holds and 'errors >= 5' (named error_limit) ends the stage
+# COMPLETED on the fifth failure; stop_condition_met_by names it.
+async def test_in_process_run_records_the_rule_that_held() -> None:
+    stage = StandardLoadStage(
+        rate=50,
+        duration=10,
+        stop_conditions=[
+            NamedStopCondition(name="slow", condition="avg_over_last(latency, 5) > 60"),
+            NamedStopCondition(name="error_limit", condition="errors >= 5"),
+        ],
+    )
+    info, count = await _run_in_process_with_errors(stage)
+    assert info.status.name == "COMPLETED"
+    assert info.stop_condition_met_at is not None and info.stop_condition_met_at < 5
+    assert info.stop_condition_met_by == "error_limit"
+    assert 5 <= count < 100, count
+
+
+# A stage that runs to its deadline has no stop_condition_met_by: rate 4 for 1s with 'errors >= 1' named
+# error_limit against a server that answers every request records all 4 requests and neither met_at nor met_by.
+async def test_in_process_run_to_deadline_has_no_rule() -> None:
+    stage = StandardLoadStage(
+        rate=4, duration=1, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 1")]
+    )
+    info, count = await _run_in_process_with_errors(stage, timeout=None)
+    assert (info.status.name, info.stop_condition_met_at, info.stop_condition_met_by) == ("COMPLETED", None, None)
+    assert count == 4
+
+
+# A single stop_condition that ends the stage is recorded as met by 'stop_condition'.
+async def test_in_process_run_single_condition_is_met_by_stop_condition() -> None:
+    stage = StandardLoadStage(rate=50, stop_condition="(t >= 10) | (errors >= 5)")
+    info, _ = await _run_in_process_with_errors(stage)
+    assert info.stop_condition_met_by == "stop_condition"
+
+
 # The load generator passes the report's output-token rule to each stage's monitor.
 def test_monitor_follows_use_server_output_tokens() -> None:
     stage = StandardLoadStage(rate=1, stop_condition="(t >= 10) | (errors >= 1)")
@@ -264,6 +302,42 @@ async def test_mp_run_ends_on_measured_condition() -> None:
         assert info.status.name == "COMPLETED"
         assert info.stop_condition_met_at is not None
         assert info.dropped_requests is not None and info.dropped_requests > 0
+        assert 5 <= len(collector.get_metrics()) < 200, len(collector.get_metrics())
+    finally:
+        await loadgen.stop()
+
+
+# Multiprocess run, two workers at rate 20 for up to 10s, every request timing out: 'count_over_sent(error, 0, 5) >=
+# 5' named first_five_failed ends the stage, and the run records it as stop_condition_met_by.
+async def test_mp_run_records_the_rule_that_held() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(
+        rate=20,
+        duration=10,
+        stop_conditions=[
+            NamedStopCondition(name="slow", condition="avg_over_last(latency, 5) > 60"),
+            NamedStopCondition(name="first_five_failed", condition="count_over_sent(error, 0, 5) >= 5"),
+        ],
+    )
+    load_config = LoadConfig(
+        type=LoadType.CONSTANT,
+        interval=0.1,
+        stages=[stage],
+        num_workers=2,
+        worker_max_concurrency=4,
+        stage_teardown_grace_seconds=10.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    collector = MultiprocessRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    client = MockModelServerClient(collector, api_config, timeout=0.001, mock_latency=0.01)
+    try:
+        async with collector.start():
+            await loadgen.run(client)
+        info = loadgen.stage_runtime_info[0]
+        assert info.status.name == "COMPLETED"
+        assert info.stop_condition_met_by == "first_five_failed"
         assert 5 <= len(collector.get_metrics()) < 200, len(collector.get_metrics())
     finally:
         await loadgen.stop()

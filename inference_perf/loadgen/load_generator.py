@@ -1007,10 +1007,12 @@ class LoadGenerator:
         stop_monitor.tick(time.perf_counter(), self.requests_by_phase())
         if stop_monitor.met_at is None:
             return False
+        rule = stop_monitor.met_rule
         logger.info(
             "Stage %d: stop condition %r held at t=%.2fs with %s; ending the stage",
             stage_id,
-            stop_monitor.predicate.raw,
+            # a stop_conditions entry by its name; its compiled form also carries the deadline
+            stop_monitor.predicate.raw if rule is None or len(stop_monitor.rules) == 1 else rule.name,
             stop_monitor.met_at,
             stop_monitor.values_when_met,
         )
@@ -1023,7 +1025,8 @@ class LoadGenerator:
         predicate, settings = stage.predicate, stage.stop_settings
         if predicate is None or settings is None or not predicate.measured_symbols:
             return None
-        return StopConditionMonitor(stage_id, predicate, settings.hold, self.use_server_output_tokens)
+        rules = stage.stop_rules if isinstance(stage, StandardLoadStage) else None
+        return StopConditionMonitor(stage_id, predicate, settings.hold, self.use_server_output_tokens, rules=rules)
 
     async def _run_reported_stage(self, stage_id: int, runner: Awaitable[None]) -> None:
         """Run one stage so its observer sees exactly one start and one end, however the runner exits."""
@@ -1572,6 +1575,7 @@ class LoadGenerator:
             stage_task.close()
             stage_task = None
         stop_condition_met_at = stop_monitor.met_at if stop_monitor is not None else None
+        stop_condition_met_by = stop_monitor.met_by if stop_monitor is not None else None
         self._stop_monitor = None
 
         # A duration-bounded stage that exited before its deadline ran out of corpus, so
@@ -1717,6 +1721,7 @@ class LoadGenerator:
             sessions_not_completed_active=sessions_not_completed_active,
             sessions_not_completed_pending=sessions_not_completed_pending,
             stop_condition_met_at=stop_condition_met_at,
+            stop_condition_met_by=stop_condition_met_by,
         )
         logger.info("Stage %d - session-based run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         self._stage_ended(stage_context)
@@ -2029,6 +2034,7 @@ class LoadGenerator:
             dropped_requests=teardown.dropped_requests,
             dropped_requests_exact=teardown.dropped_requests_exact,
             stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
+            stop_condition_met_by=stop_monitor.met_by if stop_monitor is not None else None,
         )
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
@@ -2516,6 +2522,7 @@ class LoadGenerator:
             status=stage_status,
             concurrency_level=None,
             stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
+            stop_condition_met_by=stop_monitor.met_by if stop_monitor is not None else None,
         )
 
     async def run_batch_stages(self, client: ModelServerClient) -> None:

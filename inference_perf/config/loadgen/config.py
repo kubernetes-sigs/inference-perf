@@ -14,6 +14,7 @@
 import logging
 import math
 import time
+from dataclasses import dataclass
 from enum import Enum
 from typing import List, Optional, Sequence, Union
 
@@ -56,6 +57,70 @@ class StopConditionConfig(StrictBaseModel):
     )
 
 
+class NamedStopCondition(StopConditionConfig):
+    """One entry of ``stop_conditions``: a stop condition with a name that says which rule ended the stage."""
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        description="Name recorded as the stop reason when this condition ends the stage, e.g. 'ttft_slo_breach'.",
+    )
+
+
+@dataclass(frozen=True)
+class StopRule:
+    """One compiled stop condition of a stage: its name, its predicate and its hold."""
+
+    name: str
+    predicate: Predicate
+    hold: int
+
+
+# The stop reason a stage that runs to its duration reports, so no stop_conditions entry may use it.
+DURATION_STOP_REASON = "duration"
+
+
+def _compile_stop_conditions(conditions: Sequence[NamedStopCondition], duration: Optional[int]) -> List[StopRule]:
+    """Compile ``stop_conditions`` against one shared deadline.
+
+    The deadline is ``duration`` or the earliest time a rule holds on time
+    alone, whichever comes first. Each rule is compiled as ``(condition) |
+    (t >= deadline)``, so a rule over measured terms alone, e.g. ``errors >=
+    10``, is a valid entry. It can only end the stage before the deadline,
+    which is when the stage ends anyway.
+    """
+    names = [condition.name for condition in conditions]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"stop_conditions names must be unique within a stage; repeated: {duplicates}.")
+    if DURATION_STOP_REASON in names:
+        raise ValueError(
+            f"stop_conditions cannot use the name {DURATION_STOP_REASON!r}: it is the stop reason of a stage "
+            "that runs to its duration."
+        )
+    deadlines = [float(duration)] if duration is not None else []
+    errors: List[str] = []
+    for condition in conditions:
+        try:
+            deadlines.append(Predicate(condition.condition, name=f"stop_conditions[{condition.name}]").boundary)
+        except ValueError as e:
+            errors.append(str(e))
+    if not deadlines:
+        raise ValueError(
+            "stop_conditions needs a deadline: set duration as the stage's ceiling, or give one entry a time "
+            f"bound such as 't >= 600'. None of the entries holds on time alone ({errors[0]})"
+        )
+    deadline = min(deadlines)
+    return [
+        StopRule(
+            name=condition.name,
+            predicate=Predicate(f"({condition.condition}) | (t >= {deadline!r})", name=f"stop_conditions[{condition.name}]"),
+            hold=condition.hold,
+        )
+        for condition in conditions
+    ]
+
+
 class StandardLoadStage(LoadStage):
     """Load stage for CONSTANT and POISSON load types.
 
@@ -66,6 +131,11 @@ class StandardLoadStage(LoadStage):
     to the same :class:`Predicate`. The load generator schedules against the
     predicate's deadline and, when the condition reads measured terms, ends the
     stage early on what it observes.
+
+    ``stop_conditions`` is a list of named conditions, each with its own
+    ``hold``, in place of ``stop_condition``. ``duration`` is then optional and
+    acts as the stage's ceiling. Whichever entry holds first ends the stage, and
+    its name is recorded as the reason.
     """
 
     rate: float = Field(..., gt=0, description="Request rate (QPS)")
@@ -83,21 +153,37 @@ class StandardLoadStage(LoadStage):
             "duration or stop_condition is required."
         ),
     )
+    stop_conditions: Optional[List[NamedStopCondition]] = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Named stop conditions, each with its own hold, in place of stop_condition, e.g. "
+            "[{name: ttft_slo_breach, condition: '(t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)', "
+            "hold: 3}, {name: error_limit, condition: 'errors >= 10'}]. The first to hold ends the stage and "
+            "its name is recorded as the stop reason; on the same evaluation the earlier entry wins. The stage "
+            "ends by duration, if set, or by the earliest time an entry holds on time alone, so an entry over "
+            "measured terms only needs one of those. Names must be unique and cannot be 'duration'."
+        ),
+    )
 
     # These fields should not be set for standard load types
     num_requests: Optional[int] = Field(default=None, description="Not used for standard load types")
     concurrency_level: Optional[int] = Field(default=None, description="Not used for standard load types")
 
     _predicate: Optional[Predicate] = PrivateAttr(default=None)
+    _stop_rules: Optional[List[StopRule]] = PrivateAttr(default=None)
+    _stop_rules_source: Optional[tuple[object, ...]] = PrivateAttr(default=None)
 
     def __getstate__(self) -> dict[str, object]:
         # Predicate holds SymPy AST nodes and a lambdify closure that cannot be
-        # pickled and would clutter startup yaml.dump logs; .predicate rebuilds
-        # it lazily on demand.
+        # pickled and would clutter startup yaml.dump logs; .predicate and
+        # .stop_rules rebuild them lazily on demand.
         state = dict(super().__getstate__())
         private = state.get("__pydantic_private__")
         if isinstance(private, dict):
-            state["__pydantic_private__"] = {k: (None if k == "_predicate" else v) for k, v in private.items()}
+            state["__pydantic_private__"] = {
+                k: (None if k in ("_predicate", "_stop_rules", "_stop_rules_source") else v) for k, v in private.items()
+            }
         return state
 
     @model_validator(mode="after")
@@ -106,39 +192,79 @@ class StandardLoadStage(LoadStage):
             raise ValueError("num_requests should not be set for CONSTANT/POISSON load types")
         if self.concurrency_level is not None:
             raise ValueError("concurrency_level should not be set for CONSTANT/POISSON load types")
-        if (self.duration is None) == (self.stop_condition is None):
-            raise ValueError("Exactly one of duration or stop_condition must be set for CONSTANT/POISSON load types")
+        if self.stop_conditions is not None:
+            if self.stop_condition is not None:
+                raise ValueError(
+                    "stop_condition and stop_conditions cannot both be set: put the condition in stop_conditions "
+                    "as one more named entry."
+                )
+        elif (self.duration is None) == (self.stop_condition is None):
+            raise ValueError(
+                "Exactly one of duration or stop_condition must be set for CONSTANT/POISSON load types "
+                "(or stop_conditions, with or without duration)"
+            )
         # Built here so a bad stop_condition fails at config load; Predicate raises
-        # ValueError with the precise reason and pydantic surfaces it as-is.
+        # ValueError with the precise reason and pydantic surfaces it as-is. The
+        # stop_conditions entries are compiled first, so an error names the entry.
+        rules = self.stop_rules
         predicate = self.predicate
         sends = int(self.rate * predicate.boundary)
-        for term in predicate.terms.values():
-            if term.sent_stop is not None and term.sent_stop > sends:
-                raise ValueError(
-                    f"stop_condition term {term.source!r} reads requests up to {term.sent_stop}, but the stage sends "
-                    f"{sends} by its {predicate.boundary:g}s deadline, so the term would never have a value."
-                )
+        for rule in rules:
+            field = "stop_condition" if self.stop_conditions is None else f"stop_conditions[{rule.name}]"
+            for term in rule.predicate.terms.values():
+                if term.sent_stop is not None and term.sent_stop > sends:
+                    raise ValueError(
+                        f"{field} term {term.source!r} reads requests up to {term.sent_stop}, but the stage sends "
+                        f"{sends} by its {predicate.boundary:g}s deadline, so the term would never have a value."
+                    )
         return self
 
     @property
     def stop_settings(self) -> StopConditionConfig:
-        """``stop_condition`` in its object form: as given, a string with the default hold, or ``t >= duration``."""
+        """The whole stop condition in its object form: as given, a string with the default hold, or ``t >= duration``.
+
+        With ``stop_conditions`` it is the entries joined by ``|`` (and
+        ``t >= duration`` when set), the condition that holds once any entry
+        does. Each entry's own hold is in :attr:`stop_rules`.
+        """
         if isinstance(self.stop_condition, StopConditionConfig):
             return self.stop_condition
+        if self.stop_conditions is not None:
+            clauses = [f"({condition.condition})" for condition in self.stop_conditions]
+            if self.duration is not None:
+                clauses.append(f"(t >= {self.duration})")
+            return StopConditionConfig(condition=" | ".join(clauses))
         source = self.stop_condition if self.stop_condition is not None else f"t >= {self.duration}"
         return StopConditionConfig(condition=source)
 
     @property
     def predicate(self) -> Predicate:
-        """The stage's stop condition: ``stop_condition`` as written, or ``t >= duration``.
+        """The stage's stop condition: ``stop_condition`` as written, ``stop_conditions`` joined, or ``t >= duration``.
 
         Rebuilt whenever its source string changes, because pydantic does not
         re-run validators when a field is assigned after construction.
         """
         source = self.stop_settings.condition
         if self._predicate is None or self._predicate.raw != source:
-            self._predicate = Predicate(source, name="stop_condition")
+            name = "stop_conditions" if self.stop_conditions is not None else "stop_condition"
+            self._predicate = Predicate(source, name=name)
         return self._predicate
+
+    @property
+    def stop_rules(self) -> List[StopRule]:
+        """The stage's stop conditions in evaluation order, each with its name and hold.
+
+        One rule named ``stop_condition`` for ``stop_condition`` or ``duration``,
+        or one per ``stop_conditions`` entry, each compiled against the stage's
+        deadline (see :func:`_compile_stop_conditions`).
+        """
+        if self.stop_conditions is None:
+            return [StopRule(name="stop_condition", predicate=self.predicate, hold=self.stop_settings.hold)]
+        source = (self.duration, *((c.name, c.condition, c.hold) for c in self.stop_conditions))
+        if self._stop_rules is None or self._stop_rules_source != source:
+            self._stop_rules = _compile_stop_conditions(self.stop_conditions, self.duration)
+            self._stop_rules_source = source
+        return self._stop_rules
 
     @property
     def effective_duration(self) -> float:
@@ -496,11 +622,14 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None
             raise ValueError(
                 f"Stage {i}: {load_type.value.upper()} load type requires {expected.__name__}, got {type(stage).__name__}"
             )
-        if load_type == LoadType.TRACE_REPLAY and isinstance(stage, StandardLoadStage) and stage.stop_condition is not None:
-            raise ValueError(
-                f"Stage {i}: stop_condition has no effect under TRACE_REPLAY, "
-                "where the trace sets when each request is sent. Remove it."
-            )
+        if load_type == LoadType.TRACE_REPLAY and isinstance(stage, StandardLoadStage):
+            for field in ("stop_condition", "stop_conditions"):
+                if getattr(stage, field) is None:
+                    continue
+                raise ValueError(
+                    f"Stage {i}: {field} has no effect under TRACE_REPLAY, "
+                    "where the trace sets when each request is sent. Remove it."
+                )
 
 
 class LoadConfig(StrictBaseModel):
