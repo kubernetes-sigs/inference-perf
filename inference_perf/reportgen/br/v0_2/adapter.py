@@ -21,6 +21,8 @@ by the user via the partial report; see ``partial_report.py``.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from math import isfinite
 from typing import TYPE_CHECKING, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
@@ -29,8 +31,9 @@ from inference_perf.apis import RequestLifecycleMetric, SessionLifecycleMetric, 
 from inference_perf.apis.base import is_stage_teardown_cancelled
 from inference_perf.reportgen.base import effective_output_tokens, retokenize_output_token_times
 from inference_perf.payloads import Audios, Images, Videos
-from inference_perf.client.modelserver.metrics import GaugeResult
+from inference_perf.client.modelserver.metrics import BaseMetrics, GaugeResult
 from inference_perf.client.server_metrics import ModelServerMetrics
+from inference_perf.client.server_metrics.prometheus_client.base import PrometheusRangeSeries
 
 from .schema import (
     AggregateLatency,
@@ -49,6 +52,9 @@ from .schema import (
     SessionPerformance,
     SessionRequests,
     Statistics,
+    TimeSeriesData,
+    TimeSeriesPoint,
+    TimeSeriesResourceMetrics,
     Units,
 )
 
@@ -69,6 +75,8 @@ def build_results(
     sessions_not_completed: int = 0,
     server_metrics: Optional[Mapping[str, ModelServerMetrics]] = None,
     dropped_requests: Optional[int] = None,
+    server_time_series: Optional[Mapping[str, TimeSeriesResourceMetrics]] = None,
+    server_raw_paths: Optional[Mapping[str, str]] = None,
 ) -> Results:
     """Build a BR0.2 ``Results`` from inference-perf request metrics.
 
@@ -106,7 +114,9 @@ def build_results(
     return Results(
         request_performance=_build_request_performance(request_metrics, tokenizer, use_server_output_tokens),
         session_performance=_build_session_performance(session_metrics or [], sessions_not_completed),
-        observability=_build_observability(server_metrics or {}, len(request_metrics), dropped_requests),
+        observability=_build_observability(
+            server_metrics or {}, len(request_metrics), dropped_requests, server_time_series or {}, server_raw_paths or {}
+        ),
     )
 
 
@@ -116,18 +126,70 @@ def build_results(
 
 
 def _build_observability(
-    server_metrics: Mapping[str, ModelServerMetrics], recorded: int, dropped: Optional[int]
+    server_metrics: Mapping[str, ModelServerMetrics],
+    recorded: int,
+    dropped: Optional[int],
+    server_time_series: Mapping[str, TimeSeriesResourceMetrics],
+    server_raw_paths: Mapping[str, str],
 ) -> Optional[Observability]:
-    components = [
-        ComponentObservability(component_label=label, aggregate=aggregate)
-        for label, metrics in server_metrics.items()
-        if (aggregate := _build_resource_metrics(metrics)) is not None
-    ]
+    components = []
+    for label in dict.fromkeys((*server_metrics, *server_time_series, *server_raw_paths)):
+        metrics = server_metrics.get(label)
+        aggregate = _build_resource_metrics(metrics) if metrics is not None else None
+        time_series = server_time_series.get(label)
+        raw_data_path = server_raw_paths.get(label)
+        if aggregate is not None or time_series is not None or raw_data_path is not None:
+            components.append(
+                ComponentObservability(
+                    component_label=label, aggregate=aggregate, time_series=time_series, raw_data_path=raw_data_path
+                )
+            )
     generated = recorded + (dropped or 0)
     drop_rate = _scalar_statistics(dropped / generated * 100, Units.PERCENT) if dropped is not None and generated else None
     if not components and drop_rate is None:
         return None
     return Observability(components=components or None, drop_rate=drop_rate)
+
+
+def build_resource_time_series(
+    series: list[PrometheusRangeSeries], metadata: BaseMetrics, start: float, end: float
+) -> Optional[TimeSeriesResourceMetrics]:
+    """Project unambiguous server streams into BR fields without aggregating replicas."""
+    fields = {
+        "kv_cache_usage": ("kv_cache_usage", Units.FRACTION),
+        "num_requests_running": ("num_requests_running", Units.COUNT),
+        "queue_length": ("num_requests_waiting", Units.COUNT),
+        "num_preemptions_total": ("num_preemptions", Units.COUNT),
+        "prefix_cache_queries": ("prefix_cache_queries", Units.COUNT),
+        "prefix_cache_hits": ("prefix_cache_hits", Units.COUNT),
+        "external_prefix_cache_queries": ("external_prefix_cache_queries", Units.COUNT),
+        "external_prefix_cache_hits": ("external_prefix_cache_hits", Units.COUNT),
+    }
+    by_name: dict[str, list[PrometheusRangeSeries]] = {}
+    for stream in series:
+        by_name.setdefault(stream.metric.get("__name__", ""), []).append(stream)
+    resources = {}
+    for field, metric in metadata:
+        if field not in fields:
+            continue
+        name, units = fields[field]
+        candidates = {key for group in metric.candidate_names() for key in group}
+        candidates.update(key.replace(":", "_") for key in tuple(candidates))
+        matches = [stream for key in candidates for stream in by_name.get(key, ()) if stream.values]
+        if len(matches) != 1:
+            continue
+        points = []
+        for ts, raw_value in matches[0].values:
+            if start <= ts <= end:
+                try:
+                    value = float(raw_value)
+                except ValueError:
+                    continue
+                if isfinite(value):
+                    points.append(TimeSeriesPoint(ts=datetime.fromtimestamp(ts, timezone.utc), value=value))
+        if points:
+            resources[name] = TimeSeriesData(units=units, series=points)
+    return TimeSeriesResourceMetrics.model_validate(resources) if resources else None
 
 
 def _build_resource_metrics(metrics: ModelServerMetrics) -> Optional[ResourceMetrics]:

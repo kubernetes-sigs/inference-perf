@@ -43,7 +43,7 @@ from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 from .adapter import build_results
 from .scenario import build_load
-from .schema import VERSION, Run, RunTime, Scenario
+from .schema import VERSION, Run, RunTime, Scenario, TimeSeriesResourceMetrics
 
 
 def generate_run_uid(stage_id: int) -> str:
@@ -77,6 +77,8 @@ def build_partial_report(
     dropped_requests: int | None = None,
     config: Config | None = None,
     stage_info: StageRuntimeInfo | None = None,
+    server_time_series: Mapping[str, TimeSeriesResourceMetrics] | None = None,
+    server_raw_paths: Mapping[str, str] | None = None,
 ) -> Dict[str, Any]:
     """Build the inference-perf partial of a BR0.2 report for one stage.
 
@@ -128,6 +130,8 @@ def build_partial_report(
         sessions_not_completed=sessions_not_completed,
         server_metrics=server_metrics,
         dropped_requests=dropped_requests,
+        server_time_series=server_time_series,
+        server_raw_paths=server_raw_paths,
     )
     load = build_load(config, stage_info, results) if config is not None and stage_info is not None else None
     scenario = (

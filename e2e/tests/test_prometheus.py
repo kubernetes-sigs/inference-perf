@@ -18,6 +18,9 @@ import re
 import shutil
 import sys
 import logging
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from typing import Any
 import pytest
 import requests
@@ -26,6 +29,10 @@ import textwrap
 from utils.benchmark import pythonpath_env, run_benchmark_minimal
 from utils.llm_d_inference_sim import LLMDInferenceSimRunner
 from utils.testdata import extract_tarball
+from inference_perf.client.modelserver.metrics import BaseMetrics, GaugeMetric
+from inference_perf.client.server_metrics.base import PerfRuntimeParameters
+from inference_perf.client.server_metrics.prometheus_client.base import PrometheusMetricsClient
+from inference_perf.config import PrometheusClientConfig
 
 
 logger = logging.getLogger(__name__)
@@ -40,6 +47,65 @@ TEST_MODEL_TARBALL = "e2e/testdata/models/google_gemma-3-270m.tar.gz"
 
 def is_prometheus_available() -> bool:
     return shutil.which("prometheus") is not None
+
+
+# A real Prometheus scrape puts two model replicas and the runner on the same range-query time axis.
+@pytest.mark.skipif(not is_prometheus_available(), reason="local environment missing prometheus")
+def test_prometheus_range_collection(prometheus_server) -> None:
+    body = (
+        b'vllm:num_requests_waiting{replica="a"} 0\n'
+        b'vllm:num_requests_waiting{replica="b"} 2\n'
+        b'vllm:num_requests_running{replica="a"} 7\n'
+        b'inference_perf_stage_requests_finished{stage="0"} 3\n'
+    )
+
+    class MetricsHandler(BaseHTTPRequestHandler):
+        # Exposes the complete test payload as Prometheus text exposition.
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.end_headers()
+            self.wfile.write(body)
+
+    client = PrometheusMetricsClient(PrometheusClientConfig(url=prometheus_server.url))
+    with ThreadingHTTPServer(("127.0.0.1", prometheus_server.sim_port), MetricsHandler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            start = time.time()
+            deadline = time.monotonic() + 20
+            while client.execute_query("inference_perf_stage_requests_finished", str(time.time())) != 3:
+                assert time.monotonic() < deadline, "Prometheus did not scrape the test target"
+                time.sleep(0.25)
+            # The range grid is anchored at start, not at the scrape. Allow a full step after it.
+            time.sleep(0.1)
+            runtime = PerfRuntimeParameters(
+                start,
+                time.time() - start,
+                BaseMetrics(
+                    filters=['job="llm-d-inference-sim"'],
+                    custom_metrics={
+                        "queue_length": GaugeMetric("vllm:num_requests_waiting"),
+                        "num_requests_running": GaugeMetric("vllm:num_requests_running"),
+                    },
+                ),
+                {},
+            )
+            server_series = client.collect_server_time_series(runtime, 0.1)
+            runner_series = client.collect_runner_time_series(runtime, 0.1, ['job="llm-d-inference-sim"'])
+        finally:
+            server.shutdown()
+            worker.join()
+    assert server_series is not None
+    assert {(s.metric["__name__"], s.metric["replica"], s.values[-1][1]) for s in server_series} == {
+        ("vllm:num_requests_waiting", "a", "0"),
+        ("vllm:num_requests_waiting", "b", "2"),
+        ("vllm:num_requests_running", "a", "7"),
+    }
+    assert runner_series is not None
+    assert [(s.metric["__name__"], s.values[-1][1]) for s in runner_series] == [
+        ("inference_perf_stage_requests_finished", "3")
+    ]
 
 
 @pytest.mark.asyncio

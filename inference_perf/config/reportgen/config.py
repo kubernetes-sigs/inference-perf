@@ -11,10 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Dict, List, Optional
+from typing import Annotated, Dict, List, Optional
 
 from inference_perf.config.common import StrictBaseModel
-from pydantic import Field
+from pydantic import Field, StringConstraints
 
 
 class PerRequestFieldsConfig(StrictBaseModel):
@@ -58,6 +58,15 @@ class RequestLifecycleMetricsReportConfig(StrictBaseModel):
 class PrometheusMetricsReportConfig(StrictBaseModel):
     summary: Optional[bool] = Field(default=True, description="Generate a summary report across the whole run.")
     per_stage: Optional[bool] = Field(default=False, description="Generate a report for each load stage.")
+    raw_time_series: bool = Field(default=False, description="Export timestamped Prometheus series for the run.")
+    raw_time_series_interval: Optional[float] = Field(
+        default=None, gt=0, allow_inf_nan=False, description="Range-query step in seconds; defaults to the scrape interval."
+    )
+    runtime_metric_filters: Optional[List[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]]] = Field(
+        default=None,
+        min_length=1,
+        description="PromQL label matchers identifying the runner's scrape target. Omit to export only model-server series.",
+    )
 
 
 class SessionLifecycleReportConfig(StrictBaseModel):
