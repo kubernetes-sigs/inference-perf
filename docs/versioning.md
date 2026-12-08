@@ -130,9 +130,9 @@ so future architectural shifts do not fight release-blocking scripts.
 
 ### 1. Version calculation from PR labels and packaging diffs
 
-PR `kind/*` labels (#868) are the single source of truth for both version calculation and
-changelog generation. The Draft GitHub Release workflow inspects `previous_tag..head` and
-computes the proposed next version by taking the highest level triggered:
+PR `kind/*` labels are required before merge and serve as the single source of truth for both
+version calculation and changelog generation. `scripts/release_version.py plan` inspects
+`previous_tag..head` and computes the proposed next version by taking the highest level triggered:
 
 - **Major (`(X+1).0.0`, post-1.0):** Any PR carrying `kind/api-change` (breaking removal or
   incompatible contract change) or removing a CLI script in `pyproject.toml`.
@@ -143,19 +143,14 @@ computes the proposed next version by taking the highest level triggered:
 
 Updates to existing runtime dependency pins follow PR `kind/*` intent: bug-fix or CVE pin bumps
 (`kind/bug`) are permitted in patch releases on `release-vX.Y`, while feature-enabling upgrades
-(`kind/feature`) trigger a minor release. Changed pins are still surfaced in the Draft Release
-notes for reviewer visibility.
-
-Automated workflows prepare a Draft GitHub Release showing the proposed tag right above the full
-changelog; they never auto-publish to PyPI or quay.io on a timer. A maintainer always reviews the
-Draft Release and confirms `main` has no half-landed feature stack before triggering a cut.
+(`kind/feature`) trigger a minor release. Changed pins are printed in `plan` output for reviewer
+visibility.
 
 ### 2. Pre-publish tag verification (`verify-tag`)
 
 Before `publish-on-release.yml` builds or uploads any artifact, a pre-publish gate verifies:
 
-- Package and chart versions match the pushed `vX.Y.Z` tag (either statically in `pyproject.toml`
-  and `Chart.yaml`, or dynamically derived from the tag at build time).
+- `pyproject.toml` and `Chart.yaml` versions match the pushed `vX.Y.Z` tag.
 - Any patch tag (`vX.Y.Z`, `Z > 0`) lives on `release-vX.Y` and carries no `kind/feature`,
   `kind/deprecation`, `kind/api-change`, or added runtime dependencies since `vX.Y.0`.
 - Post-1.0: non-major tags carry no `kind/api-change` PRs or removed CLI scripts.

@@ -21,9 +21,9 @@ Follow [docs/versioning.md](docs/versioning.md) when choosing `vX.Y.Z`:
 1. Review the commits merged since the previous tag and draft a short summary of features, metric
    or default-behavior changes, and deprecations.
 1. Merge a PR bumping `version` in `pyproject.toml` and `version` and `appVersion` in
-   `deploy/inference-perf/Chart.yaml` to `X.Y.Z`. Include the scope summary (or link a Draft
-   GitHub Release with the changelog) in the PR body so the reviewer sees the version number right
-   next to what is shipping.
+   `deploy/inference-perf/Chart.yaml` to `X.Y.Z`. Run `python3 scripts/release_version.py plan`
+   to confirm the required SemVer bump and include the scope summary in the PR body so the
+   reviewer sees the version number right next to what is shipping.
 1. Optional: Confirm PRs belonging in the changelog carry labels matching
    [`.github/changelog-config.json`](.github/changelog-config.json).
 1. Confirm the commit you will tag is green on the target branch (`main` for minors and majors,
@@ -45,16 +45,17 @@ git push upstream upstream/main:refs/heads/release-vX.Y   # minor branch for fut
 ```
 
 For a patch cut (`vX.Y.Z`, `Z > 0`), cherry-pick fixes onto `release-vX.Y` first and tag that
-branch instead of `main`. Push tags from git rather than clicking Publish on a Draft Release in
-the GitHub UI, because publishing in the UI makes the GitHub Release public before release
-verification runs.
+branch instead of `main`. Push tags from git rather than publishing in the GitHub UI so
+`verify-tag` runs before the release becomes public.
 
 ## 3. What the automation does
 
+- `verify-tag` checks that `pyproject.toml` and `Chart.yaml` match the tag, patch tags come from
+  `release-vX.Y`, and the bump level matches the merged `kind/*` labels and `pyproject.toml` diffs.
 - `build-and-publish` builds the changelog from labelled PRs since the previous tag and creates
   the GitHub Release.
-- `python-package` sets `version` from the tag, builds the package, and uploads it to PyPI.
-- `docker` builds `linux/amd64` and tags it `vX.Y.Z` and `latest`.
+- `python-package` verifies `pyproject.toml` matches the tag, builds the package, and uploads it to PyPI.
+- `docker` builds `linux/amd64` and tags it `vX.Y.Z` (and `latest` for the newest stable release).
 - `helm-chart` packages `deploy/inference-perf` and pushes it to
   `oci://quay.io/inference-perf/charts/inference-perf`.
 
