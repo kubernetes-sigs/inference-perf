@@ -117,12 +117,14 @@ class Distribution(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_distribution(self) -> "Distribution":
-        if self.variance is not None and self.std_dev > 0:
-            raise ValueError("Specify either 'std_dev' or 'variance', not both.")
         if self.variance is not None:
+            if "std_dev" in self.model_fields_set and self.std_dev > 0:
+                raise ValueError("Specify either 'std_dev' or 'variance', not both.")
             if self.variance < 0:
                 raise ValueError("Variance cannot be negative.")
-            self.std_dev = sqrt(self.variance)
+            # Keep an omitted std_dev unset so revalidating this instance
+            # does not treat the derived value as user input.
+            object.__setattr__(self, "std_dev", sqrt(self.variance))
         if self.min > self.max:
             raise ValueError(f"min ({self.min}) cannot be greater than max ({self.max}).")
         if self.std_dev < 0:

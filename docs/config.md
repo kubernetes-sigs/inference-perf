@@ -141,6 +141,10 @@ data:
       std_dev: 5
 ```
 
+In a distribution block, you can supply a non-negative `variance` instead of
+`std_dev`. For example, `variance: 9` gives a standard deviation of `3`.
+If you omit both fields, the standard deviation defaults to `200`.
+
 ShareGPT downloads and caches the original
 `anon8231489123/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json`
 file within `data.load_timeout`, then reads it incrementally from disk without

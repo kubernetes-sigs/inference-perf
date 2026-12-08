@@ -18,6 +18,7 @@ import math
 import pytest
 
 from inference_perf.config import Distribution, DistributionType
+from inference_perf.config.config import read_config
 
 
 def test_defaults() -> None:
@@ -34,6 +35,39 @@ def test_defaults() -> None:
 def test_variance_conversion_to_std_dev() -> None:
     d = Distribution(type=DistributionType.NORMAL, mean=100.0, variance=6400.0, std_dev=0.0)
     assert math.isclose(d.std_dev, 80.0, abs_tol=1e-6)
+
+
+# Variance 9 or 0 with no std_dev should yield a standard deviation of 3 or 0.
+@pytest.mark.parametrize(("variance", "std_dev"), [(9.0, 3.0), (0.0, 0.0)])
+def test_variance_without_std_dev(variance: float, std_dev: float) -> None:
+    assert Distribution(variance=variance).std_dev == std_dev
+
+
+# Revalidating a variance-only model instance must not treat its derived
+# std_dev as an explicitly supplied input.
+def test_revalidate_variance_without_std_dev() -> None:
+    distribution = Distribution(variance=9.0)
+    assert Distribution.model_validate(distribution).std_dev == 3.0
+
+
+# A random workload's input distribution can specify variance 9 without std_dev.
+def test_read_config_with_variance_without_std_dev() -> None:
+    config = read_config(cli_overrides={"data": {"type": "random", "input_distribution": {"variance": 9}}})
+    distribution = config.data.input_distribution
+    assert isinstance(distribution, Distribution)
+    assert distribution.std_dev == 3.0
+
+
+# Negative variance alone must report the invalid variance, not a field conflict.
+def test_negative_variance_without_std_dev_is_error() -> None:
+    with pytest.raises(ValueError, match="Variance cannot be negative"):
+        Distribution(variance=-1.0)
+
+
+# Explicitly setting std_dev to its default of 200 still conflicts with variance.
+def test_explicit_default_std_dev_conflicts_with_variance() -> None:
+    with pytest.raises(ValueError, match="Specify either"):
+        Distribution(variance=9.0, std_dev=200.0)
 
 
 def test_both_variance_and_std_dev_is_error() -> None:
