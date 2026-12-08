@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for scripts/check_mutation_regression.py, the mutation ratchet CI runs on every change."""
 
+import argparse
 import importlib.util
 import json
 import os
@@ -1543,6 +1544,304 @@ def test_whole_package_runs_real_mutmut_end_to_end(
     out = capsys.readouterr().out
     assert "| `inference_perf.m` | 2 | 1 |" in out
     assert "2 mutants, 1 surviving (previous run: 1, delta +0)." in out
+
+
+# N/M with 1 <= N <= M parses to the pair; anything else is the ArgumentTypeError argparse turns into
+# a usage error: no slash, N of 0, N above M, M of 0, signs, words and extra parts.
+def test_parse_shard_reads_n_of_m(cmr: ModuleType) -> None:
+    assert cmr.parse_shard("1/4") == (1, 4)
+    assert cmr.parse_shard("4/4") == (4, 4)
+    for bad in ["4", "0/4", "5/4", "1/0", "-1/4", "1/-4", "a/4", "1/4/2", "1/ 4"]:
+        with pytest.raises(argparse.ArgumentTypeError, match="expected N/M"):
+            cmr.parse_shard(bad)
+
+
+# Files of 100, 60, 50 and 10 bytes over two shards: 100 goes to shard 1, 60 and then 50 to the
+# lighter shard 2 (60, then 110 against 100), and 10 back to shard 1. Every file is in exactly one shard
+# and each list comes back sorted by path.
+def test_shard_files_balance_bytes_across_shards(cmr: ModuleType) -> None:
+    sizes = {"inference_perf/a.py": 100, "inference_perf/b.py": 60, "inference_perf/c.py": 50, "inference_perf/d.py": 10}
+
+    first, second = cmr.shard_files(sizes, 1, 2), cmr.shard_files(sizes, 2, 2)
+
+    assert first == ["inference_perf/a.py", "inference_perf/d.py"]
+    assert second == ["inference_perf/b.py", "inference_perf/c.py"]
+    assert sorted(first + second) == sorted(sizes)
+
+
+# Three files of the same size over three shards: ties go by path to the lowest-numbered lightest
+# shard, so a.py is shard 1, b.py shard 2 and c.py shard 3 on every runner of the same commit.
+def test_shard_files_break_ties_on_path_and_shard_number(cmr: ModuleType) -> None:
+    sizes = {"c.py": 5, "a.py": 5, "b.py": 5}
+
+    assert [cmr.shard_files(sizes, i, 3) for i in (1, 2, 3)] == [["a.py"], ["b.py"], ["c.py"]]
+
+
+# --shard or --merge without --all, both together, --expect-shards without --merge, and --merge
+# without --expect-shards or with 0 shards are each a usage error (exit 2) naming the rule, before
+# anything runs.
+def test_shard_and_merge_flags_are_checked_before_anything_runs(
+    cmr: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv, rule in (
+        (["--shard", "1/2"], "--shard and --merge need --all"),
+        (["--merge", "a.json"], "--shard and --merge need --all"),
+        (["--all", "--shard", "1/2", "--merge", "a.json"], "--shard and --merge are separate runs"),
+        (["--all", "--expect-shards", "2"], "--expect-shards needs --merge"),
+        (["--all", "--merge", "a.json"], "--merge needs --expect-shards M with M of at least 1"),
+        (["--all", "--merge", "--expect-shards", "0"], "--merge needs --expect-shards M with M of at least 1"),
+    ):
+        monkeypatch.setattr("sys.argv", ["check", *argv])
+        with pytest.raises(SystemExit) as exited:
+            cmr.main()
+        assert exited.value.code == 2
+        assert rule in capsys.readouterr().err
+
+
+# Shard 2 of 2 over a package of the empty __init__.py, m.py and a larger big.py: big.py fills shard 1,
+# so the [tool.mutmut] only_mutate shard 2 writes holds __init__.py and m.py, the report names the shard,
+# and although a previous night is on disk there is no delta, since a shard covers part of the package.
+def test_whole_package_shard_mutates_only_its_files(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = whole_package_repo(tmp_path, monkeypatch)
+    (repo / "inference_perf" / "big.py").write_text(GT * 5)
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"inference_perf.m.x_f__mutmut_9": "survived"}))
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["check", "--all", "--shard", "2/2", "--output", str(output), "--previous-results", str(previous)],
+    )
+    mutated: list[list[str]] = []
+    write_config = cmr.write_config
+
+    def recording_write_config(tree: Path, config: dict[str, object], files: list[str], tests: list[str]) -> None:
+        mutated.append(files)
+        write_config(tree, config, files, tests)
+
+    monkeypatch.setattr(cmr, "write_config", recording_write_config)
+    monkeypatch.setattr(cmr, "run_mutmut", lambda *a: ("", False))
+    results = "inference_perf.m.x_f__mutmut_1: survived\n"
+    monkeypatch.setattr(cmr, "mutmut", lambda *a: subprocess.CompletedProcess([""], 0, results, ""))
+
+    cmr.main()
+
+    assert mutated == [["inference_perf/__init__.py", "inference_perf/m.py"]]
+    out = capsys.readouterr().out
+    assert "Mutating shard 2 of 2 (2 of 3 source files)." in out
+    assert "1 mutants, 1 surviving in shard 2 of 2 (2 of 3 source files)." in out
+    assert "(previous run:" not in out
+    assert json.loads(output.read_text()) == {"inference_perf.m.x_f__mutmut_1": "survived"}
+
+
+# Shard 3 of 3 over a package of two files gets none. mutmut reads an empty only_mutate as every
+# file, so instead of mutating the whole package the run fails with the reason and never calls mutmut.
+def test_whole_package_shard_with_no_files_fails_without_mutating(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--shard", "3/3", "--output", str(output)])
+
+    def never(*a: object) -> tuple[str, bool]:
+        raise AssertionError("an empty shard ran mutmut")
+
+    monkeypatch.setattr(cmr, "run_mutmut", never)
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert not output.exists()
+    assert "Shard 3 of 3 (0 of 2 source files) has nothing to mutate. Use fewer shards." in capsys.readouterr().out
+
+
+# Shard 1 of 1 runs out of budget and mutmut then exits 2 on the partial read with a one-line table
+# that holds no `not checked` entry. The shard exits 1 without writing --output, so the merge counts it
+# as a missing shard instead of reading the short table as a complete one.
+def test_whole_package_shard_writes_no_results_when_the_partial_read_fails(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--shard", "1/1", "--budget-minutes", "1", "--output", str(output)])
+
+    def exhausted(*a: object) -> tuple[str, bool]:
+        raise cmr.BudgetExhausted()
+
+    monkeypatch.setattr(cmr, "run_mutmut", exhausted)
+    partial = "inference_perf.m.x_f__mutmut_1: killed\n"
+    monkeypatch.setattr(cmr, "mutmut", lambda *a: subprocess.CompletedProcess([""], 2, partial, "truncated meta"))
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert not output.exists()
+    assert f"Not writing {output}: the shard's partial results could not be read in full." in capsys.readouterr().out
+
+
+# Writes one shard's --output file and returns its path.
+def shard_results(tmp_path: Path, name: str, statuses: dict[str, str]) -> str:
+    path = tmp_path / "shards" / name / "mutation.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(statuses))
+    return str(path)
+
+
+# Two complete shards and the previous night's three survivors: mutation.json holds every status of
+# both shards, the table has a row per module, the totals line carries the delta against the whole
+# previous night, and the merge exits 0.
+def test_merge_combines_the_shards_into_one_night(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = shard_results(
+        tmp_path, "1", {"inference_perf.a.x_f__mutmut_1": "survived", "inference_perf.a.x_f__mutmut_2": "killed"}
+    )
+    second = shard_results(tmp_path, "2", {"inference_perf.b.x_g__mutmut_1": "survived"})
+    previous = tmp_path / "previous.json"
+    previous.write_text(
+        json.dumps({"p.x_f__mutmut_1": "survived", "p.x_f__mutmut_2": "no tests", "p.x_g__mutmut_1": "suspicious"})
+    )
+    output, summary = tmp_path / "mutation.json", tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    argv = ["check", "--all", "--merge", first, second, "--expect-shards", "2", "--output", str(output)]
+    monkeypatch.setattr("sys.argv", [*argv, "--previous-results", str(previous)])
+
+    cmr.main()
+
+    assert json.loads(output.read_text()) == {
+        "inference_perf.a.x_f__mutmut_1": "survived",
+        "inference_perf.a.x_f__mutmut_2": "killed",
+        "inference_perf.b.x_g__mutmut_1": "survived",
+    }
+    report = summary.read_text()
+    assert "| `inference_perf.a` | 2 | 1 |" in report
+    assert "| `inference_perf.b` | 1 | 1 |" in report
+    assert "3 mutants, 2 surviving (previous run: 3, delta -1)." in report
+    assert "Partial night" not in capsys.readouterr().out
+
+
+# Two shards of three wrote a file. The night is partial: the report says one shard is missing,
+# withholds the delta although a previous night is on disk, still writes what the two shards held,
+# and exits 1 with an ::error so the run does not become the next baseline.
+def test_merge_reports_a_missing_shard_as_a_partial_night(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = shard_results(tmp_path, "1", {"inference_perf.a.x_f__mutmut_1": "survived"})
+    second = shard_results(tmp_path, "2", {"inference_perf.b.x_g__mutmut_1": "killed"})
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"p.x_f__mutmut_1": "survived"}))
+    output = tmp_path / "mutation.json"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    argv = ["check", "--all", "--merge", first, second, "--expect-shards", "3", "--output", str(output)]
+    monkeypatch.setattr("sys.argv", [*argv, "--previous-results", str(previous)])
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert len(json.loads(output.read_text())) == 2
+    out = capsys.readouterr().out
+    assert "Partial night: 1 of 3 shards wrote no results." in out
+    assert "The counts are a floor, so there is no delta against the previous run." in out
+    assert "(previous run:" not in out
+    assert "::error title=Nightly mutation::Partial night: 1 of 3 shards wrote no results." in out
+
+
+# A shard its budget stopped left a mutant `not checked`, and another shard's file is not a results
+# map. Both are named, the not-reached count comes from the stopped shard, and the merge exits 1.
+def test_merge_names_a_stopped_shard_and_an_unreadable_one(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped = shard_results(
+        tmp_path, "1", {"inference_perf.a.x_f__mutmut_1": "killed", "inference_perf.a.x_f__mutmut_2": "not checked"}
+    )
+    broken = tmp_path / "shards" / "2" / "mutation.json"
+    broken.parent.mkdir(parents=True)
+    broken.write_text("{not json")
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr(
+        "sys.argv", ["check", "--all", "--merge", stopped, str(broken), "--expect-shards", "2", "--output", str(output)]
+    )
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    out = capsys.readouterr().out
+    assert f"`{stopped}` stopped before checking every mutant" in out
+    assert f"`{broken}` holds no shard results" in out
+    assert "2 mutants, 0 surviving, 1 not reached." in out
+
+
+# One shard's file holds an empty map, what a shard stopped before it read any results leaves, next
+# to a complete shard and a previous night of three survivors. The empty shard is named, the night is
+# partial with no delta (not a drop from 3 to 1), and the merge exits 1.
+def test_merge_counts_an_empty_shard_file_as_missing(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = shard_results(tmp_path, "1", {"inference_perf.a.x_f__mutmut_1": "survived"})
+    empty = shard_results(tmp_path, "2", {})
+    previous = tmp_path / "previous.json"
+    previous.write_text(
+        json.dumps({"p.x_f__mutmut_1": "survived", "p.x_f__mutmut_2": "survived", "p.x_f__mutmut_3": "survived"})
+    )
+    output = tmp_path / "mutation.json"
+    argv = ["check", "--all", "--merge", first, empty, "--expect-shards", "2", "--output", str(output)]
+    monkeypatch.setattr("sys.argv", [*argv, "--previous-results", str(previous)])
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    out = capsys.readouterr().out
+    assert f"Partial night: `{empty}` holds no shard results." in out
+    assert "(previous run:" not in out
+
+
+# No shard uploaded anything, so the workflow's glob passes no files: the merge still writes an
+# empty mutation.json and a report that says every shard is missing, and exits 1.
+def test_merge_with_no_shard_files_is_a_partial_night(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--merge", "--expect-shards", "4", "--output", str(output)])
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert json.loads(output.read_text()) == {}
+    assert "Partial night: 4 of 4 shards wrote no results." in capsys.readouterr().out
+
+
+# Nothing stubbed: the pinned mutmut runs shard 1 and shard 2 of a package with two one-function
+# modules, and merging their files gives the same mutation.json as one unsharded run of the same tree.
+def test_sharded_run_merges_to_the_unsharded_results_with_real_mutmut(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = whole_package_repo(tmp_path, monkeypatch)
+    (repo / "inference_perf" / "n.py").write_text("def g(x):\n    return x < 5\n")
+    (repo / "tests" / "test_n.py").write_text("from inference_perf.n import g\n\n\ndef test_g():\n    assert g(1)\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "two modules")
+    outputs = {name: tmp_path / f"{name}.json" for name in ("whole", "1", "2", "merged")}
+    for name, extra in (("whole", []), ("1", ["--shard", "1/2"]), ("2", ["--shard", "2/2"])):
+        monkeypatch.setattr("sys.argv", ["check", "--all", *extra, "--output", str(outputs[name])])
+        cmr.main()
+    shards = [str(outputs["1"]), str(outputs["2"])]
+    monkeypatch.setattr(
+        "sys.argv", ["check", "--all", "--merge", *shards, "--expect-shards", "2", "--output", str(outputs["merged"])]
+    )
+
+    cmr.main()
+
+    whole = json.loads(outputs["whole"].read_text())
+    assert {mutant.partition(".x_")[0] for mutant in whole} == {"inference_perf.m", "inference_perf.n"}
+    assert json.loads(outputs["merged"].read_text()) == whole
+    assert all(json.loads(outputs[name].read_text()) for name in ("1", "2"))
 
 
 # A test that reads the active mutant id and fails whenever one is set, except the id ending in
