@@ -141,6 +141,13 @@ data:
       std_dev: 5
 ```
 
+For `random`, `synthetic`, and `shared_prefix` token lengths, a `type: uniform`
+distribution block gives each integer from `min` through `max` the same
+probability. For example, `{type: uniform, min: 1, max: 3}` gives lengths 1, 2,
+and 3 a one-third chance each. A fixed seed still gives repeatable runs on the
+same version, but legacy `uniform` length blocks do not reproduce the sequences
+from versions that rounded continuous draws.
+
 ShareGPT downloads and caches the original
 `anon8231489123/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json`
 file within `data.load_timeout`, then reads it incrementally from disk without

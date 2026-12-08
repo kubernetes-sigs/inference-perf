@@ -31,24 +31,25 @@ def pregenerate_lengths(
 ) -> np.ndarray:
     """Pre-generate the length array for one synthetic/random IO field.
 
-    A Distribution keeps :func:`generate_distribution`'s legacy contract
-    (mean-in-bounds validation, min-shifted lognormal, clip and round into
-    the config bounds) and takes the larger of the run-derived count and its
-    own total_count. An expression string samples through
-    :func:`sample_lengths` with the run-derived count, which is then required.
-    The resolved count is multiplied by ``per_request`` for requests that
-    carry several inputs each (an embeddings batch).
+    A Distribution takes the larger of the run-derived count and its own
+    total_count. Uniform blocks and expression strings sample through
+    :func:`sample_lengths`; other blocks keep :func:`generate_distribution`'s
+    legacy contract. The resolved count is multiplied by ``per_request``
+    for requests that carry several inputs each (an embeddings batch).
     """
     if isinstance(distribution, str):
         if run_count is None:
             raise ValueError("IODistribution requires total_count to be set")
         return sample_lengths(distribution, run_count * per_request, rng)
+    count = effective_sample_count(run_count, distribution) * per_request
+    if distribution.type == DistributionType.UNIFORM:
+        return sample_lengths(distribution, count, rng)
     return generate_distribution(
         distribution.min,
         distribution.max,
         distribution.mean,
         distribution.std_dev,
-        effective_sample_count(run_count, distribution) * per_request,
+        count,
         dist_type=distribution.type,
         rng=rng,
     )

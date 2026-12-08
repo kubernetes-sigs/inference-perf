@@ -275,7 +275,20 @@ def sample_lengths(
     count: int,
     rng: Optional[np.random.Generator] = None,
 ) -> NDArray[np.int_]:
-    """Sample integer lengths from any length-field config value; see :func:`sample_values`."""
+    """Sample integer lengths, with equal weights across inclusive uniform bounds.
+
+    Other length values follow :func:`sample_values`. The discrete uniform
+    behavior is specific to length fields; generic distribution sampling is unchanged.
+    """
+    from inference_perf.config import Distribution, DistributionType
+
+    if isinstance(value, Distribution) and value.type == DistributionType.UNIFORM:
+        if count <= 0:
+            raise ValueError("Count must be a positive integer.")
+        if rng is None:
+            rng = np.random.default_rng()
+        return rng.integers(value.min, value.max, size=count, dtype=np.int_, endpoint=True)
+
     draws = sample_values(value, count, rng, integer=True)
     if np.any(np.abs(draws) >= float(1 << 63)):
         raise ValueError(f"{value!r} produced a length outside 64-bit integer range; bound it with Min(..., max_value).")
