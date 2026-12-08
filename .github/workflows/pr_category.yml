@@ -1,10 +1,12 @@
 name: PR Category
 
-# Labels each pull request by what its diff does, posts the names as one
-# comment, and goes red when the pull request doesn't meet the conditions for
-# its kind (#868). A pull request that opens without a kind and fixes one issue
-# that has one is given that kind. Report-only: merge_gate.yml does not list
-# this workflow, so a red run blocks nothing.
+# Labels each pull request by what its diff does and posts the names and any
+# unmet conditions for its kind (#868) as one comment. A pull request that opens
+# without a kind and fixes one issue that has one is given that kind.
+# Report-only: --report-only keeps the check green on unmet conditions (API
+# errors still exit 2), because Prow's Tide blocks merges on any non-green
+# check run on the PR head unless opted out in kubernetes/test-infra. Dropping
+# --report-only turns enforcement on.
 #
 # NOTE: this uses pull_request_target, which runs with write permissions on
 # fork PRs. It must never check out or execute PR code. The checkout below is
@@ -51,4 +53,4 @@ jobs:
       - name: Label and check
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/label_pr.py --event "$GITHUB_EVENT_PATH"
+        run: python scripts/label_pr.py --event "$GITHUB_EVENT_PATH" --report-only

@@ -399,10 +399,36 @@ def test_find_problems_holds_a_deprecation_to_its_release_note(lp: ModuleType) -
     assert len(problems) == 1 and problems[0].startswith("`kind/deprecation` needs a `release-note` block")
 
 
+# A PR with only uncounted kind/* labels (kind/flake, kind/failing-test) still gets the missing-kind problem,
+# and the message names the declined label(s) so the author knows why they were ignored.
+def test_find_problems_names_uncounted_kind_labels(lp: ModuleType) -> None:
+    single = lp.find_problems(lp.PullRequest(7, "Part of #1", ("kind/flake", "lgtm"), "b", "h"), classified(lp, SOURCE))
+    assert single == [f"No kind. `kind/flake` is not counted here. Add one of {', '.join(lp.KINDS)} with `/kind`."]
+    both = lp.find_problems(
+        lp.PullRequest(7, "Part of #1", ("kind/flake", "kind/failing-test"), "b", "h"), classified(lp, SOURCE)
+    )
+    assert both == [
+        f"No kind. `kind/flake`, `kind/failing-test` are not counted here. Add one of {', '.join(lp.KINDS)} with `/kind`."
+    ]
+
+
 # Six names with a limit of five: the first five are shown in backticks and the rest is counted.
 def test_shown_caps_the_list(lp: ModuleType) -> None:
     assert lp.shown(["a", "b"]) == "`a`, `b`"
     assert lp.shown(list("abcdef")) == "`a`, `b`, `c`, `d`, `e` and 1 more"
+
+
+# A filename carrying backticks, an escape sequence and a newline. shown() drops all three so a PR-controlled
+# path cannot break out of inline code spans or inject links into the problem list.
+def test_shown_strips_backticks_and_control_characters(lp: ModuleType) -> None:
+    evil = "docs/a` [evil](https://example.com) `\x1b\n.md"
+    assert lp.shown([evil]) == "`docs/a [evil](https://example.com) .md`"
+    pr = lp.PullRequest(7, "", ("kind/cleanup",), "b", "h")
+    c = classified(lp, (evil, None, "a\n"), ("scripts/x.py", None, "X = 1\n"))
+    comment = lp.render_comment(lp.find_problems(pr, c), c)
+    problem_line = next(line for line in comment.splitlines() if line.startswith("1. "))
+    assert "`docs/a [evil](https://example.com) .md`" in problem_line
+    assert "\x1b" not in comment
 
 
 # The comment starts with the marker, lists problems as numbered steps and puts the names in a code block.
@@ -673,6 +699,24 @@ def test_main_fails_a_pr_with_problems(lp: ModuleType, capsys: pytest.CaptureFix
     assert api.sent != []
 
 
+# With --report-only, a failing PR still gets its labels, comment and summary, but exits 0 so Tide does not
+# block merges. An API error still exits 2.
+def test_main_report_only_exits_zero_on_problems_but_two_on_api_error(
+    lp: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = api_with_pr(lp, labels=(), files=(file_entry("docs/a.md", "added"),))
+    assert lp.main(["--repo", REPO, "--pr", "7", "--report-only"], api) == 0
+    assert ("POST", "/issues/7/labels", {"labels": ["purely-additive"]}) in api.sent
+    assert any(path == "/issues/7/comments" for _, path, _ in api.sent)
+    assert "#7: conditions not met" in capsys.readouterr().out
+    api_err = api_with_pr(lp, labels=(), files=(file_entry("docs/a.md", "added"),))
+    assert lp.main(["--repo", REPO, "--pr", "999", "--report-only"], api_err) == 2
+    api_open = api_with_unlabeled_pr_fixing_a_doc_issue(lp)
+    event = event_file(tmp_path, {"action": "opened", "pull_request": {"number": 7}})
+    assert lp.main(["--repo", REPO, "--event", event, "--report-only"], api_open) == 0
+    assert ("POST", "/issues/7/labels", {"labels": ["kind/documentation", "purely-additive"]}) in api_open.sent
+
+
 # The same failing PR reached through a manual sweep. Its labels are refreshed but the run exits 0,
 # because only a run started by one PR fails on that PR's problems.
 def test_main_sweep_does_not_fail_on_problems(lp: ModuleType) -> None:
@@ -740,7 +784,7 @@ def test_main_needs_a_repo(lp: ModuleType, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 # The workflow that runs this script. It triggers on pull_request_target, never checks out a PR ref, passes the
-# event payload to the script, and is not one of the workflows the merge gate waits on.
+# event payload with --report-only so Tide does not block merges, and is not one of the workflows the merge gate waits on.
 def test_workflow_is_report_only_and_never_checks_out_pr_code() -> None:
     workflows = ROOT / ".github" / "workflows"
     text = (workflows / "pr_category.yml").read_text()
@@ -749,7 +793,7 @@ def test_workflow_is_report_only_and_never_checks_out_pr_code() -> None:
     checkouts = [step for step in workflow["jobs"]["categorize"]["steps"] if "actions/checkout" in step.get("uses", "")]
     assert len(checkouts) == 1 and "ref" not in checkouts[0].get("with", {})
     assert "github.event.pull_request.head" not in text
-    assert 'python scripts/label_pr.py --event "$GITHUB_EVENT_PATH"' in text
+    assert 'python scripts/label_pr.py --event "$GITHUB_EVENT_PATH" --report-only' in text
     assert workflow["name"] not in (workflows / "merge_gate.yml").read_text()
 
 

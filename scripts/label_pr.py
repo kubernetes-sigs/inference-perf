@@ -58,6 +58,10 @@ COMMENT_AUTHOR = "github-actions[bot]"
 # GitHub rejects a comment over 65536 characters
 REPORT_LIMIT = 60_000
 NAMES_SHOWN = 5
+# names come from the pull request. backticks could close a code block or inline code span, and
+# control characters could hide text or break out of a numbered list item.
+REPORT_UNSAFE = re.compile(r"[`\x00-\x08\x0b-\x1f\x7f]")
+INLINE_UNSAFE = re.compile(r"[`\x00-\x1f\x7f]")
 
 
 class ApiError(Exception):
@@ -195,7 +199,7 @@ def has_release_note(body: str) -> bool:
 
 def shown(names: list[str]) -> str:
     more = f" and {len(names) - NAMES_SHOWN} more" if len(names) > NAMES_SHOWN else ""
-    return ", ".join(f"`{name}`" for name in names[:NAMES_SHOWN]) + more
+    return ", ".join(f"`{INLINE_UNSAFE.sub('', name)}`" for name in names[:NAMES_SHOWN]) + more
 
 
 def check_kind(kind: str, c: cc.Classification) -> list[str]:
@@ -219,7 +223,10 @@ def check_kind(kind: str, c: cc.Classification) -> list[str]:
     elif kind == "kind/documentation":
         other = [p for p in c.paths if p in c.gate_paths or not (p.startswith(DOCS_ROOT) or p.endswith(".md"))]
         if other:
-            return [f"`kind/documentation` only changes `docs/` and Markdown. These are neither: {shown(other)}."]
+            return [
+                f"`kind/documentation` only changes `docs/` and Markdown "
+                f"(use `kind/cleanup` for code comments or docstrings). These are neither: {shown(other)}."
+            ]
     elif kind == DEPRECATION:
         removed = [*c.config_fields.removed, *c.report_fields.removed]
         if removed:
@@ -272,14 +279,17 @@ def find_problems(pr: PullRequest, c: cc.Classification) -> list[str]:
     elif pr_kinds:
         problems = [f"Pick one kind or split the PR. Found {', '.join(pr_kinds)}."]
     else:
-        problems = [f"No kind. Add one of {', '.join(KINDS)} with `/kind`."]
+        ignored = [label for label in pr.labels if label.startswith("kind/") and label not in KINDS]
+        if ignored:
+            verb = "is" if len(ignored) == 1 else "are"
+            problems = [f"No kind. {shown(ignored)} {verb} not counted here. Add one of {', '.join(KINDS)} with `/kind`."]
+        else:
+            problems = [f"No kind. Add one of {', '.join(KINDS)} with `/kind`."]
     return problems + check_release_note(pr.body, c, kind) + check_gates(c)
 
 
 def render_comment(problems: list[str], c: cc.Classification, copied: Copied | None = None) -> str:
-    # names come from the pull request. a backtick could close the code block and a control
-    # character could hide text, so both are dropped before the names are shown.
-    report = re.sub(r"[`\x00-\x08\x0b-\x1f\x7f]", "", cc.report(c))
+    report = REPORT_UNSAFE.sub("", cc.report(c))
     if len(report) > REPORT_LIMIT:
         report = report[:REPORT_LIMIT] + "\n(cut short)"
     lines = [COMMENT_MARKER, "PR category check. Report-only for now: nothing here blocks a merge.", ""]
@@ -447,6 +457,11 @@ def main(argv: list[str] | None = None, api: Api | None = None) -> int:
     target.add_argument("--pr", type=int, help="Check this pull request. Exits 1 when its conditions are not met.")
     target.add_argument("--event", help="Path to a GitHub event payload. Picks the pull request it is about.")
     parser.add_argument("--dry-run", action="store_true", help="Print what would change and write nothing")
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Apply labels and comment, but exit 0 when conditions are not met (still exits 2 on API errors)",
+    )
     args = parser.parse_args(argv)
     if not args.repo:
         parser.error("--repo or $GITHUB_REPOSITORY is required")
@@ -470,7 +485,7 @@ def main(argv: list[str] | None = None, api: Api | None = None) -> int:
             errored = True
             continue
         print(summary(outcome))
-        failed = failed or (fail_on_problems and bool(outcome.problems))
+        failed = failed or (fail_on_problems and not args.report_only and bool(outcome.problems))
     return 2 if errored else int(failed)
 
 
