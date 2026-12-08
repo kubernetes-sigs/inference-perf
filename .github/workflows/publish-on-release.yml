@@ -47,10 +47,6 @@ jobs:
       with:
         fetch-depth: 0  # Get full history for changelog
 
-    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-      with:
-        python-version: '3.13'
-
     - name: Set env variable for tag name
       run: echo "RELEASE_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
 
@@ -66,24 +62,33 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Render release body and preserve Draft Release summary
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RELEASE_CHANGELOG: ${{ steps.github_release.outputs.changelog }}
-        RELEASE_CONTRIBUTORS: ${{ steps.github_release.outputs.contributors }}
-      run: |
-        python scripts/release_version.py render-release-body \
-          --tag "${RELEASE_VERSION}" \
-          --repo "${GITHUB_REPOSITORY}" \
-          --output "${RUNNER_TEMP}/release_body.md"
-
     - name: Create GitHub Release
       uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
       with:
         name: ${{ env.RELEASE_VERSION }}
-        body_path: ${{ runner.temp }}/release_body.md
         prerelease: ${{ needs.verify-tag.outputs.is_prerelease }}
         make_latest: ${{ needs.verify-tag.outputs.is_latest }}
+        body: |
+          # ${{ env.RELEASE_VERSION }}
+
+          ## What's Changed
+          ${{ steps.github_release.outputs.changelog }}
+
+          ## Docker Image
+
+          `${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }}`
+
+          ## Python Package
+
+          `pip install inference-perf==${{ needs.verify-tag.outputs.pep440_version }}`
+
+          ## Helm Chart
+
+          `helm install inference-perf oci://quay.io/inference-perf/charts/inference-perf --version ${{ needs.verify-tag.outputs.semver_version }}`
+
+          ## Contributors
+
+          ${{ steps.github_release.outputs.contributors }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
