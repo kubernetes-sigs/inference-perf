@@ -120,7 +120,6 @@ check = {composite = ["check:format", "lint"], help = "Fast check: format (verif
 validate = {composite = ["check:format", "check:license", "lint", "type-check", "check:type-escapes", "check:cli-flags", "check:runtime-metrics"], help = "Full check: format (verify only), license headers, lint, type-check, type-escape ratchet, cli-flags and runtime-metrics doc sync"}
 setup = {shell = "pdm install && pre-commit install --config .pre-push-config.yaml && pre-commit install --config .pre-push-config.yaml --hook-type pre-push", help = "Install dependencies and git hooks"}
 
-"prepare-release" = {cmd = "python scripts/release_version.py prepare {args}", help = "Compute and bump pyproject.toml and Chart.yaml for the next release and print the Release PR body"}
 "test" = {cmd = "pytest tests", help = "Run unit tests"}
 "test:picked" = {cmd = "pytest --picked", help = "Run tests in files changed since the last commit"}
 # Rewrites the validation-corpus goldens with current validator output; review
