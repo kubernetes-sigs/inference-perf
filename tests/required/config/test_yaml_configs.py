@@ -57,6 +57,8 @@ NON_CONFIG_PREFIXES = {
     "deploy/": "Helm templates; Go templating is not parseable YAML by design",
     "tests/": "test fixtures and server manifests, not inference-perf configs",
     "demos/kubecon-na-2025/vllm": "multi-document Kubernetes manifests",
+    "packages/stack-record/stack_record/policies/": "stack-record scrub and publication policies, not inference-perf configs",
+    "packages/stack-record/tests/": "stack-record test manifests and golden fixtures, not inference-perf configs",
 }
 NON_CONFIG_FILES = {
     "cloudbuild.yaml": "Google Cloud Build config",
