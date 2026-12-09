@@ -11,11 +11,49 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections.abc import Mapping
 from enum import Enum
+import logging
 from math import isfinite, sqrt
-from typing import Annotated, Optional, Union
+from typing import Annotated, Optional, Self, Union
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+logger = logging.getLogger(__name__)
+
+
+def fold_deprecated_aliases(
+    data: object,
+    aliases: Mapping[str, str],
+    path: str,
+    *,
+    log: Optional[logging.Logger] = None,
+    conflict_noun: str = "setting",
+) -> object:
+    """Normalize deprecated alias keys into their canonical names, logging a warning.
+
+    Null alias values (as a dumped config can carry) are dropped silently. Supplying
+    both a deprecated alias and its canonical replacement together raises ``ValueError``.
+    """
+    if not isinstance(data, dict):
+        return data
+    matched = [old for old in aliases if old in data]
+    if not matched:
+        return data
+    updated = dict(data)
+    active_logger = log if log is not None else logger
+    for old in matched:
+        new = aliases[old]
+        value = updated.pop(old)
+        if value is None:
+            continue
+        active_logger.warning("%s.%s is deprecated; use %s instead.", path, old, new)
+        if updated.get(new) is not None:
+            raise ValueError(
+                f"{old} and {new} are two spellings of the same {conflict_noun}. Set only {new}; {old} is deprecated."
+            )
+        updated[new] = value
+    return updated
 
 
 class StrictBaseModel(BaseModel):
@@ -28,6 +66,17 @@ class StrictBaseModel(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _warn_deprecated_fields(self) -> Self:
+        for name in self.model_fields_set:
+            field_info = type(self).model_fields.get(name)
+            if field_info is not None and field_info.deprecated:
+                if isinstance(field_info.deprecated, str):
+                    logger.warning("%s.%s is deprecated: %s", type(self).__name__, name, field_info.deprecated)
+                else:
+                    logger.warning("%s.%s is deprecated.", type(self).__name__, name)
+        return self
 
 
 def validate_length_expression(value: str, minimum: int = 0) -> str:

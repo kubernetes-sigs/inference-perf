@@ -17,7 +17,7 @@ import time
 from enum import Enum
 from typing import Annotated, List, Optional, Sequence, Union
 
-from inference_perf.config.common import StrictBaseModel
+from inference_perf.config.common import StrictBaseModel, fold_deprecated_aliases
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from inference_perf.config.datagen.replay import TraceConfig
@@ -220,11 +220,17 @@ class ConcurrentLoadStage(LoadStage):
     rate: Optional[float] = Field(None, description="Set at runtime for load generation")
     duration: Optional[int] = Field(None, description="Set at runtime for load generation")
 
-    @model_validator(mode="after")
-    def validate_concurrent_fields(self) -> "ConcurrentLoadStage":
-        # Allow rate and duration to be set at runtime, but they should start as None
-        # No validation needed here since they're set dynamically
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def validate_concurrent_fields(cls, data: object) -> object:
+        # Reject rate and duration when configured in YAML/dicts, while still allowing
+        # main.py and tests to attach them dynamically to an existing stage instance.
+        if isinstance(data, dict):
+            if data.get("rate") is not None:
+                raise ValueError("rate should not be set for CONCURRENT load types")
+            if data.get("duration") is not None:
+                raise ValueError("duration should not be set for CONCURRENT load types")
+        return data
 
 
 class TraceSessionReplayLoadStage(LoadStage):
@@ -333,20 +339,13 @@ class TraceSessionReplayLoadStage(LoadStage):
         logged once per stage at validation time. Both spellings together are rejected
         rather than one silently winning.
         """
-        if not isinstance(data, dict) or "timeout" not in data:
-            return data
-        data = dict(data)
-        timeout = data.pop("timeout")
-        if timeout is None:
-            return data
-        logger.warning("load.stages[].timeout is deprecated; use max_stage_duration instead.")
-        if data.get("max_stage_duration") is not None:
-            raise ValueError(
-                "timeout and max_stage_duration are two spellings of the same wall-clock cap. "
-                "Set only max_stage_duration; timeout is deprecated."
-            )
-        data["max_stage_duration"] = timeout
-        return data
+        return fold_deprecated_aliases(
+            data,
+            {"timeout": "max_stage_duration"},
+            "load.stages[]",
+            log=logger,
+            conflict_noun="wall-clock cap",
+        )
 
     @model_validator(mode="after")
     def validate_trace_session_fields(self) -> "TraceSessionReplayLoadStage":

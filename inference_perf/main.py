@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import logging
+import sys
 from argparse import ArgumentParser
 
 import yaml
@@ -201,6 +202,9 @@ def main_cli() -> None:
     args = parser.parse_args()
 
     setup_logging(args.log_level)
+
+    if any(arg == "--config_file" or arg.startswith("--config_file=") for arg in sys.argv[1:]):
+        logger.warning("--config_file is deprecated; use --config-file or -c instead.")
 
     if args.analyze and len(args.analyze) > 0:
         try:
