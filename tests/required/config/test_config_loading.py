@@ -783,27 +783,34 @@ def _read_config_from(config_content: dict[str, object]) -> Config:
         os.remove(tmp_path)
 
 
-# A YAML file with request_interval 0.1 for 3s and no load.type loads through read_config: the defaults
-# read_config merges in do not count as the user setting load.type. The stage sends 30 requests.
-def test_read_config_request_interval_stage_without_load_type() -> None:
-    config = _read_config_from({"data": {"type": "mock"}, "load": {"stages": [{"request_interval": 0.1, "duration": 3}]}})
+# A YAML file with request_interval 0.1 for 3s loads through read_config whether load.type is omitted
+# or explicitly set to constant, and model_dump -> model_validate round-trips cleanly.
+def test_read_config_request_interval_stage_with_omitted_or_constant_load_type() -> None:
+    for load_cfg in (
+        {"stages": [{"request_interval": 0.1, "duration": 3}]},
+        {"type": "constant", "stages": [{"request_interval": 0.1, "duration": 3}]},
+    ):
+        config = _read_config_from({"data": {"type": "mock"}, "load": load_cfg})
+        stage = config.load.stages[0]
+        assert isinstance(stage, StandardLoadStage)
+        assert stage.request_interval == 0.1
+        assert stage.request_schedule.expected_requests == 30
+        for mode in ("python", "json"):
+            reloaded = Config.model_validate(config.model_dump(mode=mode))
+            reloaded_stage = reloaded.load.stages[0]
+            assert isinstance(reloaded_stage, StandardLoadStage)
+            assert reloaded_stage.request_interval == 0.1
 
-    stage = config.load.stages[0]
-    assert isinstance(stage, StandardLoadStage)
-    assert stage.request_interval == 0.1
-    assert stage.request_schedule.expected_requests == 30
 
+# load.type: poisson and load.type: trace_replay are rejected alongside request_interval through read_config
+# and CLI overrides.
+def test_read_config_request_interval_stage_rejects_conflicting_load_type() -> None:
+    for load_type in ("poisson", "trace_replay"):
+        with pytest.raises(ValueError, match="request_interval"):
+            _read_config_from(
+                {"data": {"type": "mock"}, "load": {"type": load_type, "stages": [{"request_interval": 0.1, "duration": 3}]}}
+            )
 
-# The same file with load.type: constant written out is still rejected through read_config, naming load.type.
-def test_read_config_request_interval_stage_rejects_a_written_load_type() -> None:
-    with pytest.raises(ValueError, match="load.type"):
-        _read_config_from(
-            {"data": {"type": "mock"}, "load": {"type": "constant", "stages": [{"request_interval": 0.1, "duration": 3}]}}
-        )
-
-
-# load.type passed as a CLI override counts as written too: request_interval with --load.type poisson is rejected.
-def test_read_config_request_interval_stage_rejects_a_cli_load_type() -> None:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
         yaml.dump({"data": {"type": "mock"}, "load": {"stages": [{"request_interval": 0.1, "duration": 3}]}}, tmp)
         tmp_path = tmp.name

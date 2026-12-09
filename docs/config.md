@@ -283,7 +283,7 @@ load:
   interval: 1.0                     # Seconds between request batches
   stages:                           # Load progression stages
     - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS); a number, or an expression over stage seconds t such as "10 + 5*sin(2*pi*t/60)" (the stage sends the rate integrated over its window, and reports carry the mean), with load.type left out for an expression
-      request_interval: "Exponential(1)" # Alternative to rate: seconds between consecutive requests, a number or a distribution, which may vary with stage seconds t; it is the arrival process, so leave load.type out
+      request_interval: "Exponential(1)" # Alternative to rate: seconds between consecutive requests, a number or a distribution, which may vary with stage seconds t; works with load.type: constant or omitted (rejected under poisson/trace_replay)
       duration: 30                  # Seconds to maintain this rate (CONSTANT or POISSON LOADS)
       stop_condition: "t >= 30"     # Alternative to duration (duration: N means "t >= N"): stop admitting requests once this holds, t = stage seconds; may read measured terms, see Stop Conditions (CONSTANT or POISSON LOADS)
       concurrency_level: 3          # Level of concurrency/number of worker threads (CONCURRENT LOADS, defaults to num_conversations for conversation_replay)
@@ -370,7 +370,7 @@ Under `load.type: trace_replay` the trace sets when each request is sent, so a r
 
 #### Request interval
 
-A stage may set `request_interval` instead of `rate`: the gap, in seconds, between one request and the next, as a number or an [expression](./expressions.md) that may draw from a distribution and may vary with stage time `t`. The gap distribution is the arrival process, so `load.type` is left out (it is rejected alongside `request_interval`). `load.type: poisson` is deprecated: `request_interval: "Exponential(r)"` is a Poisson process at `r` requests per second, and a number is the evenly spaced stimulus the constant type only approximates.
+A stage may set `request_interval` instead of `rate`: the gap, in seconds, between one request and the next, as a number or an [expression](./expressions.md) that may draw from a distribution and may vary with stage time `t`. The gap distribution is the arrival process, so `load.type: constant` (the default) and omitting `load.type` are both accepted, while `load.type: poisson` and `load.type: trace_replay` are rejected. `load.type: poisson` is deprecated: `request_interval: "Exponential(r)"` is a Poisson process at `r` requests per second, and a number is the evenly spaced stimulus the constant type only approximates.
 
 <!-- checked-example -->
 ```yaml
@@ -425,7 +425,7 @@ A `request_interval` with no distribution in it is the rate `1 / request_interva
 | `oo` | 60 | 0 | none |
 | `100` | 60 | 0 | none |
 
-An infinite gap (`oo`) is a rate of zero and is legal anywhere in the stage, so `Piecewise((oo, t < 5), (0.1, True))` pauses for 5 s and then sends every 100 ms. A stage that sends nothing, because its gap is infinite for the whole stage or longer than the stage, loads, lasts its `duration` or `stop_condition`, reports a count of 0 and logs a warning that says why, as a [rate of zero](#rate-expressions) does. A gap that is zero or negative anywhere in the stage is rejected. Zero is looked for at the times the rate is added up at, every 10 ms, so a gap that touches zero only between two of them is not caught.
+An infinite gap (`oo`) is a rate of zero and is legal anywhere in the stage, so `Piecewise((oo, t < 5), (0.1, True))` pauses for 5 s and then sends every 100 ms. A stage that sends nothing, because its gap is infinite for the whole stage or longer than the stage, loads, lasts its `duration` or `stop_condition`, reports a count of 0 and logs a warning that says why, as a [rate of zero](#rate-expressions) does. A stage whose final send precedes `duration` (such as a `Piecewise` gap that switches to `oo` before the end) still holds the stage open until its `duration` or `stop_condition`. A gap that is zero or negative anywhere in the stage is rejected. Zero is looked for on the integration grid (every 10 ms plus one-sided samples and midpoints around `Piecewise` and `Heaviside` breakpoints).
 
 A rate expression is placed the same way, so `request_interval: "1/t"` and `rate: "t"` send at the same times, and so do `request_interval: 0.1` and `rate: "10"`. The numeric `rate: 10` under `load.type: constant` sends the same count but not at the same times: it adds random jitter to its spacing.
 
