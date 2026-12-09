@@ -14,8 +14,10 @@
 import math
 import numpy as np
 import pytest
+import sympy
 
 from inference_perf.utils.numeric.expression import Expression
+from inference_perf.utils.numeric.expression.expression import _T, _interval
 
 
 class TestConstant:
@@ -588,3 +590,38 @@ def test_mean_substitutes_t_outside_random_variables() -> None:
     expr = _over_time("Piecewise((Exponential(5 + t), t < 5), (0.1, True))")
     assert expr.mean(t=2.0) == pytest.approx(1.0 / 7.0)
     assert expr.mean(t=6.0) == pytest.approx(0.1)
+
+
+# _interval bounds sympy.gamma on [0, hi], [lo, oo), and returns None when the lower bound is negative.
+def test_gamma_interval_bounds_edge_cases() -> None:
+    zero_wide = _interval(sympy.gamma(_T), 5.0)
+    assert zero_wide is not None
+    assert float(zero_wide[0]) == pytest.approx(0.8856031944, abs=1e-6)
+    assert zero_wide[1] == sympy.oo
+
+    zero_narrow = _interval(sympy.gamma(_T), 1.0)
+    assert zero_narrow is not None
+    assert float(zero_narrow[0]) == pytest.approx(1.0)
+    assert zero_narrow[1] == sympy.oo
+
+    inf_from_one = _interval(sympy.gamma(1 + _T), None)
+    assert inf_from_one is not None
+    assert float(inf_from_one[0]) == pytest.approx(0.8856031944, abs=1e-6)
+    assert inf_from_one[1] == sympy.oo
+
+    inf_from_two = _interval(sympy.gamma(2 + _T), None)
+    assert inf_from_two is not None
+    assert float(inf_from_two[0]) == pytest.approx(1.0)
+    assert inf_from_two[1] == sympy.oo
+
+    assert _interval(sympy.gamma(-1 + _T), 5.0) is None
+
+
+# require_valid_draws accepts a time-free random expression when duration is omitted, and sample()
+# rejects deterministic non-real values (sqrt(-1)) and NaN values (sin(t)/t at t=0) under bounds.
+def test_require_valid_draws_without_duration_and_nonreal_or_nan_sample() -> None:
+    Expression("Exponential(10)", minimum=0).require_valid_draws()
+    with pytest.raises(ValueError, match="is not real"):
+        Expression("sqrt(-1)").sample()
+    with pytest.raises(ValueError, match="outside the permitted range"):
+        Expression("sin(t)/t", minimum=0).sample(t=0.0)
