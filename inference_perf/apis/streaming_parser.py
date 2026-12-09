@@ -204,8 +204,10 @@ class _SSEStreamParser:
                     else:
                         self.server_usage.update(usage)
             # Read before the text: a chunk can carry ids and no delta the client can see.
+            token_id_count = 0
             if b"token_ids" in data_bytes:
-                self.token_id_times.extend([message_time] * chunk_token_id_count(data))
+                token_id_count = chunk_token_id_count(data)
+                self.token_id_times.extend([message_time] * token_id_count)
             for call in chat_tool_call_deltas(data):
                 index = call["index"]
                 target = self.tool_calls.setdefault(index, {"id": "", "type": "function", "function": {"name": ""}})
@@ -230,9 +232,9 @@ class _SSEStreamParser:
             elif any(fragment for _, fragment in [*names, *arguments]):
                 self.tool_chunks.append(data_str)
                 self.tool_chunk_times.append(message_time)
-            else:
+            elif not token_id_count:
                 return
-            # the first chunk on any channel is the one TTFT is measured to
+            # Notify once, on the first chunk with generated tokens or text.
             if not self._generating:
                 self._generating = True
                 notify_first_token()
