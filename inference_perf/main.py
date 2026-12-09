@@ -112,7 +112,7 @@ def max_stage_requests(stages: Sequence[LoadStage]) -> int:
     max_requests = 0
     for stage in stages:
         if isinstance(stage, StandardLoadStage):
-            max_requests = max(max_requests, int(stage.rate * stage.effective_duration))
+            max_requests = max(max_requests, stage.expected_requests)
         elif isinstance(stage, ConcurrentLoadStage):
             max_requests = max(max_requests, stage.num_requests)
         elif isinstance(stage, BatchLoadStage):
