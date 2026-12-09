@@ -4,7 +4,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 
 | Flag | Type | Description |
 | --- | --- | --- |
-| `-c`, `--config_file` | str | Config File |
+| `-c`, `--config-file`, `--config_file` | str | Config File (--config_file is deprecated; use --config-file or -c) |
 | `-a`, `--analyze` | list of str | Path to a report directories to analyze |
 | `-u`, `--unified_analysis_dir` | str | Unified analysis directory path |
 | `--analyze-labels` | list of str | Display names for the --analyze report directories, in the same order. The unified analysis legend uses them |
@@ -59,8 +59,8 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--data.output_distribution.type` | Enum (normal, skew_normal, lognormal, uniform, poisson, fixed) | Shape of the distribution to sample values from. |
 | `--data.output_distribution.variance` | float | Variance of the distribution. Exclusive with 'std_dev'. |
 | `--data.output_distribution.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
-| `--data.shared_prefix.num_groups` | int | Number of unique system prompts (shared prefix groups) to generate. |
-| `--data.shared_prefix.num_prompts_per_group` | int | Number of prompts generated per shared system prompt. |
+| `--data.shared_prefix.num_unique_system_prompts` | int | Number of unique system prompts (shared prefix groups) to generate. |
+| `--data.shared_prefix.num_users_per_system_prompt` | int | Number of prompts generated per shared system prompt. |
 | `--data.shared_prefix.system_prompt_len` | string | Length of the shared system prompt in tokens: a fixed value, a distribution, or an expression string like 'floor(Uniform(256, 768))'. At least 0. |
 | `--data.shared_prefix.system_prompt_len.min` | int | Smallest value the distribution can produce; samples below are clamped. |
 | `--data.shared_prefix.system_prompt_len.max` | int | Largest value the distribution can produce; samples above are clamped. |

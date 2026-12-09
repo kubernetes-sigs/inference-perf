@@ -13,15 +13,17 @@
 # limitations under the License.
 from typing import List, Literal, Union
 
-from pydantic import BaseModel, Field
+from pydantic import Field
+
+from inference_perf.config.common import StrictBaseModel
 
 
-class TriggerConsecutive(BaseModel):
+class TriggerConsecutive(StrictBaseModel):
     type: Literal["consecutive"] = Field(description="Trip after a number of consecutive hits.")
     threshold: int = Field(..., ge=1, description="Number of consecutive hits that trips the breaker.")
 
 
-class TriggerRateOverWindow(BaseModel):
+class TriggerRateOverWindow(StrictBaseModel):
     type: Literal["rate_over_window"] = Field(description="Trip when the hit rate over a time window exceeds a threshold.")
     window_sec: float = Field(..., gt=0.0, description="Length of the sliding window in seconds.")
     threshold: float = Field(..., ge=0.0, le=1.0, description="Hit rate (0.0 to 1.0) over the window that trips the breaker.")
@@ -34,7 +36,7 @@ TriggerSpec = Union[
 ]
 
 
-class MetricsSpec(BaseModel):
+class MetricsSpec(StrictBaseModel):
     """
     Manage matches and rules to select target metrics.
     """
@@ -43,7 +45,7 @@ class MetricsSpec(BaseModel):
     rules: List[str] = Field(default=[], description="Determine data is hit or not")
 
 
-class CircuitBreakerConfig(BaseModel):
+class CircuitBreakerConfig(StrictBaseModel):
     """
     Declarative breaker configuration.
     """
