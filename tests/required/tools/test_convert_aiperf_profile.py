@@ -13,13 +13,13 @@
 # limitations under the License.
 """Row coverage for the ``aiperf profile`` converter frontend.
 
-Includes the three default traps that make a bare aiperf run refuse loudly:
-the default ``chat`` endpoint (the emitted ``data.type: random`` serves the
-completions path only), an unset ``--osl`` (aiperf sends no max_tokens field,
-inference-perf always does), and an entry pool smaller than the converted
-request count (prompt reuse is not expressible; aiperf sizes the pool to an
-explicit ``--request-count``, so only a pool set smaller on purpose or a
-``--benchmark-duration`` run past the default pool trips it).
+Includes the two default traps that make a bare aiperf run refuse loudly:
+an unset ``--osl`` (aiperf sends no max_tokens field, inference-perf always
+does), and an entry pool smaller than the converted request count (prompt
+reuse is not expressible; aiperf sizes the pool to an explicit
+``--request-count``, so only a pool set smaller on purpose or a
+``--benchmark-duration`` run past the default pool trips it). The default
+``chat`` endpoint converts, since ``data.type: random`` serves chat.
 """
 
 from typing import List
@@ -311,28 +311,40 @@ def test_unset_osl_refuses() -> None:
     assert any("max_tokens" in refusal for refusal in conversion.refusals)
 
 
-# A bare conversion runs on aiperf's default chat endpoint, and the emitted
-# data.type random serves the completions path only, so it refuses and the
-# reason names the default and the fix.
-def test_default_chat_endpoint_refuses_with_random_data() -> None:
-    conversion = convert(["--model", "m", "--osl", "64"])
-    assert conversion.config is None
-    reason = next(refusal for refusal in conversion.refusals if refusal.startswith("--endpoint-type:"))
-    assert "chat" in reason
-    assert "default" in reason
-    assert "--endpoint-type completions" in reason
+CHAT_SIZING = "chat path: aiperf sends each synthetic prompt as a single user message"
 
 
-# --endpoint-type chat and messages map to API types the random datagen
-# refuses to load, so both refuse at conversion instead of emitting a config
-# that fails with "Unsupported API type".
-@pytest.mark.parametrize("endpoint", ["chat", "messages"])
-def test_non_completions_endpoint_refuses_with_random_data(endpoint: str) -> None:
-    conversion = convert(["--model", "m", "--osl", "64", "--endpoint-type", endpoint])
+@pytest.mark.parametrize(
+    ("endpoint_args", "api_type"),
+    [
+        ([], APIType.Chat),
+        (["--endpoint-type", "chat"], APIType.Chat),
+        (["--endpoint-type", "completions"], APIType.Completion),
+    ],
+    ids=["default", "chat", "completions"],
+)
+# --model m --osl 64 with no endpoint flag (aiperf's default is chat) or with
+# --endpoint-type chat -> a config with api.type chat and the chat-path sizing
+# recorded once; --endpoint-type completions -> api.type completion, without it.
+def test_random_data_converts_on_chat_and_completions(endpoint_args: List[str], api_type: APIType) -> None:
+    conversion = convert(["--model", "m", "--osl", "64"] + endpoint_args)
+    assert conversion.refusals == []
+    assert conversion.config is not None
+    assert conversion.config.api.type == api_type
+    chat_sizing = [item for item in conversion.assumptions if item.startswith(CHAT_SIZING)]
+    assert len(chat_sizing) == (1 if api_type == APIType.Chat else 0)
+
+
+# --endpoint-type messages maps to the Anthropic Messages API type, which
+# data.type random does not serve -> one refusal naming the two paths it does,
+# instead of a config that fails to load with "Unsupported API type".
+def test_messages_endpoint_refuses_with_random_data() -> None:
+    conversion = convert(["--model", "m", "--osl", "64", "--endpoint-type", "messages"])
     assert conversion.config is None
-    assert any(
-        refusal.startswith("--endpoint-type:") and "completions path only" in refusal for refusal in conversion.refusals
-    ), conversion.refusals
+    assert conversion.refusals == [
+        "--endpoint-type: the messages endpoint cannot run on the converted synthetic data:"
+        " data.type random serves the completions and chat paths only"
+    ]
 
 
 # --request-count 200 with no entry count: aiperf sizes the synthetic pool to
