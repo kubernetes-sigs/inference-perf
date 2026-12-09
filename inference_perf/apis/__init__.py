@@ -31,6 +31,7 @@ from .embeddings import EmbeddingsAPIData
 from .rerank import RerankAPIData
 from .sglang_generate import SGLangGenerateAPIData
 from .ollama import OllamaChatAPIData, OllamaGenerateAPIData
+from .vllm_generate import VLLMGenerateAPIData
 
 __all__ = [
     "InferenceAPIData",
@@ -52,6 +53,7 @@ __all__ = [
     "SGLangGenerateAPIData",
     "OllamaGenerateAPIData",
     "OllamaChatAPIData",
+    "VLLMGenerateAPIData",
     "UnaryResponseMetrics",
     "StreamedResponseMetrics",
 ]

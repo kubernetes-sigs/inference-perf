@@ -23,6 +23,7 @@ from inference_perf.apis import (
     CompletionAPIData,
     InferenceAPIData,
     LazyLoadInferenceAPIData,
+    VLLMGenerateAPIData,
 )
 from inference_perf.config import APIConfig, APIType, DataConfig, TraceFormat
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -95,6 +96,11 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
                     "The chat endpoint applies its chat template to the messages array; "
                     "using both would apply chat templating twice."
                 )
+            if api_config.type == APIType.VLLMGenerate:
+                raise ValueError(
+                    "data.use_chat_template is not supported with api.type: vllm_generate. "
+                    "The prompt is sent as the token ids drawn, with no text to apply a chat template to."
+                )
             if not self.tokenizer.has_chat_template():
                 raise ValueError(
                     "data.use_chat_template is set but the tokenizer has no chat template. "
@@ -130,7 +136,7 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
         return min(len(self.input_lengths), len(self.output_lengths))
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Chat]
+        return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -162,12 +168,21 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
                 messages=[ChatMessage(role="user", content=text)],
                 max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
+        elif self.api_config.type == APIType.VLLMGenerate:
+            # The drawn ids are the prompt: no decode and re-encode, so the length is exact by construction.
+            length = self.input_lengths[n % len(self.input_lengths)]
+            return VLLMGenerateAPIData(
+                token_ids=self._generate_random_token_ids(length),
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
         else:
             raise Exception("Unsupported API type")
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
         if self.api_config.type not in self.get_supported_apis():
-            raise Exception(f"Unsupported API type: {self.api_config}. RandomDataGenerator only supports Completion and Chat.")
+            raise Exception(
+                f"Unsupported API type: {self.api_config}. RandomDataGenerator only supports Completion, Chat and VLLMGenerate."
+            )
 
         i = 0
         while True:
