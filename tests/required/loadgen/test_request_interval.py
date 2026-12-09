@@ -79,16 +79,17 @@ def test_bad_request_interval_rejected(fields: dict[str, object], message: str) 
         StandardLoadStage.model_validate({"duration": 60, **fields})
 
 
-# load.type is rejected when a stage sets request_interval, whether it says poisson or
-# constant: the gap distribution already is the arrival process. Leaving load.type out
-# is accepted, and so is mixing request_interval stages with rate stages. A sweep, which
-# generates rate stages, is rejected too.
-def test_load_type_cannot_be_set_with_request_interval() -> None:
+# load.type: poisson and load.type: trace_replay are rejected when a stage sets request_interval.
+# Leaving load.type out or setting load.type: constant is accepted, and so is mixing request_interval
+# stages with rate stages. A sweep, which generates rate stages, is rejected too.
+def test_load_type_compatibility_with_request_interval() -> None:
     stage = StandardLoadStage(request_interval="Exponential(10)", duration=60)
-    for load_type in (LoadType.POISSON, LoadType.CONSTANT):
-        with pytest.raises(ValidationError, match="load.type .* cannot be set alongside it"):
-            LoadConfig(type=load_type, stages=[stage])
+    with pytest.raises(ValidationError, match="load.type \\(poisson\\) cannot be used alongside it"):
+        LoadConfig(type=LoadType.POISSON, stages=[stage])
+    with pytest.raises(ValidationError, match="request_interval has no effect under TRACE_REPLAY"):
+        LoadConfig(type=LoadType.TRACE_REPLAY, stages=[stage])
     LoadConfig(stages=[stage])
+    LoadConfig(type=LoadType.CONSTANT, stages=[stage])
     LoadConfig(stages=[stage, StandardLoadStage(rate=10, duration=60)])
     with pytest.raises(ValidationError, match="sweep generates rate stages"):
         LoadConfig(stages=[stage], sweep=SweepConfig(type=StageGenType.LINEAR))
@@ -191,10 +192,13 @@ def test_random_rate_error_points_at_request_interval() -> None:
         StandardLoadStage(rate="Exponential(10)", duration=60)
 
 
-# load.type poisson next to the rate expression "t/10" is rejected, told to remove load.type and
-# that Poisson arrivals are written as request_interval: "Exponential(<rate>)".
+# load.type poisson next to the rate expression "t/10" is rejected, naming load.type 'constant'
+# or omitting load.type and noting that Poisson arrivals are written as request_interval: "Exponential(<rate>)".
 def test_load_type_with_rate_expression_points_at_request_interval() -> None:
-    message = 'Remove load.type. Poisson arrivals are written as request_interval: "Exponential\\(<rate>\\)".'
+    message = (
+        "Use load.type 'constant' or omit load.type. "
+        'Poisson arrivals are written as request_interval: "Exponential\\(<rate>\\)".'
+    )
     with pytest.raises(ValidationError, match=message):
         LoadConfig(type=LoadType.POISSON, stages=[StandardLoadStage(rate="t/10", duration=60)])
 
@@ -304,7 +308,7 @@ async def test_worker_run_infinite_request_interval_stage_between_two_normal_sta
 
 # The config a report saves loads again with request_interval stages. A file with request_interval 0.1
 # for 3s and "Exponential(10)" for 3s and no load.type is loaded, its report config is written out
-# the way a run writes it, and that file is loaded: load.type is not in it, and the stages come
+# the way a run writes it, and that file is loaded: load.type stays constant, and the stages come
 # back the same.
 def test_report_config_with_a_request_interval_loads_again(tmp_path: pathlib.Path) -> None:
     stages = [{"request_interval": 0.1, "duration": 3}, {"request_interval": "Exponential(10)", "duration": 3}]
@@ -312,13 +316,14 @@ def test_report_config_with_a_request_interval_loads_again(tmp_path: pathlib.Pat
     source.write_text(yaml.dump({"data": {"type": "mock"}, "load": {"stages": stages}}))
     config = read_config(str(source))
     saved = ReportGenerator(None, unittest.mock.Mock(), config).generate_config_report()
-    assert "type" not in saved.get_contents()["load"]
+    assert saved.get_contents()["load"]["type"] == "constant"
 
     written = tmp_path / saved.get_filename()
     with open(written, "w") as f:
         yaml.dump(saved.get_contents(), f, sort_keys=False, default_flow_style=False)
     again = read_config(str(written))
     assert [stage.model_dump() for stage in again.load.stages] == [stage.model_dump() for stage in config.load.stages]
+    assert again.load.type == LoadType.CONSTANT
 
 
 # A gap longer than the stage sends nothing whether it is fixed or random, and both warn at config

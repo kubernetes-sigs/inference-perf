@@ -417,6 +417,7 @@ async def test_early_stop_condition_reports_prefix_mean_rate(num_workers: int) -
     assert info.status.name == "COMPLETED"
     assert info.stop_condition_met_at is not None
     expected_prefix_rate = stage.rate_schedule.mean_rate_until(info.stop_condition_met_at)
+    assert info.rate is not None
     assert info.rate == pytest.approx(expected_prefix_rate)
     assert info.rate < 25.0
 
@@ -443,6 +444,7 @@ async def test_in_process_interrupt_reports_prefix_mean_rate() -> None:
         await loadgen.stop()
     info = loadgen.stage_runtime_info[0]
     assert info.status.name == "INTERRUPTED"
+    assert info.rate is not None
     assert info.rate < 50.0
 
 
@@ -538,6 +540,7 @@ async def test_circuit_breaker_early_exit_reports_prefix_mean_rate(rate: str, du
     assert info.status.name == "FAILED"
     assert info.end_time - info.start_time < 5.0
     if rate == "10*t":
+        assert info.rate is not None
         assert info.rate < 50.0
 
 
@@ -569,6 +572,7 @@ async def test_run_stage_timeout_reports_prefix_mean_rate() -> None:
     )
     info = loadgen.stage_runtime_info[0]
     assert info.status.name == "TIMED_OUT"
+    assert info.rate is not None
     assert info.rate < 25.0
 
 
@@ -609,7 +613,10 @@ async def test_early_stopped_ramp_followed_by_higher_stage_validates_cleanly() -
         w for w in validation["global"]["warnings"] if isinstance(w, dict) and w.get("check") == "stage_rates"
     ]
     assert stage_rate_warnings == []
-    assert loadgen.stage_runtime_info[0].rate < loadgen.stage_runtime_info[1].rate
+    stage0_rate = loadgen.stage_runtime_info[0].rate
+    stage1_rate = loadgen.stage_runtime_info[1].rate
+    assert stage0_rate is not None and stage1_rate is not None
+    assert stage0_rate < stage1_rate
 
 
 # A multiprocess expression stage whose in-flight requests finish after duration drains cleanly
