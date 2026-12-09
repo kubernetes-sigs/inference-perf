@@ -4,14 +4,26 @@ Releases are tag-driven. Pushing a `vX.Y.Z` tag runs
 [`publish-on-release.yml`](.github/workflows/publish-on-release.yml), which creates the GitHub
 Release, publishes to PyPI, pushes the image to quay.io, and packages the Helm chart.
 
-## Versioning
+## Cadence, Versioning, and Support Policy
 
-Follow [docs/versioning.md](docs/versioning.md) when choosing `vX.Y.Z`:
+Follow [docs/versioning.md](docs/versioning.md) when choosing `vX.Y.Z` and applying the 1.x
+compatibility contract:
 
-- Cut `vX.Y.0` (and `v(X+1).0.0`) from `main`. Routine minor cuts do not use milestones; they ship
-  whatever is merged and green on `main`, held only by open `priority/critical-urgent` bugs.
-- Cut `vX.Y.Z` (`Z > 0`) bug-fix patches only from the `release-vX.Y` branch.
-- Reserve GitHub Milestones for major releases (`v1.0.0`, `v2.0.0`).
+- **Biweekly minor releases (`vX.Y.0`):** Cut from `main` on a biweekly schedule (every second
+  Tuesday). Routine minor cuts do not use milestones; they ship whatever is merged and green on
+  `main`, held only by open `priority/critical-urgent` bugs. Skip a scheduled cut when only docs
+  or cleanup PRs merged since the previous tag.
+- **Continuous dev artifacts (`main`):** [`publish-on-change.yml`](.github/workflows/publish-on-change.yml)
+  publishes dev Docker images (`:<sha>`, `:main`) and Helm charts (`<ver>-<sha>`) on merge to
+  `main`. `:latest` is reserved for stable releases, and PyPI is release-only.
+- **Post-1.0 deprecation policy:** Deprecate public config fields, CLI flags, or `server.type`
+  values for at least one full minor release with runtime warnings before removal in the next major
+  release (`v2.0.0`).
+- **Post-1.0 support policy:** Fix forward on the latest `1.Y` minor. Cut branch patches
+  (`v1.Y.Z`, `Z > 0`) from `release-v1.Y` only for critical bugs or CVEs; older minor branches are
+  not backported.
+- **Major releases (`v1.0.0`, `v2.0.0`):** Never automated. Major releases require maintainer
+  review and a dedicated GitHub Milestone.
 
 ## 1. Before the cut
 
@@ -24,7 +36,7 @@ Follow [docs/versioning.md](docs/versioning.md) when choosing `vX.Y.Z`:
    `deploy/inference-perf/Chart.yaml` to `X.Y.Z`. Run `python3 scripts/release_version.py plan`
    to confirm the required SemVer bump and include the scope summary in the PR body so the
    reviewer sees the version number right next to what is shipping.
-1. Optional: Confirm PRs belonging in the changelog carry labels matching
+1. Confirm PRs since the previous tag carry canonical `kind/*` labels matching
    [`.github/changelog-config.json`](.github/changelog-config.json).
 1. Confirm the commit you will tag is green on the target branch (`main` for minors and majors,
    `release-vX.Y` for patches): linting and type checks, unit tests, coverage, and

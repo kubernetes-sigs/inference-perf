@@ -6,8 +6,8 @@ are scoped and verified.
 
 This policy applies to users upgrading `inference-perf`, contributors labeling pull requests, and
 maintainers cutting releases. It consolidates the stability rules for CLI and YAML configuration,
-benchmark reports, runtime Prometheus metrics ([runtime_metrics.md](./runtime_metrics.md)), model
-server types (#931), and the public Python API (#911).
+benchmark reports, runtime Prometheus metrics ([runtime_metrics.md](./runtime_metrics.md)), and model
+server types (#931).
 
 ## Version numbers
 
@@ -31,13 +31,12 @@ Starting with `v1.0.0`, every version bump reflects caller impact against the 1.
 contract defined below:
 
 - **`(X+1).0.0` (major):** Breaks or weakens any surface inside the stability contract. Examples
-  include removing a deprecated config key, CLI flag, `server.type` value, or report field,
-  changing a public `#911` Python signature incompatibly, or demoting a previously stable surface
-  out of the contract.
+  include removing a deprecated config key, CLI flag, `server.type` value, or report field, or
+  demoting a previously stable surface out of the contract.
 - **`X.(Y+1).0` (minor):** Backward-compatible changes from `main`. Includes new features, additive
-  config, CLI, report, and public API surfaces, new runtime dependencies, deprecations that keep
-  existing spellings working with a warning, metric stability promotions (`ALPHA` to `BETA` to
-  `STABLE`), internal refactors, and documented measurement bug fixes.
+  config, CLI, and report surfaces, new runtime dependencies, deprecations that keep existing
+  spellings working with a warning, metric stability promotions (`ALPHA` to `BETA` to `STABLE`),
+  internal refactors, and documented measurement bug fixes.
 - **`X.Y.(Z+1)` (patch, `Z > 0`):** Bug fixes only, cut from `release-vX.Y`. A patch adds no new
   features, no new runtime dependencies, no metric promotions, and alters no frozen compatibility
   or measurement contract tests.
@@ -65,7 +64,6 @@ Only the surfaces listed below carry a `1.x` compatibility promise:
 | **Benchmark reports** (per-stage summary, lifecycle reports, `llmd-benchmark-report` (`BR0.2`) partials, Prometheus summary) | Existing field names and types stay compatible for downstream parsers. | Adding new fields or optional sections. | Removing, renaming, or retyping an existing report field. |
 | **Model server types** (`server.type`, per #931) | Verified server types remain selectable for the current major version. | Marking a server type deprecated with a load-time warning, reason, and target removal release; adding a new type. | Removing a deprecated server type (for example, TGI deprecated in `v1.0.0` and removed in `v2.0.0`). |
 | **Runtime Prometheus metrics** (`/metrics`, per [runtime_metrics.md](./runtime_metrics.md)) | Per-metric `ALPHA`, `BETA`, and `STABLE` levels. `STABLE` metric names, types, and label names stay fixed for the current major version. | Promoting a metric (`ALPHA` to `BETA`, `BETA` to `STABLE`), adding new metrics, or changing `ALPHA` metrics. | Removing a `STABLE` metric. |
-| **Public Python API** (#911 package) | Only symbols explicitly re-exported by the #911 package (`Record`, `EndpointShape` and its payload types, `RequestLifecycleMetric`, `SessionLifecycleMetric`, and the report schema), including module paths and `model_dump` / `model_validate` round trips. | Additive types, optional parameters with defaults, and new subclasses. | Renaming, removing, or incompatibly changing exported symbols, module paths, or signatures. |
 
 ### Model server support tiers
 
@@ -78,10 +76,11 @@ verified.
 To avoid blocking internal cleanup or metric accuracy fixes, the following are explicitly outside
 the `1.x` compatibility contract:
 
-- **Internal Python modules:** Everything outside the #911 public package is internal and may
-  change in any minor or patch release. In particular, the internal Pydantic `Config` Python
-  classes are not part of the public Python API; YAML-compatible changes to internal field types
-  (such as `str` to `SecretStr` in #788) are not breaking changes.
+- **Python internals (no public Python API):** `inference-perf` does not expose a public Python API
+  in `1.x`. All Python modules, classes, and functions are internal and may change in any minor or
+  patch release. In particular, the internal Pydantic `Config` Python classes are not part of a
+  public API; YAML-compatible changes to internal field types (such as `str` to `SecretStr` in
+  #788) are not breaking changes.
 - **Experimental surfaces:** Features explicitly marked experimental in docs or config (such as
   `load.type: batch` in #1119) and `ALPHA` runtime metrics may change or be removed in any minor
   release.
@@ -99,7 +98,7 @@ the `1.x` compatibility contract:
 
 ### Deprecations
 
-Before removing a stable config field, CLI flag, `server.type` value, or public Python symbol:
+Before removing a stable config field, CLI flag, or `server.type` value:
 
 1. Add the replacement and mark the old spelling deprecated in a minor release, stating the reason
    and the target removal release (for example, `load.stages[].timeout` in #786 or legacy
@@ -111,15 +110,15 @@ Before removing a stable config field, CLI flag, `server.type` value, or public 
 
 ### Supported release branches
 
-Only the latest `1.Y` minor release branch (`release-v1.Y`) receives bug-fix and security patches
-(`1.Y.Z`). Older minor branches are not backported. Users on an older minor upgrade to the latest
-`1.Y` release to receive fixes.
+Fix forward on the latest `1.Y` minor release. Only the latest `1.Y` minor branch (`release-v1.Y`)
+receives branch patches (`1.Y.Z`), and only for critical bugs or CVEs. Older minor branches are not
+backported; users on an older minor upgrade to the latest `1.Y` release to receive fixes.
 
 ### Python version floor
 
-Raising `requires-python` (`>=3.12` for `inference-perf`, `>=3.10` for the #911 public API
-package) is allowed in a minor release once the dropped Python version reaches upstream
-end-of-life. Dropping a Python version that is still supported upstream requires a major release.
+Raising `requires-python` (currently `>=3.12`) is allowed in a minor release once the dropped
+Python version reaches upstream end-of-life. Dropping a Python version that is still supported
+upstream requires a major release.
 
 ## Planned release automation and compatibility checks (#1158)
 
@@ -161,9 +160,8 @@ Before `publish-on-release.yml` builds or uploads any artifact, a pre-publish ga
 release time:
 
 - **Frozen compatibility suite (`tests/required/compat/`):** Holds representative `v1.0` YAML
-  configs and `BR0.2` report validation (`validate()`) checks, plus any pinned `#911` public API
-  conformance tests. Runs in normal `unit-tests` CI on every PR so accidental breaking changes fail
-  before merge.
+  configs and `BR0.2` report validation (`validate()`) checks. Runs in normal `unit-tests` CI on
+  every PR so accidental breaking changes fail before merge.
 - **Prow `OWNERS` guard:** `tests/required/compat/OWNERS` (`no_parent_owners: true`, approvers
   limited to `inference-perf-maintainers`, with optional Prow `owners-label`) requires explicit
   maintainer approval before any PR can alter, weaken, or delete a frozen compatibility test.
