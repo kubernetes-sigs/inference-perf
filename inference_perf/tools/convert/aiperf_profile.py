@@ -107,10 +107,12 @@ What v0.14.0 changes (``AiperfProfileFacts`` carries each difference):
 - ``_default_stop_condition`` sizes unbounded concurrency runs to
   ``max(10, 2 * concurrency)`` requests (rate runs still default to 10).
 - ``_get_turn_sequence_lengths`` subtracts the tokenizer's
-  ``num_special_tokens_to_add()`` from the ``--isl`` mean, so ``--isl`` is the
-  length the server sees, which is how ``data.input_distribution`` counts. The
-  emitted distribution is the same at both tags. Each tag records its own
-  reading, and only v0.12.0 runs one token shorter on a BOS server.
+  ``num_special_tokens_to_add()`` from the ``--isl`` mean, so on completions
+  ``--isl`` is the length the server sees, which is how
+  ``data.input_distribution`` counts. The emitted distribution is the same at
+  both tags. Each tag records its own reading, and only v0.12.0 runs one token
+  shorter on a completions server that prepends a BOS. On chat the template's
+  tokens come on top of ``--isl`` at both tags.
 - A single-text turn becomes a parts list instead of the bare string when
   ``AIPERF_ENDPOINT_FORCE_CONTENT_PARTS`` is set (default false). The argv
   does not show it, and the chat conversion assumes the default.

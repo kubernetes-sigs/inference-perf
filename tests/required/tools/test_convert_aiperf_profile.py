@@ -439,7 +439,21 @@ def test_isl_bos_accounting_assumption_is_recorded() -> None:
     conversion = convert(argv)
     assert conversion.refusals == []
     assert conversion.config is not None
-    assert any("--isl 128" in item and "BOS" in item for item in conversion.assumptions), conversion.assumptions
+    assert any("--isl 128" in item and "BOS-prepending" in item for item in conversion.assumptions), conversion.assumptions
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["default", "use-legacy-max-tokens"])
+# --model m --osl 64 on aiperf's default chat endpoint, with and without
+# --use-legacy-max-tokens. Without it aiperf sends max_completion_tokens, so the
+# wire-field difference is recorded; with it both tools send max_tokens, so the
+# match is recorded instead and the difference is not.
+def test_chat_max_tokens_wire_field_note(legacy: bool) -> None:
+    conversion = convert(["--model", "m", "--osl", "64"] + (["--use-legacy-max-tokens"] if legacy else []))
+    assert conversion.refusals == []
+    assert conversion.config is not None and conversion.config.api.type == APIType.Chat
+    matched = [item for item in conversion.assumptions if item.startswith("--use-legacy-max-tokens matches")]
+    differ = [item for item in conversion.assumptions if item.startswith("chat path wire fields differ")]
+    assert (len(matched), len(differ)) == ((1, 0) if legacy else (0, 1)), conversion.assumptions
 
 
 def test_mapped_reporting_and_server_fields() -> None:

@@ -209,17 +209,24 @@ def test_unbounded_rate_run_still_sends_ten_requests_at_v0_14_0() -> None:
     assert any("aiperf v0.14.0 rate run sends 10 requests" in item for item in conversion.assumptions)
 
 
-# --isl 128 at each tag. Both emit a fixed 128-token input. v0.12.0 records the
-# one-token BOS shortfall. v0.14.0 subtracts the BOS itself, so it records the
-# server-side reading and no shortfall.
+# --isl 128 at each tag on completions. Both emit a fixed 128-token input.
+# v0.12.0 records the one-token shortfall on a BOS-prepending server. v0.14.0
+# subtracts the BOS itself, so it records the length the server sees and no
+# shortfall. Neither records the chat reading (content in the user message,
+# the template on top of --isl).
 def test_isl_special_token_reading_differs_by_tag() -> None:
     old = at(V012, "--isl", "128")
     new = at(V014, "--isl", "128")
     assert old.config is not None and new.config is not None
     assert old.config.data.input_distribution == new.config.data.input_distribution
-    assert any(item.startswith("--isl 128: aiperf puts") and "one token shorter" in item for item in old.assumptions)
-    assert any(item.startswith("--isl 128: aiperf v0.14.0 subtracts") for item in new.assumptions), new.assumptions
+    old_isl = [item for item in old.assumptions if item.startswith("--isl 128:")]
+    new_isl = [item for item in new.assumptions if item.startswith("--isl 128:")]
+    assert len(old_isl) == 1 and len(new_isl) == 1
+    assert old_isl[0].startswith("--isl 128: aiperf puts") and "BOS-prepending" in old_isl[0]
+    assert "one token shorter" in old_isl[0]
+    assert new_isl[0].startswith("--isl 128: aiperf v0.14.0 subtracts") and "server sees" in new_isl[0]
     assert not any("one token shorter" in item for item in new.assumptions), new.assumptions
+    assert "user message" not in old_isl[0] and "on top of --isl" not in new_isl[0]
 
 
 # --isl 128 on aiperf's default chat endpoint at each tag. Both emit a fixed
