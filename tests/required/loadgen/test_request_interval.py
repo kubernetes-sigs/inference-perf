@@ -395,3 +395,14 @@ def test_request_interval_stage_pickles_cleanly() -> None:
     expected = stage.expected_requests
     restored = pickle.loads(pickle.dumps(stage))
     assert restored.expected_requests == expected
+
+
+# Accessing rate_schedule on a request_interval stage or request_schedule on a rate stage raises
+# ValueError, and a non-real request_interval expression such as sqrt(-1) is rejected at load.
+def test_mismatched_schedule_property_and_nonreal_request_interval() -> None:
+    with pytest.raises(ValueError, match="has no rate schedule"):
+        _ = StandardLoadStage(request_interval=0.1, duration=10).rate_schedule
+    with pytest.raises(ValueError, match="has no arrival schedule"):
+        _ = StandardLoadStage(rate=10, duration=10).request_schedule
+    with pytest.raises(ValidationError, match="not real"):
+        StandardLoadStage(request_interval="sqrt(-1)", duration=10)

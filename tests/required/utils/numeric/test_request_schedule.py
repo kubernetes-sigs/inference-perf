@@ -212,3 +212,31 @@ def test_degenerate_deterministic_gaps_raise_value_error(request_interval: str, 
 def test_vanishing_random_gaps_fail_promptly(request_interval: str) -> None:
     with pytest.raises(ValueError, match="keeps drawing a zero gap"):
         _schedule(request_interval, 10)
+
+
+# RequestSchedule constructed directly rejects a non-positive constant gap (0) and a deterministic
+# time-varying gap that evaluates to NaN on the integration grid (sin(t)/t at t=0).
+def test_direct_request_schedule_rejects_nonpositive_constant_and_nan_time_varying_gap() -> None:
+    with pytest.raises(ValueError, match="must be positive"):
+        RequestSchedule(Expression(0), 10)
+    with pytest.raises(ValueError, match="is undefined at t=0"):
+        RequestSchedule(Expression("sin(t)/t", duration=10), 10)
+
+
+# Time-free random draws guard against negative draws, reset the zero-gap counter when positive
+# gaps follow zeros, and fail promptly when a nonlinear random expression draws only zeros.
+def test_time_free_random_draw_guards_negative_and_repeated_zeros() -> None:
+    with pytest.raises(ValueError, match="A gap must be nonnegative"):
+        RequestSchedule(Expression("Normal(-1, 0.01)"), 10, rng=np.random.default_rng(0))
+    mixed = RequestSchedule(
+        Expression("Max(0, Uniform(-1, 1))", minimum=0),
+        1.0,
+        rng=np.random.default_rng(0),
+    )
+    assert mixed.expected_requests > 0
+    with pytest.raises(ValueError, match="keeps drawing a zero gap"):
+        RequestSchedule(
+            Expression("Min(Exponential(1), 0)", minimum=0),
+            10,
+            rng=np.random.default_rng(0),
+        )
