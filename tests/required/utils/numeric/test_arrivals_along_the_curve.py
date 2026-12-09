@@ -498,3 +498,31 @@ def test_tiny_gamma_draws_do_not_divide_by_zero() -> None:
         assert bool(np.all(np.diff(got) >= 0))
         if len(got) > 0:
             assert float(got[-1]) <= 1.0
+
+
+# _cross_within rescales cleanly when step * rate overflows float64, returns 0 for infinite rates,
+# and returns the step when an infinite step is paired with a zero rate.
+def test_cross_within_overflow_rescaling() -> None:
+    rescaled = request_schedule._cross_within(10.0, 1e308, 1e308, 1e308, 1e308)
+    assert rescaled == pytest.approx(1.0, abs=1e-9)
+    assert request_schedule._cross_within(1.0, math.inf, math.inf, math.inf, 1.0) == 0.0
+    assert request_schedule._cross_within(math.inf, 0.0, 0.0, 0.0, 1.0) == math.inf
+
+
+# _next_arrival bisects cleanly when a positive gap drops to zero inside a step (first half,
+# second half, or immediately after t=0 within _WINDOW_END) and returns where the gap hits zero.
+def test_next_arrival_bisects_mid_step_zero_gap() -> None:
+    first_half = request_schedule._next_arrival(lambda t: 0.0 if t >= 0.002 else 1.0, "first_half", 0.0, 1.0)
+    assert first_half == pytest.approx(0.002, abs=1e-6)
+    second_half = request_schedule._next_arrival(lambda t: 0.0 if t >= 0.008 else 1.0, "second_half", 0.0, 1.0)
+    assert second_half == pytest.approx(0.008, abs=1e-6)
+    immediate = request_schedule._next_arrival(lambda t: 0.0 if t > 0.0 else 1.0, "immediate", 0.0, 1.0)
+    assert immediate is not None and 0.0 <= immediate <= 1e-11
+
+
+# A nonlinear time-varying random gap whose mean cannot be derived symbolically (Min with 0)
+# bypasses _check_vanishing_mean and is still caught by the consecutive-zero stall guard.
+def test_nonlinear_zero_gap_over_time_triggers_stall_guard() -> None:
+    expression = Expression("Min(Exponential(5 + t), 0)", minimum=0, duration=10, time_in_parameters=True)
+    with pytest.raises(ValueError, match="keeps drawing a zero gap at t=0"):
+        arrivals_along_the_curve(expression, 10, np.random.default_rng(0))
