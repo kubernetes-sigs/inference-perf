@@ -27,6 +27,7 @@ class APIType(Enum):
     SGLangGenerate = "sglang_generate"
     OllamaGenerate = "ollama_generate"
     OllamaChat = "ollama_chat"
+    VLLMGenerate = "vllm_generate"
 
 
 class EmbeddingsEncodingFormat(Enum):
@@ -144,7 +145,7 @@ _NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank)
 class APIConfig(StrictBaseModel):
     type: APIType = Field(
         default=APIType.Completion,
-        description="API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank, SGLang's native /generate, or Ollama's native /api/generate or /api/chat.",
+        description="API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, or vLLM's /inference/v1/generate with token IDs.",
     )
     streaming: bool = Field(
         default=False, description="Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics."
@@ -205,9 +206,10 @@ class APIConfig(StrictBaseModel):
                 raise ValueError(f"streaming is not supported for the {self.type.value} API")
             if self.response_format is not None:
                 raise ValueError(f"response_format is not supported for the {self.type.value} API")
-        # /generate takes structured output inside sampling_params, not as response_format.
-        if self.type == APIType.SGLangGenerate and self.response_format is not None:
-            raise ValueError("response_format is not supported for the sglang_generate API")
+        # SGLang's /generate and vLLM's /inference/v1/generate take structured output inside sampling_params,
+        # not as response_format, which vLLM's route would ignore.
+        if self.type in (APIType.SGLangGenerate, APIType.VLLMGenerate) and self.response_format is not None:
+            raise ValueError(f"response_format is not supported for the {self.type.value} API")
         # Ollama's /api routes take structured output as a top-level format field, not as response_format.
         if self.type in (APIType.OllamaGenerate, APIType.OllamaChat) and self.response_format is not None:
             raise ValueError(f"response_format is not supported for the {self.type.value} API")

@@ -165,6 +165,7 @@ class MockModelServerClient(ModelServerClient):
             APIType.SGLangGenerate,
             APIType.OllamaGenerate,
             APIType.OllamaChat,
+            APIType.VLLMGenerate,
         ]
 
     def get_prometheus_metric_metadata(self) -> BaseMetrics:

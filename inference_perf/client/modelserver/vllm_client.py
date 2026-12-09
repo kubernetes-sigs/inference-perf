@@ -68,7 +68,14 @@ class vLLMModelServerClient(openAIModelServerClient):
         self.metric_filters = [f"model_name='{self.model_name}'", *additional_filters]
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Chat, APIType.AnthropicMessages, APIType.Embeddings, APIType.Rerank]
+        return [
+            APIType.Completion,
+            APIType.Chat,
+            APIType.AnthropicMessages,
+            APIType.Embeddings,
+            APIType.Rerank,
+            APIType.VLLMGenerate,
+        ]
 
     def get_prometheus_metric_metadata(self) -> OpenAIMetrics:
         return OpenAIMetrics(

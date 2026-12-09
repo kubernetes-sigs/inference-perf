@@ -247,3 +247,23 @@ def test_ollama_read_from_cli() -> None:
     )
     assert cfg.api.type == APIType.OllamaChat
     assert cfg.server is not None and cfg.server.type == ModelServerType.OLLAMA
+
+
+# vllm_generate with a response_format -> rejected: the route has no such field and would ignore it.
+def test_vllm_generate_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the vllm_generate API"):
+        APIConfig(type=APIType.VLLMGenerate, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# vllm_generate with return_token_ids -> rejected: every response of the route is token ids already, and
+# the route's own return_token_ids asks for the prompt's ids.
+def test_vllm_generate_rejects_return_token_ids() -> None:
+    with pytest.raises(ValidationError, match="return_token_ids is not supported for the vllm_generate API"):
+        APIConfig(type=APIType.VLLMGenerate, streaming=True, return_token_ids=True)
+
+
+# api.type vllm_generate with streaming on, from the CLI -> the enum member, streaming accepted.
+def test_vllm_generate_read_from_cli() -> None:
+    cfg = read_config(cli_overrides={"api": {"type": "vllm_generate", "streaming": True}})
+    assert cfg.api.type == APIType.VLLMGenerate
+    assert cfg.api.streaming is True
