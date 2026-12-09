@@ -206,6 +206,9 @@ def main_cli() -> None:
 
     setup_logging(args.log_level)
 
+    if any(arg == "--config_file" or arg.startswith("--config_file=") for arg in sys.argv[1:]):
+        logger.warning("--config_file is deprecated; use --config-file or -c instead.")
+
     if args.analyze and len(args.analyze) > 0:
         try:
             # Before the charts: grouping needs neither matplotlib nor the per-stage reports.

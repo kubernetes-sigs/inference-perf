@@ -47,7 +47,14 @@ def add_global_args(
         docs = []
 
     actions = [
-        parser.add_argument("-c", "--config_file", help="Config File", required=False),
+        parser.add_argument(
+            "-c",
+            "--config-file",
+            "--config_file",
+            dest="config_file",
+            help="Config File (--config_file is deprecated; use --config-file or -c)",
+            required=False,
+        ),
         parser.add_argument("-a", "--analyze", nargs="*", help="Path to a report directories to analyze", required=False),
         parser.add_argument("-u", "--unified_analysis_dir", help="Unified analysis directory path", required=False),
         parser.add_argument(
@@ -99,6 +106,21 @@ def add_global_args(
     return {action.dest for action in actions}
 
 
+def _register_flag(
+    parser: argparse.ArgumentParser | argparse._ArgumentGroup,
+    arg_name: str,
+    deprecated_arg_name: typing.Optional[str],
+    arg_type: typing.Callable[[str], object],
+    help_text: str,
+    choices: typing.Optional[typing.List[str]] = None,
+) -> None:
+    parser.add_argument(arg_name, type=arg_type, choices=choices, help=help_text, default=argparse.SUPPRESS)
+    if deprecated_arg_name is not None:
+        parser.add_argument(
+            deprecated_arg_name, type=arg_type, choices=choices, help=argparse.SUPPRESS, default=argparse.SUPPRESS
+        )
+
+
 def add_pydantic_args(
     parser: argparse.ArgumentParser | argparse._ArgumentGroup,
     model_cls: type[BaseModel],
@@ -113,8 +135,13 @@ def add_pydantic_args(
         docs = []
 
     for name, field in model_cls.model_fields.items():
-        arg_name = f"--{prefix}{name}"
-        help_text = field.description or f"Matches {prefix}{name} in config"
+        canonical_name = field.serialization_alias or name
+        arg_name = f"--{prefix}{canonical_name}"
+        deprecated_arg_name = f"--{prefix}{name}" if canonical_name != name else None
+        help_text = field.description or f"Matches {prefix}{canonical_name} in config"
+        if field.deprecated:
+            detail = field.deprecated if isinstance(field.deprecated, str) else "deprecated"
+            help_text = f"{help_text} (Deprecated: {detail})"
         # argparse %-formats help strings, so a literal "%" in a description must be "%%" there (not in the docs).
         arg_help = help_text.replace("%", "%%")
 
@@ -127,28 +154,29 @@ def add_pydantic_args(
             # or add an argument group on the top level parser if `parser` is ArgumentParser
             target_parser = parser
             if isinstance(parser, argparse.ArgumentParser):
-                target_parser = parser.add_argument_group(f"{prefix}{name} configuration")
-            add_pydantic_args(target_parser, annotation, prefix=f"{prefix}{name}.", docs=docs)
+                target_parser = parser.add_argument_group(f"{prefix}{canonical_name} configuration")
+            add_pydantic_args(target_parser, annotation, prefix=f"{prefix}{canonical_name}.", docs=docs)
         elif isinstance(annotation, type) and issubclass(annotation, Enum):
             choices = [e.value for e in annotation]
-            parser.add_argument(arg_name, type=str, choices=choices, help=arg_help, default=argparse.SUPPRESS)
+            _register_flag(parser, arg_name, deprecated_arg_name, str, arg_help, choices=choices)
             docs.append(f"| `{arg_name}` | Enum ({', '.join(choices)}) | {help_text} |")
         elif annotation is SecretStr:
             # A credential. Taken on the command line as a plain string, and masked
             # by inference_perf.config.redaction wherever the config is rendered.
-            parser.add_argument(arg_name, type=str, help=arg_help, default=argparse.SUPPRESS)
+            _register_flag(parser, arg_name, deprecated_arg_name, str, arg_help)
             docs.append(f"| `{arg_name}` | str | {help_text} |")
         elif annotation is bool:
             # We accept "true", "1", "yes" as true, anything else as false
-            parser.add_argument(
+            _register_flag(
+                parser,
                 arg_name,
-                type=lambda x: str(x).lower() in ["true", "1", "yes"],
-                help=f"{arg_help} (true/false)",
-                default=argparse.SUPPRESS,
+                deprecated_arg_name,
+                lambda x: str(x).lower() in ["true", "1", "yes"],
+                f"{arg_help} (true/false)",
             )
             docs.append(f"| `{arg_name}` | boolean | {help_text} |")
         elif annotation in (int, float, str):
-            parser.add_argument(arg_name, type=annotation, help=arg_help, default=argparse.SUPPRESS)
+            _register_flag(parser, arg_name, deprecated_arg_name, annotation, arg_help)
             docs.append(f"| `{arg_name}` | {annotation.__name__} | {help_text} |")
         else:
             is_json = False
@@ -162,10 +190,10 @@ def add_pydantic_args(
                     is_json = True
 
             if is_json:
-                parser.add_argument(arg_name, type=json.loads, help=f"{arg_help} (JSON string)", default=argparse.SUPPRESS)
+                _register_flag(parser, arg_name, deprecated_arg_name, json.loads, f"{arg_help} (JSON string)")
                 docs.append(f"| `{arg_name}` | JSON | {help_text} |")
             else:
-                parser.add_argument(arg_name, type=str, help=f"{arg_help} (handled as string)", default=argparse.SUPPRESS)
+                _register_flag(parser, arg_name, deprecated_arg_name, str, f"{arg_help} (handled as string)")
                 docs.append(f"| `{arg_name}` | string | {help_text} |")
                 # A field that is a model OR a scalar (e.g. a Distribution or an expression
                 # string) keeps the model's nested flags too, so `--x.mean 600` still works.
@@ -175,7 +203,7 @@ def add_pydantic_args(
                     if origin is typing.Union and isinstance(arg, type) and issubclass(arg, BaseModel)
                 ]
                 if len(models) == 1:
-                    add_pydantic_args(parser, models[0], prefix=f"{prefix}{name}.", docs=docs)
+                    add_pydantic_args(parser, models[0], prefix=f"{prefix}{canonical_name}.", docs=docs)
 
     return docs
 

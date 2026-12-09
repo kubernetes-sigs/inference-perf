@@ -20,7 +20,7 @@ from pydantic import Field
 
 class StorageConfigBase(StrictBaseModel):
     path: str = Field(
-        default=f"reports-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
+        default_factory=lambda: f"reports-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
         description="Directory or object key prefix where report files are written."
         " '{timestamp}' is replaced with the run's start time.",
     )
