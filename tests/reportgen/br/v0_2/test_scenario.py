@@ -1,0 +1,345 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for scenario.load in the BR0.2 partial (#799, row 2)."""
+
+from importlib.metadata import PackageNotFoundError
+from typing import Dict, List, Optional
+from unittest.mock import Mock, patch
+
+import pytest
+
+from inference_perf.apis import InferenceInfo, RequestLifecycleMetric
+from inference_perf.client.server_metrics import PerfRuntimeParameters
+from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
+from inference_perf.config import Config
+from inference_perf.config.reportgen.config import ReportConfig
+from inference_perf.payloads import RequestMetrics, Text
+from inference_perf.reportgen import ReportGenerator
+from inference_perf.reportgen.br.v0_2 import build_partial_report
+from inference_perf.reportgen.br.v0_2.schema import BenchmarkReportV021
+
+_RANDOM = {
+    "type": "random",
+    "input_distribution": {"mean": 512, "std_dev": 64, "min": 128, "max": 1024, "total_count": 100},
+    "output_distribution": {"type": "fixed", "mean": 256, "total_count": 100},
+}
+_SERVER = {"base_url": "http://localhost:8000"}
+
+
+# One successful request of stage `stage_id` that sent `input_tokens` prompt tokens.
+def _request(input_tokens: int, stage_id: int = 1) -> RequestLifecycleMetric:
+    return RequestLifecycleMetric(
+        stage_id=stage_id,
+        scheduled_time=1.0,
+        start_time=1.0,
+        end_time=2.0,
+        request_data="{}",
+        response_data="ok",
+        info=InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=input_tokens))),
+        error=None,
+    )
+
+
+# Stage `stage_id` at `rate` requests per second, with a concurrency level of 8.
+def _stage(stage_id: int = 1, rate: float = 4.0) -> StageRuntimeInfo:
+    return StageRuntimeInfo(
+        stage_id=stage_id, rate=rate, start_time=0.0, end_time=10.0, status=StageStatus.COMPLETED, concurrency_level=8
+    )
+
+
+# The stage 1 partial for `config` after two requests of 100 and 300 input tokens, with
+# inference-perf's installed version read as 9.9.9. Fails unless the partial is a valid BR0.2.
+def _partial(
+    config: Dict[str, object],
+    requests: Optional[List[RequestLifecycleMetric]] = None,
+    stage_info: Optional[StageRuntimeInfo] = None,
+) -> Dict[str, object]:
+    with patch("inference_perf.reportgen.br.v0_2.scenario.version", return_value="9.9.9"):
+        partial: Dict[str, object] = build_partial_report(
+            [_request(100), _request(300)] if requests is None else requests,
+            None,
+            run_uid="uid",
+            config=Config.model_validate(config),
+            stage_info=stage_info or _stage(),
+        )
+    BenchmarkReportV021.model_validate(partial)
+    return partial
+
+
+# scenario.load.standardized of the stage 1 partial for `config`, as in _partial.
+def _standardized(config: Dict[str, object]) -> Dict[str, object]:
+    scenario = _partial(config)["scenario"]
+    assert isinstance(scenario, dict)
+    standardized: Dict[str, object] = scenario["load"]["standardized"]
+    return standardized
+
+
+# Random data with a normal input and a fixed output length at 4 requests/s: the block names
+# the tool, the stage and the rate, and maps the lengths to gaussian and fixed.
+def test_a_constant_stage_describes_its_configured_load() -> None:
+    assert _standardized({"data": _RANDOM, "server": _SERVER, "load": {"type": "constant"}}) == {
+        "tool": "inference-perf",
+        "tool_version": "9.9.9",
+        "parallelism": 1,
+        "source": "random",
+        "stage": 1,
+        "input_seq_len": {"distribution": "gaussian", "value": 512.0, "std_dev": 64.0, "min": 128, "max": 1024},
+        "output_seq_len": {"distribution": "fixed", "value": 256},
+        "rate_qps": 4.0,
+    }
+
+
+# Synthetic input lengths: uniform 100..300 reports its midpoint 200 (the mean is unused), fixed
+# 64.9 reports the 64 tokens it sends, and lognormal reports mean, min and max as "other".
+@pytest.mark.parametrize(
+    ("distribution", "expected"),
+    [
+        ({"type": "uniform", "min": 100, "max": 300}, {"distribution": "uniform", "value": 200.0, "min": 100, "max": 300}),
+        ({"type": "fixed", "mean": 64.9}, {"distribution": "fixed", "value": 64}),
+        (
+            {"type": "lognormal", "mean": 300, "std_dev": 50, "min": 50, "max": 900},
+            {"distribution": "other", "value": 300.0, "min": 50, "max": 900},
+        ),
+    ],
+)
+def test_configured_lengths_map_onto_the_schema_distributions(distribution: Dict[str, object], expected: object) -> None:
+    standardized = _standardized({"data": {"type": "synthetic", "input_distribution": distribution}})
+
+    assert standardized["input_seq_len"] == expected
+
+
+# The same stage under each other load type: poisson reports its rate, concurrent its
+# concurrency of 8, and neither the trace load types nor batch report a request rate or concurrency.
+@pytest.mark.parametrize(
+    ("load_type", "expected"),
+    [
+        ("poisson", {"rate_qps": 4.0}),
+        ("concurrent", {"concurrency": 8}),
+        ("trace_replay", {}),
+        ("trace_session_replay", {}),
+        ("batch", {}),
+    ],
+)
+def test_the_rate_or_concurrency_follows_the_load_type(load_type: str, expected: Dict[str, object]) -> None:
+    standardized = _standardized({"data": {"type": "mock"}, "load": {"type": load_type}})
+
+    assert {key: value for key, value in standardized.items() if key in ("rate_qps", "concurrency")} == expected
+
+
+# Token ids drawn from the vocabulary are "random", text from a dataset or corpus is
+# "sampled", and the fixed mock prompts are "unknown".
+@pytest.mark.parametrize(
+    ("data_type", "source"),
+    [("shared_prefix", "random"), ("shareGPT", "sampled"), ("synthetic", "sampled"), ("mock", "unknown")],
+)
+def test_the_source_follows_the_data_type(data_type: str, source: str) -> None:
+    assert _standardized({"data": {"type": data_type}})["source"] == source
+
+
+# ShareGPT, and random data replaying a trace, configure no input length: the block reports
+# the mean of the 100 and 300 tokens sent, as "other", and no output length.
+@pytest.mark.parametrize("data", [{"type": "shareGPT"}, {**_RANDOM, "trace": {"file": "trace.csv"}}])
+def test_a_data_type_without_configured_lengths_reports_the_sent_mean(data: Dict[str, object]) -> None:
+    standardized = _standardized({"data": data})
+
+    assert standardized["input_seq_len"] == {"distribution": "other", "value": 200.0}
+    assert "output_seq_len" not in standardized
+
+
+# A configured output length is left out when the server may stop at EOS (ignore_eos false),
+# or when the run has no server to ask.
+@pytest.mark.parametrize("server", [{"server": {**_SERVER, "ignore_eos": False}}, {}])
+def test_an_output_length_is_left_out_unless_it_is_enforced(server: Dict[str, object]) -> None:
+    standardized = _standardized({"data": _RANDOM, **server})
+
+    assert "output_seq_len" not in standardized
+    assert "input_seq_len" in standardized
+
+
+# Random data with both lengths written as one expression string. "256" is a fixed 256. A sum
+# of a constant and a Poisson draw reports its exact mean 256 and its proven lower bound 128,
+# as "other". Max(floor(Normal(128, 16)), 1) has no derivable mean: the input falls back to the
+# mean of the 100 and 300 tokens sent, and no output length is reported.
+@pytest.mark.parametrize(
+    ("expression", "expected_input", "expected_output"),
+    [
+        ("256", {"distribution": "fixed", "value": 256}, {"distribution": "fixed", "value": 256}),
+        (
+            "128 + 2*Poisson(64)",
+            {"distribution": "other", "value": 256.0, "min": 128},
+            {"distribution": "other", "value": 256.0, "min": 128},
+        ),
+        ("Max(floor(Normal(128, 16)), 1)", {"distribution": "other", "value": 200.0}, None),
+    ],
+)
+def test_expression_lengths_report_their_mean_or_fall_back(
+    expression: str, expected_input: object, expected_output: object
+) -> None:
+    data = {"type": "random", "input_distribution": expression, "output_distribution": expression}
+
+    standardized = _standardized({"data": data, "server": _SERVER})
+
+    assert standardized["input_seq_len"] == expected_input
+    assert standardized.get("output_seq_len") == expected_output
+
+
+# shared_prefix whose system prompt length is Max(floor(Normal(100, 10)), 0), with no derivable
+# mean: the schema cannot describe a prefix without its length, so the prefix block is left out
+# and the rest of the load stays.
+def test_shared_prefix_without_a_derivable_prefix_length_reports_no_prefix() -> None:
+    standardized = _standardized(
+        {
+            "data": {
+                "type": "shared_prefix",
+                "shared_prefix": {
+                    "num_groups": 4,
+                    "num_prompts_per_group": 3,
+                    "system_prompt_len": "Max(floor(Normal(100, 10)), 0)",
+                },
+            }
+        }
+    )
+
+    assert "prefix" not in standardized
+    assert standardized["source"] == "random"
+
+
+# shared_prefix with 4 groups of 3 prompts behind a 100-token system prompt: one fixed
+# 100-token prefix per group, and no multi_turn block while multi-turn chat is off.
+def test_shared_prefix_reports_its_prefix() -> None:
+    standardized = _standardized(
+        {
+            "data": {
+                "type": "shared_prefix",
+                "shared_prefix": {"num_groups": 4, "num_prompts_per_group": 3, "system_prompt_len": 100},
+            }
+        }
+    )
+
+    assert standardized["prefix"] == {
+        "prefix_len": {"distribution": "fixed", "value": 100},
+        "num_groups": 4,
+        "num_users_per_group": 3,
+        "num_prefixes": 1,
+    }
+    assert "multi_turn" not in standardized
+
+
+# Output lengths: a shared_prefix output_len distribution, a plain output_len of 40, a plain
+# output_len replaced by a legacy uniform 10..50 output_distribution, and conversation_replay's
+# output_tokens_per_turn.
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (
+            {"type": "shared_prefix", "shared_prefix": {"output_len": {"mean": 30, "std_dev": 5, "min": 10, "max": 50}}},
+            {"distribution": "gaussian", "value": 30.0, "std_dev": 5.0, "min": 10, "max": 50},
+        ),
+        ({"type": "shared_prefix", "shared_prefix": {"output_len": 40}}, {"distribution": "fixed", "value": 40}),
+        (
+            {
+                "type": "shared_prefix",
+                "shared_prefix": {"output_len": 40, "output_distribution": {"type": "uniform", "min": 10, "max": 50}},
+            },
+            {"distribution": "uniform", "value": 30.0, "min": 10, "max": 50},
+        ),
+        (
+            {"type": "conversation_replay", "conversation_replay": {"output_tokens_per_turn": {"type": "fixed", "mean": 128}}},
+            {"distribution": "fixed", "value": 128},
+        ),
+    ],
+)
+def test_the_output_length_comes_from_the_data_config(data: Dict[str, object], expected: object) -> None:
+    load = {"type": "concurrent"} if data["type"] == "conversation_replay" else {"type": "constant"}
+
+    assert _standardized({"data": data, "server": _SERVER, "load": load})["output_seq_len"] == expected
+
+
+# Multi-turn chat over groups of 3 prompts reports no max_turns: every prompt is its own session,
+# whose turns follow the stage's request count. conversation_replay takes max_turns from
+# turns_per_conversation (uniform 2..6), and reports none when that is unset.
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (
+            {"type": "shared_prefix", "shared_prefix": {"num_prompts_per_group": 3, "enable_multi_turn_chat": True}},
+            {"enabled": True},
+        ),
+        (
+            {
+                "type": "conversation_replay",
+                "conversation_replay": {"turns_per_conversation": {"type": "uniform", "min": 2, "max": 6}},
+            },
+            {"enabled": True, "max_turns": {"distribution": "uniform", "value": 4.0, "min": 2, "max": 6}},
+        ),
+        ({"type": "conversation_replay", "conversation_replay": {}}, {"enabled": True}),
+    ],
+)
+def test_multi_turn_follows_the_conversation_config(data: Dict[str, object], expected: object) -> None:
+    standardized = _standardized({"data": data, "load": {"type": "concurrent"}})
+
+    assert standardized["multi_turn"] == expected
+
+
+# A config with an API key: native.config carries the run's config with the key redacted and
+# no null fields (data.path is unset), so the partial stays merge-safe.
+def test_native_config_is_the_redacted_config_without_nulls() -> None:
+    scenario = _partial({"data": _RANDOM, "server": {**_SERVER, "api_key": "sk-secret"}})["scenario"]
+    assert isinstance(scenario, dict)
+    native = scenario["load"]["native"]["config"]
+
+    assert native["server"]["api_key"] == "[REDACTED]"
+    assert native["data"]["type"] == "random"
+    assert "path" not in native["data"]
+
+
+# Without installed package metadata, tool_version reads "unknown" rather than failing the report.
+def test_tool_version_is_unknown_when_inference_perf_is_not_installed() -> None:
+    with patch("inference_perf.reportgen.br.v0_2.scenario.version", side_effect=PackageNotFoundError):
+        partial = build_partial_report([_request(100)], None, run_uid="uid", config=Config(), stage_info=_stage())
+
+    assert partial["scenario"]["load"]["standardized"]["tool_version"] == "unknown"
+
+
+# No scenario when no input length is known (ShareGPT, nothing sent) or no stage info is given.
+@pytest.mark.parametrize(
+    ("data", "requests", "stage_info"),
+    [({"type": "shareGPT"}, [], _stage()), (_RANDOM, [_request(100)], None)],
+)
+def test_no_scenario_without_an_input_length_or_a_stage(
+    data: Dict[str, object], requests: List[RequestLifecycleMetric], stage_info: Optional[StageRuntimeInfo]
+) -> None:
+    partial = build_partial_report(
+        requests, None, run_uid="uid", config=Config.model_validate({"data": data}), stage_info=stage_info
+    )
+
+    assert "scenario" not in partial
+
+
+# A two-stage run at 2 and 4 requests/s through generate_reports: each stage partial
+# describes its own stage and rate.
+async def test_generate_reports_describes_each_stage_load() -> None:
+    stages = [{"rate": 2.0, "duration": 10}, {"rate": 4.0, "duration": 10}]
+    config = Config.model_validate({"data": _RANDOM, "load": {"type": "constant", "stages": stages}})
+    collector = Mock(get_metrics=Mock(return_value=[_request(100, stage_id=0), _request(300, stage_id=1)]))
+    generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=config)
+    runtime = PerfRuntimeParameters(
+        start_time=0.0, duration=20.0, model_server_metrics=Mock(), stages={0: _stage(0, rate=2.0), 1: _stage(1, rate=4.0)}
+    )
+
+    reports = await generator.generate_reports(ReportConfig(prometheus=None), runtime)
+
+    partials = [r.contents for r in reports if r.name.startswith("inference-perf.partial.stage_")]
+    loads = [p.get("scenario", {}).get("load", {}).get("standardized", {}) for p in partials]
+    assert [(load.get("stage"), load.get("rate_qps")) for load in loads] == [(0, 2.0), (1, 4.0)]
