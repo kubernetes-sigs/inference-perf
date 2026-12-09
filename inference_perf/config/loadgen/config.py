@@ -72,7 +72,8 @@ class StandardLoadStage(LoadStage):
     How requests are spaced inside the window is set by exactly one of ``rate``
     (requests per second, spaced by ``load.type``) or ``request_interval`` (the gap
     between consecutive requests, which may be a random variable and is the
-    arrival process itself, so ``load.type`` is not set alongside it).
+    arrival process itself; works with ``load.type: constant`` or omitted, and is
+    rejected under ``poisson`` and ``trace_replay``).
     """
 
     rate: Optional[Union[Annotated[float, Field(ge=0, allow_inf_nan=False)], str]] = Field(
@@ -91,8 +92,8 @@ class StandardLoadStage(LoadStage):
             "may draw from a distribution, such as 'Exponential(10)' (a Poisson process at 10 QPS), "
             "'Uniform(0.05, 0.15)' or 'Gamma(0.5, 0.2)', and may vary with stage time t. A gap that is not random "
             "is the rate 1/request_interval. Must be positive. The stage sends however many "
-            "requests fit in its window. Exactly one of rate or request_interval is required, and load.type is "
-            "not set with request_interval."
+            "requests fit in its window. Exactly one of rate or request_interval is required. Works with "
+            "load.type: constant (or omitted); rejected under poisson and trace_replay."
         ),
     )
     duration: Optional[int] = Field(
@@ -221,7 +222,10 @@ class StandardLoadStage(LoadStage):
         duration = self.effective_duration
         cached = self._request_schedule
         if cached is None or cached.request_interval.raw != self.request_interval or cached.duration != duration:
-            expression = Expression(self.request_interval, minimum=0, duration=duration, time_in_parameters=True)
+            try:
+                expression = Expression(self.request_interval, minimum=0, duration=duration, time_in_parameters=True)
+            except TypeError as exc:
+                raise ValueError(f"request_interval {self.request_interval!r} is not real.") from exc
             try:
                 expression.require_valid_draws()
             except ValueError as e:
@@ -603,7 +607,6 @@ def _check_stage_types(
     load_type: LoadType,
     stages: Sequence[LoadStage],
     *,
-    type_was_set: bool = False,
     has_sweep: bool = False,
 ) -> None:
     """Raise unless every stage is the model its load type takes.
@@ -647,10 +650,15 @@ def _check_stage_types(
             and stage.zero_requests_reason is not None
         ):
             logger.warning("Stage %d will send zero requests: %s.", i, stage.zero_requests_reason)
-        if isinstance(stage, StandardLoadStage) and stage.request_interval is not None and type_was_set:
+        if load_type == LoadType.TRACE_REPLAY and isinstance(stage, StandardLoadStage) and stage.request_interval is not None:
             raise ValueError(
-                f"Stage {i}: request_interval is the arrival process itself, so load.type "
-                f"({load_type.value}) cannot be set alongside it. Remove load.type, or use rate."
+                f"Stage {i}: request_interval has no effect under TRACE_REPLAY, "
+                "where the trace sets when each request is sent. Use rate."
+            )
+        if load_type == LoadType.POISSON and isinstance(stage, StandardLoadStage) and stage.request_interval is not None:
+            raise ValueError(
+                f"Stage {i}: request_interval is the arrival process itself, so load.type (poisson) "
+                "cannot be used alongside it. Use load.type 'constant' or omit load.type."
             )
         if isinstance(stage, StandardLoadStage) and stage.request_interval is not None and has_sweep:
             raise ValueError(f"Stage {i}: sweep generates rate stages and cannot be combined with request_interval.")
@@ -744,7 +752,6 @@ class LoadConfig(StrictBaseModel):
         _check_stage_types(
             self.type,
             self.stages,
-            type_was_set="type" in self.model_fields_set,
             has_sweep=self.sweep is not None,
         )
 

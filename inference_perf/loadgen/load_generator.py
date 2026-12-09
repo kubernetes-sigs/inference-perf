@@ -1151,8 +1151,7 @@ class LoadGenerator:
         return self.traffic_classes[idx] if idx is not None else None
 
     def get_timer(self, rate: Union[float, RateSchedule, RequestSchedule], duration: float) -> LoadTimer:
-        # A request_interval stage carries its own arrival process; load.type is
-        # not set alongside it.
+        # A request_interval stage carries its own arrival process, overriding load.type.
         if isinstance(rate, RequestSchedule):
             return RequestIntervalLoadTimer(rate)
         if self.load_type == LoadType.POISSON:
@@ -1975,7 +1974,9 @@ class LoadGenerator:
         if num_requests == 0 and zero_requests_reason is not None:
             idle_until = start_time + duration
             logger.warning("Stage %d sends zero requests: %s.", stage_id, zero_requests_reason)
-        elif not is_trace_replay and isinstance(rate, RateSchedule) and rate.is_expression:
+        elif not is_trace_replay and (
+            isinstance(rate, RequestSchedule) or (isinstance(rate, RateSchedule) and rate.is_expression)
+        ):
             idle_until = start_time + duration
 
         stage_status = StageStatus.RUNNING
@@ -2619,9 +2620,11 @@ class LoadGenerator:
                             continue
                         else:
                             break
-                    # Hold the rest of the dispatch window for expression stages
-                    # whose final send precedes end_time (e.g., a cooldown to 0).
-                    if not stopped_early and self.load_type != LoadType.TRACE_REPLAY and stage.rate_schedule.is_expression:
+                    # Hold the rest of the dispatch window for expression and
+                    # request_interval stages whose final send precedes end_time
+                    # (e.g., a cooldown to 0 or an infinite-gap tail).
+                    hold_window = stage.request_interval is not None or stage.rate_schedule.is_expression
+                    if not stopped_early and self.load_type != LoadType.TRACE_REPLAY and hold_window:
                         early_status, stopped = await self._wait_in_process_until(
                             stage_id, end_time, stop_monitor, stop_event, progress
                         )

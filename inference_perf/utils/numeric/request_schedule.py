@@ -35,7 +35,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from inference_perf.utils.numeric.expression import Expression
-from inference_perf.utils.numeric.rate_schedule import RateSchedule, integration_grid
+from inference_perf.utils.numeric.rate_schedule import RateSchedule, _evaluate_real, integration_grid
 
 # Gaps are drawn in batches of this size until they cover the window.
 _BATCH = 4096
@@ -157,7 +157,11 @@ def _check_vanishing_mean(request_interval: Expression, duration: float) -> None
     """
     if not request_interval.is_random or not request_interval.is_within(minimum=0):
         return
-    times = integration_grid(duration) if request_interval.varies_with_time else np.array([0.0], dtype=np.float64)
+    times = (
+        integration_grid(duration, request_interval)
+        if request_interval.varies_with_time
+        else np.array([0.0], dtype=np.float64)
+    )
     means = request_interval.evaluate_mean(times)
     if means is None:
         return
@@ -255,10 +259,7 @@ class RequestSchedule:
                 self._draw_along_the_curve(generator) if request_interval.varies_with_time else self._draw(generator)
             )
         elif request_interval.is_constant:
-            try:
-                gap = float(request_interval.sample())
-            except TypeError as exc:
-                raise ValueError(f"request_interval {request_interval.raw!r} is not real.") from exc
+            gap = float(_evaluate_real(request_interval, 0.0, label="request_interval"))
             if math.isnan(gap) or gap <= 0:
                 raise ValueError(f"request_interval {request_interval.raw!r} must be positive.")
             self._never_sends = math.isinf(gap)
@@ -276,13 +277,12 @@ class RequestSchedule:
     def _along_the_rate(self) -> NDArray[np.float64]:
         """Offsets for a gap that varies with ``t`` and is not random: request k where the rate 1/gap has area k."""
         raw = self.request_interval.raw
-        times = integration_grid(self.duration)
         # Evaluate the gap itself (without Expression's own minimum check so
         # negative gaps keep RequestSchedule's diagnostic wording) before
         # forming 1/(raw), preventing sympy ComplexInfinity (zoo) on zero branches.
         gap_expr = Expression(raw, allow_random=False, duration=self.duration)
-        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            gaps = gap_expr.evaluate(times)
+        times = integration_grid(self.duration, gap_expr)
+        gaps = _evaluate_real(gap_expr, times, label="request_interval")
         if bool(np.any(np.isnan(gaps))):
             at = float(times[int(np.argmax(np.isnan(gaps)))])
             raise ValueError(f"request_interval {raw!r} is undefined at t={at:g}. A gap must be positive.")
