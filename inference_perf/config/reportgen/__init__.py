@@ -18,6 +18,7 @@ from inference_perf.config.reportgen.config import (
     ReportConfig,
     RequestLifecycleMetricsReportConfig,
     SessionLifecycleReportConfig,
+    StackRecordReportConfig,
 )
 
 __all__ = [
@@ -27,4 +28,5 @@ __all__ = [
     "ReportConfig",
     "RequestLifecycleMetricsReportConfig",
     "SessionLifecycleReportConfig",
+    "StackRecordReportConfig",
 ]

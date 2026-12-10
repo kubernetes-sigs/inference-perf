@@ -548,6 +548,16 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.session_lifecycle.per_stage` | boolean | Generate a report for each load stage. |
 | `--report.session_lifecycle.per_session` | boolean | Generate a report with per-session details. |
 | `--report.goodput.constraints` | JSON | SLO thresholds in seconds that a request must meet to count as good. Keys: 'ttft', 'tpot', 'itl', 'ntpot', 'request_latency'. |
+| `--report.stack_record.enabled` | boolean | Capture a privacy-scrubbed StackRecord (from llmd-benchmark-report) alongside benchmark reports. |
+| `--report.stack_record.platform` | string | Target platform to capture ('kubernetes' or 'docker'). |
+| `--report.stack_record.namespaces` | JSON | Kubernetes namespaces to inspect when platform='kubernetes'. |
+| `--report.stack_record.target_ref` | str | Kubernetes anchor object reference (for example 'InferencePool/<ns>/<name>'). |
+| `--report.stack_record.target_url` | str | Endpoint URL to anchor discovery on (defaults to server.base_url when unset). |
+| `--report.stack_record.target_containers` | JSON | Docker container names or IDs to capture when platform='docker'. |
+| `--report.stack_record.enable_watch` | boolean | Watch Kubernetes pods for mid-run restarts or scaling events during the benchmark. |
+| `--report.stack_record.scrub` | boolean | Apply the default privacy scrub policy before writing stack-record.json. |
+| `--report.stack_record.emit_br0_2_projection` | boolean | Also emit an offline BR v0.2 scenario.stack[] projection (stack-record.br0_2.yaml). |
+| `--report.stack_record.fail_on_error` | boolean | Fail the benchmark run if stack-record capture raises an error (default logs a warning). |
 | `--storage.local_storage.path` | str | Directory or object key prefix where report files are written. '{timestamp}' is replaced with the run's start time. |
 | `--storage.local_storage.report_file_prefix` | str | Prefix added to every report file name. |
 | `--storage.google_cloud_storage.path` | str | Directory or object key prefix where report files are written. '{timestamp}' is replaced with the run's start time. |

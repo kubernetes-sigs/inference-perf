@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 from inference_perf.config.common import StrictBaseModel
 from pydantic import Field
@@ -88,3 +88,53 @@ class ReportConfig(StrictBaseModel):
     goodput: Optional[GoodputConfig] = Field(
         default=None, description="Goodput reporting: the share of requests meeting the configured SLOs."
     )
+    stack_record: Optional["StackRecordReportConfig"] = Field(
+        default=None,
+        description="Optional StackRecord capture powered by llmd-benchmark-report.",
+    )
+
+
+class StackRecordReportConfig(StrictBaseModel):
+    enabled: bool = Field(
+        default=False,
+        description="Capture a privacy-scrubbed StackRecord (from llmd-benchmark-report) alongside benchmark reports.",
+    )
+    platform: Literal["kubernetes", "docker"] = Field(
+        default="kubernetes",
+        description="Target platform to capture ('kubernetes' or 'docker').",
+    )
+    namespaces: List[str] = Field(
+        default_factory=list,
+        description="Kubernetes namespaces to inspect when platform='kubernetes'.",
+    )
+    target_ref: Optional[str] = Field(
+        default=None,
+        description="Kubernetes anchor object reference (for example 'InferencePool/<ns>/<name>').",
+    )
+    target_url: Optional[str] = Field(
+        default=None,
+        description="Endpoint URL to anchor discovery on (defaults to server.base_url when unset).",
+    )
+    target_containers: List[str] = Field(
+        default_factory=list,
+        description="Docker container names or IDs to capture when platform='docker'.",
+    )
+    enable_watch: bool = Field(
+        default=False,
+        description="Watch Kubernetes pods for mid-run restarts or scaling events during the benchmark.",
+    )
+    scrub: bool = Field(
+        default=True,
+        description="Apply the default privacy scrub policy before writing stack-record.json.",
+    )
+    emit_br0_2_projection: bool = Field(
+        default=False,
+        description="Also emit an offline BR v0.2 scenario.stack[] projection (stack-record.br0_2.yaml).",
+    )
+    fail_on_error: bool = Field(
+        default=False,
+        description="Fail the benchmark run if stack-record capture raises an error (default logs a warning).",
+    )
+
+
+ReportConfig.model_rebuild()
