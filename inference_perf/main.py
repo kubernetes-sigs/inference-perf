@@ -457,12 +457,19 @@ def main_cli() -> None:
         sample_count: Optional[int] = None
         if config.data.type in [DataGenType.Synthetic, DataGenType.Random]:
             if config.data.trace is None:
-                if config.data.input_distribution is None:
+                is_audio_api = config.api.type in (APIType.AudioTranscription, APIType.AudioTranslation)
+                if config.data.input_distribution is None and not is_audio_api:
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'input_distribution' to be configured if no trace config is provided"
                     )
-                # Embeddings and rerank requests generate no output, so they need no output lengths.
-                if config.data.output_distribution is None and config.api.type not in (APIType.Embeddings, APIType.Rerank):
+                # Embeddings and rerank requests generate no output, and audio endpoints
+                # take clip durations from data.multimodal.audio instead of token distributions.
+                if config.data.output_distribution is None and config.api.type not in (
+                    APIType.Embeddings,
+                    APIType.Rerank,
+                    APIType.AudioTranscription,
+                    APIType.AudioTranslation,
+                ):
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"
                     )

@@ -27,6 +27,8 @@ class APIType(Enum):
     SGLangGenerate = "sglang_generate"
     OllamaGenerate = "ollama_generate"
     OllamaChat = "ollama_chat"
+    AudioTranscription = "audio_transcription"
+    AudioTranslation = "audio_translation"
     VLLMGenerate = "vllm_generate"
 
 
@@ -140,12 +142,19 @@ class AsyncPollingConfig(StrictBaseModel):
 # API types that return a single JSON body with no generated text, and so can
 # neither stream nor constrain output to a schema.
 _NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank)
+# Audio multipart endpoints: non-streaming in v1, and OpenAI's audio
+# response_format is a format string rather than a JSON-schema object.
+_AUDIO_API_TYPES = (APIType.AudioTranscription, APIType.AudioTranslation)
 
 
 class APIConfig(StrictBaseModel):
     type: APIType = Field(
         default=APIType.Completion,
-        description="API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, or vLLM's /inference/v1/generate with token IDs.",
+        description=(
+            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, "
+            "embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
+            "audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs."
+        ),
     )
     streaming: bool = Field(
         default=False, description="Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics."
@@ -201,7 +210,7 @@ class APIConfig(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_no_generation_options(self) -> "APIConfig":
-        if self.type in _NO_GENERATION_API_TYPES:
+        if self.type in _NO_GENERATION_API_TYPES or self.type in _AUDIO_API_TYPES:
             if self.streaming:
                 raise ValueError(f"streaming is not supported for the {self.type.value} API")
             if self.response_format is not None:

@@ -165,6 +165,8 @@ class MockModelServerClient(ModelServerClient):
             APIType.SGLangGenerate,
             APIType.OllamaGenerate,
             APIType.OllamaChat,
+            APIType.AudioTranscription,
+            APIType.AudioTranslation,
             APIType.VLLMGenerate,
         ]
 

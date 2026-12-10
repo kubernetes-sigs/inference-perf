@@ -198,6 +198,8 @@ BACKEND = Backend(
         APIType.AnthropicMessages,
         APIType.Embeddings,
         APIType.Rerank,
+        APIType.AudioTranscription,
+        APIType.AudioTranslation,
         APIType.VLLMGenerate,
     ],
     expected_metric_filters=[f"model_name='{MODEL}'"],
