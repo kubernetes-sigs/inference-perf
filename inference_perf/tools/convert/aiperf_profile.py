@@ -82,39 +82,48 @@ list below says otherwise:
   falls short of the converted request count when it is set smaller on
   purpose, when a ``--benchmark-duration`` run derives a count past the
   default, or at v0.14.0 when an unbounded concurrency run exceeds 50 slots.
-- The default endpoint is ``chat``, and the emitted ``data.type: random``
-  serves only the completions path (``RandomDataGenerator`` refuses any other
-  API type at load), so chat and messages conversions refuse rather than
-  emit a config inference-perf cannot run.
-- Media input flags refuse: the emitted random completions generator sends
-  only text and does not read ``data.multimodal``. The multimodal generator
-  requires the synthetic data type and the chat path.
+- The default endpoint is ``chat``. It sends each synthetic prompt as one
+  user message whose content is the bare prompt text
+  (``_render_turn_content`` in ``endpoints/base_endpoint.py``), which is what
+  the emitted ``data.type: random`` sends on ``api.type: chat``, so chat
+  converts. ``messages`` refuses: ``RandomDataGenerator`` serves only the
+  completions and chat paths and refuses any other API type at load.
+- Media input flags refuse: the emitted random generator sends only text and
+  does not read ``data.multimodal``. The multimodal generator requires the
+  synthetic data type and the chat path.
 - ``--apply-chat-template`` compensates synthetic lengths for template
   overhead in ``dataset/composer/base.py`` but leaves the completions wire
   prompt bare. It refuses because ``data.use_chat_template`` wraps the wire
-  prompt instead of reproducing that length compensation.
+  prompt instead of reproducing that length compensation, and cannot be
+  combined with ``api.type: chat``, where the server applies the template.
 - ``--isl`` is content tokens on the wire and a BOS-prepending server reads
   one more; inference-perf counts the BOS inside the input length, so the
   converted prompts run one token shorter on such servers. v0.14.0 changes
-  this.
+  this. On the chat path the content is the user message, and the server's
+  chat template adds its tokens on top of ``--isl`` in both tools.
 
 What v0.14.0 changes (``AiperfProfileFacts`` carries each difference):
 
 - ``_default_stop_condition`` sizes unbounded concurrency runs to
   ``max(10, 2 * concurrency)`` requests (rate runs still default to 10).
 - ``_get_turn_sequence_lengths`` subtracts the tokenizer's
-  ``num_special_tokens_to_add()`` from the ``--isl`` mean, so ``--isl`` is the
-  length the server sees, which is how ``data.input_distribution`` counts. The
-  emitted distribution is the same at both tags. Each tag records its own
-  reading, and only v0.12.0 runs one token shorter on a BOS server.
+  ``num_special_tokens_to_add()`` from the ``--isl`` mean, so on completions
+  ``--isl`` is the length the server sees, which is how
+  ``data.input_distribution`` counts. The emitted distribution is the same at
+  both tags. Each tag records its own reading, and only v0.12.0 runs one token
+  shorter on a completions server that prepends a BOS. On chat the template's
+  tokens come on top of ``--isl`` at both tags.
+- A single-text turn becomes a parts list instead of the bare string when
+  ``AIPERF_ENDPOINT_FORCE_CONTENT_PARTS`` is set (default false). The argv
+  does not show it, and the chat conversion assumes the default.
 - ``build_headers`` also sends ``X-Session-Affinity`` with the correlation id
   on every request (``AIPERF_HTTP_X_SESSION_AFFINITY_FROM_CORRELATION_ID``
   defaults to true) and replaces a ``--header`` of that name.
 - ``audio_transcription`` joins the endpoint registry, and ``sagemaker`` joins
   the transport registry alongside ``http`` (refusing ``--transport sagemaker``
   and unknown transports).
-- Streaming completions send ``stream_options.include_usage`` on every streaming
-  run (matching inference-perf's completions client), whereas v0.12.0 sent it
+- Streaming completions and chat send ``stream_options.include_usage`` on every
+  streaming run (matching inference-perf's clients), whereas v0.12.0 sent it
   only under ``--use-server-token-count``.
 - ``--export-outputs-json`` gains ``--no-export-outputs-json`` (dropped in
   ``OUTPUT`` at v0.14.0; stays a usage error at v0.12.0).
@@ -838,11 +847,11 @@ _GROUP_REFUSALS: Dict[str, str] = {
     "USER_CENTRIC": "per-user gap pacing with blocking turns is a load model outside constant/poisson/concurrent stages",
     "REQUEST_CANCELLATION": "deliberate mid-flight cancellations are part of the offered workload and are not expressible",
     "RANKINGS": "rankings endpoints have no API type",
-    "AUDIO_INPUT": "audio media cannot run on data.type random: the completions generator sends only text;"
+    "AUDIO_INPUT": "audio media cannot run on data.type random, which sends only text;"
     " multimodal generation requires data.type synthetic on the chat path",
-    "IMAGE_INPUT": "image media cannot run on data.type random: the completions generator sends only text;"
+    "IMAGE_INPUT": "image media cannot run on data.type random, which sends only text;"
     " multimodal generation requires data.type synthetic on the chat path",
-    "VIDEO_INPUT": "video media cannot run on data.type random: the completions generator sends only text;"
+    "VIDEO_INPUT": "video media cannot run on data.type random, which sends only text;"
     " multimodal generation requires data.type synthetic on the chat path",
 }
 
@@ -1250,11 +1259,17 @@ def _convert_api_type(conversion: Conversion, parsed: _Parsed, facts: AiperfProf
         )
     mapping = {"completions": APIType.Completion, "chat": APIType.Chat, "messages": APIType.AnthropicMessages}
     if endpoint in mapping:
+        if mapping[endpoint] is APIType.Chat:
+            conversion.assume(
+                "chat path: aiperf sends each synthetic prompt as a single user message holding the bare prompt"
+                " text, as data.type random does on api.type chat; neither models chat-template overhead, so the"
+                " server adds the same template tokens on both sides"
+            )
         return mapping[endpoint]
     if endpoint in facts.endpoint_types:
         conversion.refuse(
             "--endpoint-type",
-            f"endpoint type '{endpoint}' has no API type (only completions converts with random data)",
+            f"endpoint type '{endpoint}' has no API type (only completions and chat convert with random data)",
         )
     else:
         conversion.refuse("--endpoint-type", f"'{endpoint}' is not in the verified {facts.version} endpoint registry")
@@ -1666,16 +1681,15 @@ def _convert_load(conversion: Conversion, parsed: _Parsed, facts: AiperfProfileF
 def _convert_data(
     conversion: Conversion, parsed: _Parsed, facts: AiperfProfileFacts, api_type: Optional[APIType]
 ) -> Tuple[Optional[Distribution], Optional[Distribution]]:
-    if api_type is not None and api_type is not APIType.Completion:
+    if api_type is not None and api_type not in (APIType.Completion, APIType.Chat):
         # The emitted synthetic twin is data.type random, and
-        # RandomDataGenerator serves only the completions path, so the
-        # emitted config would refuse to load with "Unsupported API type".
-        endpoint = _norm(parsed.raw("endpoint_type")) if parsed.present("endpoint_type") else "chat"
-        default_note = "" if parsed.present("endpoint_type") else ", aiperf's default when the flag is not given,"
+        # RandomDataGenerator serves only the completions and chat paths, so
+        # the emitted config would refuse to load with "Unsupported API type".
+        endpoint = _norm(parsed.raw("endpoint_type"))
         conversion.refuse(
             "--endpoint-type",
-            f"the {endpoint} endpoint{default_note} cannot run on the converted synthetic data:"
-            " data.type random serves the completions path only, so pass --endpoint-type completions",
+            f"the {endpoint} endpoint cannot run on the converted synthetic data:"
+            " data.type random serves the completions and chat paths only",
         )
     isl_mean = parsed.floating("prompt_input_tokens_mean", "--isl")
     if isl_mean is None:
@@ -1711,7 +1725,24 @@ def _convert_data(
         return None, None
 
     conversion.no_equivalent(SYNTHETIC_NOTE)
-    if facts.isl_counts_special_tokens:
+    if api_type is APIType.Chat:
+        # On chat the content is one user message and the server's template
+        # comes on top, so neither reading below (the length the server sees,
+        # a BOS the server prepends) describes it.
+        if facts.isl_counts_special_tokens:
+            conversion.assume(
+                f"--isl {isl_mean:g}: aiperf {facts.version} subtracts the tokenizer's special tokens"
+                " (num_special_tokens_to_add, 1 for a BOS tokenizer) from the mean and inference-perf counts them"
+                " inside the input length, so both put the same content in the user message; the chat template's"
+                " tokens come on top of --isl. The tokenizer has to match the server's"
+            )
+        else:
+            conversion.assume(
+                f"--isl {isl_mean:g}: aiperf puts that many content tokens in the user message, while"
+                " inference-perf counts the tokenizer's special tokens inside the input length, so the converted"
+                " messages run one token shorter with a BOS tokenizer; mapped verbatim"
+            )
+    elif facts.isl_counts_special_tokens:
         conversion.assume(
             f"--isl {isl_mean:g}: aiperf {facts.version} subtracts the tokenizer's special tokens"
             " (num_special_tokens_to_add, 1 for a BOS tokenizer) from the mean, so --isl is the length the"
@@ -1994,8 +2025,9 @@ def convert_aiperf_profile(argv: List[str], peer_version: str) -> Conversion:
     if parsed.flag("apply_chat_template"):
         conversion.refuse(
             "--apply-chat-template",
-            "aiperf applies template length compensation to synthetic prompts but sends bare text on the"
-            " completions path; data.use_chat_template wraps the prompt on the wire instead, so it is not equivalent",
+            "aiperf applies template length compensation to synthetic prompts; data.use_chat_template instead wraps"
+            " the prompt on the wire on the completions path and cannot be combined with api.type chat, so neither"
+            " path is equivalent",
         )
 
     ignore_eos = _convert_extra_inputs(conversion, parsed)
