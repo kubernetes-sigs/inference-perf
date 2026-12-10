@@ -103,10 +103,6 @@ class StackRecordReportConfig(StrictBaseModel):
         default=True,
         description="Apply the default privacy scrub policy before writing stack-record.json.",
     )
-    target_ref: Optional[str] = Field(
-        default=None,
-        description="Optional Kubernetes anchor reference (for example 'InferencePool/<ns>/<name>') when benchmarking via localhost port-forward.",
-    )
 
 
 ReportConfig.model_rebuild()

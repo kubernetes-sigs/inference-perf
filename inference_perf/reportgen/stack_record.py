@@ -82,8 +82,7 @@ class StackRecordCaptureAdapter:
             sr_mod = _load_capture_module()
             kwargs: dict[str, Any] = {
                 "namespaces": None,
-                "target_ref": cfg.target_ref,
-                "target_url": None if cfg.target_ref else self._target_url,
+                "target_url": self._target_url,
                 "enable_watch": True,
                 "scrub": cfg.scrub,
             }
