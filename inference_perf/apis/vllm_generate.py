@@ -24,15 +24,33 @@ from typing import List, Mapping, Optional
 from aiohttp import ClientResponse
 
 from inference_perf.apis import InferenceAPIData, InferenceInfo, StreamedResponseMetrics, UnaryResponseMetrics
-from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
+from inference_perf.apis.response_errors import EmptyResponseError, InBandError, InvalidResponseError, in_band_error
 from inference_perf.apis.streaming_parser import finish_reason_of, parse_sse_stream
 from inference_perf.config import APIConfig, APIType
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
-# What a chunk with token ids counts as for parse_sse_stream, which keeps a chunk, and signals the first
-# token, only when the chunk has content. A chunk of this route has ids and no text.
+# What a chunk with token ids counts as for parse_sse_stream, which records a chunk in chunk_times and
+# response_chunks only when it has content. A chunk of this route has ids and no text. The first-token signal
+# does not depend on it: the parser sends that on the first chunk that carries token ids.
 _TOKEN_IDS_CONTENT = "token_ids"
+
+
+class TokenIdsMissingError(InvalidResponseError):
+    """``usage`` counts generated tokens, but none came back as token ids.
+
+    A server or proxy that answers this route with text only, for example. As a success it would record zero
+    output tokens, with no returned ids to check the server's count against.
+    """
+
+    def __init__(self, completion_tokens: int, raw_content: str = "") -> None:
+        super().__init__(f"200 response with {completion_tokens} completion tokens in usage and no token_ids", raw_content)
+
+
+def _completion_tokens(usage: Optional[Mapping[str, object]]) -> int:
+    """``usage.completion_tokens`` when it is an int, otherwise 0."""
+    value = usage.get("completion_tokens") if usage else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def generated_token_ids(body: Mapping[str, object]) -> List[int]:
@@ -64,7 +82,7 @@ class VLLMGenerateAPIData(InferenceAPIData):
     def _resolve_prompt_tokens(self, usage: Optional[Mapping[str, object]]) -> int:
         # The server's count when it reports one, as for completions. Otherwise the ids sent.
         prompt_tokens = usage.get("prompt_tokens") if usage else None
-        if isinstance(prompt_tokens, int):
+        if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
             return prompt_tokens
         return len(self.token_ids)
 
@@ -112,6 +130,9 @@ class VLLMGenerateAPIData(InferenceAPIData):
             # A stream with neither token ids nor usage is not a generation.
             if not token_ids and parsed.server_usage is None:
                 raise EmptyResponseError(parsed.raw_content)
+            # Nor is one whose usage counts tokens that came back without ids.
+            if not token_ids and (completion_tokens := _completion_tokens(parsed.server_usage)):
+                raise TokenIdsMissingError(completion_tokens, parsed.raw_content)
             self.model_response_ids = token_ids
             return InferenceInfo(
                 request_metrics=RequestMetrics(text=Text(input_tokens=self._resolve_prompt_tokens(parsed.server_usage))),
@@ -142,6 +163,8 @@ class VLLMGenerateAPIData(InferenceAPIData):
         # A body with neither token ids nor usage is not a generation.
         if not token_ids and usage is None:
             raise EmptyResponseError()
+        if not token_ids and (completion_tokens := _completion_tokens(usage)):
+            raise TokenIdsMissingError(completion_tokens)
         self.model_response_ids = token_ids
         return InferenceInfo(
             request_metrics=RequestMetrics(text=Text(input_tokens=self._resolve_prompt_tokens(usage))),

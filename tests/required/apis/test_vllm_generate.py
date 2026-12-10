@@ -23,7 +23,7 @@ import pytest
 from inference_perf.apis import RequestLifecycleMetric, StreamedResponseMetrics, UnaryResponseMetrics, VLLMGenerateAPIData
 from inference_perf.apis.request_phase import watch_first_token
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError
-from inference_perf.apis.vllm_generate import generated_token_ids
+from inference_perf.apis.vllm_generate import TokenIdsMissingError, generated_token_ids
 from inference_perf.config import APIConfig, APIType
 from inference_perf.reportgen.base import compute_request_latency_metrics, correct_streamed_response_metrics
 
@@ -163,10 +163,12 @@ def test_requested_budget_is_none_without_sampling_params(payload: Mapping[str, 
     assert data.requested_ignore_eos(payload) is None
 
 
-# sampling_params {max_tokens: true, ignore_eos: 1} -> None for both: a bool is not a budget and 1 is not a bool.
-def test_requested_budget_rejects_the_wrong_types() -> None:
+# sampling_params {max_tokens: true, ignore_eos: 1} and {max_tokens: "7", ignore_eos: "true"} -> None for both: a
+# bool or a string is not a budget, and 1 or "true" is not a bool.
+@pytest.mark.parametrize("max_tokens, ignore_eos", [(True, 1), ("7", "true")], ids=["bool and int", "strings"])
+def test_requested_budget_rejects_the_wrong_types(max_tokens: object, ignore_eos: object) -> None:
     data = VLLMGenerateAPIData(token_ids=PROMPT_IDS)
-    payload = {"sampling_params": {"max_tokens": True, "ignore_eos": 1}}
+    payload = {"sampling_params": {"max_tokens": max_tokens, "ignore_eos": ignore_eos}}
 
     assert data.requested_max_tokens(payload) is None
     assert data.requested_ignore_eos(payload) is None
@@ -274,8 +276,8 @@ async def test_closing_chunk_without_ids_is_not_a_token() -> None:
     assert info.response_metrics.finish_reason == "stop"
 
 
-# Three id chunks read in a task that watches for the first token -> reported once, on the first id chunk. A
-# chunk of this route has no text, so unless a chunk with ids counts as content it is never reported.
+# Three id chunks read in a task that watches for the first token -> reported once, on the first id chunk. The
+# parser reports the first chunk that carries ids, though no chunk of this route has text.
 async def test_first_token_is_reported_on_the_first_id_chunk() -> None:
     seen = 0
 
@@ -314,6 +316,21 @@ async def test_stream_with_usage_but_no_ids_is_not_an_error() -> None:
     assert isinstance(info.response_metrics, StreamedResponseMetrics)
     assert info.response_metrics.output_tokens == 0
     assert info.response_metrics.token_ids_returned is False
+
+
+# A text-only stream, no ids, whose usage counts 2 completion tokens -> TokenIdsMissingError that keeps the raw
+# stream, not a zero-token success.
+async def test_stream_with_completion_tokens_but_no_ids_is_an_error() -> None:
+    chunks = [
+        b'data: {"choices": [{"index": 0, "text": "Hi"}]}\n\n',
+        b'data: {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    with pytest.raises(TokenIdsMissingError, match="2 completion tokens") as raised:
+        await VLLMGenerateAPIData(token_ids=PROMPT_IDS).process_response(_streamed(chunks), STREAMING, _unused_tokenizer())
+
+    assert '"text": "Hi"' in raised.value.raw_content
 
 
 # The error frame vLLM streams when generation fails mid-request -> InBandError.
@@ -379,6 +396,23 @@ async def test_unary_response_with_usage_but_no_ids() -> None:
 
     assert isinstance(info.response_metrics, UnaryResponseMetrics)
     assert info.response_metrics.output_tokens == 0
+
+
+# A text-only unary body, no ids, whose usage counts 2 completion tokens -> TokenIdsMissingError.
+async def test_unary_response_with_completion_tokens_but_no_ids_is_an_error() -> None:
+    body = {"choices": [{"index": 0, "text": "Hi"}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+
+    with pytest.raises(TokenIdsMissingError, match="2 completion tokens"):
+        await VLLMGenerateAPIData(token_ids=PROMPT_IDS).process_response(_unary(body), UNARY, _unused_tokenizer())
+
+
+# A unary body whose usage says prompt_tokens: true -> the 5 ids sent as input tokens: a bool is not a count.
+async def test_bool_prompt_tokens_fall_back_to_the_ids_sent() -> None:
+    body = {"choices": [_vllm_choice([11, 12], "length")], "usage": {"prompt_tokens": True, "completion_tokens": 2}}
+
+    info = await VLLMGenerateAPIData(token_ids=PROMPT_IDS).process_response(_unary(body), UNARY, _unused_tokenizer())
+
+    assert info.request_metrics.text is not None and info.request_metrics.text.input_tokens == 5
 
 
 # Unary bodies with neither ids nor usage ({}, a null token_ids, a usage that is not an object) and a body that

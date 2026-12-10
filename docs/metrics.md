@@ -72,7 +72,7 @@ therefore keeps both and records which is which.
 | `client_fallback_requests` | n/a | Per side (`prompt`, `output`), how many successful requests carry a client count because the server reported none. Counts requests, not tokens. Nonzero means that distribution mixes sources |
 | `token_count_mismatches` | n/a | Streamed turns without tool calls whose per-chunk client count differs from server usage |
 | `tool_token_count_mismatches` | n/a | Streamed tool turns whose per-chunk client count differs from server usage by more than both 16 tokens and 25% of the larger count. Exact, with no tolerance, for turns that returned token ids |
-| `requests_with_token_ids` | n/a | How many successful requests returned token ids, so their timeline and mismatch check use the ids. 0 unless `api.return_token_ids` is set and the server supports it, or `api.type` is `vllm_generate` |
+| `requests_with_token_ids` | n/a | How many successful requests returned token ids, so their timeline and mismatch check use the ids. 0 unless `api.return_token_ids` is set and the server supports it, or `api.type` is `vllm_generate` with `api.streaming: true` |
 
 Usage keys differ by API: OpenAI-compatible servers report `prompt_tokens` and
 `completion_tokens`, the Anthropic Messages API reports `input_tokens` and `output_tokens`.
