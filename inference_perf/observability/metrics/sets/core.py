@@ -26,11 +26,11 @@ classes and HTTP status codes); nothing per-request goes on a label.
 
 import time
 from functools import partial
-from typing import Any
+from typing import Any, Mapping, Optional
 
 from prometheus_client import Counter, Gauge  # noqa: TID251 (declares each spec's metric_type)
 
-from inference_perf.apis.base import RequestLifecycleMetric, is_stage_teardown_cancelled
+from inference_perf.apis.base import RequestLifecycleMetric, ResponseMetrics, is_stage_teardown_cancelled
 from inference_perf.observability.context import RunContext, StageContext
 from inference_perf.observability.metrics.registry import MetricSpec, ObservedRequest
 from inference_perf.utils.numeric.expression.measured import PHASES
@@ -38,6 +38,21 @@ from inference_perf.utils.numeric.expression.measured import PHASES
 
 def stage_label(metric: RequestLifecycleMetric) -> str:
     return "" if metric.stage_id is None else str(metric.stage_id)
+
+
+# The channels of the client output count: generated text, reasoning, and tool
+# names and arguments. A bounded label: these three and nothing else.
+OUTPUT_CHANNELS = ("text", "reasoning", "tool")
+
+
+def output_len_by_channel(response_metrics: Optional[ResponseMetrics]) -> Optional[Mapping[str, int]]:
+    """Client output count per channel for one response, keyed by OUTPUT_CHANNELS.
+
+    The APIs split the client count by channel since #914 but keep only the
+    sum. #917 stores the split; until then no response carries one, this
+    returns None and the per-channel series stay absent.
+    """
+    return None
 
 
 def _mark_run_start(gauge: Gauge, context: RunContext) -> None:
@@ -107,6 +122,31 @@ def _stamp_last_completion(gauge: Gauge, request: ObservedRequest) -> None:
     # that clock's gap to Unix time now gives the Unix time the request finished.
     finished = time.time() - (time.perf_counter() - request.metric.end_time)
     gauge.labels(stage_label(request.metric)).set(finished)
+
+
+def _count_output_len(counter: Counter, request: ObservedRequest) -> None:
+    metric = request.metric
+    if metric.error is not None:
+        return
+    lengths = output_len_by_channel(metric.info.response_metrics)
+    if lengths is None:
+        return
+    for channel in OUTPUT_CHANNELS:
+        counter.labels(stage_label(metric), channel).inc(lengths.get(channel, 0))
+
+
+def _count_output_len_requests(counter: Counter, request: ObservedRequest) -> None:
+    metric = request.metric
+    if metric.error is not None:
+        return
+    lengths = output_len_by_channel(metric.info.response_metrics)
+    if lengths is None:
+        return
+    for channel in OUTPUT_CHANNELS:
+        # labels() first so every channel has a series from the first request on.
+        child = counter.labels(stage_label(metric), channel)
+        if lengths.get(channel, 0) > 0:
+            child.inc()
 
 
 def _count_workers_lost(counter: Counter, context: StageContext) -> None:
@@ -232,5 +272,27 @@ CORE_SPECS: tuple[MetricSpec[Any], ...] = (
         labelnames=("stage",),
         series="output_tokens",
         on_request=_count_output_tokens,
+    ),
+    MetricSpec(
+        name="inference_perf_output_len",
+        documentation=(
+            "Client-counted output tokens of successful requests by stage and channel (text, reasoning, tool), "
+            "the counts behind output_len in the summary. Unlike inference_perf_output_tokens_total these are "
+            "always client counts, since the server's usage has no tool count."
+        ),
+        metric_type=Counter,
+        labelnames=("stage", "channel"),
+        on_request=_count_output_len,
+    ),
+    MetricSpec(
+        name="inference_perf_output_len_requests",
+        documentation=(
+            "Successful requests that produced output on the channel, by stage and channel. "
+            "rate(inference_perf_output_len_total) divided by rate() of this counter is the channel's mean "
+            "length over the requests that used it."
+        ),
+        metric_type=Counter,
+        labelnames=("stage", "channel"),
+        on_request=_count_output_len_requests,
     ),
 )
