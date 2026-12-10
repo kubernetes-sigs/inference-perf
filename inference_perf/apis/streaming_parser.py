@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """
-Shared utilities for parsing Server-Sent Events (SSE) streaming responses.
+Shared utilities for parsing streaming responses: Server-Sent Events (SSE) and
+newline-delimited JSON (NDJSON).
 
 This module provides common functionality for parsing streaming responses from
 LLM APIs, reducing code duplication across different API types.
@@ -23,10 +24,11 @@ import heapq
 import json
 import re
 import time
-from typing import Any, Callable, List, NamedTuple, Optional
+from typing import Any, Callable, List, Mapping, NamedTuple, Optional
 
 from aiohttp import ClientResponse
 
+from inference_perf.apis.request_phase import notify_first_token
 from inference_perf.apis.response_errors import InBandError, in_band_error
 from inference_perf.apis.tool_output import chat_tool_call_deltas, tool_argument_deltas, tool_name_deltas
 
@@ -71,6 +73,15 @@ class ParsedSSEStream(NamedTuple):
     tool_arguments: List[str]
     tool_calls: List[dict[str, Any]]
     has_tool_calls: bool
+    # One arrival time per token id the server returned (vLLM return_token_ids).
+    # Covers tokens whose text never reaches the client: tool-call wrappers,
+    # the end token, deltas a parser swallowed. Empty when no chunk carried ids.
+    token_id_times: List[float]
+    # The last non-null reason the server gave for ending generation (OpenAI
+    # `choices[0].finish_reason`, Anthropic `message_delta.delta.stop_reason`),
+    # verbatim. None when no frame carried one. Used by replay (#1072) and
+    # report/validation accounting (#655).
+    finish_reason: Optional[str] = None
 
     @property
     def generated_chunk_times(self) -> List[float]:
@@ -80,6 +91,40 @@ class ParsedSSEStream(NamedTuple):
         lists gives one timestamp per chunk, including tool-only deltas.
         """
         return list(heapq.merge(self.chunk_times, self.reasoning_chunk_times, self.tool_chunk_times))
+
+
+def chunk_token_id_count(data: Mapping[str, object]) -> int:
+    """How many generated token ids a chunk carries, over all its choices."""
+    choices = data.get("choices")
+    if not isinstance(choices, list):
+        return 0
+    return sum(
+        len(token_ids)
+        for choice in choices
+        if isinstance(choice, dict) and isinstance(token_ids := choice.get("token_ids"), list)
+    )
+
+
+def finish_reason_of(data: Mapping[str, object]) -> Optional[str]:
+    """The server's stated reason for ending generation carried by one parsed
+    body or stream frame, or None if this one carries none.
+
+    OpenAI-shaped payloads put it at ``choices[0].finish_reason`` (null on every
+    streamed chunk until the terminating one); Anthropic puts ``stop_reason`` on
+    the unary body and inside the ``message_delta`` event's ``delta``. Absent,
+    null, and empty values return None so a frame that only changes usage never
+    overwrites a real reason. The value is returned verbatim, so ``length`` and
+    ``max_tokens`` are the two spellings of "the requested budget was delivered".
+    """
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        choice = choices[0]
+        if isinstance(choice, dict) and (reason := choice.get("finish_reason")):
+            return str(reason)
+    for holder in (data, data.get("delta")):
+        if isinstance(holder, dict) and holder.get("stop_reason"):
+            return str(holder["stop_reason"])
+    return None
 
 
 class StreamInterruptedError(Exception):
@@ -128,10 +173,15 @@ class _SSEStreamParser:
         self.tool_name_parts: dict[int, List[str]] = {}
         self.tool_argument_parts: dict[int, List[str]] = {}
         self.tool_calls: dict[int, dict[str, Any]] = {}
+        self.token_id_times: List[float] = []
+        # Last non-empty stop reason seen in any frame. OpenAI sends it on the
+        # final content chunk; Anthropic on `message_delta`. None when absent.
+        self.finish_reason: Optional[str] = None
         self.buffer = bytearray()
         self.data_lines: List[bytes] = []
         self.skip_lf = False
         self.done = False
+        self._generating = False
 
     def process_data_payload(self, data_bytes: bytes, message_time: float) -> None:
         """Parse JSON payload, extract usage, extract text content, and record metrics."""
@@ -140,6 +190,8 @@ class _SSEStreamParser:
             data = json.loads(data_str)
             if self.error_payload is None:
                 self.error_payload = in_band_error(data)
+            if reason := finish_reason_of(data):
+                self.finish_reason = reason
             if b"usage" in data_bytes or b"message" in data_bytes:
                 usage = data.get("usage")
                 if not isinstance(usage, dict):
@@ -151,6 +203,9 @@ class _SSEStreamParser:
                         self.server_usage = dict(usage)
                     else:
                         self.server_usage.update(usage)
+            # Read before the text: a chunk can carry ids and no delta the client can see.
+            if b"token_ids" in data_bytes:
+                self.token_id_times.extend([message_time] * chunk_token_id_count(data))
             for call in chat_tool_call_deltas(data):
                 index = call["index"]
                 target = self.tool_calls.setdefault(index, {"id": "", "type": "function", "function": {"name": ""}})
@@ -175,6 +230,12 @@ class _SSEStreamParser:
             elif any(fragment for _, fragment in [*names, *arguments]):
                 self.tool_chunks.append(data_str)
                 self.tool_chunk_times.append(message_time)
+            else:
+                return
+            # the first chunk on any channel is the one TTFT is measured to
+            if not self._generating:
+                self._generating = True
+                notify_first_token()
         except (json.JSONDecodeError, IndexError):
             pass
 
@@ -247,15 +308,22 @@ class _SSEStreamParser:
                     else:
                         del buffer[:scan_pos]
         except Exception as e:
-            # The stream broke partway (e.g. a truncated SSE stream, a dropped
-            # connection, or a proxy that 200s then sends an error page). Re-raise
-            # with the bytes received so far attached so the caller can still record
-            # what the server actually sent instead of an empty response body.
-            raw_str = b"".join(self.raw_content_chunks).decode("utf-8", errors="ignore")
-            if self.error_payload is not None:
-                raise InBandError(self.error_payload, raw_str) from e
-            raise StreamInterruptedError(e, raw_str) from e
+            raise self._interrupted(e) from e
+        return self._result()
 
+    def _interrupted(self, e: Exception) -> Exception:
+        """The error to raise for a stream that broke partway.
+
+        A truncated stream, a dropped connection, or a proxy that 200s then sends an
+        error page. The bytes received so far go with it so the caller can still record
+        what the server actually sent instead of an empty response body.
+        """
+        raw_str = b"".join(self.raw_content_chunks).decode("utf-8", errors="ignore")
+        if self.error_payload is not None:
+            return InBandError(self.error_payload, raw_str)
+        return StreamInterruptedError(e, raw_str)
+
+    def _result(self) -> ParsedSSEStream:
         output_text = "".join(self.output_text_parts)
         raw_content = b"".join(self.raw_content_chunks).decode("utf-8", errors="ignore")
         if self.error_payload is not None:
@@ -284,7 +352,41 @@ class _SSEStreamParser:
                 for index, call in sorted(self.tool_calls.items())
             ],
             has_tool_calls=bool(self.tool_argument_parts),
+            token_id_times=self.token_id_times,
+            finish_reason=self.finish_reason,
         )
+
+
+class _NDJSONStreamParser(_SSEStreamParser):
+    """Newline-delimited JSON: one JSON object per line, with no SSE framing and no [DONE].
+
+    Each line goes through the same payload handling as an SSE data frame, so
+    usage, in-band errors, channels and the first-token signal behave the same.
+    """
+
+    async def parse(self, response: ClientResponse) -> ParsedSSEStream:
+        buffer = self.buffer
+        perf_counter = time.perf_counter
+        message_time = perf_counter()
+        try:
+            async for chunk in response.content.iter_any():
+                self.raw_content_chunks.append(chunk)
+                message_time = perf_counter()
+                buffer.extend(chunk)
+                start = 0
+                while (end := buffer.find(b"\n", start)) != -1:
+                    line = bytes(buffer[start:end]).strip()
+                    start = end + 1
+                    if line:
+                        self.process_data_payload(line, message_time)
+                if start:
+                    del buffer[:start]
+            # A last line without a newline after it is still a line.
+            if line := bytes(buffer).strip():
+                self.process_data_payload(line, message_time)
+        except Exception as e:
+            raise self._interrupted(e) from e
+        return self._result()
 
 
 async def parse_sse_stream(
@@ -322,3 +424,17 @@ async def parse_sse_stream(
         StreamInterruptedError: the stream broke before it ended.
     """
     return await _SSEStreamParser(extract_content, extract_reasoning).parse(response)
+
+
+async def parse_ndjson_stream(
+    response: ClientResponse,
+    extract_content: Callable[[Mapping[str, object]], Optional[str]],
+    extract_reasoning: Optional[Callable[[Mapping[str, object]], Optional[str]]] = None,
+) -> ParsedSSEStream:
+    """Parse a newline-delimited JSON stream (Ollama's /api routes) the way parse_sse_stream parses SSE.
+
+    Each non-empty line is one JSON object, read with the same extractors and
+    recorded with the same timing as an SSE data frame. The stream ends when the
+    body does. Raises the same errors as parse_sse_stream.
+    """
+    return await _NDJSONStreamParser(extract_content, extract_reasoning).parse(response)

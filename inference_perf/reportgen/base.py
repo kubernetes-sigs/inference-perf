@@ -16,7 +16,7 @@ import logging
 import json
 import re
 from collections import defaultdict
-from typing import Any, Callable, Dict, Iterable, List, Optional, Union, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Union, TYPE_CHECKING
 from inference_perf.apis.tool_output import tool_argument_deltas, tool_name_deltas
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
@@ -25,13 +25,21 @@ if TYPE_CHECKING:
 
 
 import numpy as np
-from pydantic import BaseModel, model_serializer
+from pydantic import BaseModel, ValidationError, model_serializer
 
 from inference_perf.apis.base import is_stage_teardown_cancelled
-from inference_perf.apis import RequestLifecycleMetric, ResponseMetrics, SessionLifecycleMetric, StreamedResponseMetrics
+from inference_perf.apis import (
+    RequestLifecycleMetric,
+    ResponseMetrics,
+    SessionLifecycleMetric,
+    StreamedResponseMetrics,
+    UnaryResponseMetrics,
+)
 from inference_perf.apis.chat import reasoning_field
+from inference_perf.apis.ollama import output_text as ollama_output_text, reasoning_text as ollama_reasoning_text
 from inference_perf.apis.response_errors import InBandError
 from inference_perf.payloads import Audios, Images, Videos
+from inference_perf.utils.numeric.expression import SERIES
 from inference_perf.client.server_metrics import ServerMetricsClient, PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import ModelServerMetrics, StageRuntimeInfo, StageStatus
 from inference_perf.client.server_metrics.prometheus_client import PrometheusMetricsClient
@@ -121,8 +129,8 @@ def make_concise_label(error_type: str, error_msg: str) -> str:
     (_HTTP_CODE_LABELS), then message-specific patterns (_HTTP_ERROR_LABELS),
     else "other".
     For non-HTTP errors, matches against _NON_HTTP_ERROR_LABELS, falling back to a
-    lowercased error_type. An InBandError skips the patterns: its label is always
-    ``inbanderror``.
+    lowercased error_type. An InBandError or a schema ValidationError skips the
+    patterns: its label is its lowercased type.
     """
     if error_type.startswith("HTTP Error "):
         try:
@@ -136,9 +144,10 @@ def make_concise_label(error_type: str, error_msg: str) -> str:
             if pattern.search(error_msg):
                 return f"{code} - {label}"
         return f"{code} - other"
-    # An in-band error's message is the server's own text. A "connect" or "timeout"
-    # in it must not file the failure with the client's transport errors.
-    if error_type == InBandError.__name__:
+    # An in-band error's message is the server's own text, and a schema failure's
+    # message quotes the body. A "connect" or "timeout" in either must not file the
+    # failure with the client's transport errors.
+    if error_type in (InBandError.__name__, ValidationError.__name__):
         return error_type.lower()
     for pattern, label in _NON_HTTP_ERROR_LABELS:
         if pattern.search(error_msg):
@@ -354,6 +363,22 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     return result
 
 
+def reported_output_tokens(response_metrics: Optional[ResponseMetrics]) -> Optional[int]:
+    """Output token count the report carries for one request.
+
+    The server's usage count when it reported one (`completion_tokens`, or the
+    Anthropic `output_tokens`), the client-side re-tokenization otherwise. Resolved
+    once here so the per-request entry and the summary aggregate cannot disagree
+    (#1105). None only when the request carries no response metrics at all.
+    """
+    if response_metrics is None:
+        return None
+    server_tokens = server_reported_tokens(response_metrics.server_usage, SERVER_OUTPUT_TOKEN_KEYS)
+    if server_tokens is not None:
+        return int(server_tokens)
+    return response_metrics.output_tokens
+
+
 def summarize_output_token_usage(metrics: List[RequestLifecycleMetric], percentiles: List[float]) -> dict[str, float]:
     """Output tokens as reported by the server (usage.completion_tokens).
 
@@ -368,11 +393,8 @@ def summarize_output_token_usage(metrics: List[RequestLifecycleMetric], percenti
     per_request: List[float] = []
 
     for metric in metrics:
-        response_metrics = metric.info.response_metrics
-        server_usage = response_metrics.server_usage if response_metrics else None
-        completion_tokens = server_reported_tokens(server_usage, SERVER_OUTPUT_TOKEN_KEYS)
-        if completion_tokens is None:
-            completion_tokens = safe_float(response_metrics.output_tokens if response_metrics else None)
+        reported_tokens = reported_output_tokens(metric.info.response_metrics)
+        completion_tokens = float(reported_tokens) if reported_tokens is not None else 0.0
         output_tokens_total += completion_tokens
         per_request.append(completion_tokens)
 
@@ -491,6 +513,13 @@ def _drop_absent_blocks(dumped: dict[str, Any]) -> dict[str, Any]:
     return dumped
 
 
+def _numeric_slo(metric: RequestLifecycleMetric, attr: str) -> Optional[float]:
+    val: object = getattr(metric, attr, None)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
 def calculate_goodput_metrics(
     metrics: List[RequestLifecycleMetric],
     goodput_config: Optional[GoodputConfig],
@@ -500,22 +529,38 @@ def calculate_goodput_metrics(
     request_latency_values: List[float],
     itl_values: List[Optional[float]],
     use_server_output_tokens: bool = False,
+    failed_metrics: Optional[List[RequestLifecycleMetric]] = None,
+    cancelled_metrics: Optional[List[RequestLifecycleMetric]] = None,
+    benchmark_time_seconds: Optional[float] = None,
 ) -> Optional[dict[str, Any]]:
-    has_constraints = False
-    if goodput_config and goodput_config.constraints:
-        has_constraints = True
+    has_constraints = bool(goodput_config and goodput_config.constraints)
+    failed_list = list(failed_metrics or [])
+    cancelled_list = list(cancelled_metrics or [])
+    all_records = list(metrics) + failed_list + cancelled_list
 
-    if not has_constraints and not any(m.ttft_slo_sec is not None or m.tpot_slo_sec is not None for m in metrics):
+    has_per_request_slo = any(
+        _numeric_slo(m, "ttft_slo_sec") is not None
+        or _numeric_slo(m, "tpot_slo_sec") is not None
+        or _numeric_slo(m, "request_latency_slo_sec") is not None
+        for m in all_records
+    )
+    if not has_constraints and not has_per_request_slo:
         return None
 
     total = len(metrics)
-    if total == 0:
+    submitted_total = len(all_records)
+    if submitted_total == 0:
         return None
 
-    total_benchmark_time = max(m.end_time for m in metrics) - min(m.start_time for m in metrics)
+    if benchmark_time_seconds is not None:
+        total_benchmark_time = benchmark_time_seconds
+    else:
+        answered = (list(metrics) + failed_list) or all_records
+        total_benchmark_time = max(m.end_time for m in answered) - min(m.start_time for m in answered)
 
     good_requests_count = 0
     good_total_tokens = 0
+    good_output_tokens = 0
 
     attainment_counts: defaultdict[str, int] = defaultdict(int)
     total_applicable_counts: defaultdict[str, int] = defaultdict(int)
@@ -523,20 +568,23 @@ def calculate_goodput_metrics(
     for i, m in enumerate(metrics):
         is_good = True
 
+        ttft_slo = _numeric_slo(m, "ttft_slo_sec")
         effective_ttft_slo = (
-            m.ttft_slo_sec
-            if m.ttft_slo_sec is not None
-            else (goodput_config.constraints.get("ttft") if goodput_config else None)
+            ttft_slo if ttft_slo is not None else (goodput_config.constraints.get("ttft") if goodput_config else None)
         )
+        tpot_slo = _numeric_slo(m, "tpot_slo_sec")
         effective_tpot_slo = (
-            m.tpot_slo_sec
-            if m.tpot_slo_sec is not None
-            else (goodput_config.constraints.get("tpot") if goodput_config else None)
+            tpot_slo if tpot_slo is not None else (goodput_config.constraints.get("tpot") if goodput_config else None)
+        )
+        req_lat_slo = _numeric_slo(m, "request_latency_slo_sec")
+        effective_latency_slo = (
+            req_lat_slo
+            if req_lat_slo is not None
+            else (goodput_config.constraints.get("request_latency") if goodput_config else None)
         )
 
         effective_itl_slo = goodput_config.constraints.get("itl") if goodput_config else None
         effective_ntpot_slo = goodput_config.constraints.get("ntpot") if goodput_config else None
-        effective_latency_slo = goodput_config.constraints.get("request_latency") if goodput_config else None
 
         if effective_ttft_slo is not None:
             total_applicable_counts["ttft"] += 1
@@ -582,18 +630,25 @@ def calculate_goodput_metrics(
             good_requests_count += 1
             in_tokens = m.info.request_metrics.text.input_tokens
             out_tokens = effective_output_tokens(m.info.response_metrics, use_server_output_tokens)
+            good_output_tokens += out_tokens
             good_total_tokens += in_tokens + out_tokens
 
     goodput_percentage = (good_requests_count / total * 100) if total > 0 else 0.0
+    submitted_attainment_percentage = (good_requests_count / submitted_total * 100) if submitted_total > 0 else 0.0
     request_goodput = good_requests_count / total_benchmark_time if total_benchmark_time > 0 else 0.0
     token_goodput = good_total_tokens / total_benchmark_time if total_benchmark_time > 0 else 0.0
+    output_token_goodput = good_output_tokens / total_benchmark_time if total_benchmark_time > 0 else 0.0
 
     result = {
         "goodput_percentage": goodput_percentage,
+        "submitted_attainment_percentage": submitted_attainment_percentage,
         "request_goodput": request_goodput,
         "token_goodput": token_goodput,
+        "output_token_goodput": output_token_goodput,
         "good_requests": good_requests_count,
+        "good_output_tokens": good_output_tokens,
         "total_requests": total,
+        "submitted_requests": submitted_total,
     }
 
     for k in total_applicable_counts:
@@ -655,7 +710,10 @@ def summarize_prometheus_metrics(metrics: ModelServerMetrics) -> ResponsesSummar
 
 
 def _chunk_content(data: Any) -> Optional[str]:
-    """Content text from a parsed SSE chunk (chat/completions choices or an Anthropic text delta)."""
+    """Content text from a parsed stream chunk.
+
+    Chat/completions choices, an Anthropic text delta, a bare text chunk or an Ollama line.
+    """
     if choices := data.get("choices"):
         delta = choices[0]
         text = delta.get("text") or delta.get("delta", {}).get("content")
@@ -668,6 +726,11 @@ def _chunk_content(data: Any) -> Optional[str]:
         block = data.get("content_block") or {}
         if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
             return str(block["text"])
+    elif isinstance(text := data.get("text"), str) and text:
+        # A chunk that is only its new text, as sglang_generate records its chunks.
+        return text
+    elif text := ollama_output_text(data):
+        return text
     return None
 
 
@@ -680,7 +743,7 @@ def _extract_chunk_text(chunk_str: str) -> Optional[str]:
 
 
 def _extract_chunk_reasoning(data: dict[str, Any]) -> Optional[str]:
-    """Reasoning text from a parsed SSE chunk: OpenAI-style delta fields or an Anthropic thinking event."""
+    """Reasoning text from a parsed stream chunk: OpenAI-style delta fields, an Anthropic thinking event or an Ollama line."""
     if choices := data.get("choices"):
         delta = choices[0].get("delta") or {}
         return reasoning_field(delta) if isinstance(delta, dict) else None
@@ -693,6 +756,8 @@ def _extract_chunk_reasoning(data: dict[str, Any]) -> Optional[str]:
         block = data.get("content_block") or {}
         if isinstance(block, dict) and block.get("type") == "thinking" and (thinking := block.get("thinking")):
             return str(thinking)
+    elif event_type is None:
+        return ollama_reasoning_text(data)
     return None
 
 
@@ -718,7 +783,14 @@ def correct_streamed_response_metrics(m: RequestLifecycleMetric, tokenizer: Opti
     per-request reports all see the same tokenizer-corrected token timings.
     Returns True if the tokenizer-derived token count doesn't match the
     server-reported output count (completion_tokens / output_tokens).
+
+    A response that returned token ids already has one arrival time per id. It
+    is left as is and compared with the server count exactly, tool turns too.
     """
+    if isinstance(m.info.response_metrics, StreamedResponseMetrics) and m.info.response_metrics.token_ids_returned:
+        server_tokens = server_reported_tokens(m.info.response_metrics.server_usage, SERVER_OUTPUT_TOKEN_KEYS)
+        return server_tokens is not None and len(m.info.response_metrics.output_token_times) != server_tokens
+
     if not (
         isinstance(m.info.response_metrics, StreamedResponseMetrics)
         and (
@@ -831,7 +903,9 @@ def compute_request_latency_metrics(m: RequestLifecycleMetric, use_server_output
 
     Uses the same formulas as the aggregation loop in summarize_requests() so
     per-request values stay consistent with the summary/per-stage reports.
-    Assumes correct_streamed_response_metrics() has already been applied.
+    The report applies correct_streamed_response_metrics() first. The runtime
+    metrics call this during the run on the raw chunk times: TTFT, TPOT and
+    NTPOT come out the same either way, ITL does not.
     """
     request_latency = m.end_time - m.start_time
     response_metrics = m.info.response_metrics
@@ -839,8 +913,8 @@ def compute_request_latency_metrics(m: RequestLifecycleMetric, use_server_output
     # NTPOT: (End - Start) / Output Tokens. Not measurable without output tokens
     # (e.g. embeddings), so None rather than a fabricated 0.0, matching the
     # llm-d benchmark report (reportgen/br/v0_2/adapter.py).
-    ntpot_output_tokens = effective_output_tokens(response_metrics, use_server_output_tokens)
-    ntpot: Optional[float] = request_latency / ntpot_output_tokens if ntpot_output_tokens > 0 else None
+    tpot_output_tokens = effective_output_tokens(response_metrics, use_server_output_tokens)
+    ntpot: Optional[float] = request_latency / tpot_output_tokens if tpot_output_tokens > 0 else None
 
     ttft: Optional[float] = None
     ttfo: Optional[float] = None
@@ -863,7 +937,6 @@ def compute_request_latency_metrics(m: RequestLifecycleMetric, use_server_output
         if any(t != response_metrics.output_token_times[0] for t in response_metrics.output_token_times):
             # TPOT: (Last Token Time - First Token Time) / (Num Output Tokens - 1)
             duration = response_metrics.output_token_times[-1] - response_metrics.output_token_times[0]
-            tpot_output_tokens = effective_output_tokens(response_metrics, use_server_output_tokens)
             if tpot_output_tokens > 1:
                 tpot = duration / (tpot_output_tokens - 1)
 
@@ -879,9 +952,31 @@ def compute_request_latency_metrics(m: RequestLifecycleMetric, use_server_output
         "time_to_first_token": ttft,
         "time_to_first_output_token": ttfo,
         "time_per_output_token": tpot,
+        "tpot_output_tokens": tpot_output_tokens if response_metrics is not None else None,
         "inter_token_latency": itl,
         "inter_token_latency_deltas": itl_deltas,
     }
+
+
+def series_values(m: RequestLifecycleMetric, use_server_output_tokens: bool = False) -> dict[str, float]:
+    """One finished request's value for each expression series it has one for, by the report's formulas.
+
+    The runtime metrics read the run's results through this, so they carry the
+    numbers the report will. ``schedule_delay`` is there for every request, the
+    other series for successful ones. ``error`` is not: it is ``m.error``.
+    ``output_tokens`` is the count ``effective_output_tokens`` gives.
+    """
+    values = {"schedule_delay": m.start_time - m.scheduled_time}
+    if m.error is not None:
+        return values
+    values["prompt_tokens"] = float(m.info.request_metrics.text.input_tokens)
+    values["output_tokens"] = float(effective_output_tokens(m.info.response_metrics, use_server_output_tokens))
+    latency = compute_request_latency_metrics(m, use_server_output_tokens)
+    for name, series in SERIES.items():
+        value = latency.get(series.report_field) if series.report_field else None
+        if value is not None:
+            values[name] = float(value)
+    return values
 
 
 def summarize_requests(
@@ -943,12 +1038,28 @@ def summarize_requests(
 
     mismatched_requests = 0
     tool_mismatched_requests = 0
+    # Why the server said it stopped, and how often it delivered fewer tokens
+    # than max_tokens asked for (#655). Both stay observations over successes
+    # rather than reclassifying HTTP 200 responses as failures; requests that
+    # fell short with ignore_eos set in their wire body are also counted in
+    # ignore_eos_shortfalls so report validation can warn on them.
+    finish_reason_counts: dict[str, int] = defaultdict(int)
+    output_shortfalls = 0
+    ignore_eos_shortfalls = 0
     for m in all_successful:
         if correct_streamed_response_metrics(m, tokenizer):
             if isinstance(m.info.response_metrics, StreamedResponseMetrics) and m.info.response_metrics.has_tool_calls:
                 tool_mismatched_requests += 1
             else:
                 mismatched_requests += 1
+
+        if (response_metrics := m.info.response_metrics) is not None and isinstance(response_metrics.finish_reason, str):
+            finish_reason_counts[response_metrics.finish_reason] += 1
+        delivered = reported_output_tokens(m.info.response_metrics)
+        if isinstance(m.max_tokens, int) and delivered is not None and delivered < m.max_tokens:
+            output_shortfalls += 1
+            if m.ignore_eos is True:
+                ignore_eos_shortfalls += 1
 
         latency = compute_request_latency_metrics(m, use_server_output_tokens)
         request_latency_values.append(latency["request_latency"])
@@ -969,6 +1080,9 @@ def summarize_requests(
         request_latency_values,
         itl_values,
         use_server_output_tokens=use_server_output_tokens,
+        failed_metrics=all_failed,
+        cancelled_metrics=all_cancelled,
+        benchmark_time_seconds=total_time,
     )
 
     # --- Filter lists for summarization (remove Nones) ---
@@ -1038,12 +1152,23 @@ def summarize_requests(
         "output_tokens": summarize_output_token_usage(all_successful, percentiles),
         "token_count_mismatches": mismatched_requests,
         "tool_token_count_mismatches": tool_mismatched_requests,
+        # How many of the requests behind the two counters above were checked
+        # against returned token ids, so a zero there says which check passed.
+        "requests_with_token_ids": sum(
+            1
+            for success in all_successful
+            if isinstance(success.info.response_metrics, StreamedResponseMetrics)
+            and success.info.response_metrics.token_ids_returned
+        ),
         # Keyed by side, not by the sibling field names: the values count requests,
         # and a prompt_tokens/output_tokens key here would read as a token count.
         "client_fallback_requests": {
             "prompt": count_client_fallbacks(all_successful, SERVER_PROMPT_TOKEN_KEYS),
             "output": count_client_fallbacks(all_successful, SERVER_OUTPUT_TOKEN_KEYS),
         },
+        "finish_reasons": dict(sorted(finish_reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "output_shortfalls": output_shortfalls,
+        "ignore_eos_shortfalls": ignore_eos_shortfalls,
     }
     if goodput_metrics:
         successes_dict["goodput_metrics"] = goodput_metrics
@@ -1074,6 +1199,9 @@ def summarize_requests(
     )
 
 
+_SLO_FIELDS = ("ttft_slo_sec", "tpot_slo_sec", "request_latency_slo_sec")
+
+
 def build_per_request_lifecycle_entry(
     metric: RequestLifecycleMetric,
     fields: PerRequestFieldsConfig,
@@ -1098,12 +1226,24 @@ def build_per_request_lifecycle_entry(
         entry["session_id"] = metric.session_id
     if metric.request_session_id is not None:
         entry["request_session_id"] = metric.request_session_id
+    # Per-request SLOs, whatever per_request_fields is and on failed and cancelled requests
+    # too, so goodput can be rebuilt from this file. A set of requests has goodput metrics
+    # when any of them carries an SLO, a failed or cancelled one included.
+    for slo_field in _SLO_FIELDS:
+        slo = _numeric_slo(metric, slo_field)
+        if slo is not None:
+            entry[slo_field] = slo
 
     if fields.request:
         entry["request"] = metric.request_data
 
     if fields.response:
         entry["response"] = metric.response_data
+
+    if isinstance(metric.max_tokens, int):
+        entry["max_tokens"] = metric.max_tokens
+    if isinstance(metric.ignore_eos, bool):
+        entry["ignore_eos"] = metric.ignore_eos
 
     if fields.info:
         info = metric.info.model_dump() if metric.info else None
@@ -1118,6 +1258,7 @@ def build_per_request_lifecycle_entry(
 
     if fields.computed_metrics and metric.error is None:
         latency = compute_request_latency_metrics(metric, use_server_output_tokens)
+        response_metrics = metric.info.response_metrics
         entry["computed_metrics"] = {
             "request_latency": latency["request_latency"],
             "normalized_time_per_output_token": latency["normalized_time_per_output_token"],
@@ -1127,14 +1268,50 @@ def build_per_request_lifecycle_entry(
             "inter_token_latency": latency["inter_token_latency"],
             "inter_token_latencies": latency["inter_token_latency_deltas"],
             "input_tokens": metric.info.request_metrics.text.input_tokens,
-            "output_tokens": metric.info.response_metrics.output_tokens if metric.info.response_metrics else None,
+            # output_tokens means the same thing here as in the summary aggregates: the
+            # server's count, with the client count as the fallback. output_len is the
+            # client-side count alone. tpot_output_tokens is the selected count N:
+            # TPOT divides by N - 1 and NTPOT by N, following use_server_output_tokens (#1105).
+            "output_tokens": reported_output_tokens(response_metrics),
+            "output_len": response_metrics.output_tokens if response_metrics is not None else None,
+            "tpot_output_tokens": latency["tpot_output_tokens"],
             "ttft_slo_sec": metric.ttft_slo_sec,
             "tpot_slo_sec": metric.tpot_slo_sec,
         }
+        req_lat_slo = _numeric_slo(metric, "request_latency_slo_sec")
+        if req_lat_slo is not None:
+            entry["computed_metrics"]["request_latency_slo_sec"] = req_lat_slo
 
     entry["error"] = metric.error.model_dump() if metric.error else None
 
     return entry
+
+
+def metric_from_per_request_entry(entry: Mapping[str, object]) -> RequestLifecycleMetric:
+    """The inverse of build_per_request_lifecycle_entry: the metric an entry was written from.
+
+    Needs the entry's `info`. Without per_request_fields.request the request data is empty.
+
+    Raises:
+        ValidationError: If the entry lacks a field the metric needs.
+    """
+    computed = entry.get("computed_metrics")
+    fields: dict[str, object] = {
+        # Older entries have SLOs only under computed_metrics, and no scheduled_time.
+        **({field: computed.get(field) for field in _SLO_FIELDS} if isinstance(computed, dict) else {}),
+        "scheduled_time": entry.get("start_time"),
+        **entry,
+        "request_data": entry.get("request") or "",
+        "response_data": entry.get("response"),
+    }
+    info = fields.get("info")
+    response = info.get("response_metrics") if isinstance(info, dict) else None
+    if isinstance(info, dict) and isinstance(response, dict):
+        # The dump has no type tag, and validated as the base type a streamed response would
+        # lose its token times. Only a streamed response has chunk_times.
+        response_type = StreamedResponseMetrics if "chunk_times" in response else UnaryResponseMetrics
+        fields["info"] = {**info, "response_metrics": response_type.model_validate(response)}
+    return RequestLifecycleMetric.model_validate(fields)
 
 
 class ReportGenerator:
@@ -1387,6 +1564,8 @@ class ReportGenerator:
                         if stage_metrics is not None and self.config.server is not None
                         else None
                     ),
+                    # A lower bound would read as the stage's drop rate, so only an exact count is used.
+                    dropped_requests=stage_info.dropped_requests if stage_info and stage_info.dropped_requests_exact else None,
                 )
                 lifecycle_reports.append(
                     ReportFile(

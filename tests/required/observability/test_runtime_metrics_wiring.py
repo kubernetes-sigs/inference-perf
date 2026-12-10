@@ -281,10 +281,20 @@ class TestLoadGeneratorStageObserver(unittest.IsolatedAsyncioTestCase):
         timer = MagicMock()
         timer.start_timer.return_value = iter([0.1, 0.2])
 
+        # The dispatch loop sleeps until the clock passes each request's time.
+        # Advance a fake clock on every sleep so that loop ends.
+        clock = [0.0]
+
+        # Advances the fake clock by the full delay, as if the sleep woke on time.
+        async def advance_clock(delay: float) -> None:
+            clock[0] += delay
+
+        _sleep.side_effect = advance_clock
+
         self.assertEqual(loadgen.in_flight_requests(), 0)
         with (
             patch("inference_perf.loadgen.load_generator.LazyLoadDataMixin.get_request", side_effect=lambda dg, d: d),
-            patch("inference_perf.loadgen.load_generator.time.perf_counter", return_value=0.0),
+            patch("inference_perf.loadgen.load_generator.time.perf_counter", side_effect=lambda: clock[0]),
             patch.object(loadgen, "get_timer", return_value=timer),
         ):
             await loadgen.run(client)
@@ -321,7 +331,13 @@ class TestLoadGeneratorStageObserver(unittest.IsolatedAsyncioTestCase):
             base_seed=42,
         )
         loadgen = LoadGenerator(datagen, load_config, stage_observer=observer)
-        hub.on_run_start(RunContext(config=Config(load=load_config), in_flight_requests=loadgen.in_flight_requests))
+        hub.on_run_start(
+            RunContext(
+                config=Config(load=load_config),
+                in_flight_requests=loadgen.in_flight_requests,
+                requests_by_phase=loadgen.requests_by_phase,
+            )
+        )
 
         async with collector.start():
             await loadgen.mp_run(client)
@@ -332,8 +348,9 @@ class TestLoadGeneratorStageObserver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observer.contexts[-1].requests_finished(), num_requests)
         self.assertEqual(observer.contexts[-1].requests_skipped(), 0)
         counter = "inference_perf_requests_total"
-        self.assertEqual(hub.registry.get_sample_value(counter, {"stage": "0", "status": "success"}), float(num_requests))
-        self.assertEqual(hub.registry.get_sample_value(counter, {"stage": "1", "status": "success"}), float(num_requests))
+        ok = {"status": "success", "error_type": ""}
+        self.assertEqual(hub.registry.get_sample_value(counter, {"stage": "0", **ok}), float(num_requests))
+        self.assertEqual(hub.registry.get_sample_value(counter, {"stage": "1", **ok}), float(num_requests))
         self.assertEqual(loadgen.in_flight_requests(), 0)
 
     # 4 requests through 2 worker processes against a mock server whose every response

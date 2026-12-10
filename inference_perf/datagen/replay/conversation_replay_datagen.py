@@ -17,7 +17,8 @@ Closed-loop continuous replenishment model
 ------------------------------------------
 Each slot (preferred_worker_id) maps to one concurrent conversation. When a
 conversation completes all its turns, the slot immediately resets to a fresh
-LocalUserSession and starts a new conversation from turn 0. This models
+LocalUserSession and starts the next blueprint its worker was handed, from turn
+0. This models
 steady-state production traffic where a new conversation begins as soon as
 the previous one ends.
 
@@ -27,10 +28,13 @@ production mean across all active slots.
 
 Usage
 -----
-Set ``num_conversations = C`` (the concurrency level) so each slot owns
-exactly one conversation. Set ``num_requests = C × turns × num_rounds`` to
-run ``num_rounds`` complete conversations per slot. The first round is
-warmup; report throughput from round 2 onward.
+Set ``num_conversations >= C`` (the concurrency level). With a larger pool,
+slots rotate through their worker's blueprints at conversation boundaries,
+prioritizing newly named blueprints over recycled ones. With equality,
+each slot replays its own blueprint. For fixed-length conversations, set
+``num_requests = C × turns × num_rounds`` for ``num_rounds`` conversations
+per slot on average. Allow sufficient requests to warm up the whole pool
+before measuring steady-state throughput.
 
 Run each concurrency level as a separate benchmark (fresh state, not stages
 of one run) to avoid context accumulating across concurrency levels.
@@ -41,7 +45,7 @@ import hashlib
 import logging
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Generator, List, Optional
+from typing import Callable, Generator, List, Optional, Union
 
 import numpy as np
 from pydantic import PrivateAttr
@@ -50,19 +54,19 @@ from aiohttp import ClientResponse
 from inference_perf.apis.base import InferenceAPIData, InferenceInfo, LazyLoadInferenceAPIData
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.apis.completion import CompletionAPIData
-from inference_perf.apis.user_session import PROMPT_TOKEN_BUFFER, LocalUserSession, UserSessionCompletionAPIData
+from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.config import (
     APIConfig,
     APIType,
     ConversationReplayConfig,
     DataConfig,
     Distribution,
-    DistributionType,
 )
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
-from inference_perf.utils.numeric.distribution import sample_from_distribution
+from inference_perf.utils.numeric.distribution import sample_values
 
 from ..base import DataGenerator, LazyLoadDataMixin
+from ..datagen_utils import check_output_leaves_prompt_budget, strip_trailing_partial_char
 
 logger = logging.getLogger(__name__)
 
@@ -86,36 +90,26 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
     """
 
     tool_call_latency_sec: float = 0.0
-    _bound_session: Optional[LocalUserSession] = PrivateAttr(default=None)
     _request_finished_callback: Optional[Callable[[], None]] = PrivateAttr(default=None)
 
-    def bind_request_finished(self, session: LocalUserSession, callback: Callable[[], None]) -> None:
-        self._bound_session = session
+    def bind_request_finished(self, callback: Callable[[], None]) -> None:
         self._request_finished_callback = callback
 
     def on_request_finished(self) -> None:
-        callback = self._request_finished_callback
-        if callback is None:
-            return
-        session = self._bound_session
-        self._request_finished_callback = None
-        self._bound_session = None
         try:
-            # Clean up the session this request was created against, not whatever the
-            # registry holds for its id now. Never look the id up here: a later stage
-            # re-primes the same id with a new object, so an id lookup would find that
-            # new session and release the lock a current request holds on it. A session
-            # whose stage was torn down needs no cleanup either, and resolving through
-            # the user_session property would resurrect the cleared id and make the next
-            # stage skip its re-prime.
-            if session is not None and session._in_flight is not None and session._in_flight.locked():
-                try:
-                    session.update_context(getattr(self, "_session_context", session.context))
-                finally:
-                    if session._in_flight.locked():
-                        session._in_flight.release()
+            # Gives back a turn this request still holds, to the session object it was
+            # taken from. Never look the id up here: a later stage re-primes the same id
+            # with a new object, so an id lookup would find that new session and release
+            # the lock a current request holds on it. A request that holds no turn needs
+            # no cleanup either, and resolving through the user_session property would
+            # resurrect an id that stage teardown cleared and make the next stage skip
+            # its re-prime.
+            super().on_request_finished()
         finally:
-            callback()
+            callback = self._request_finished_callback
+            self._request_finished_callback = None
+            if callback is not None:
+                callback()
 
     async def process_response(
         self,
@@ -138,21 +132,21 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
             await asyncio.sleep(self.tool_call_latency_sec)
 
         # Release the session lock by updating context (allows next turn).
-        self.user_session.update_context(self.prompt + self.model_response)
+        self._end_turn(self.prompt + self.model_response)
         return inference_info
 
     async def process_failure(
         self,
         response: Optional[ClientResponse],
         config: APIConfig,
-        tokenizer: CustomTokenizer,
+        tokenizer: Optional[CustomTokenizer],
         exception: Exception,
         lora_adapter: Optional[str] = None,
     ) -> Optional[InferenceInfo]:
         # On failure, release the lock without sleeping (no tool was called).
         inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
         self.update_inference_info(inference_info)
-        self.user_session.update_context(self._session_context)
+        self._end_turn()
         return inference_info
 
 
@@ -174,6 +168,9 @@ class ConversationBlueprint:
 class _ConversationSlotState:
     next_round: int = 0
     busy: bool = False
+    blueprint_index: Optional[int] = None
+    next_turn: int = 0
+    conversation_number: int = 0
 
 
 class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
@@ -186,7 +183,8 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
 
     Conversations are dispatched round-robin across workers using
     preferred_worker_id for affinity. When all turns of a conversation are
-    exhausted, the session resets and replays from the beginning (recycling).
+    exhausted, the slot resets its session and takes the next blueprint its own
+    worker's token stream named (recycling its own when that pool is active).
     """
 
     def __init__(
@@ -223,24 +221,12 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.rng = np.random.default_rng(self.cr_config.seed)
         self.max_model_len = self.cr_config.max_model_len or 225000
 
-        # Fail here rather than mid-run: truncation can only clamp, so an output ceiling that
-        # consumes the whole context would silently send empty prompts for the entire benchmark.
-        out_dist = self.cr_config.output_tokens_per_turn
-        if out_dist is None:
-            output_ceiling, ceiling_desc = DEFAULT_OUTPUT_TOKENS_PER_TURN, "the default output length"
-        elif out_dist.type == DistributionType.FIXED:
-            # Fixed sampling returns int(mean) directly and is never clipped to max.
-            output_ceiling, ceiling_desc = int(out_dist.mean), "output_tokens_per_turn.mean"
-        else:
-            output_ceiling, ceiling_desc = out_dist.max, "output_tokens_per_turn.max"
-
-        if output_ceiling + PROMPT_TOKEN_BUFFER >= self.max_model_len:
-            raise ValueError(
-                f"{ceiling_desc} ({output_ceiling}) leaves no room for a prompt within "
-                f"max_model_len ({self.max_model_len}) after reserving the "
-                f"{PROMPT_TOKEN_BUFFER} token safety buffer. Lower it below "
-                f"{self.max_model_len - PROMPT_TOKEN_BUFFER} or raise max_model_len."
-            )
+        out_spec = self.cr_config.output_tokens_per_turn
+        check_output_leaves_prompt_budget(
+            DEFAULT_OUTPUT_TOKENS_PER_TURN if out_spec is None else out_spec,
+            "the default output length" if out_spec is None else "output_tokens_per_turn",
+            self.max_model_len,
+        )
 
         # Cache for the currently active stage's shared system prompt
         self._current_stage_id: Optional[int] = None
@@ -252,6 +238,11 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
         self._build_conversations()
         self._slot_states = [_ConversationSlotState() for _ in self.blueprints]
         self._ready_slots: deque[int] = deque()
+        # The blueprints this worker's own token stream has named: the ones no
+        # slot is running (new arrivals first, recycled ones FIFO), and the full
+        # set already named.
+        self._available_blueprints: deque[int] = deque()
+        self._pooled_blueprints: set[int] = set()
         self._scheduler_stage_id: Optional[int] = None
 
         logger.info(
@@ -284,9 +275,22 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
         if self._scheduler_stage_id != data.stage_id:
             self._slot_states = [_ConversationSlotState() for _ in self.blueprints]
             self._ready_slots.clear()
+            self._available_blueprints.clear()
+            self._pooled_blueprints.clear()
             self._scheduler_stage_id = data.stage_id
 
+        # Every token names one blueprint, and loadgen routes a token by its
+        # preferred_worker_id, so the blueprints one worker can reach are exactly
+        # the ones its own tokens name. Collecting them on sight therefore keeps
+        # each worker inside its share without knowing the worker count, which no
+        # request carries: a worker only ever pools a blueprint it was handed.
         candidate_idx = data.data_index % len(self.blueprints)
+        if candidate_idx not in self._pooled_blueprints:
+            self._pooled_blueprints.add(candidate_idx)
+            # A first pass should open the pool rather than replay returned
+            # blueprints while newly discovered ones wait behind them.
+            self._available_blueprints.appendleft(candidate_idx)
+
         if self._ready_slots:
             conv_idx = self._ready_slots.popleft()
         elif not self._slot_states[candidate_idx].busy:
@@ -299,11 +303,25 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         slot = self._slot_states[conv_idx]
         slot.busy = True
-        bp = self.blueprints[conv_idx]
+        previous_blueprint = slot.blueprint_index
+        rollover = previous_blueprint is not None and slot.next_turn == self.blueprints[previous_blueprint].num_turns
+        if previous_blueprint is None:
+            # Keep the slot's own blueprint only if rotation has not already
+            # handed it to another slot. Otherwise take a genuinely free one.
+            blueprint_index = conv_idx if conv_idx in self._available_blueprints else self._available_blueprints[0]
+            turn_idx = 0
+        elif rollover:
+            # A finished conversation hands its slot to the next blueprint its
+            # worker's token stream named; with the whole pool active there is
+            # none left, so the slot keeps its own and replays it as before.
+            blueprint_index = self._available_blueprints[0] if self._available_blueprints else previous_blueprint
+            turn_idx = 0
+        else:
+            blueprint_index = previous_blueprint
+            turn_idx = slot.next_turn
+        bp = self.blueprints[blueprint_index]
         round_num = slot.next_round
-        slot.next_round += 1
-        turn_idx = round_num % bp.num_turns
-        convo_num = round_num // bp.num_turns  # which conversation this slot is on
+        convo_num = slot.conversation_number + int(rollover)
         try:
             # Re-prime if the session was cleared (e.g. LoadGenerator calls
             # LocalUserSession.clear_instances() between load stages). Without this,
@@ -328,7 +346,11 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
             # keeps its previous id: without it, a stage-1 slot re-primed as
             # slot_0_convo_1 would roll over onto slot_0_convo_1 again instead of
             # starting a new conversation.
-            if turn_idx == 0 and round_num > 0:
+            if rollover or (previous_blueprint is None and blueprint_index != conv_idx):
+                # Rollover and a fresh slot assigned another blueprint both need
+                # that blueprint's context with the current stage's shared prefix.
+                shared_prompt = self._get_or_generate_shared_prompt(data.stage_id)
+                bp.system_prompt = self._build_system_prompt(shared_prompt, bp.dynamic_system_prompt)
                 self.user_sessions[conv_idx] = self._new_session(
                     user_session_id=f"stage_{data.stage_id}_slot_{conv_idx}_convo_{convo_num}",
                     context=bp.system_prompt,
@@ -345,10 +367,19 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
                 target_round=round_num,
                 tool_call_latency_sec=latency,
             )
-            request.bind_request_finished(session, lambda: self._release_slot(conv_idx, data.stage_id))
+            request.bind_request_finished(lambda: self._release_slot(conv_idx, data.stage_id))
+            # Hand the slot over only once the request exists: a failed
+            # materialization must not consume a blueprint or skip a turn.
+            if blueprint_index in self._available_blueprints:
+                self._available_blueprints.remove(blueprint_index)
+            if previous_blueprint is not None and previous_blueprint != blueprint_index:
+                self._available_blueprints.append(previous_blueprint)
+            slot.blueprint_index = blueprint_index
+            slot.next_turn = turn_idx + 1
+            slot.conversation_number = convo_num
+            slot.next_round += 1
             return request
         except Exception:
-            slot.next_round -= 1
             self._release_slot(conv_idx, data.stage_id)
             raise
 
@@ -388,6 +419,8 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
             system_prompt=system_prompt,
             tokenizer=self.tokenizer,
             max_model_len=self.max_model_len,
+            # Every turn carries the conversation so far, also when the system prompt is empty.
+            accumulate_history=True,
         )
         LocalUserSession._instances[user_session_id] = session
         return session
@@ -427,20 +460,26 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
         """Combine shared prompt prefix and dynamic prompt suffix with a space."""
         return f"{shared_prompt} {dynamic_prompt}" if dynamic_prompt else shared_prompt
 
-    def _sample_distribution(self, dist: Distribution, count: int) -> List[int]:
-        """Sample ``count`` values from a Distribution."""
-        arr = sample_from_distribution(dist, count, rng=self.rng)
-        return [int(v) for v in arr]
+    def _sample_distribution(self, dist: Union[Distribution, str], count: int) -> List[int]:
+        """Sample ``count`` integers from a Distribution or an expression string."""
+        return [int(v) for v in sample_values(dist, count, self.rng, integer=True)]
 
     def _generate_random_token_text(self, num_tokens: int, rng: Optional[np.random.Generator] = None) -> str:
-        """Generate random text that is approximately ``num_tokens`` long."""
+        """Generate random text that is approximately ``num_tokens`` long.
+
+        A sampled last id can hold only part of a multi-byte character and decode to
+        U+FFFD. Those trailing characters are stripped, because a completion prompt that
+        ends in one makes some servers return the prompt as output. Nothing is resampled:
+        the seed promise in ``_get_or_generate_shared_prompt`` needs the same draws from
+        the RNG as before.
+        """
         if num_tokens <= 0:
             return ""
         assert self.tokenizer is not None
         hf_tokenizer = self.tokenizer.get_tokenizer()
         use_rng = rng if rng is not None else self.rng
         token_ids = use_rng.integers(0, self.vocab_size, size=num_tokens).tolist()
-        return str(hf_tokenizer.decode(token_ids, skip_special_tokens=True))
+        return strip_trailing_partial_char(str(hf_tokenizer.decode(token_ids, skip_special_tokens=True)))
 
     def _build_conversations(self) -> None:
         """Pre-generate all conversation blueprints deterministically."""
@@ -481,11 +520,10 @@ class ConversationReplayDataGenerator(DataGenerator, LazyLoadDataMixin):
             all_output_lens = [DEFAULT_OUTPUT_TOKENS_PER_TURN] * total_turns
 
         if cfg.tool_call_latency_sec is not None:
-            # Sample latencies as floats (seconds); re-use the same distribution
-            # machinery but convert from the integer output to float seconds.
-            all_tool_latencies: List[float] = [
-                float(v) for v in self._sample_distribution(cfg.tool_call_latency_sec, total_turns)
-            ]
+            # Latencies are seconds, so keep fractions: 0.3s must not round to 0.
+            all_tool_latencies: List[float] = sample_values(
+                cfg.tool_call_latency_sec, total_turns, self.rng, integer=False
+            ).tolist()
         else:
             all_tool_latencies = []
 

@@ -19,12 +19,22 @@ from typing import Generator, List, Optional
 
 import numpy as np
 
-from inference_perf.apis import CompletionAPIData, EmbeddingsAPIData, InferenceAPIData, LazyLoadInferenceAPIData, RerankAPIData
+from inference_perf.apis import (
+    ChatCompletionAPIData,
+    ChatMessage,
+    CompletionAPIData,
+    EmbeddingsAPIData,
+    InferenceAPIData,
+    LazyLoadInferenceAPIData,
+    OllamaChatAPIData,
+    OllamaGenerateAPIData,
+    RerankAPIData,
+    SGLangGenerateAPIData,
+)
 from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
-from inference_perf.utils.numeric.distribution import generate_distribution
 from ..base import DataGenerator, LazyLoadDataMixin
-from ..datagen_utils import converge_to_exact_length_text
+from ..datagen_utils import converge_to_exact_length_text, pregenerate_lengths
 
 logger = logging.getLogger(__name__)
 
@@ -42,23 +52,20 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         config: DataConfig,
         tokenizer: Optional[CustomTokenizer],
         seed: Optional[int] = None,
+        total_count: Optional[int] = None,
     ) -> None:
         super().__init__(api_config, config, tokenizer)
 
+        # Read the raw config values, not the base-class attributes: those
+        # only carry the structured Distribution view, and these fields may
+        # hold expression strings.
+        input_spec = config.input_distribution
+        output_spec = config.output_distribution
         # Embeddings and rerank requests generate no output, so they take no output lengths.
         is_embeddings = api_config.type == APIType.Embeddings
         is_rerank = api_config.type == APIType.Rerank
-        if (
-            self.input_distribution is None
-            or (self.output_distribution is None and not (is_embeddings or is_rerank))
-            or self.tokenizer is None
-        ):
+        if input_spec is None or (output_spec is None and not (is_embeddings or is_rerank)) or self.tokenizer is None:
             raise ValueError("IODistribution and tokenizer are required for SyntheticDataGenerator")
-
-        if self.input_distribution.total_count is None or (
-            self.output_distribution is not None and self.output_distribution.total_count is None
-        ):
-            raise ValueError("IODistribution requires total_count to be set")
 
         self.rng: np.random.Generator = np.random.default_rng(seed)
 
@@ -73,29 +80,9 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             inputs_per_request = self.rerank_document_count + 1
         else:
             inputs_per_request = 1
-        input_count = self.input_distribution.total_count * inputs_per_request
-
-        self.input_lengths = generate_distribution(
-            self.input_distribution.min,
-            self.input_distribution.max,
-            self.input_distribution.mean,
-            self.input_distribution.std_dev,
-            input_count,
-            dist_type=self.input_distribution.type,
-            rng=self.rng,
-        )
+        self.input_lengths = pregenerate_lengths(input_spec, total_count, self.rng, per_request=inputs_per_request)
         self.output_lengths = (
-            generate_distribution(
-                self.output_distribution.min,
-                self.output_distribution.max,
-                self.output_distribution.mean,
-                self.output_distribution.std_dev,
-                self.output_distribution.total_count,
-                dist_type=self.output_distribution.type,
-                rng=self.rng,
-            )
-            if self.output_distribution is not None and self.output_distribution.total_count is not None
-            else np.array([], dtype=np.int_)
+            pregenerate_lengths(output_spec, total_count, self.rng) if output_spec is not None else np.array([], dtype=np.int_)
         )
         if self.config and self.config.corpus_file_path:
             corpus_path = Path(self.config.corpus_file_path)
@@ -119,7 +106,15 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         self._last_progress_log_time: Optional[float] = None
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Embeddings, APIType.Rerank]
+        return [
+            APIType.Completion,
+            APIType.Chat,
+            APIType.Embeddings,
+            APIType.Rerank,
+            APIType.SGLangGenerate,
+            APIType.OllamaGenerate,
+            APIType.OllamaChat,
+        ]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -147,9 +142,16 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         initial_slice_len = min(target_len, len(self.token_ids))
         initial_tokens = self.token_ids[start_idx : start_idx + initial_slice_len]
 
-        def adjust_tokens(current_tokens: List[int], current_len: int, target_len: int) -> List[int]:
-            nonlocal current_slice_len
-            if current_len < target_len:
+        def adjust_tokens(current_tokens: List[int], current_len: int, target_len: int) -> Optional[List[int]]:
+            nonlocal current_slice_len, start_idx
+            if current_len == target_len:
+                # Only called here for a text that ends in U+FFFD: the slice stops inside a
+                # multi-byte character. Move the window one token along the corpus, or give
+                # up when it already ends at the last token.
+                if start_idx + min(current_slice_len, len(self.token_ids)) >= len(self.token_ids):
+                    return None
+                start_idx += 1
+            elif current_len < target_len:
                 diff = target_len - current_len
                 current_slice_len += diff
             else:
@@ -180,22 +182,50 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             raise ValueError("Tokenizer is required for SyntheticDataGenerator")
 
         if self.api_config.type == APIType.Completion:
-            length = self.input_lengths[n]
+            length = self.input_lengths[n % len(self.input_lengths)]
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return CompletionAPIData(
                 prompt=prompt_text,
-                max_tokens=self.output_lengths[n],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
+        elif self.api_config.type == APIType.Chat:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return ChatCompletionAPIData(
+                messages=[ChatMessage(role="user", content=prompt_text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
+        elif self.api_config.type == APIType.SGLangGenerate:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return SGLangGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n % len(self.output_lengths)])
+        elif self.api_config.type == APIType.OllamaGenerate:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return OllamaGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n % len(self.output_lengths)])
+        elif self.api_config.type == APIType.OllamaChat:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return OllamaChatAPIData(
+                messages=[ChatMessage(role="user", content=prompt_text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
         elif self.api_config.type == APIType.Embeddings:
-            start = n * self.embeddings_batch_size
+            batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
+            start = (n % batch_count) * self.embeddings_batch_size
             lengths = self.input_lengths[start : start + self.embeddings_batch_size]
             texts = [self._generate_exact_length_text(length) for length in lengths]
             self._log_progress()
             return EmbeddingsAPIData.from_texts(texts, self.api_config.embeddings)
         elif self.api_config.type == APIType.Rerank:
             inputs_per_request = self.rerank_document_count + 1
-            start = n * inputs_per_request
+            batch_count = max(1, len(self.input_lengths) // inputs_per_request)
+            start = (n % batch_count) * inputs_per_request
             lengths = self.input_lengths[start : start + inputs_per_request]
             texts = [self._generate_exact_length_text(length) for length in lengths]
             self._log_progress()

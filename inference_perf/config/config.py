@@ -19,19 +19,20 @@ import yaml
 from inference_perf.config.common import StrictBaseModel
 from pydantic import ConfigDict, Field, model_validator
 
-from inference_perf.config.apis import APIConfig
+from inference_perf.config.apis import APIConfig, APIType
 from inference_perf.config.circuit_breaker import CircuitBreakerConfig
 from inference_perf.config.client.filestorage import StorageConfig
-from inference_perf.config.client.modelserver import ModelServerClientConfig
-from inference_perf.config.datagen import DataConfig, DataGenType
+from inference_perf.config.client.modelserver import ModelServerClientConfig, ModelServerType
+from inference_perf.config.datagen import ConversationReplayConfig, DataConfig, DataGenType
 from inference_perf.config.loadgen import (
+    BatchLoadStage,
     ConcurrentLoadStage,
     LoadConfig,
     LoadType,
     StandardLoadStage,
     TraceSessionReplayLoadStage,
 )
-from inference_perf.config.metrics import MetricsClientConfig
+from inference_perf.config.metrics import MetricsClientConfig, MetricsClientType
 from inference_perf.config.observability import ObservabilityConfig
 from inference_perf.config.redaction import REDACTED, redact, redacted_credentials
 from inference_perf.config.reportgen import ReportConfig
@@ -41,6 +42,8 @@ from inference_perf.config.utils import CustomTokenizerConfig
 # it runs out. Mirrors SessionGenerator.supports_corpus_cycling(): weka_trace_replay builds
 # every session up front and cannot rebuild a freed slot, so it is absent on purpose.
 _CORPUS_CYCLING_DATA_TYPES = frozenset({DataGenType.OTelTraceReplay, DataGenType.SyntheticAgentic})
+# The API types whose requests a batch can hold: the Batch API takes completion, chat and embeddings lines.
+_BATCH_API_TYPES = frozenset({APIType.Completion, APIType.Chat, APIType.Embeddings})
 
 # Where each session-replay data type keeps its generator settings on DataConfig.
 _SESSION_REPLAY_CONFIG_FIELDS = {
@@ -48,6 +51,70 @@ _SESSION_REPLAY_CONFIG_FIELDS = {
     DataGenType.WekaTraceReplay: "weka_trace_replay",
     DataGenType.SyntheticAgentic: "synthetic_agentic",
 }
+
+
+def _default_conversation_replay_concurrency(config: dict[str, object]) -> dict[str, object]:
+    """Fill an omitted ``concurrency_level`` in from ``num_conversations``.
+
+    Every conversation is one session, so the whole pool is the widest a stage can run
+    and the only size that needs no explaining: "run all of them". ``load`` cannot work
+    that number out itself -- ``num_conversations`` lives under ``data`` -- and a stage
+    field cannot carry a default that depends on a sibling section, so it is resolved
+    here, on the raw input, before the stage models are built.
+
+    Only raw input is rewritten. A validated ``DataConfig`` or ``LoadConfig``, and any
+    dump of one, already carries a ``concurrency_level`` on every stage, so there is
+    nothing left to fill.
+
+    The count is copied across as written and the stage field coerces it, so the stage
+    and ``data`` read every value the same way: a quoted count still sizes the stage, and
+    a count ``data`` rejects is never rounded down into a stage size it would accept.
+
+    Scoped to conversation replay on the concurrent load type, which is the only
+    combination that has a pool to size. Every other path is returned untouched, so
+    ``concurrency_level`` stays required for other data generators.
+    """
+    data_config = config.get("data")
+    load_config = config.get("load")
+    if not isinstance(data_config, Mapping) or not isinstance(load_config, Mapping):
+        return config
+    if data_config.get("type") != DataGenType.ConversationReplay.value:
+        return config
+    if load_config.get("type") != LoadType.CONCURRENT.value:
+        return config
+    stages = load_config.get("stages")
+    if not isinstance(stages, list):
+        return config
+
+    # Missing conversation_replay settings are rejected by
+    # validate_conversation_replay_load, but only after the stages have validated, and a
+    # stage without a concurrency_level would fail first with a generic "field required".
+    # Starting from the field's own default keeps the specific rejection in charge.
+    conversation_config = data_config.get("conversation_replay")
+    num_conversations: object = ConversationReplayConfig().num_conversations
+    if isinstance(conversation_config, Mapping) and conversation_config.get("num_conversations") is not None:
+        num_conversations = conversation_config["num_conversations"]
+
+    defaulted = [
+        {**stage, "concurrency_level": num_conversations}
+        if isinstance(stage, Mapping) and stage.get("concurrency_level") is None
+        else stage
+        for stage in stages
+    ]
+    return {**config, "load": {**load_config, "stages": defaulted}}
+
+
+class _DataSection(StrictBaseModel):
+    """Validates a raw ``data`` section under the path a config file writes it at.
+
+    ``read_config`` turns the stages into models before ``Config`` validates anything, so
+    the count copied onto ``concurrency_level`` is reported against that stage field
+    alone. Going through ``data`` first puts the error on the field the file actually
+    sets, ``data.conversation_replay.num_conversations``, which is also where
+    ``Config.model_validate`` reports it.
+    """
+
+    data: DataConfig
 
 
 class Config(StrictBaseModel):
@@ -94,10 +161,22 @@ class Config(StrictBaseModel):
             )
         return data
 
+    @model_validator(mode="before")
+    @classmethod
+    def default_conversation_replay_concurrency(cls, data: object) -> object:
+        if isinstance(data, dict):
+            return _default_conversation_replay_concurrency(data)
+        return data
+
     @model_validator(mode="after")
     def validate_trace_replay_load_type(self) -> "Config":
         """Validate that trace replay data types use trace_session_replay load type."""
-        if self.data.type in (DataGenType.OTelTraceReplay, DataGenType.WekaTraceReplay, DataGenType.SyntheticAgentic):
+        if self.data.type in (
+            DataGenType.OTelTraceReplay,
+            DataGenType.WekaTraceReplay,
+            DataGenType.TraceLabTraceReplay,
+            DataGenType.SyntheticAgentic,
+        ):
             if self.load.type != LoadType.TRACE_SESSION_REPLAY:
                 raise ValueError(
                     f"data.type '{self.data.type.value}' requires load.type 'trace_session_replay', "
@@ -108,7 +187,7 @@ class Config(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_duration_bounded_replay_stage(self) -> "Config":
-        """Reject datagen settings a duration-bounded stage would silently contradict.
+        """Reject datagen settings a stage with a deadline (duration or stop_condition) would silently contradict.
 
         Such a stage replays the corpus, so duplicate sessions now arise from ``load`` too.
         Two ``data`` settings were written when ``data`` was their only source, and neither
@@ -119,7 +198,7 @@ class Config(StrictBaseModel):
         duration_stages = [
             stage
             for stage in self.load.stages
-            if isinstance(stage, TraceSessionReplayLoadStage) and stage.duration is not None
+            if isinstance(stage, TraceSessionReplayLoadStage) and stage.effective_duration is not None
         ]
         if not duration_stages:
             return self
@@ -185,6 +264,65 @@ class Config(StrictBaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def validate_sglang_generate_lora(self) -> "Config":
+        """Reject a LoRA traffic split on /generate, which would send every request to the base model.
+
+        /generate picks an adapter with lora_path, not the model field the split sets, and this
+        API does not send lora_path yet.
+        """
+        if self.api.type == APIType.SGLangGenerate and self.load.lora_traffic_split:
+            raise ValueError("load.lora_traffic_split is not supported with api.type 'sglang_generate'")
+        return self
+
+    @model_validator(mode="after")
+    def validate_batch_load(self) -> "Config":
+        return _validate_batch_load(self)
+
+    @model_validator(mode="after")
+    def validate_ollama_metrics(self) -> "Config":
+        return _validate_ollama_metrics(self)
+
+
+def _validate_batch_load(config: Config) -> Config:
+    """Reject the settings a batch run cannot honor.
+
+    The Batch API takes completion, chat and embeddings lines, and it answers each line with a whole
+    response, so a batch run has no endpoint for the other API types and nothing to stream. Every line
+    names the run's one model, so no LoRA traffic split applies, and the mock and ollama server types have no Batch API.
+    Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
+    """
+    if config.load.type != LoadType.BATCH:
+        return config
+    if config.api.type not in _BATCH_API_TYPES:
+        raise ValueError(
+            f"load.type 'batch' does not support api.type '{config.api.type.value}': "
+            "the Batch API takes completion, chat and embeddings requests"
+        )
+    if config.api.streaming:
+        raise ValueError("load.type 'batch' needs api.streaming false: a batch returns each response whole")
+    if config.load.lora_traffic_split:
+        raise ValueError("load.lora_traffic_split is not supported with load.type 'batch'")
+    # Refused here rather than when the run starts, after the tokenizer and the data have loaded.
+    if config.server is not None and config.server.type in (ModelServerType.MOCK, ModelServerType.OLLAMA):
+        raise ValueError(
+            f"load.type 'batch' needs an OpenAI-compatible server.type (vllm, sglang or tgi), not {config.server.type.value}"
+        )
+    return config
+
+
+def _validate_ollama_metrics(config: Config) -> Config:
+    """Reject metrics.type prometheus with server.type ollama.
+
+    Ollama exports no Prometheus metrics, so the run would query nothing and write Prometheus
+    reports holding only defaults. Undecorated for mutation testing, as _validate_batch_load is.
+    """
+    if config.server is None or config.server.type != ModelServerType.OLLAMA:
+        return config
+    if config.metrics is not None and config.metrics.type == MetricsClientType.PROMETHEUS:
+        raise ValueError("metrics.type 'prometheus' is not supported with server.type 'ollama': Ollama exports no metrics")
+    return config
+
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     result = base.copy()
@@ -223,6 +361,19 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
                 if path and "{timestamp}" in path:
                     merged_cfg["storage"][storage_type]["path"] = path.replace("{timestamp}", timestamp)
 
+    # A conversation replay stage may omit concurrency_level, but the stages below are
+    # turned into models before Config validates them, and the field is required there.
+    # The helper only rewrites "load", and hands back a copy, so updating with it leaves
+    # the rest of the merged config in place.
+    merged_cfg.update(_default_conversation_replay_concurrency(merged_cfg))
+
+    # The stages below are turned into models before Config validates them, so the count
+    # just copied onto concurrency_level would be reported against that field alone when
+    # data rejects it. Validating data first keeps the error on the field the file sets.
+    data_section = merged_cfg.get("data")
+    if isinstance(data_section, Mapping) and data_section.get("type") == DataGenType.ConversationReplay.value:
+        _DataSection.model_validate({"data": data_section})
+
     # Handle stage type conversion based on load type
     if "load" in merged_cfg and "stages" in merged_cfg["load"] and merged_cfg["load"]["stages"]:
         load_type = merged_cfg["load"].get("type", "constant")
@@ -240,6 +391,9 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
             for stage in stages:
                 trace_session_stages.append(TraceSessionReplayLoadStage(**stage))
             merged_cfg["load"]["stages"] = trace_session_stages
+        elif load_type == "batch":
+            # Convert to BatchLoadStage objects
+            merged_cfg["load"]["stages"] = [BatchLoadStage(**stage) for stage in stages]
         else:
             # Convert to StandardLoadStage objects for constant/poisson/trace_replay
             standard_stages = []

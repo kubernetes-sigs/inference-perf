@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from itertools import islice
 from unittest.mock import MagicMock
 import pytest
 
 from inference_perf.datagen.synthetic.shared_prefix_datagen import SharedPrefixDataGenerator
 from inference_perf.config import (
     APIConfig,
+    AudioDatagenConfig,
     DataConfig,
     Resolution,
     SharedPrefix,
@@ -47,7 +49,7 @@ def _make_mock_tokenizer(vocab_size: int = 1000) -> MagicMock:
     hf_tok.batch_decode = MagicMock(side_effect=lambda batch, **kw: [f"text_{len(ids)}" for ids in batch])
     mock_tokenizer.get_tokenizer.return_value = hf_tok
 
-    def count_tokens(text: str) -> int:
+    def count_tokens(text: str, add_special_tokens: bool = True) -> int:
         total = 0
         for p in text.split():
             if p.startswith("text_"):
@@ -329,3 +331,44 @@ async def test_shared_prefix_video_jpeg_frames_bytes_stable_across_requests() ->
     assert frames_1 == frames_2
     assert all(u.startswith("data:image/jpeg;base64,") for u in frames_1)
     assert len(frames_1) == 4
+
+
+# SharedPrefixDataGenerator samples system_prompt_len (including 0) plus prefix and payload
+# multimodal counts and insertion_point from expression strings, staying in range and deterministic.
+def test_shared_prefix_multimodal_samples_expression_fields() -> None:
+    prefix_mm = SyntheticMultimodalDatagenConfig(
+        image=ImageDatagenConfig(count="floor(Uniform(1, 3))", insertion_point="Beta(2, 5)"),
+        video=VideoDatagenConfig(count="1", insertion_point="Uniform(0.1, 0.9)"),
+    )
+    payload_mm = SyntheticMultimodalDatagenConfig(
+        audio=AudioDatagenConfig(count="Min(1 + Poisson(1), 3)", insertion_point="Min(Max(Normal(0.5, 0.1), 0), 1)"),
+    )
+    data_config = DataConfig(
+        type=DataGenType.SharedPrefix,
+        multimodal=payload_mm,
+        shared_prefix=SharedPrefix(
+            num_groups=2,
+            num_prompts_per_group=2,
+            system_prompt_len="0",
+            question_len="floor(Uniform(5, 10))",
+            output_len="floor(Uniform(4, 8))",
+            multimodal=prefix_mm,
+            seed=23,
+        ),
+    )
+    gen1 = SharedPrefixDataGenerator(APIConfig(type=APIType.Chat), data_config, _make_mock_tokenizer())
+    gen2 = SharedPrefixDataGenerator(APIConfig(type=APIType.Chat), data_config, _make_mock_tokenizer())
+    assert gen1.system_prompt_lens_per_group == [0, 0]
+    assert gen1.question_len_list_per_group == gen2.question_len_list_per_group
+
+    for lazy in islice(gen1.get_data(), 4):
+        assert isinstance(lazy, LazyLoadInferenceAPIData)
+        item = gen1.load_lazy_data(lazy)
+        assert isinstance(item, ChatCompletionAPIData)
+        assert item.prefix_multimodal_spec is not None
+        assert 1 <= len(item.prefix_multimodal_spec.images) <= 2
+        assert len(item.prefix_multimodal_spec.videos) == 1
+        assert all(0.0 <= img.insertion_point <= 1.0 for img in item.prefix_multimodal_spec.images)
+        assert item.multimodal_spec is not None
+        assert 1 <= len(item.multimodal_spec.audios) <= 3
+        assert all(0.0 <= aud.insertion_point <= 1.0 for aud in item.multimodal_spec.audios)

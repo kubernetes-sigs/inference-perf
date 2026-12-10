@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientResponse
+from pydantic import ValidationError
 
 from inference_perf.apis import UnaryResponseMetrics
 from inference_perf.apis import chat as chat_module
@@ -66,6 +67,12 @@ class _FakeStreamingResponse:
 
         content.iter_any = iter_any
         return content
+
+
+# _FakeStreamingResponse(chunks) typed as the ClientResponse that process_response takes.
+# The SSE parser only reads status, headers and content.iter_any(), which yields the chunks.
+def _streaming_response(chunks: List[bytes]) -> ClientResponse:
+    return cast(ClientResponse, _FakeStreamingResponse(chunks))
 
 
 @pytest.mark.asyncio
@@ -175,7 +182,7 @@ async def test_process_response_streaming_uses_server_prompt_tokens() -> None:
         b'data: {"choices": [], "usage": {"prompt_tokens": 17, "completion_tokens": 1}}\n\n'
         b"data: [DONE]\n\n"
     )
-    response = cast(ClientResponse, _FakeStreamingResponse([sse]))
+    response = _streaming_response([sse])
 
     info = await data.process_response(response, _make_config(streaming=True), tokenizer)
 
@@ -215,7 +222,7 @@ async def test_process_response_non_streaming_no_choices_no_usage_raises() -> No
 async def test_process_response_streaming_no_content_no_usage_raises() -> None:
     data = ChatCompletionAPIData(messages=[ChatMessage(role="user", content="hi")])
     sse = b'data: {"choices": [{"delta": {"role": "assistant"}}]}\n\ndata: [DONE]\n\n'
-    response = cast(ClientResponse, _FakeStreamingResponse([sse]))
+    response = _streaming_response([sse])
 
     with pytest.raises(EmptyResponseError) as exc_info:
         await data.process_response(response, _make_config(streaming=True), _make_tokenizer())
@@ -236,9 +243,7 @@ async def test_process_response_streaming_content_only_no_usage_is_a_completion(
     data = ChatCompletionAPIData(messages=[ChatMessage(role="user", content="hi")])
     sse = b'data: {"choices": [{"delta": {"content": "a b"}}]}\n\ndata: [DONE]\n\n'
 
-    info = await data.process_response(
-        cast(ClientResponse, _FakeStreamingResponse([sse])), _make_config(streaming=True), _word_tokenizer()
-    )
+    info = await data.process_response(_streaming_response([sse]), _make_config(streaming=True), _word_tokenizer())
 
     assert info.response_metrics is not None
     assert info.response_metrics.output_tokens == 2
@@ -251,9 +256,7 @@ async def test_process_response_streaming_reasoning_only_no_usage_is_a_completio
     data = ChatCompletionAPIData(messages=[ChatMessage(role="user", content="hi")])
     sse = b'data: {"choices": [{"delta": {"reasoning": "a b"}}]}\n\ndata: [DONE]\n\n'
 
-    info = await data.process_response(
-        cast(ClientResponse, _FakeStreamingResponse([sse])), _make_config(streaming=True), _word_tokenizer()
-    )
+    info = await data.process_response(_streaming_response([sse]), _make_config(streaming=True), _word_tokenizer())
 
     assert info.response_metrics is not None
     assert info.response_metrics.output_tokens == 2
@@ -270,9 +273,7 @@ async def test_process_response_streaming_usage_only_is_a_completion() -> None:
         b"data: [DONE]\n\n"
     )
 
-    info = await data.process_response(
-        cast(ClientResponse, _FakeStreamingResponse([sse])), _make_config(streaming=True), _word_tokenizer()
-    )
+    info = await data.process_response(_streaming_response([sse]), _make_config(streaming=True), _word_tokenizer())
 
     assert info.response_metrics is not None
     assert info.response_metrics.output_tokens == 0
@@ -306,9 +307,7 @@ async def test_process_response_streaming_tool_calls_only_no_usage_is_a_completi
         b"data: [DONE]\n\n"
     )
 
-    info = await data.process_response(
-        cast(ClientResponse, _FakeStreamingResponse([sse])), _make_config(streaming=True), _word_tokenizer()
-    )
+    info = await data.process_response(_streaming_response([sse]), _make_config(streaming=True), _word_tokenizer())
 
     assert info.response_metrics is not None
     assert info.response_metrics.output_tokens > 0
@@ -557,3 +556,110 @@ async def test_materialize_pre_encoded_image_webp_mime() -> None:
     payload = await data.to_request_body(effective_model_name="gpt-vlm", max_tokens=10, ignore_eos=False, streaming=False)
     image_blocks = [c for c in payload["messages"][0]["content"] if c.get("type") == "image_url"]
     assert image_blocks[0]["image_url"]["url"].startswith("data:image/webp;base64,")
+
+
+# Unary chat bodies that are not a completion even though usage is present: a choice with
+# no message, a string message, a list content, choices as a dict, usage as a list. Each
+# must raise ValidationError. On main the first one was a zero-token success.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"choices": [{"index": 0, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3}},
+        {"choices": [{"message": "hello"}], "usage": {"prompt_tokens": 3}},
+        {"choices": [{"message": {"content": ["hello"]}}], "usage": {"prompt_tokens": 3}},
+        {"choices": {"message": {"content": "hello"}}, "usage": {"prompt_tokens": 3}},
+        {"choices": [{"message": {"content": "hello"}}], "usage": [3]},
+    ],
+)
+async def test_process_response_non_streaming_malformed_body_raises_validation_error(body: dict[str, object]) -> None:
+    data = ChatCompletionAPIData(messages=[ChatMessage(role="user", content="hi")])
+    response = MagicMock()
+    response.json = AsyncMock(return_value=body)
+
+    with pytest.raises(ValidationError):
+        await data.process_response(response, _make_config(streaming=False), _make_tokenizer())
+
+
+# Unary chat bodies shaped the way TGI, vLLM, SGLang and gateways send them, all with
+# content "hello there" (2 tokens): finish_reason stop_sequence, abort, repetition and null, a
+# metadata dict with a non-string value, a custom service_tier, and no id/object/created/
+# model/index/total_tokens anywhere. Each is a success and usage comes back unchanged.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "choice_extra, body_extra",
+    [
+        ({"finish_reason": "stop_sequence"}, {}),
+        ({"finish_reason": "abort"}, {}),
+        ({"finish_reason": "repetition"}, {}),
+        ({"finish_reason": None}, {}),
+        ({"finish_reason": "stop"}, {"metadata": {"weight_version": 3}}),
+        ({"finish_reason": "stop"}, {"service_tier": "premium"}),
+        ({}, {}),
+    ],
+)
+async def test_process_response_non_streaming_accepts_engine_specific_fields(
+    choice_extra: dict[str, object], body_extra: dict[str, object]
+) -> None:
+    data = ChatCompletionAPIData(messages=[ChatMessage(role="user", content="hi")])
+    usage = {"prompt_tokens": 42, "completion_tokens": None}
+    body = {
+        "choices": [{"message": {"role": "assistant", "content": "hello there"}, **choice_extra}],
+        "usage": usage,
+        **body_extra,
+    }
+    response = MagicMock()
+    response.json = AsyncMock(return_value=body)
+
+    info = await data.process_response(response, _make_config(streaming=False), _make_tokenizer())
+
+    assert isinstance(info.response_metrics, UnaryResponseMetrics)
+    assert info.response_metrics.output_tokens == 2
+    assert info.response_metrics.server_usage == {"prompt_tokens": 42, "completion_tokens": None}
+
+
+# Unary chat body whose choice finished with "tool_calls" and streamed chat whose
+# last delta frame carries finish_reason "length": each must land verbatim on
+# response_metrics.finish_reason ("tool_calls" and "length" respectively).
+@pytest.mark.asyncio
+async def test_process_response_records_finish_reason_unary_and_streaming() -> None:
+    data = ChatCompletionAPIData(messages=[ChatMessage(role="user", content="hi")])
+    tokenizer = _make_tokenizer()
+
+    response = MagicMock()
+    response.json = AsyncMock(
+        return_value={
+            "choices": [{"message": {"content": "calling"}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+    )
+    info = await data.process_response(response, _make_config(streaming=False), tokenizer)
+    assert info.response_metrics is not None
+    assert info.response_metrics.finish_reason == "tool_calls"
+
+    sse = (
+        b'data: {"choices": [{"delta": {"content": "hello"}, "finish_reason": null}]}\n\n'
+        b'data: {"choices": [{"delta": {}, "finish_reason": "length"}]}\n\n'
+        b'data: {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    info = await data.process_response(_streaming_response([sse]), _make_config(streaming=True), tokenizer)
+    assert info.response_metrics is not None
+    assert info.response_metrics.finish_reason == "length"
+
+
+# Default wire-payload readers on InferenceAPIData: integer max_tokens and bool
+# ignore_eos are returned as-is; bool max_tokens, string ignore_eos, and missing
+# keys return None.
+def test_requested_budget_and_ignore_eos_readers() -> None:
+    data = ChatCompletionAPIData(messages=[ChatMessage(role="user", content="hi")])
+
+    assert data.requested_max_tokens({"max_tokens": 64}) == 64
+    assert data.requested_max_tokens({"max_tokens": True}) is None
+    assert data.requested_max_tokens({"max_tokens": "64"}) is None
+    assert data.requested_max_tokens({}) is None
+
+    assert data.requested_ignore_eos({"ignore_eos": True}) is True
+    assert data.requested_ignore_eos({"ignore_eos": False}) is False
+    assert data.requested_ignore_eos({"ignore_eos": 1}) is None
+    assert data.requested_ignore_eos({}) is None

@@ -22,6 +22,7 @@ defined on ``Config`` itself.
 
 import os
 import tempfile
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -36,7 +37,7 @@ from inference_perf.config import (
     deep_merge,
     read_config,
 )
-from inference_perf.config.loadgen import TraceSessionReplayLoadStage
+from inference_perf.config.loadgen import BatchLoadStage, ConcurrentLoadStage, StandardLoadStage, TraceSessionReplayLoadStage
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
@@ -293,6 +294,144 @@ def test_duration_stage_allows_unlimited_concurrency_for_weka_replay() -> None:
     assert config.data.weka_trace_replay is not None
 
 
+# --- sglang_generate and LoRA ---------------------------------------------
+
+_LORA_SPLIT = {"lora_traffic_split": [{"name": "adapter-a", "split": 1.0}]}
+
+
+# api.type sglang_generate with a LoRA traffic split -> rejected: /generate would serve the base model.
+def test_sglang_generate_rejects_lora_traffic_split() -> None:
+    with pytest.raises(ValueError, match="lora_traffic_split is not supported with api.type 'sglang_generate'"):
+        Config.model_validate({"api": {"type": "sglang_generate"}, "load": _LORA_SPLIT})
+
+
+# api.type completion with the same split -> accepted, as before.
+def test_lora_traffic_split_accepted_for_completion() -> None:
+    config = Config.model_validate({"api": {"type": "completion"}, "load": _LORA_SPLIT})
+    assert config.load.lora_traffic_split is not None
+
+
+# api.type sglang_generate with no split -> accepted.
+def test_sglang_generate_accepted_without_lora_traffic_split() -> None:
+    config = Config.model_validate({"api": {"type": "sglang_generate"}})
+    assert config.load.lora_traffic_split is None
+
+
+# --- batch load type -----------------------------------------------------
+
+# One batch stage of one job of 2 records.
+_BATCH_LOAD = {"type": "batch", "stages": [{"batches": [{"batch_size": 2}]}]}
+
+
+# A config file with load.type batch and one stage of jobs of 3 (30m window) and 2 records, read the way the CLI
+# reads it -> the stage is a BatchLoadStage with those jobs, not a constant-rate stage missing rate and duration.
+def test_read_config_reads_batch_stages(tmp_path: Path) -> None:
+    config_file = tmp_path / "batch.yml"
+    config_file.write_text(
+        yaml.safe_dump(
+            {
+                "load": {
+                    "type": "batch",
+                    "stages": [{"batches": [{"batch_size": 3, "completion_window": "30m"}, {"batch_size": 2}]}],
+                }
+            }
+        )
+    )
+
+    config = read_config(str(config_file))
+
+    (stage,) = config.load.stages
+    assert isinstance(stage, BatchLoadStage)
+    assert [(job.batch_size, job.completion_window) for job in stage.batches] == [(3, "30m"), (2, "24h")]
+
+
+# load.type batch with api.type completion, chat or embeddings (each has a Batch API endpoint) -> accepted.
+@pytest.mark.parametrize("api_type", ["completion", "chat", "embeddings"])
+def test_batch_load_accepts_api_types_with_a_batch_endpoint(api_type: str) -> None:
+    config = Config.model_validate({"api": {"type": api_type}, "load": _BATCH_LOAD})
+    assert config.load.type == LoadType.BATCH
+
+
+# load.type batch with api.type rerank, anthropic_messages or sglang_generate -> rejected, naming the api.type:
+# the Batch API has no endpoint for them.
+@pytest.mark.parametrize("api_type", ["rerank", "anthropic_messages", "sglang_generate"])
+def test_batch_load_rejects_api_types_without_a_batch_endpoint(api_type: str) -> None:
+    with pytest.raises(ValueError, match=f"load.type 'batch' does not support api.type '{api_type}'"):
+        Config.model_validate({"api": {"type": api_type}, "load": _BATCH_LOAD})
+
+
+# load.type batch with api.streaming true -> rejected: a batch returns whole responses, so nothing would stream.
+def test_batch_load_rejects_streaming() -> None:
+    with pytest.raises(ValueError, match="load.type 'batch' needs api.streaming false"):
+        Config.model_validate({"api": {"type": "chat", "streaming": True}, "load": _BATCH_LOAD})
+
+
+# load.type batch with server.type mock -> rejected when the config loads, before the tokenizer and the data do:
+# the mock server type has no Batch API.
+def test_batch_load_rejects_the_mock_server_type() -> None:
+    with pytest.raises(ValueError, match="load.type 'batch' needs an OpenAI-compatible server.type"):
+        Config.model_validate({"server": {"type": "mock", "base_url": "http://localhost:8000"}, "load": _BATCH_LOAD})
+
+
+# load.type batch with server.type ollama and api.type completion -> rejected naming ollama: Ollama has no Batch API.
+def test_batch_load_rejects_the_ollama_server_type() -> None:
+    with pytest.raises(ValueError, match="needs an OpenAI-compatible server.type .*, not ollama"):
+        Config.model_validate(
+            {
+                "api": {"type": "completion"},
+                "server": {"type": "ollama", "base_url": "http://localhost:11434"},
+                "load": _BATCH_LOAD,
+            }
+        )
+
+
+# load.type batch with server.type vllm -> accepted.
+def test_batch_load_accepts_an_openai_compatible_server_type() -> None:
+    config = Config.model_validate({"server": {"type": "vllm", "base_url": "http://localhost:8000"}, "load": _BATCH_LOAD})
+    assert config.server is not None
+
+
+# load.type batch with a LoRA traffic split of adapter-a at 1.0 -> rejected: every line of a batch names the
+# run's one model.
+def test_batch_load_rejects_lora_traffic_split() -> None:
+    with pytest.raises(ValueError, match="load.lora_traffic_split is not supported with load.type 'batch'"):
+        Config.model_validate({"api": {"type": "completion"}, "load": {**_BATCH_LOAD, **_LORA_SPLIT}})
+
+
+# --- server.type ollama with Prometheus metrics ----------------------------
+
+_PROMETHEUS_METRICS = {"type": "prometheus", "prometheus": {"url": "http://localhost:9090"}}
+
+
+# server.type ollama with metrics.type prometheus -> rejected: Ollama exports no metrics to query.
+def test_ollama_rejects_prometheus_metrics() -> None:
+    with pytest.raises(ValueError, match="metrics.type 'prometheus' is not supported with server.type 'ollama'"):
+        Config.model_validate(
+            {"server": {"type": "ollama", "base_url": "http://localhost:11434"}, "metrics": _PROMETHEUS_METRICS}
+        )
+
+
+# server.type vllm with the same metrics -> accepted.
+def test_prometheus_metrics_accepted_for_vllm() -> None:
+    config = Config.model_validate(
+        {"server": {"type": "vllm", "base_url": "http://localhost:8000"}, "metrics": _PROMETHEUS_METRICS}
+    )
+    assert config.metrics is not None
+
+
+# server.type ollama with no metrics section, or metrics.type default -> accepted.
+@pytest.mark.parametrize("metrics", [None, {"type": "default"}])
+def test_ollama_accepted_without_prometheus_metrics(metrics: object) -> None:
+    config = Config.model_validate({"server": {"type": "ollama", "base_url": "http://localhost:11434"}, "metrics": metrics})
+    assert config.server is not None
+
+
+# No server section with metrics.type prometheus -> accepted: the rule is about Ollama alone.
+def test_prometheus_metrics_accepted_without_a_server() -> None:
+    config = Config.model_validate({"metrics": _PROMETHEUS_METRICS})
+    assert config.metrics is not None
+
+
 # --- conversation replay load-type and concurrency validation ------------
 
 
@@ -335,3 +474,280 @@ def test_conversation_replay_accepts_concurrency_at_or_below_conversation_count(
 
     assert config.data.type == DataGenType.ConversationReplay
     assert config.load.type == LoadType.CONCURRENT
+
+
+# --- conversation replay concurrency default ------------------------------
+#
+# `concurrency_level` is required on every concurrent stage, but conversation replay has
+# a pool size in `data.conversation_replay.num_conversations` that a stage can be sized
+# from, so leaving it out means "run the whole pool". These tests pin that default to
+# conversation replay alone.
+
+
+# Builds the smallest conversation replay config: `num_conversations` blueprints and the
+# given concurrent stages, with no other settings.
+def _conversation_replay_config(
+    stages: list[dict[str, object]], num_conversations: int | float | str = 4
+) -> dict[str, object]:
+    return {
+        "data": {"type": "conversation_replay", "conversation_replay": {"num_conversations": num_conversations}},
+        "load": {"type": "concurrent", "stages": stages},
+    }
+
+
+# An omitted concurrency_level on a conversation replay stage resolves to the pool size:
+# num_conversations 4 with one bare stage {num_requests: 10} yields concurrency_level 4.
+def test_conversation_replay_omitted_concurrency_defaults_to_num_conversations() -> None:
+    config = Config.model_validate(_conversation_replay_config([{"num_requests": 10}]))
+
+    stage = config.load.stages[0]
+    assert isinstance(stage, ConcurrentLoadStage)
+    assert stage.concurrency_level == 4
+
+
+# An explicit value is never replaced by the default: a stage of 2 out of 4 conversations
+# keeps concurrency_level 2, and a sibling that omits it still gets 4.
+def test_conversation_replay_explicit_concurrency_is_kept() -> None:
+    config = Config.model_validate(_conversation_replay_config([{"num_requests": 10, "concurrency_level": 2}]))
+    defaulted = Config.model_validate(
+        _conversation_replay_config([{"num_requests": 10, "concurrency_level": 2}, {"num_requests": 10}])
+    )
+
+    explicit_stage = config.load.stages[0]
+    assert isinstance(explicit_stage, ConcurrentLoadStage)
+    assert explicit_stage.concurrency_level == 2
+    sibling_stage = defaulted.load.stages[1]
+    assert isinstance(sibling_stage, ConcurrentLoadStage)
+    assert sibling_stage.concurrency_level == 4
+
+
+# The default is conversation replay only: with any other data generator an omitted
+# concurrency_level is still a validation error naming the missing field.
+def test_non_conversation_replay_still_requires_concurrency() -> None:
+    with pytest.raises(ValueError, match="concurrency_level"):
+        Config.model_validate({"data": {"type": "mock"}, "load": {"type": "concurrent", "stages": [{"num_requests": 10}]}})
+
+
+# Guard: the unchanged path still accepts an explicit concurrency_level, so the test above
+# fails because the field is required rather than because plain concurrent load broke.
+def test_non_conversation_replay_explicit_concurrency_still_loads() -> None:
+    config = Config.model_validate(
+        {"data": {"type": "mock"}, "load": {"type": "concurrent", "stages": [{"num_requests": 10, "concurrency_level": 3}]}}
+    )
+
+    stage = config.load.stages[0]
+    assert isinstance(stage, ConcurrentLoadStage)
+    assert stage.concurrency_level == 3
+
+
+# Defaulting fills gaps, it does not relax the ceiling: with one stage defaulted and a
+# sibling asking for 5 of 4 conversations, the num_conversations check still fires.
+def test_conversation_replay_still_rejects_concurrency_above_num_conversations() -> None:
+    with pytest.raises(ValueError, match=r"concurrency_level \(5\) cannot exceed.*num_conversations \(4\)"):
+        Config.model_validate(
+            _conversation_replay_config([{"num_requests": 10}, {"num_requests": 10, "concurrency_level": 5}])
+        )
+
+
+# read_config turns stages into models before Config validates them, so the default has to
+# be filled in there too: a YAML file with a bare stage loads and ends up at 7.
+def test_read_config_defaults_conversation_replay_concurrency() -> None:
+    config_content = _conversation_replay_config([{"num_requests": 10}], num_conversations=7)
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump(config_content, tmp)
+        tmp_path = tmp.name
+    try:
+        config = read_config(tmp_path)
+    finally:
+        os.remove(tmp_path)
+
+    stage = config.load.stages[0]
+    assert isinstance(stage, ConcurrentLoadStage)
+    assert stage.concurrency_level == 7
+
+
+# Writes a conversation replay config to a temporary YAML file and returns the path; the
+# caller removes it.
+def _write_conversation_replay_config(stages: list[dict[str, object]], num_conversations: int | float | str) -> str:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump(_conversation_replay_config(stages, num_conversations), tmp)
+        return tmp.name
+
+
+# read_config builds the stage models before Config validates anything, so a fractional count
+# has to be reported against the field the file sets: num_conversations 4.7 names
+# data.conversation_replay.num_conversations rather than only the copied concurrency_level.
+def test_read_config_reports_a_fractional_num_conversations_by_its_data_field() -> None:
+    path = _write_conversation_replay_config([{"num_requests": 10}], 4.7)
+    try:
+        with pytest.raises(ValueError, match=r"data\.conversation_replay\.num_conversations"):
+            read_config(path)
+    finally:
+        os.remove(path)
+
+
+# A zero count is rejected by num_conversations and by the stage size copied from it, so the
+# error has to name the field the file writes instead of the stage field it was copied to.
+def test_read_config_reports_a_zero_num_conversations_by_its_data_field() -> None:
+    path = _write_conversation_replay_config([{"num_requests": 10}], 0)
+    try:
+        with pytest.raises(ValueError, match=r"data\.conversation_replay\.num_conversations"):
+            read_config(path)
+    finally:
+        os.remove(path)
+
+
+# A quoted count reaches the stage as written and the field coerces it, so num_conversations
+# "4" sizes the stage at 4 rather than at the field's own default, which the ceiling check
+# would then reject against the real count.
+def test_conversation_replay_default_follows_a_quoted_num_conversations() -> None:
+    config = Config.model_validate(_conversation_replay_config([{"num_requests": 10}], num_conversations="4"))
+
+    stage = config.load.stages[0]
+    assert isinstance(stage, ConcurrentLoadStage)
+    assert stage.concurrency_level == 4
+
+
+# A fractional count is rejected with an error that names the field the user wrote, not a
+# rounded stage size: the message points at data.conversation_replay.num_conversations.
+def test_conversation_replay_fractional_num_conversations_is_rejected_by_data() -> None:
+    with pytest.raises(ValueError, match=r"data\.conversation_replay\.num_conversations"):
+        Config.model_validate(_conversation_replay_config([{"num_requests": 10}], num_conversations=4.7))
+
+
+# The same for a count that is not a number at all: the error names
+# data.conversation_replay.num_conversations, so the stage default never hides it.
+def test_conversation_replay_non_integer_num_conversations_is_reported_by_data() -> None:
+    with pytest.raises(ValueError, match=r"data\.conversation_replay\.num_conversations"):
+        Config.model_validate(_conversation_replay_config([{"num_requests": 10}], num_conversations="four"))
+
+
+# A missing conversation_replay block keeps the specific message instead of a stage error:
+# the stage is filled in with the field's own default, so the data validator runs and
+# reports that data.conversation_replay is what is missing.
+def test_conversation_replay_without_the_block_keeps_the_specific_error() -> None:
+    with pytest.raises(ValueError, match=r"data\.conversation_replay is required when data\.type is 'conversation_replay'"):
+        Config.model_validate(
+            {"data": {"type": "conversation_replay"}, "load": {"type": "concurrent", "stages": [{"num_requests": 10}]}}
+        )
+
+
+# An empty conversation_replay block is valid, so the stage follows the field's own default
+# and the two agree: an empty block still yields concurrency_level == num_conversations.
+def test_conversation_replay_default_follows_the_num_conversations_field_default() -> None:
+    config = Config.model_validate(
+        {
+            "data": {"type": "conversation_replay", "conversation_replay": {}},
+            "load": {"type": "concurrent", "stages": [{"num_requests": 10}]},
+        }
+    )
+
+    stage = config.load.stages[0]
+    conversation_config = config.data.conversation_replay
+    assert isinstance(stage, ConcurrentLoadStage)
+    assert conversation_config is not None
+    assert stage.concurrency_level == conversation_config.num_conversations
+
+
+# A validated config is dumped with concurrency_level already on every stage, in JSON mode
+# ("concurrent") and in python mode (LoadType.CONCURRENT), so reloading either dump leaves
+# the resolved size alone instead of needing the null-safe rewrite to run again.
+def test_conversation_replay_default_survives_a_round_trip() -> None:
+    config = Config.model_validate(_conversation_replay_config([{"num_requests": 10}]))
+
+    for reloaded in (Config.model_validate(config.model_dump(mode="json")), Config.model_validate(config.model_dump())):
+        stage = reloaded.load.stages[0]
+        assert isinstance(stage, ConcurrentLoadStage)
+        assert stage.concurrency_level == 4
+
+
+# A YAML file whose stage sets stop_condition 't >= 30' instead of duration loads through read_config; the stage's effective_duration is 30.0.
+def test_read_config_stop_condition_stage() -> None:
+    config_content = {
+        "data": {"type": "mock"},
+        "load": {"type": "constant", "stages": [{"rate": 2, "stop_condition": "t >= 30"}]},
+    }
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump(config_content, tmp)
+        tmp_path = tmp.name
+    try:
+        config = read_config(tmp_path)
+        stage = config.load.stages[0]
+        assert isinstance(stage, StandardLoadStage)
+        assert stage.duration is None
+        assert stage.stop_condition == "t >= 30"
+        assert stage.effective_duration == 30.0
+    finally:
+        os.remove(tmp_path)
+
+
+# A YAML stage whose stop_condition is the object form {condition: '(t >= 300) |
+# (quantile_over_time(0.99, ttft[30s]) > 2)', hold: 2} loads through read_config with that hold; effective_duration
+# is the 300s deadline.
+def test_read_config_stop_condition_object_form() -> None:
+    config_content = {
+        "data": {"type": "mock"},
+        "load": {
+            "type": "constant",
+            "stages": [
+                {
+                    "rate": 2,
+                    "stop_condition": {"condition": "(t >= 300) | (quantile_over_time(0.99, ttft[30s]) > 2)", "hold": 2},
+                }
+            ],
+        },
+    }
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump(config_content, tmp)
+        tmp_path = tmp.name
+    try:
+        config = read_config(tmp_path)
+        stage = config.load.stages[0]
+        assert isinstance(stage, StandardLoadStage)
+        assert stage.stop_settings.condition == "(t >= 300) | (quantile_over_time(0.99, ttft[30s]) > 2)"
+        assert stage.stop_settings.hold == 2
+        assert stage.effective_duration == 300.0
+    finally:
+        os.remove(tmp_path)
+
+
+# Config with both string and object stop_condition round-trips through pickle and model_dump(mode="json") ->
+# model_validate without failing on cached SymPy Predicate internals.
+def test_stop_condition_config_pickles_and_json_round_trips() -> None:
+    import pickle
+
+    from inference_perf.config import LoadConfig, LoadType, StopConditionConfig
+
+    cfg = Config(
+        load=LoadConfig(
+            type=LoadType.CONSTANT,
+            stages=[
+                StandardLoadStage(rate=2, stop_condition="t >= 30"),
+                StandardLoadStage(rate=5, stop_condition=StopConditionConfig(condition="(t >= 60) | (errors >= 3)", hold=2)),
+            ],
+        )
+    )
+    restored_pickle = pickle.loads(pickle.dumps(cfg))
+    assert isinstance(restored_pickle, Config)
+    p0, p1 = restored_pickle.load.stages
+    assert isinstance(p0, StandardLoadStage) and isinstance(p1, StandardLoadStage)
+    assert p0.effective_duration == 30.0
+    assert p1.stop_settings.hold == 2
+
+    dumped = cfg.model_dump(mode="json")
+    restored_json = Config.model_validate(dumped)
+    j0, j1 = restored_json.load.stages
+    assert isinstance(j0, StandardLoadStage) and isinstance(j1, StandardLoadStage)
+    assert j0.stop_condition == "t >= 30"
+    assert j1.stop_settings == StopConditionConfig(condition="(t >= 60) | (errors >= 3)", hold=2)
+
+
+# An otel_trace_replay stage bounded by stop_condition '(t >= 1800) | (errors >= 10)' cycles its corpus the way a
+# duration stage does, so it gets the same checks: duplicate_sessions_target and concurrent_sessions 0 with no
+# session_rate are both rejected.
+def test_stop_condition_stage_gets_the_corpus_cycling_checks() -> None:
+    stage = {"concurrent_sessions": 4, "stop_condition": "(t >= 1800) | (errors >= 10)"}
+    with pytest.raises(ValueError, match="duplicate_sessions_target cannot be combined with"):
+        Config.model_validate(_replay_config({"duplicate_sessions_target": 100}, stage))
+    with pytest.raises(ValueError, match="concurrent_sessions: 0 cannot be combined with"):
+        Config.model_validate(_replay_config({}, {**stage, "concurrent_sessions": 0}))

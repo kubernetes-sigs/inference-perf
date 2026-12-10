@@ -82,12 +82,19 @@ class _FakeStreamingResponse:
         return content
 
 
-def _make_streaming_response(deltas: List[Dict[str, Any]], usage: Optional[Dict[str, Any]] = None) -> ClientResponse:
+def _make_streaming_response(
+    deltas: List[Dict[str, Any]],
+    usage: Optional[Dict[str, Any]] = None,
+    finish_reason: Optional[str] = None,
+) -> ClientResponse:
     import json
 
     parts: List[bytes] = []
-    for delta in deltas:
-        chunk = json.dumps({"choices": [{"delta": delta}]})
+    for i, delta in enumerate(deltas):
+        choice: Dict[str, object] = {"delta": delta}
+        if finish_reason is not None and i == len(deltas) - 1:
+            choice["finish_reason"] = finish_reason
+        chunk = json.dumps({"choices": [choice]})
         parts.append(f"data: {chunk}\n\n".encode())
     if usage is not None:
         usage_chunk = json.dumps({"choices": [], "usage": usage})
@@ -174,3 +181,30 @@ class TestStreamingServerUsage:
         info = await api_data.process_response(response, _make_config(streaming=True), _make_tokenizer())
 
         assert info.request_metrics.text.input_tokens == 1
+
+
+# Unary and streamed replay chat responses carrying finish_reason "stop" and
+# "length": each must land verbatim on info.response_metrics.finish_reason.
+@pytest.mark.asyncio
+async def test_session_chat_records_finish_reason_unary_and_streaming() -> None:
+    unary_data = _make_session_api_data()
+    unary_resp = MagicMock()
+    unary_resp.json = AsyncMock(
+        return_value={
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }
+    )
+    unary_info = await unary_data.process_response(unary_resp, _make_config(streaming=False), _make_tokenizer())
+    assert unary_info.response_metrics is not None
+    assert unary_info.response_metrics.finish_reason == "stop"
+
+    stream_data = _make_session_api_data()
+    stream_resp = _make_streaming_response(
+        deltas=[{"content": "hi"}],
+        usage={"prompt_tokens": 2, "completion_tokens": 1},
+        finish_reason="length",
+    )
+    stream_info = await stream_data.process_response(stream_resp, _make_config(streaming=True), _make_tokenizer())
+    assert stream_info.response_metrics is not None
+    assert stream_info.response_metrics.finish_reason == "length"

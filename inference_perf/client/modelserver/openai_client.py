@@ -14,7 +14,14 @@
 
 from abc import abstractmethod
 from inference_perf.metrics.request_collector import RequestMetricCollector
-from inference_perf.config import APIConfig, APIType, CustomTokenizerConfig, MultiLoRAConfig
+from inference_perf.config import (
+    APIConfig,
+    APIType,
+    AsyncPollingConfig,
+    CustomTokenizerConfig,
+    MultiLoRAConfig,
+    WaitFor,
+)
 from inference_perf.apis import (
     InferenceAPIData,
     InferenceInfo,
@@ -26,22 +33,25 @@ from inference_perf.apis.anthropic_messages import ANTHROPIC_VERSION, parse_anth
 from inference_perf.apis.response_errors import InvalidResponseError
 from inference_perf.apis.base import is_stage_teardown_cancelled, stage_teardown_cancelled_error
 from inference_perf.apis.streaming_parser import StreamInterruptedError
-from inference_perf.apis.tool_schema import clean_request_tool_schemas
+from inference_perf.apis.request_body import build_request_body
+from inference_perf.client.batch.client import BatchClient
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.utils import CustomTokenizer
 from .base import ModelServerClient, ModelServerClientSession
 from .metrics import Metric, BaseMetrics
 from .otel_instrumentation import get_otel_instrumentation, summarize_media
-from typing import Iterator, List, Optional, Any, Dict, Tuple
+from typing import Iterator, List, Mapping, Optional, Any, Dict, Tuple
 import aiohttp
 import asyncio
 import random
 from asyncio import sleep
 import json
+import math
 import time
 import logging
 import requests
 import ssl
+import urllib.parse
 
 
 logger = logging.getLogger(__name__)
@@ -95,7 +105,8 @@ class openAIModelServerClient(ModelServerClient):
     # Route that answers 200 once the server can take requests. A profile without one
     # probes _READINESS_FALLBACK_ROUTE instead.
     readiness_route: Optional[str] = None
-    # Budget for the readiness wait. Profiles override it when their boot takes longer.
+    # Budget for the readiness wait. Profiles override it when their boot takes longer,
+    # and server.wait_timeout overrides it for one run.
     readiness_timeout_sec: float = 600.0
 
     def __init__(
@@ -115,6 +126,8 @@ class openAIModelServerClient(ModelServerClient):
         lora_config: Optional[List[MultiLoRAConfig]] = None,
         request_retries: int = 0,
         request_retry_backoff_sec: float = 0.5,
+        wait_for: WaitFor = WaitFor.READY,
+        readiness_timeout_sec: Optional[float] = None,
     ) -> None:
         super().__init__(
             api_config,
@@ -122,6 +135,9 @@ class openAIModelServerClient(ModelServerClient):
             request_retries=request_retries,
             request_retry_backoff_sec=request_retry_backoff_sec,
         )
+        if readiness_timeout_sec is not None:
+            # set on the instance, so the profile's default stays as it is for other clients
+            self.readiness_timeout_sec = readiness_timeout_sec
         self.uri = uri
         self.max_completion_tokens = 30  # default to use when not set at the request level
         self.ignore_eos = ignore_eos
@@ -143,8 +159,16 @@ class openAIModelServerClient(ModelServerClient):
         self.tokenizer_config = tokenizer_config
 
         # Before the /v1/models probe below, so a server still loading its weights is
-        # waited for instead of failing model auto-detection.
-        self.wait_until_ready()
+        # waited for instead of failing model auto-detection. With 'reachable' or 'none'
+        # nothing may be serving yet (a gateway in front of a pool scaled to zero), so the
+        # client asks the server nothing before the run: no model, tokenizer or LoRA lookup.
+        queries_server = wait_for == WaitFor.READY
+        if queries_server:
+            self.wait_until_ready()
+        elif model_name is None:
+            raise ValueError(f"wait_for {wait_for.value} requires model_name: an unset name is read from /v1/models")
+        elif wait_for == WaitFor.REACHABLE:
+            self.wait_until_reachable()
 
         supported_models: Optional[List[dict[str, Any]]] = None
         inferred_entry: Optional[dict[str, Any]] = None
@@ -167,9 +191,9 @@ class openAIModelServerClient(ModelServerClient):
             # Deferred, not probed here: a name that loads its own tokenizer never needs
             # the entry, and probing first would cost every pinned-name run one request
             # (and one timeout against a server that has no /v1/models at all).
-            probe_for_root = not tokenizer_config.pretrained_model_name_or_path
+            probe_for_root = queries_server and not tokenizer_config.pretrained_model_name_or_path
 
-        if self.lora_config is not None:
+        if self.lora_config is not None and queries_server:
             if supported_models is None:
                 supported_models = self.get_supported_models()
             supported_model_names = set()
@@ -179,6 +203,8 @@ class openAIModelServerClient(ModelServerClient):
             for adapter in lora_adapters:
                 if adapter not in supported_model_names:
                     raise ValueError(f"LoRA adapter {adapter} not found in model server's available models")
+        elif self.lora_config is not None:
+            logger.info(f"wait_for {wait_for.value}: LoRA adapter names are not checked against /v1/models")
 
         if tokenizer_config.pretrained_model_name_or_path:
             self.tokenizer = CustomTokenizer(tokenizer_config)
@@ -276,17 +302,18 @@ class openAIModelServerClient(ModelServerClient):
         return []
 
     @abstractmethod
-    def get_prometheus_metric_metadata(self) -> OpenAIMetrics:
+    def get_prometheus_metric_metadata(self) -> BaseMetrics:
         raise NotImplementedError
 
-    def wait_until_ready(self) -> None:
-        """Poll the server's readiness route until it answers 200.
+    def wait_until_reachable(self) -> None:
+        """Poll the server's readiness route until it gives any HTTP response.
 
-        A profile without a readiness route probes ``/v1/models`` instead. A 404 means the
-        route is not served here, so the run carries on without waiting. A 401 or 403 means the
-        credentials are wrong and will not fix themselves, so it raises at once. Any other status
-        and any transport error count as not ready yet, for at most
-        ``readiness_timeout_sec``; the error raised at the deadline names the last one seen.
+        For a server that answers 503 until the run's first requests bring a backend up, such
+        as a gateway in front of a pool scaled to zero. A refused connection, a DNS failure
+        and a connect timeout keep polling, for at most ``readiness_timeout_sec``. A probe
+        that connects and then gets no response in time also counts as reachable: that is a
+        gateway holding the request until a backend exists. The first failed probe is logged
+        at info, the rest at debug.
         """
         route = self.readiness_route if self.readiness_route is not None else _READINESS_FALLBACK_ROUTE
         url = f"{self.uri}{route}"
@@ -295,6 +322,45 @@ class openAIModelServerClient(ModelServerClient):
         timeout = self.readiness_timeout_sec
         deadline = time.monotonic() + timeout
         last_seen = "no response"
+        announced = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Exception(f"Server not reachable: {url} gave no HTTP response within {timeout}s (last: {last_seen})")
+            try:
+                response = requests.get(url, headers=headers, timeout=min(remaining, _READINESS_PROBE_TIMEOUT_SEC), cert=cert)
+                logger.info(f"Server reachable: {url} answered HTTP {response.status_code}")
+                return
+            except requests.ReadTimeout:
+                logger.info(f"Server reachable: {url} accepted the connection and holds the request")
+                return
+            except requests.RequestException as e:
+                last_seen = f"{type(e).__name__}: {e}"
+            if announced:
+                logger.debug(f"Waiting for {url}: {last_seen}")
+            else:
+                logger.info(f"Waiting up to {timeout}s for {url} to give any HTTP response (last: {last_seen})")
+                announced = True
+            time.sleep(min(_READINESS_POLL_INTERVAL_SEC, max(0.0, deadline - time.monotonic())))
+
+    def wait_until_ready(self) -> None:
+        """Poll the server's readiness route until it answers 200.
+
+        A profile without a readiness route probes ``/v1/models`` instead. A 404 means the
+        route is not served here, so the run carries on without waiting. A 401 or 403 means the
+        credentials are wrong and will not fix themselves, so it raises at once. Any other status
+        and any transport error count as not ready yet, for at most
+        ``readiness_timeout_sec``; the first of them is logged at info, the rest at debug, and
+        the error raised at the deadline names the last one seen.
+        """
+        route = self.readiness_route if self.readiness_route is not None else _READINESS_FALLBACK_ROUTE
+        url = f"{self.uri}{route}"
+        headers = _build_request_headers(self.api_config, self.api_key)
+        cert = (self.cert_path, self.key_path) if self.cert_path and self.key_path else None
+        timeout = self.readiness_timeout_sec
+        deadline = time.monotonic() + timeout
+        last_seen = "no response"
+        announced = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -315,7 +381,12 @@ class openAIModelServerClient(ModelServerClient):
                 last_seen = f"HTTP {response.status_code}"
             except requests.RequestException as e:
                 last_seen = f"{type(e).__name__}: {e}"
-            logger.debug(f"Waiting for {url}: {last_seen}")
+            if announced:
+                logger.debug(f"Waiting for {url}: {last_seen}")
+            else:
+                # The first failed probe is logged at info so a wrong base_url shows before the deadline.
+                logger.info(f"Waiting up to {timeout}s for {url} to answer 200 (last: {last_seen})")
+                announced = True
             time.sleep(min(_READINESS_POLL_INTERVAL_SEC, max(0.0, deadline - time.monotonic())))
 
     def get_supported_models(self) -> List[dict[str, Any]]:
@@ -495,9 +566,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
                     tpot = total_decode_time / num_decode_tokens if num_decode_tokens > 0 else 0
                     otel_response_info["time_per_output_token"] = tpot
 
-            # Add finish reason from extra_info if available
-            if "finish_reason" in info.extra_info:
-                otel_response_info["finish_reason"] = info.extra_info["finish_reason"]
+            if inner and inner.finish_reason is not None:
+                otel_response_info["finish_reason"] = inner.finish_reason
 
             # Extract input and output following GenAI semantic conventions
             try:
@@ -629,20 +699,18 @@ class openAIModelServerClientSession(ModelServerClientSession):
     ) -> None:
         # Compute effective model name: use LoRA adapter if provided, otherwise use client's model name
         effective_model_name = lora_adapter if lora_adapter else self.client.model_name
-        payload = await data.to_request_body(
-            effective_model_name=effective_model_name,
+        payload = await build_request_body(
+            data,
+            self.client.api_config,
+            model_name=effective_model_name,
             max_tokens=self.client.max_completion_tokens,
             ignore_eos=self.client.ignore_eos,
             streaming=self.client.api_config.streaming,
         )
 
-        # Opt-in: rewrite tool schemas for servers that reject the recorded ones.
-        if self.client.api_config.clean_tool_schemas:
-            clean_request_tool_schemas(payload, self.client.api_config.type)
-
-        # Add response_format for structured output if configured.
-        if self.client.api_config.type != APIType.AnthropicMessages and self.client.api_config.response_format:
-            payload["response_format"] = self.client.api_config.response_format.to_api_format()
+        # Opt-in: per-chunk token ids give an exact token timeline (#917).
+        if self.client.api_config.return_token_ids:
+            payload["return_token_ids"] = True
 
         headers = _build_request_headers(self.client.api_config, self.client.api_key)
 
@@ -665,6 +733,12 @@ class openAIModelServerClientSession(ModelServerClientSession):
                 headers[session_token_header] = session_token
 
         request_data = json.dumps(payload)
+        # Keep what the wire payload actually asked for (not the client defaults),
+        # so requested-versus-delivered output length and ignore_eos shortfalls are
+        # accurate across APIs that omit ignore_eos (Anthropic), nest parameters
+        # (SGLang /generate), or override ignore_eos per request (trace replay).
+        requested_max_tokens = data.requested_max_tokens(payload)
+        requested_ignore_eos = data.requested_ignore_eos(payload)
 
         # Determine operation name based on API type
         if self.client.api_config.type == APIType.Chat:
@@ -718,6 +792,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
                 # so end-to-end latency, TTFT and the scheduling metrics keep counting the
                 # failed attempt and its backoff -- the workload really did wait for them.
                 attempt_start = time.perf_counter()
+                raw_polling_cfg = getattr(self.client.api_config, "async_polling", None)
+                polling_cfg: Optional[AsyncPollingConfig] = (
+                    raw_polling_cfg if isinstance(raw_polling_cfg, AsyncPollingConfig) else None
+                )
                 response = None
                 info = None
                 error = None
@@ -733,6 +811,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
                             received_token = resp.headers.get(session_token_header)
                             if received_token:
                                 self._session_tokens[session_id] = received_token
+                        enqueue_pending = False
+                        enqueue_body = ""
                         try:
                             if self.client.api_config.streaming and response.status == 200:
                                 info = await data.process_response(
@@ -745,6 +825,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                 # holding it in extra_info for the lifetime of the object causes unbounded
                                 # memory growth when many sessions run concurrently.
                                 response_content = info.extra_info.pop("raw_response", "") if info else ""
+                            elif response.status == 202 and polling_cfg is not None:
+                                enqueue_body = await response.text()
+                                enqueue_pending = True
                             else:
                                 # Read response body once to avoid double-read issue
                                 response_content = await response.text()
@@ -757,7 +840,7 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                         lora_adapter=lora_adapter,
                                     )
 
-                            if response.status != 200:
+                            if not enqueue_pending and response.status != 200:
                                 # Handle HTTP error responses (status != 200).
                                 #
                                 # For OTel trace replay, process_failure() is called to:
@@ -825,6 +908,16 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                 if not response_content:
                                     response_content = f"Failed to read response text: {read_error}"
                                 raise
+
+                    if enqueue_pending and polling_cfg is not None:
+                        response, response_content, info, error, caught_exception = await self._poll_enqueued_result(
+                            data=data,
+                            polling_cfg=polling_cfg,
+                            enqueue_body=enqueue_body,
+                            request_headers=headers,
+                            attempt_start=attempt_start,
+                            lora_adapter=lora_adapter,
+                        )
 
                 except aiohttp.ClientError as e:
                     caught_exception = e
@@ -949,53 +1042,27 @@ class openAIModelServerClientSession(ModelServerClientSession):
             response_data=response_content,
             info=info,
             error=error,
+            max_tokens=requested_max_tokens,
+            ignore_eos=requested_ignore_eos,
             start_time=start,
             end_time=end_time,
             scheduled_time=scheduled_time,
         )
 
-        # Grab TTFT and TPOT thresholds from request headers if available for streaming requests with token-level timestamps
-        if (
+        ttft_slo, tpot_slo, req_lat_slo = extract_request_slo_thresholds(self.client.api_config, data.headers)
+        if req_lat_slo is not None:
+            metric.request_latency_slo_sec = req_lat_slo
+
+        # Attach TTFT/TPOT thresholds when streaming is enabled (including failed/cancelled
+        # requests so all-failed streaming runs still report submitted_attainment_percentage: 0.0)
+        # or when streamed token timestamps were recorded.
+        if self.client.api_config.streaming or (
             metric.info
             and isinstance(metric.info.response_metrics, StreamedResponseMetrics)
             and metric.info.response_metrics.output_token_times
         ):
-            ttft_threshold = None
-            tpot_threshold = None
-            slo_unit = getattr(self.client.api_config, "slo_unit", None) or "ms"
-
-            default_ttft_header = f"x-slo-ttft-{slo_unit}"
-            default_tpot_header = f"x-slo-tpot-{slo_unit}"
-            ttft_header = getattr(self.client.api_config, "slo_ttft_header", None) or default_ttft_header
-            tpot_header = getattr(self.client.api_config, "slo_tpot_header", None) or default_tpot_header
-
-            combined_headers = {}
-            if self.client.api_config.headers:
-                for k, v in self.client.api_config.headers.items():
-                    combined_headers[k.lower()] = v
-            if data.headers:
-                for k, v in data.headers.items():
-                    combined_headers[k.lower()] = v
-
-            if combined_headers:
-                ttft_threshold = combined_headers.get(ttft_header.lower())
-                tpot_threshold = combined_headers.get(tpot_header.lower())
-
-                unit = slo_unit.lower()
-                unit_to_s = {"s": 1.0, "ms": 0.001, "us": 0.000001}
-                factor = unit_to_s.get(unit, 1.0)
-
-                if ttft_threshold is not None and ttft_threshold != "default":
-                    try:
-                        metric.ttft_slo_sec = float(ttft_threshold) * factor
-                    except ValueError:
-                        logger.warning(f"Invalid TTFT SLO value: {ttft_threshold}")
-
-                if tpot_threshold is not None and tpot_threshold != "default":
-                    try:
-                        metric.tpot_slo_sec = float(tpot_threshold) * factor
-                    except ValueError:
-                        logger.warning(f"Invalid TPOT SLO value: {tpot_threshold}")
+            metric.ttft_slo_sec = ttft_slo
+            metric.tpot_slo_sec = tpot_slo
 
         # Record the metric
         self.client.metrics_collector.record_metric(metric)
@@ -1003,5 +1070,204 @@ class openAIModelServerClientSession(ModelServerClientSession):
         if cancelled:
             raise asyncio.CancelledError()
 
+    def batch_client(self) -> BatchClient:
+        """A Batch API client on this session, sending the auth and api.headers headers process_request sends."""
+        return BatchClient(self.session, self.client.uri, _build_request_headers(self.client.api_config, self.client.api_key))
+
+    async def _poll_enqueued_result(
+        self,
+        *,
+        data: InferenceAPIData,
+        polling_cfg: AsyncPollingConfig,
+        enqueue_body: str,
+        request_headers: Mapping[str, str],
+        attempt_start: float,
+        lora_adapter: Optional[str],
+    ) -> Tuple[
+        Optional[aiohttp.ClientResponse], str, Optional[InferenceInfo], Optional[ErrorResponseInfo], Optional[Exception]
+    ]:
+        req_id = _extract_async_request_id(enqueue_body, polling_cfg)
+        if not req_id:
+            err = ErrorResponseInfo(
+                error_msg=enqueue_body or "202 Accepted response missing request ID",
+                error_type="InvalidEnqueueResponse",
+            )
+            exc = Exception(f"{err.error_type}: {err.error_msg}")
+            fail_info = await data.process_failure(
+                response=None,
+                config=self.client.api_config,
+                tokenizer=self.client.tokenizer,
+                exception=exc,
+                lora_adapter=lora_adapter,
+            )
+            return None, enqueue_body, fail_info, err, None
+
+        encoded_id = urllib.parse.quote(req_id, safe="")
+        rendered = polling_cfg.poll_url_template.replace("{id}", encoded_id)
+        poll_url = f"{self.client.uri.rstrip('/')}{rendered}"
+
+        poll_headers: Dict[str, str] = {k: v for k, v in request_headers.items() if k.lower() != "content-type"}
+
+        # Treat client.timeout == 0 as no timeout, matching openAIModelServerClientSession.__init__.
+        max_poll = self.client.timeout if self.client.timeout else None
+        poll_deadline = (attempt_start + max_poll) if max_poll is not None else None
+
+        while True:
+            final_poll = False
+            if poll_deadline is not None:
+                remaining = poll_deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError("Async poll timed out waiting for terminal response")
+                if remaining <= polling_cfg.poll_interval_sec:
+                    sleep_dur = remaining
+                    final_poll = True
+                else:
+                    sleep_dur = polling_cfg.poll_interval_sec
+            else:
+                sleep_dur = polling_cfg.poll_interval_sec
+
+            await sleep(sleep_dur)
+
+            if poll_deadline is not None:
+                remaining = poll_deadline - time.perf_counter()
+                if not final_poll and remaining <= 0:
+                    raise asyncio.TimeoutError("Async poll timed out waiting for terminal response")
+                # On the final deadline poll, bound the GET with a short positive timeout
+                # (aiohttp treats ClientTimeout(total=0) as unbounded).
+                poll_timeout_sec = remaining if remaining > 0 else min(polling_cfg.poll_interval_sec, 1.0)
+                get_cm = self.session.get(
+                    poll_url,
+                    headers=poll_headers,
+                    timeout=aiohttp.ClientTimeout(total=poll_timeout_sec),
+                )
+            else:
+                get_cm = self.session.get(poll_url, headers=poll_headers)
+
+            async with get_cm as poll_resp:
+                if poll_resp.status == 202:
+                    await poll_resp.read()
+                    if final_poll:
+                        raise asyncio.TimeoutError("Async poll timed out waiting for terminal response")
+                    continue
+
+                poll_body = await poll_resp.text()
+                if poll_resp.status == 200:
+                    try:
+                        poll_info = await data.process_response(
+                            response=poll_resp,
+                            config=self.client.api_config,
+                            tokenizer=self.client.tokenizer,
+                            lora_adapter=lora_adapter,
+                        )
+                        return poll_resp, poll_body, poll_info, None, None
+                    except Exception as read_err:
+                        orig: Exception = read_err
+                        if isinstance(read_err, InvalidResponseError) and read_err.raw_content:
+                            poll_body = read_err.raw_content
+                        err = ErrorResponseInfo(error_msg=str(orig), error_type=type(orig).__name__)
+                        fail_info = await data.process_failure(
+                            response=None,
+                            config=self.client.api_config,
+                            tokenizer=self.client.tokenizer,
+                            exception=orig,
+                            lora_adapter=lora_adapter,
+                        )
+                        return poll_resp, poll_body, fail_info, err, orig
+
+                err = ErrorResponseInfo(
+                    error_msg=poll_body,
+                    error_type=f"HTTP Error {poll_resp.status}",
+                )
+                exc = Exception(f"{err.error_type}: {err.error_msg}")
+                fail_info = await data.process_failure(
+                    response=poll_resp,
+                    config=self.client.api_config,
+                    tokenizer=self.client.tokenizer,
+                    exception=exc,
+                    lora_adapter=lora_adapter,
+                )
+                return poll_resp, poll_body, fail_info, err, None
+
     async def close(self) -> None:
         await self.session.close()
+
+
+def _slo_unit_factor(unit_name: str) -> float:
+    unit_to_s = {"s": 1.0, "ms": 0.001, "us": 0.000001}
+    return unit_to_s.get(unit_name.lower(), 1.0)
+
+
+def _parse_positive_slo_seconds(raw_value: Optional[str], factor: float, label: str) -> Optional[float]:
+    """Parse a positive, finite SLO threshold header value and convert it to seconds."""
+    if raw_value is None or raw_value == "default":
+        return None
+    try:
+        parsed = float(raw_value)
+    except ValueError:
+        logger.warning(f"Invalid {label} SLO value: {raw_value}")
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        logger.warning(f"Invalid {label} SLO value: {raw_value}")
+        return None
+    return parsed * factor
+
+
+def extract_request_slo_thresholds(
+    api_config: APIConfig,
+    data_headers: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Extract (ttft_slo_sec, tpot_slo_sec, request_latency_slo_sec) from configured and per-request headers."""
+    combined_headers: Dict[str, str] = {}
+    cfg_headers = getattr(api_config, "headers", None)
+    if isinstance(cfg_headers, Mapping):
+        for k, v in cfg_headers.items():
+            if isinstance(k, str) and isinstance(v, str):
+                combined_headers[k.lower()] = v
+    if isinstance(data_headers, Mapping):
+        for k, v in data_headers.items():
+            if isinstance(k, str) and isinstance(v, str):
+                combined_headers[k.lower()] = v
+
+    if not combined_headers:
+        return None, None, None
+
+    raw_unit = getattr(api_config, "slo_unit", None)
+    slo_unit = raw_unit if isinstance(raw_unit, str) and raw_unit else "ms"
+    factor = _slo_unit_factor(slo_unit)
+
+    raw_ttft_h = getattr(api_config, "slo_ttft_header", None)
+    ttft_header = raw_ttft_h if isinstance(raw_ttft_h, str) and raw_ttft_h else f"x-slo-ttft-{slo_unit}"
+    raw_tpot_h = getattr(api_config, "slo_tpot_header", None)
+    tpot_header = raw_tpot_h if isinstance(raw_tpot_h, str) and raw_tpot_h else f"x-slo-tpot-{slo_unit}"
+    raw_lat_h = getattr(api_config, "slo_request_latency_header", None)
+    lat_header = raw_lat_h if isinstance(raw_lat_h, str) and raw_lat_h else f"x-slo-request-latency-{slo_unit}"
+
+    ttft_slo = _parse_positive_slo_seconds(combined_headers.get(ttft_header.lower()), factor, "TTFT")
+    tpot_slo = _parse_positive_slo_seconds(combined_headers.get(tpot_header.lower()), factor, "TPOT")
+    req_lat_slo = _parse_positive_slo_seconds(combined_headers.get(lat_header.lower()), factor, "request latency")
+
+    return ttft_slo, tpot_slo, req_lat_slo
+
+
+def _extract_async_request_id(
+    enqueue_body: str,
+    polling_cfg: AsyncPollingConfig,
+) -> Optional[str]:
+    """Extract the enqueued request ID from a 202 JSON response body."""
+    if not enqueue_body.strip():
+        return None
+    try:
+        parsed = json.loads(enqueue_body)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    node: object = parsed
+    for part in polling_cfg.id_json_field.split("."):
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None
+    if isinstance(node, (str, int)) and not isinstance(node, bool) and str(node):
+        return str(node)
+    return None

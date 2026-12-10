@@ -114,3 +114,30 @@ def test_random_datagen_chat_template_min_length_guard(chat_tokenizer: CustomTok
     )
     with pytest.raises(ValueError, match="chat template overhead"):
         RandomDataGenerator(api_config, data_config, chat_tokenizer, seed=42)
+
+
+# Expression-valued input_distribution and output_distribution work with use_chat_template=True
+# against the real Gemma tokenizer: every templated prompt re-encodes to its exact sampled length.
+def test_random_datagen_chat_template_with_expressions(chat_tokenizer: CustomTokenizer) -> None:
+    api_config = APIConfig(type=APIType.Completion)
+    data_config = DataConfig(
+        type=DataGenType.Random,
+        use_chat_template=True,
+        input_distribution="floor(Uniform(25, 80))",
+        output_distribution="floor(Uniform(5, 12))",
+    )
+    generator = RandomDataGenerator(api_config, data_config, chat_tokenizer, seed=42, total_count=8)
+
+    hf_tokenizer = chat_tokenizer.get_tokenizer()
+    bos_id = hf_tokenizer.convert_tokens_to_ids("<bos>")
+    for i in range(8):
+        item = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=i))
+        assert isinstance(item, CompletionAPIData)
+        assert item.prompt.startswith("<bos><start_of_turn>user")
+        assert item.add_special_tokens is False
+        ids = hf_tokenizer(item.prompt, add_special_tokens=False).input_ids
+        assert len(ids) == generator.input_lengths[i]
+        assert 25 <= len(ids) <= 79
+        assert item.max_tokens == generator.output_lengths[i]
+        assert 5 <= item.max_tokens <= 11
+        assert ids.count(bos_id) == 1

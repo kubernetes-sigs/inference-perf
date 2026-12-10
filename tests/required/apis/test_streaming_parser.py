@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import json
-from typing import Any, AsyncGenerator, Callable, Optional
+from typing import Any, AsyncGenerator, Callable, Mapping, Optional
 from unittest.mock import Mock
 
 import pytest
@@ -22,6 +22,8 @@ from inference_perf.apis.response_errors import InBandError
 from inference_perf.apis.streaming_parser import (
     StreamInterruptedError,
     _SSEStreamParser,
+    finish_reason_of,
+    parse_ndjson_stream,
     parse_sse_stream,
 )
 
@@ -706,3 +708,134 @@ async def test_parse_sse_stream_ignores_null_error_field() -> None:
     assert output_text == "Hello"
     assert len(chunk_times) == len(response_chunks) == 1
     assert server_usage is None
+
+
+# A vLLM-shaped stream: two content frames with finish_reason null, a third
+# content frame carrying finish_reason "length", then the usage-only frame with
+# empty choices, then [DONE]. Must report finish_reason "length" alongside the
+# text "Hello world!" and the usage dict, and stay at 3 content chunks.
+@pytest.mark.asyncio
+async def test_parse_sse_stream_reports_last_finish_reason() -> None:
+    mock_response, extract_content = _stream(
+        [
+            b'data: {"choices": [{"delta": {"content": "Hello"}, "finish_reason": null}]}\n\n',
+            b'data: {"choices": [{"delta": {"content": " world"}, "finish_reason": null}]}\n\n',
+            b'data: {"choices": [{"delta": {"content": "!"}, "finish_reason": "length"}]}\n\n',
+            b'data: {"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    parsed = await parse_sse_stream(mock_response, extract_content)
+
+    assert parsed.output_text == "Hello world!"
+    assert len(parsed.chunk_times) == len(parsed.response_chunks) == 3
+    assert parsed.server_usage == {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+    assert parsed.finish_reason == "length"
+
+
+# The finish_reason arrives on its own frame after the last content (an empty
+# delta with finish_reason "stop"). Must still be reported as "stop", and that
+# reason-only frame must not count as content.
+@pytest.mark.asyncio
+async def test_parse_sse_stream_finish_reason_on_content_free_frame() -> None:
+    mock_response, extract_content = _stream(
+        [
+            b'data: {"choices": [{"delta": {"content": "Hi"}, "finish_reason": null}]}\n\n',
+            b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+    )
+
+    parsed = await parse_sse_stream(mock_response, extract_content)
+
+    assert parsed.output_text == "Hi"
+    assert len(parsed.chunk_times) == len(parsed.response_chunks) == 1
+    assert parsed.finish_reason == "stop"
+
+
+# finish_reason_of on single payloads: an OpenAI unary body with
+# choices[0].finish_reason "stop" gives "stop"; an Anthropic unary body with
+# stop_reason "max_tokens" gives "max_tokens"; an Anthropic message_delta frame
+# with delta.stop_reason "end_turn" gives "end_turn"; null/empty/malformed
+# frames, usage-only frames with empty choices, and error payloads all give None.
+def test_finish_reason_of_reads_openai_and_anthropic_shapes() -> None:
+    assert finish_reason_of({"choices": [{"text": "x", "finish_reason": "stop"}]}) == "stop"
+    assert finish_reason_of({"type": "message", "stop_reason": "max_tokens", "content": []}) == "max_tokens"
+    assert finish_reason_of({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}) == "end_turn"
+    assert finish_reason_of({"choices": [{"delta": {"content": "x"}, "finish_reason": None}]}) is None
+    assert finish_reason_of({"choices": [{"finish_reason": ""}]}) is None
+    assert finish_reason_of({"choices": [{"delta": {"content": "x"}, "finish_reason": ""}]}) is None
+    assert finish_reason_of({"choices": "not-a-list"}) is None
+    assert finish_reason_of({"choices": ["not-a-dict"]}) is None
+    assert finish_reason_of({"stop_reason": None}) is None
+    assert finish_reason_of({"delta": "not-a-dict"}) is None
+    assert finish_reason_of({"delta": {"stop_reason": ""}}) is None
+    assert finish_reason_of({"choices": [], "usage": {"completion_tokens": 3}}) is None
+    assert finish_reason_of({"error": {"message": "boom"}}) is None
+
+
+# Extracts Ollama's /api/generate text, so {"response": "a"} -> "a".
+def _ollama_text(data: Mapping[str, object]) -> Optional[str]:
+    text = data.get("response")
+    return text if isinstance(text, str) and text else None
+
+
+# NDJSON lines "a", " b" with CRLF endings and a blank line between, then a done line with no text ->
+# "a b" over 2 content chunks, each raw line recorded, the whole body as raw_content.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_reads_one_object_per_line() -> None:
+    body = [b'{"response": "a"}\r\n', b"\r\n", b'{"response": " b"}\n{"response": "", "done": true}\n']
+    mock_response, _ = _stream(body)
+
+    parsed = await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert parsed.output_text == "a b"
+    assert len(parsed.chunk_times) == 2
+    assert parsed.response_chunks == ['{"response": "a"}', '{"response": " b"}']
+    assert parsed.raw_content == b"".join(body).decode()
+
+
+# One line split over three network chunks, the last line with no newline after it -> both lines read.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_joins_split_lines() -> None:
+    mock_response, _ = _stream([b'{"resp', b'onse": "a"}\n{"response"', b': " b"}'])
+
+    parsed = await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert parsed.output_text == "a b"
+    assert len(parsed.chunk_times) == 2
+
+
+# A line that is not JSON between two good ones -> skipped, as a malformed SSE frame is.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_skips_a_line_that_is_not_json() -> None:
+    mock_response, _ = _stream([b'{"response": "a"}\nnot json\n{"response": " b"}\n'])
+
+    parsed = await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert parsed.output_text == "a b"
+
+
+# One line, then the connection drops -> StreamInterruptedError carrying the line received.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_interrupted_preserves_partial_body() -> None:
+    mock_response, _ = _stream([b'{"response": "a"}\n'], broken_by=ConnectionResetError("reset"))
+
+    with pytest.raises(StreamInterruptedError) as exc_info:
+        await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert exc_info.value.raw_content == '{"response": "a"}\n'
+    assert isinstance(exc_info.value.original, ConnectionResetError)
+
+
+# A text line, then {"error": "..."} -> InBandError once the body ends, with the whole body as raw_content.
+@pytest.mark.asyncio
+async def test_parse_ndjson_stream_raises_on_an_error_line() -> None:
+    body = b'{"response": "a"}\n{"error": "an error was encountered while running the model"}\n'
+    mock_response, _ = _stream([body])
+
+    with pytest.raises(InBandError) as exc_info:
+        await parse_ndjson_stream(mock_response, extract_content=_ollama_text)
+
+    assert exc_info.value.raw_content == body.decode()

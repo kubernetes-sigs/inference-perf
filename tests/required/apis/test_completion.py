@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientResponse
+from pydantic import ValidationError
 
 from inference_perf.apis import ChatCompletionAPIData, ChatMessage, UnaryResponseMetrics
 from inference_perf.apis.completion import CompletionAPIData
@@ -54,6 +55,12 @@ class _FakeStreamingResponse:
 
         content.iter_any = iter_any
         return content
+
+
+# _FakeStreamingResponse(chunks) typed as the ClientResponse that process_response takes.
+# The SSE parser only reads status, headers and content.iter_any(), which yields the chunks.
+def _streaming_response(chunks: List[bytes]) -> ClientResponse:
+    return cast(ClientResponse, _FakeStreamingResponse(chunks))
 
 
 @pytest.mark.asyncio
@@ -218,7 +225,7 @@ async def test_process_response_streaming_uses_server_prompt_tokens() -> None:
         b'data: {"choices": [], "usage": {"prompt_tokens": 17, "completion_tokens": 1}}\n\n'
         b"data: [DONE]\n\n"
     )
-    response = cast(ClientResponse, _FakeStreamingResponse([sse]))
+    response = _streaming_response([sse])
 
     info = await data.process_response(response, _make_config(streaming=True), tokenizer)
 
@@ -232,7 +239,7 @@ async def test_process_response_streaming_falls_back_without_server_usage() -> N
     tokenizer = _make_tokenizer()
 
     sse = b'data: {"choices": [{"text": "hi"}]}\n\ndata: [DONE]\n\n'
-    response = cast(ClientResponse, _FakeStreamingResponse([sse]))
+    response = _streaming_response([sse])
 
     info = await data.process_response(response, _make_config(streaming=True), tokenizer)
 
@@ -275,7 +282,7 @@ async def test_process_response_non_streaming_no_choices_no_usage_raises() -> No
 @pytest.mark.asyncio
 async def test_process_response_streaming_no_content_no_usage_raises() -> None:
     data = CompletionAPIData(prompt="hi")
-    response = cast(ClientResponse, _FakeStreamingResponse([b"data: [DONE]\n\n"]))
+    response = _streaming_response([b"data: [DONE]\n\n"])
 
     with pytest.raises(EmptyResponseError) as exc_info:
         await data.process_response(response, _make_config(streaming=True), _make_tokenizer())
@@ -289,10 +296,103 @@ async def test_process_response_streaming_no_content_no_usage_raises() -> None:
 async def test_process_response_streaming_no_content_with_usage_is_a_success() -> None:
     data = CompletionAPIData(prompt="hi")
     sse = b'data: {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 0}}\n\ndata: [DONE]\n\n'
-    response = cast(ClientResponse, _FakeStreamingResponse([sse]))
+    response = _streaming_response([sse])
 
     info = await data.process_response(response, _make_config(streaming=True), _make_tokenizer())
 
     assert info.request_metrics.text.input_tokens == 3
     assert info.response_metrics is not None
     assert info.response_metrics.server_usage == {"prompt_tokens": 3, "completion_tokens": 0}
+
+
+# Unary completion bodies that are not a completion even though usage is present: a choice
+# with no text, a null text, a string choice, choices as a dict, usage as a list. Each must
+# raise ValidationError. On main the first one was a zero-token success.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"choices": [{"index": 0, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3}},
+        {"choices": [{"text": None}], "usage": {"prompt_tokens": 3}},
+        {"choices": ["hello"], "usage": {"prompt_tokens": 3}},
+        {"choices": {"text": "hello"}, "usage": {"prompt_tokens": 3}},
+        {"choices": [{"text": "hello"}], "usage": [3]},
+    ],
+)
+async def test_process_response_non_streaming_malformed_body_raises_validation_error(body: dict[str, object]) -> None:
+    data = CompletionAPIData(prompt="hi")
+    response = MagicMock()
+    response.json = AsyncMock(return_value=body)
+
+    with pytest.raises(ValidationError):
+        await data.process_response(response, _make_config(streaming=False), _make_tokenizer())
+
+
+# Unary completion bodies shaped the way TGI, vLLM and SGLang send them, all with text
+# "hello there" (2 tokens): finish_reason stop_sequence, abort and null, logprobs as a list of floats,
+# and no id/object/created/model/index/total_tokens anywhere. Each is a success and usage
+# comes back unchanged.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "choice_extra",
+    [
+        {"finish_reason": "stop_sequence"},
+        {"finish_reason": "abort"},
+        {"finish_reason": None},
+        {"finish_reason": "stop", "logprobs": [-0.1, -0.2]},
+        {},
+    ],
+)
+async def test_process_response_non_streaming_accepts_engine_specific_fields(choice_extra: dict[str, object]) -> None:
+    data = CompletionAPIData(prompt="hi")
+    body = {"choices": [{"text": "hello there", **choice_extra}], "usage": {"prompt_tokens": 42, "completion_tokens": None}}
+    response = MagicMock()
+    response.json = AsyncMock(return_value=body)
+
+    info = await data.process_response(response, _make_config(streaming=False), _make_tokenizer())
+
+    assert data.model_response == "hello there"
+    assert isinstance(info.response_metrics, UnaryResponseMetrics)
+    assert info.response_metrics.output_tokens == 2
+    assert info.response_metrics.server_usage == {"prompt_tokens": 42, "completion_tokens": None}
+
+
+# Unary completion body with choices[0].finish_reason "length" and usage. The
+# returned response_metrics must carry finish_reason "length".
+@pytest.mark.asyncio
+async def test_process_response_non_streaming_records_finish_reason() -> None:
+    data = CompletionAPIData(prompt="hi", max_tokens=16)
+    response = MagicMock()
+    response.json = AsyncMock(
+        return_value={
+            "choices": [{"text": "hello there", "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 16},
+        }
+    )
+
+    info = await data.process_response(response, _make_config(streaming=False), _make_tokenizer())
+
+    assert info.response_metrics is not None
+    assert info.response_metrics.finish_reason == "length"
+
+
+# Streamed completion: two content frames, the last carrying finish_reason
+# "stop", then a usage frame. response_metrics must carry finish_reason "stop".
+# A stream whose frames never set finish_reason leaves it None.
+@pytest.mark.asyncio
+async def test_process_response_streaming_records_finish_reason() -> None:
+    data = CompletionAPIData(prompt="hi", max_tokens=16)
+    sse = (
+        b'data: {"choices": [{"text": "hello", "finish_reason": null}]}\n\n'
+        b'data: {"choices": [{"text": " there", "finish_reason": "stop"}]}\n\n'
+        b'data: {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 2}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    info = await data.process_response(_streaming_response([sse]), _make_config(streaming=True), _make_tokenizer())
+    assert info.response_metrics is not None
+    assert info.response_metrics.finish_reason == "stop"
+
+    bare = _streaming_response([b'data: {"choices": [{"text": "hello"}]}\n\ndata: [DONE]\n\n'])
+    info = await data.process_response(bare, _make_config(streaming=True), _make_tokenizer())
+    assert info.response_metrics is not None
+    assert info.response_metrics.finish_reason is None

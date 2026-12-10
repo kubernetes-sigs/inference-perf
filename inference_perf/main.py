@@ -16,15 +16,18 @@ import logging
 from argparse import ArgumentParser
 
 import yaml
-from inference_perf.analysis.analyze import analyze_reports
+from inference_perf.analysis.analyze import AnalysisOptionError, analyze_reports
+from inference_perf.analysis.label_slices import analyze_label_slices
 from inference_perf.utils.mp_context import MP_CONTEXT, start_forkserver
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 from inference_perf.client.modelserver.tgi_client import TGImodelServerClient
+from inference_perf.client.modelserver.ollama_client import OllamaModelServerClient
 from inference_perf.datagen.base import BaseGenerator
 from inference_perf.loadgen import LoadGenerator
 from inference_perf.metrics import SessionMetricsCollector
 from inference_perf.config import (
     APIType,
+    BatchLoadStage,
     Config,
     DataGenType,
     LoadType,
@@ -34,6 +37,7 @@ from inference_perf.config import (
     RuntimeMetricsConfig,
     StandardLoadStage,
     ConcurrentLoadStage,
+    LoadStage,
     read_config,
 )
 from inference_perf.datagen import (
@@ -48,6 +52,7 @@ from inference_perf.datagen import (
     BillsumConversationsDataGenerator,
     OTelTraceReplayDataGenerator,
     WekaTraceReplayDataGenerator,
+    TraceLabTraceReplayDataGenerator,
     SyntheticAgenticDataGenerator,
     ConversationReplayDataGenerator,
     VisionArenaDataGenerator,
@@ -100,6 +105,20 @@ def sync_tokenizer_config(config: Config, client: ModelServerClient) -> None:
         return
     if client.tokenizer_config is not None:
         config.tokenizer = client.tokenizer_config
+
+
+def max_stage_requests(stages: Sequence[LoadStage]) -> int:
+    """The most records a single stage draws from the data generator, which starts its data over each stage."""
+    max_requests = 0
+    for stage in stages:
+        if isinstance(stage, StandardLoadStage):
+            max_requests = max(max_requests, int(stage.rate * stage.effective_duration))
+        elif isinstance(stage, ConcurrentLoadStage):
+            max_requests = max(max_requests, stage.num_requests)
+        elif isinstance(stage, BatchLoadStage):
+            # One record per line of each of the stage's batches.
+            max_requests = max(max_requests, sum(job.batch_size for job in stage.batches))
+    return max_requests
 
 
 def log_metrics_endpoint_failure(metrics_config: RuntimeMetricsConfig, error: OSError) -> None:
@@ -184,8 +203,22 @@ def main_cli() -> None:
     setup_logging(args.log_level)
 
     if args.analyze and len(args.analyze) > 0:
-        analyze_reports(args.analyze, args.unified_analysis_dir)
+        try:
+            # Before the charts: grouping needs neither matplotlib nor the per-stage reports.
+            if args.analyze_group_by_labels:
+                analyze_label_slices(args.analyze, args.analyze_group_by_labels)
+            analyze_reports(
+                args.analyze,
+                args.unified_analysis_dir,
+                labels=args.analyze_labels,
+                rate=args.analyze_rate,
+                latency_stat=args.analyze_latency_stat,
+            )
+        except AnalysisOptionError as e:
+            parser.error(str(e))
         return
+    if args.analyze_group_by_labels:
+        parser.error("--analyze-group-by-labels needs --analyze with the report directories to group.")
 
     cli_overrides_flat = {k: v for k, v in vars(args).items() if k not in base_args}
     cli_overrides = unflatten_dict(cli_overrides_flat)
@@ -275,6 +308,8 @@ def main_cli() -> None:
                 cert_path=config.server.cert_path,
                 key_path=config.server.key_path,
                 lora_config=config.load.lora_traffic_split,
+                wait_for=config.server.wait_for,
+                readiness_timeout_sec=config.server.wait_timeout,
             )
             # vllm_client supports inferring the tokenizer
             tokenizer = model_server_client.tokenizer
@@ -295,6 +330,8 @@ def main_cli() -> None:
                 cert_path=config.server.cert_path,
                 key_path=config.server.key_path,
                 lora_config=config.load.lora_traffic_split,
+                wait_for=config.server.wait_for,
+                readiness_timeout_sec=config.server.wait_timeout,
             )
             # sglang_client supports inferring the tokenizer
             tokenizer = model_server_client.tokenizer
@@ -315,8 +352,32 @@ def main_cli() -> None:
                 cert_path=config.server.cert_path,
                 key_path=config.server.key_path,
                 lora_config=config.load.lora_traffic_split,
+                wait_for=config.server.wait_for,
+                readiness_timeout_sec=config.server.wait_timeout,
             )
             # tgi_client supports inferring the tokenizer
+            tokenizer = model_server_client.tokenizer
+        if config.server.type == ModelServerType.OLLAMA:
+            model_server_client = OllamaModelServerClient(
+                reportgen.get_metrics_collector(),
+                api_config=config.api,
+                uri=config.server.base_url,
+                model_name=config.server.model_name,
+                tokenizer_config=config.tokenizer,
+                ignore_eos=config.server.ignore_eos,
+                max_tcp_connections=config.load.worker_max_tcp_connections,
+                additional_filters=config.metrics.prometheus.filters if config.metrics and config.metrics.prometheus else [],
+                api_key=api_key,
+                timeout=config.load.request_timeout,
+                request_retries=config.load.request_retries,
+                request_retry_backoff_sec=config.load.request_retry_backoff_sec,
+                cert_path=config.server.cert_path,
+                key_path=config.server.key_path,
+                lora_config=config.load.lora_traffic_split,
+                wait_for=config.server.wait_for,
+                readiness_timeout_sec=config.server.wait_timeout,
+            )
+            # the tokenizer comes from tokenizer.pretrained_model_name_or_path or the model name
             tokenizer = model_server_client.tokenizer
         if config.server.type == ModelServerType.MOCK:
             model_server_client = MockModelServerClient(
@@ -354,7 +415,13 @@ def main_cli() -> None:
     mp_manager = None
     if (
         config.data
-        and config.data.type in (DataGenType.OTelTraceReplay, DataGenType.WekaTraceReplay, DataGenType.SyntheticAgentic)
+        and config.data.type
+        in (
+            DataGenType.OTelTraceReplay,
+            DataGenType.WekaTraceReplay,
+            DataGenType.TraceLabTraceReplay,
+            DataGenType.SyntheticAgentic,
+        )
         and config.load.num_workers > 0
     ):
         mp_manager = MP_CONTEXT.Manager()
@@ -372,6 +439,7 @@ def main_cli() -> None:
                 DataGenType.BillsumConversations,
                 DataGenType.OTelTraceReplay,
                 DataGenType.WekaTraceReplay,
+                DataGenType.TraceLabTraceReplay,
                 DataGenType.SyntheticAgentic,
                 DataGenType.ConversationReplay,
             }
@@ -382,6 +450,11 @@ def main_cli() -> None:
                     "Please ensure a valid tokenizer is configured in the 'tokenizer' section of your config file."
                 )
 
+        # How many values the synthetic/random datagens must pre-generate,
+        # derived from the load stages. Passed to the datagen rather than
+        # written back onto the (already validated) config object; the datagen
+        # combines it with any user-supplied total_count on the distribution.
+        sample_count: Optional[int] = None
         if config.data.type in [DataGenType.Synthetic, DataGenType.Random]:
             if config.data.trace is None:
                 if config.data.input_distribution is None:
@@ -394,24 +467,8 @@ def main_cli() -> None:
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"
                     )
 
-                # Calculate total count based on stage type
-                max_requests = 0
-                for stage in config.load.stages:
-                    if isinstance(stage, StandardLoadStage):
-                        max_requests = max(max_requests, int(stage.rate * stage.duration))
-                    elif isinstance(stage, ConcurrentLoadStage):
-                        max_requests = max(max_requests, stage.num_requests)
-                total_count = max_requests + 1
-                if (
-                    config.data.input_distribution.total_count is None
-                    or config.data.input_distribution.total_count < total_count
-                ):
-                    config.data.input_distribution.total_count = total_count
-                if config.data.output_distribution is not None and (
-                    config.data.output_distribution.total_count is None
-                    or config.data.output_distribution.total_count < total_count
-                ):
-                    config.data.output_distribution.total_count = total_count
+                sweep_requests = config.load.sweep.num_requests if config.load.sweep is not None else 0
+                sample_count = max(max_stage_requests(config.load.stages), sweep_requests) + 1
 
         if config.data.type == DataGenType.SharedPrefix and config.data.shared_prefix is None:
             raise Exception(f"{config.data.type.value} data generator requires 'shared_prefix' to be configured")
@@ -430,9 +487,13 @@ def main_cli() -> None:
             if config.data.multimodal:
                 datagen = MultimodalDataGenerator(config.api, config.data, tokenizer, seed=config.load.base_seed)
             else:
-                datagen = SyntheticDataGenerator(config.api, config.data, tokenizer, seed=config.load.base_seed)
+                datagen = SyntheticDataGenerator(
+                    config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count
+                )
         elif config.data.type == DataGenType.Random:
-            datagen = RandomDataGenerator(config.api, config.data, tokenizer, seed=config.load.base_seed)
+            datagen = RandomDataGenerator(
+                config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count
+            )
         elif config.data.type == DataGenType.SharedPrefix:
             datagen = SharedPrefixDataGenerator(config.api, config.data, tokenizer)
         elif config.data.type == DataGenType.ConversationReplay:
@@ -451,6 +512,10 @@ def main_cli() -> None:
             datagen = WekaTraceReplayDataGenerator(
                 config.api, config.data, tokenizer, mp_manager, config.load.base_seed, num_workers=config.load.num_workers
             )
+        elif config.data.type == DataGenType.TraceLabTraceReplay:
+            datagen = TraceLabTraceReplayDataGenerator(
+                config.api, config.data, tokenizer, mp_manager, config.load.base_seed, num_workers=config.load.num_workers
+            )
         elif config.data.type == DataGenType.SyntheticAgentic:
             datagen = SyntheticAgenticDataGenerator(
                 config.api, config.data, tokenizer, mp_manager, config.load.base_seed, num_workers=config.load.num_workers
@@ -465,6 +530,7 @@ def main_cli() -> None:
     if config.data and config.data.type in (
         DataGenType.OTelTraceReplay,
         DataGenType.WekaTraceReplay,
+        DataGenType.TraceLabTraceReplay,
         DataGenType.SyntheticAgentic,
     ):
         session_metrics_collector = SessionMetricsCollector()
@@ -478,7 +544,12 @@ def main_cli() -> None:
         session_metrics_collector,
         stage_observer=metrics_hub,
         metrics_registry=metrics_hub.registry,
+        use_server_output_tokens=config.report.request_lifecycle.use_server_output_tokens,
     )
+
+    # A stop condition over measured terms reads results the way the circuit
+    # breakers do: from the collector's observer path, in this process.
+    collector.add_observer(loadgen.observe_result)
 
     # Wire session metrics collector into reportgen if it exists
     if session_metrics_collector:
@@ -502,7 +573,12 @@ def main_cli() -> None:
 
     start_time = time.time()
     metrics_hub.on_run_start(
-        RunContext(config=config, in_flight_requests=loadgen.in_flight_requests, stage_count=loadgen.stage_count)
+        RunContext(
+            config=config,
+            in_flight_requests=loadgen.in_flight_requests,
+            requests_by_phase=loadgen.requests_by_phase,
+            stage_count=loadgen.stage_count,
+        )
     )
 
     # Run Perf Test

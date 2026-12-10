@@ -12,15 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import math
 import time
 from enum import Enum
-from typing import List, Optional, Union
+from typing import List, Optional, Sequence, Union
 
 from inference_perf.config.common import StrictBaseModel
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from inference_perf.config.datagen.replay import TraceConfig
 from inference_perf.utils.cpu_count import default_cpu_count
+from inference_perf.utils.numeric.expression import Predicate
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,7 @@ class LoadType(Enum):
     TRACE_REPLAY = "trace_replay"
     CONCURRENT = "concurrent"
     TRACE_SESSION_REPLAY = "trace_session_replay"
+    BATCH = "batch"
 
 
 class LoadStage(StrictBaseModel):
@@ -39,15 +42,63 @@ class LoadStage(StrictBaseModel):
     pass
 
 
+class StopConditionConfig(StrictBaseModel):
+    """The object form of ``stop_condition``: the condition plus how long it must hold."""
+
+    condition: str = Field(..., description="The stop condition; see stop_condition for what it may contain.")
+    hold: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Consecutive evaluations on which the condition must hold before it ends the stage. It is evaluated "
+            "on every finished request, and once a second while none finish."
+        ),
+    )
+
+
 class StandardLoadStage(LoadStage):
-    """Load stage for CONSTANT and POISSON load types."""
+    """Load stage for CONSTANT and POISSON load types.
+
+    A stage's dispatch window is bounded by exactly one of ``duration`` (seconds)
+    or ``stop_condition`` (a condition over stage time ``t`` and measured terms,
+    e.g. ``"t >= 60"`` or ``"(t >= 600) | (quantile_over_time(0.99, ttft[30s]) > 2)"``).
+    ``duration: N`` is shorthand for ``stop_condition: "t >= N"``: both compile
+    to the same :class:`Predicate`. The load generator schedules against the
+    predicate's deadline and, when the condition reads measured terms, ends the
+    stage early on what it observes.
+    """
 
     rate: float = Field(..., gt=0, description="Request rate (QPS)")
-    duration: int = Field(..., gt=0, description="Duration in seconds")
+    duration: Optional[int] = Field(
+        default=None, gt=0, description="Seconds to sustain the rate. Exactly one of duration or stop_condition is required."
+    )
+    stop_condition: Optional[Union[str, StopConditionConfig]] = Field(
+        default=None,
+        description=(
+            "Condition at which the stage stops admitting requests, over stage time t (seconds) and measured "
+            "terms such as 'quantile_over_time(0.99, ttft[30s])' or 'avg_over_last(error, 100)', e.g. 't >= 60' "
+            "or '(t >= 600) | (quantile_over_time(0.99, ttft[30s]) > 2)'. Series use short names (ttft, not "
+            "time_to_first_token); see docs/expressions.md. It must end the stage on time alone, so a measured "
+            "term can only end it earlier. A string holds once, the object form sets hold. Exactly one of "
+            "duration or stop_condition is required."
+        ),
+    )
 
     # These fields should not be set for standard load types
     num_requests: Optional[int] = Field(default=None, description="Not used for standard load types")
     concurrency_level: Optional[int] = Field(default=None, description="Not used for standard load types")
+
+    _predicate: Optional[Predicate] = PrivateAttr(default=None)
+
+    def __getstate__(self) -> dict[str, object]:
+        # Predicate holds SymPy AST nodes and a lambdify closure that cannot be
+        # pickled and would clutter startup yaml.dump logs; .predicate rebuilds
+        # it lazily on demand.
+        state = dict(super().__getstate__())
+        private = state.get("__pydantic_private__")
+        if isinstance(private, dict):
+            state["__pydantic_private__"] = {k: (None if k == "_predicate" else v) for k, v in private.items()}
+        return state
 
     @model_validator(mode="after")
     def validate_standard_fields(self) -> "StandardLoadStage":
@@ -55,7 +106,49 @@ class StandardLoadStage(LoadStage):
             raise ValueError("num_requests should not be set for CONSTANT/POISSON load types")
         if self.concurrency_level is not None:
             raise ValueError("concurrency_level should not be set for CONSTANT/POISSON load types")
+        if (self.duration is None) == (self.stop_condition is None):
+            raise ValueError("Exactly one of duration or stop_condition must be set for CONSTANT/POISSON load types")
+        # Built here so a bad stop_condition fails at config load; Predicate raises
+        # ValueError with the precise reason and pydantic surfaces it as-is.
+        predicate = self.predicate
+        sends = int(self.rate * predicate.boundary)
+        for term in predicate.terms.values():
+            if term.sent_stop is not None and term.sent_stop > sends:
+                raise ValueError(
+                    f"stop_condition term {term.source!r} reads requests up to {term.sent_stop}, but the stage sends "
+                    f"{sends} by its {predicate.boundary:g}s deadline, so the term would never have a value."
+                )
         return self
+
+    @property
+    def stop_settings(self) -> StopConditionConfig:
+        """``stop_condition`` in its object form: as given, a string with the default hold, or ``t >= duration``."""
+        if isinstance(self.stop_condition, StopConditionConfig):
+            return self.stop_condition
+        source = self.stop_condition if self.stop_condition is not None else f"t >= {self.duration}"
+        return StopConditionConfig(condition=source)
+
+    @property
+    def predicate(self) -> Predicate:
+        """The stage's stop condition: ``stop_condition`` as written, or ``t >= duration``.
+
+        Rebuilt whenever its source string changes, because pydantic does not
+        re-run validators when a field is assigned after construction.
+        """
+        source = self.stop_settings.condition
+        if self._predicate is None or self._predicate.raw != source:
+            self._predicate = Predicate(source, name="stop_condition")
+        return self._predicate
+
+    @property
+    def effective_duration(self) -> float:
+        """Length of the dispatch window in seconds: the predicate's proven deadline.
+
+        On time alone the condition is false before the boundary and holds from
+        it onward, so the load generator schedules against it exactly. A
+        condition over measured terms can end the stage before it, never after.
+        """
+        return self.predicate.boundary
 
 
 class ConcurrentLoadStage(LoadStage):
@@ -115,20 +208,6 @@ class TraceSessionReplayLoadStage(LoadStage):
         ),
     )
 
-    timeout: Optional[float] = Field(
-        None,
-        gt=0,
-        deprecated="Deprecated, use max_stage_duration instead",
-        description=(
-            "Wall-clock cap in seconds on how long the stage may run. Omit to run until "
-            "all sessions in the stage complete. If exceeded, in-flight sessions are "
-            "cancelled, any sessions that had not yet started are dropped, and the stage "
-            "exits as FAILED. Sessions left incomplete this way are counted in the stage's "
-            "session report as sessions_not_completed_active and "
-            "sessions_not_completed_pending."
-        ),
-    )
-
     max_stage_duration: Optional[float] = Field(
         None,
         gt=0,
@@ -150,7 +229,7 @@ class TraceSessionReplayLoadStage(LoadStage):
             "recorded as truncated: they are kept out of the session success/failure counts "
             "and duration percentiles, while the requests they did complete still count. "
             "In-flight requests finish within load.stage_teardown_grace_seconds and keep "
-            "their metrics. Must be shorter than timeout when both are set. "
+            "their metrics. Must be shorter than max_stage_duration when both are set. "
             "Whether the stage can fill its whole window depends on the data generator: "
             "otel_trace_replay and synthetic_agentic replay the corpus once it is used up, "
             "while weka_trace_replay builds every session up front and so ends when its "
@@ -159,8 +238,56 @@ class TraceSessionReplayLoadStage(LoadStage):
             "much. Optional."
         ),
     )
+    stop_condition: Optional[Union[str, StopConditionConfig]] = Field(
+        None,
+        description=(
+            "Condition at which the stage stops admitting sessions, in the same grammar as on constant and "
+            "poisson stages, e.g. '(t >= 1800) | (errors >= 10)'. See docs/expressions.md. Reaching it ends "
+            "the stage the way duration does: COMPLETED, with sessions still running recorded as truncated. "
+            "duration: N is shorthand for stop_condition: 't >= N'. _over_sent windows are rejected, since a "
+            "session's events are sent as the requests they wait on finish, not in the order they are queued. "
+            "At most one of duration, num_sessions and stop_condition. Optional."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    _predicate: Optional[Predicate] = PrivateAttr(default=None)
+
+    def __getstate__(self) -> dict[str, object]:
+        # Predicate holds SymPy AST nodes and a lambdify closure that cannot be
+        # pickled and would clutter startup yaml.dump logs; .predicate rebuilds
+        # it lazily on demand.
+        state = dict(super().__getstate__())
+        private = state.get("__pydantic_private__")
+        if isinstance(private, dict):
+            state["__pydantic_private__"] = {k: (None if k == "_predicate" else v) for k, v in private.items()}
+        return state
+
+    @model_validator(mode="before")
+    @classmethod
+    def fold_deprecated_timeout(cls, data: object) -> object:
+        """Normalize the deprecated ``timeout`` spelling into ``max_stage_duration`` (#1123).
+
+        ``timeout`` is no longer a model field, so nothing below config/ can read or warn
+        on it: the legacy spelling is folded into the live field here, with the deprecation
+        logged once per stage at validation time. Both spellings together are rejected
+        rather than one silently winning.
+        """
+        if not isinstance(data, dict) or "timeout" not in data:
+            return data
+        data = dict(data)
+        timeout = data.pop("timeout")
+        if timeout is None:
+            return data
+        logger.warning("load.stages[].timeout is deprecated; use max_stage_duration instead.")
+        if data.get("max_stage_duration") is not None:
+            raise ValueError(
+                "timeout and max_stage_duration are two spellings of the same wall-clock cap. "
+                "Set only max_stage_duration; timeout is deprecated."
+            )
+        data["max_stage_duration"] = timeout
+        return data
 
     @model_validator(mode="after")
     def validate_trace_session_fields(self) -> "TraceSessionReplayLoadStage":
@@ -172,9 +299,6 @@ class TraceSessionReplayLoadStage(LoadStage):
                     f"concurrent_sessions ({self.concurrent_sessions}). "
                     f"You can't start sessions faster than the concurrency limit allows."
                 )
-
-        if self.timeout is not None:
-            logger.warning("load.stages[].timeout is deprecated; use max_stage_duration instead.")
 
         # Both fields stop the stage, so together they race, and a count-based win is the
         # exact outcome duration was added to rule out: the stage would report COMPLETED
@@ -189,24 +313,108 @@ class TraceSessionReplayLoadStage(LoadStage):
                 "bound a stage by time, or num_sessions to bound it by session count; for a "
                 "wall-clock safety net on a count-bounded stage, use max_stage_duration."
             )
+        if self.stop_condition is not None and (self.duration is not None or self.num_sessions is not None):
+            other = "duration" if self.duration is not None else "num_sessions"
+            raise ValueError(
+                f"stop_condition and {other} cannot both be set: each one ends the stage. "
+                "duration: N is shorthand for stop_condition: 't >= N', and a count-bounded stage "
+                "that also has a deadline would report COMPLETED for whichever it reached first. "
+                "Set one of duration, num_sessions and stop_condition."
+            )
+
+        # Built here so a bad stop_condition fails at config load, with Predicate's reason as-is.
+        predicate = self.predicate
+        if predicate is not None:
+            for term in predicate.terms.values():
+                if term.sent_stop is not None:
+                    raise ValueError(
+                        f"stop_condition term {term.source!r} counts requests in the order they were sent, "
+                        "which a trace_session_replay stage does not know: a session's events are queued "
+                        "together and each is sent once the requests it waits on finish. Use an _over_time "
+                        "or _over_last window instead."
+                    )
 
         # duration is the planned stop and reports COMPLETED; max_stage_duration is the
         # failure safety net and reports FAILED. If the net fires first, every
         # duration-bounded run fails and duration silently does nothing, so require a real
-        # gap rather than only documenting one. timeout is the deprecated spelling of the
-        # same cap, so compare against whichever one is in effect.
-        effective_cap_field = "max_stage_duration" if self.max_stage_duration is not None else "timeout"
-        effective_cap = self.max_stage_duration if self.max_stage_duration is not None else self.timeout
-        if self.duration is not None and effective_cap is not None and self.duration >= effective_cap:
+        # gap rather than only documenting one. The deprecated timeout spelling was folded
+        # into max_stage_duration before field validation, so this covers it too.
+        if self.duration is not None and self.max_stage_duration is not None and self.duration >= self.max_stage_duration:
             raise ValueError(
-                f"duration ({self.duration}) must be shorter than {effective_cap_field} "
-                f"({effective_cap}). duration is the planned stop and reports success; "
-                f"{effective_cap_field} is a safety limit that reports FAILED. With "
-                f"{effective_cap_field} <= duration the stage always fails before reaching "
+                f"duration ({self.duration}) must be shorter than max_stage_duration "
+                f"({self.max_stage_duration}). duration is the planned stop and reports success; "
+                f"max_stage_duration is a safety limit that reports FAILED. With "
+                f"max_stage_duration <= duration the stage always fails before reaching "
                 f"its planned stop."
+            )
+        if (
+            self.stop_condition is not None
+            and predicate is not None
+            and self.max_stage_duration is not None
+            and predicate.boundary >= self.max_stage_duration
+        ):
+            raise ValueError(
+                f"{predicate.label} holds by {predicate.boundary:g}s, which must be shorter "
+                f"than max_stage_duration ({self.max_stage_duration}). The condition is the planned stop and "
+                f"reports success. max_stage_duration is a safety limit that reports FAILED, so it "
+                f"would end every run before the condition could."
             )
 
         return self
+
+    @property
+    def stop_settings(self) -> Optional[StopConditionConfig]:
+        """``stop_condition`` in its object form, ``t >= duration``, or None for a stage bounded by session count."""
+        if isinstance(self.stop_condition, StopConditionConfig):
+            return self.stop_condition
+        if self.stop_condition is not None:
+            return StopConditionConfig(condition=self.stop_condition)
+        if self.duration is not None:
+            return StopConditionConfig(condition=f"t >= {self.duration}")
+        return None
+
+    @property
+    def predicate(self) -> Optional[Predicate]:
+        """The stage's stop condition, or None for a stage bounded by session count.
+
+        Rebuilt whenever its source string changes, as on StandardLoadStage.
+        """
+        settings = self.stop_settings
+        if settings is None:
+            return None
+        if self._predicate is None or self._predicate.raw != settings.condition:
+            self._predicate = Predicate(settings.condition, name="stop_condition")
+        return self._predicate
+
+    @property
+    def effective_duration(self) -> Optional[float]:
+        """The stage's deadline in seconds, or None for a stage bounded by session count."""
+        predicate = self.predicate
+        return predicate.boundary if predicate is not None else None
+
+
+class BatchJobConfig(StrictBaseModel):
+    """One batch job of a BATCH load stage."""
+
+    batch_size: int = Field(..., gt=0, description="Records the batch holds, written to its input file one line each.")
+    completion_window: str = Field(
+        default="24h",
+        description=(
+            "Time the server has to finish the batch, sent to POST /v1/batches as given. OpenAI accepts only 24h; "
+            "llm-d-batch-gateway accepts any Go duration, such as 30m."
+        ),
+    )
+
+
+class BatchLoadStage(LoadStage):
+    """Load stage for the BATCH load type: batch jobs submitted together through the OpenAI Batch API.
+
+    Each job uploads its input file, creates its batch, polls it until it ends (completed, failed, expired
+    or cancelled) and downloads its output and error files. The stage ends when every job has.
+    """
+
+    batches: List[BatchJobConfig] = Field(..., min_length=1, description="Batch jobs this stage submits together.")
+    poll_interval_sec: float = Field(default=5.0, gt=0, description="Seconds between status checks of each batch.")
 
 
 class StageGenType(Enum):
@@ -232,16 +440,79 @@ class MultiLoRAConfig(StrictBaseModel):
     split: float = Field(description="Fraction of traffic sent to this adapter. All splits must sum to 1.0.")
 
 
+class TrafficClass(StrictBaseModel):
+    """Weighted traffic class defining correlated per-request headers and metric labels."""
+
+    weight: float = Field(
+        ...,
+        gt=0.0,
+        description="Relative sampling weight for this traffic class (must be positive and finite).",
+    )
+    headers: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP headers applied to requests sampled into this traffic class.",
+    )
+    labels: dict[str, str] = Field(
+        default_factory=dict,
+        description="Labels attached to request metrics for grouping (e.g. --analyze-group-by-labels).",
+    )
+
+    @field_validator("weight", mode="before")
+    @classmethod
+    def reject_bool_weight(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("traffic_classes[].weight must be a number, not a boolean")
+        return value
+
+    @model_validator(mode="after")
+    def validate_traffic_class(self) -> "TrafficClass":
+        if not math.isfinite(self.weight):
+            raise ValueError("traffic_classes[].weight must be finite")
+        seen_headers: set[str] = set()
+        for key in self.headers:
+            lower = key.lower()
+            if lower in seen_headers:
+                raise ValueError(f"Duplicate header key in traffic class (case-insensitive): '{key}'")
+            seen_headers.add(lower)
+        return self
+
+
+# The stage model each load type takes. Constant, poisson and trace_replay take StandardLoadStage.
+_STAGE_MODELS: dict[LoadType, type[LoadStage]] = {
+    LoadType.CONCURRENT: ConcurrentLoadStage,
+    LoadType.TRACE_SESSION_REPLAY: TraceSessionReplayLoadStage,
+    LoadType.BATCH: BatchLoadStage,
+}
+
+
+def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None:
+    """Raise unless every stage is the model its load type takes.
+
+    Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
+    """
+    expected = _STAGE_MODELS.get(load_type, StandardLoadStage)
+    for i, stage in enumerate(stages):
+        if not isinstance(stage, expected):
+            raise ValueError(
+                f"Stage {i}: {load_type.value.upper()} load type requires {expected.__name__}, got {type(stage).__name__}"
+            )
+        if load_type == LoadType.TRACE_REPLAY and isinstance(stage, StandardLoadStage) and stage.stop_condition is not None:
+            raise ValueError(
+                f"Stage {i}: stop_condition has no effect under TRACE_REPLAY, "
+                "where the trace sets when each request is sent. Remove it."
+            )
+
+
 class LoadConfig(StrictBaseModel):
     type: LoadType = Field(default=LoadType.CONSTANT, description="Load pattern used to schedule requests.")
     interval: float = Field(default=1.0, description="Seconds to wait between stages.")
-    stages: Union[List[StandardLoadStage], List[ConcurrentLoadStage], List[TraceSessionReplayLoadStage]] = Field(
-        default=[], description="Load stages to run in sequence. The stage fields depend on the load type."
-    )
+    stages: Union[
+        List[StandardLoadStage], List[ConcurrentLoadStage], List[TraceSessionReplayLoadStage], List[BatchLoadStage]
+    ] = Field(default=[], description="Load stages to run in sequence. The stage fields depend on the load type.")
     sweep: Optional[SweepConfig] = Field(
         default=None,
         description="Generate stages automatically up to the server's saturation rate."
-        " Not valid for the 'concurrent' and 'trace_session_replay' load types.",
+        " Not valid for the 'concurrent', 'trace_session_replay' and 'batch' load types.",
     )
     num_workers: int = Field(
         default_factory=default_cpu_count,
@@ -298,6 +569,13 @@ class LoadConfig(StrictBaseModel):
     lora_traffic_split: Optional[List[MultiLoRAConfig]] = Field(
         default=None, description="Traffic split across LoRA adapters. Splits must sum to 1.0."
     )
+    traffic_classes: Optional[List[TrafficClass]] = Field(
+        default=None,
+        description=(
+            "Weighted traffic classes sampled per request to attach correlated HTTP headers and metric labels. "
+            "Sampled deterministically from load.base_seed."
+        ),
+    )
     base_seed: int = Field(
         default_factory=lambda: int(time.time() * 1000),
         description="Base random seed for load generation. Defaults to the current time.",
@@ -305,34 +583,26 @@ class LoadConfig(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_load_config(self) -> "LoadConfig":
-        # Validate that sweep is not used with concurrent or trace session replay load types
-        if self.type in (LoadType.CONCURRENT, LoadType.TRACE_SESSION_REPLAY) and self.sweep is not None:
+        # Validate that sweep is not used with concurrent, trace session replay or batch load types
+        if self.type in (LoadType.CONCURRENT, LoadType.TRACE_SESSION_REPLAY, LoadType.BATCH) and self.sweep is not None:
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
 
         # Validate stage types match load type
-        if self.type == LoadType.CONCURRENT:
-            for i, stage in enumerate(self.stages):
-                if not isinstance(stage, ConcurrentLoadStage):
-                    raise ValueError(
-                        f"Stage {i}: CONCURRENT load type requires ConcurrentLoadStage, got {type(stage).__name__}"
-                    )
-        elif self.type == LoadType.TRACE_SESSION_REPLAY:
-            for i, stage in enumerate(self.stages):
-                if not isinstance(stage, TraceSessionReplayLoadStage):
-                    raise ValueError(
-                        f"Stage {i}: TRACE_SESSION_REPLAY load type requires TraceSessionReplayLoadStage, got {type(stage).__name__}"
-                    )
-        else:  # CONSTANT, POISSON, or TRACE_REPLAY
-            for i, stage in enumerate(self.stages):
-                if not isinstance(stage, StandardLoadStage):
-                    raise ValueError(
-                        f"Stage {i}: {self.type.value.upper()} load type requires StandardLoadStage, got {type(stage).__name__}"
-                    )
+        _check_stage_types(self.type, self.stages)
 
         # Validate multilora traffic split adds up to 1.0 if present
         if self.lora_traffic_split is not None:
             total = sum(config.split for config in self.lora_traffic_split)
             if total != 1.0:
                 raise ValueError("MultiLoRA traffic split in load config does not add up to 1.0")
+
+        if self.type == LoadType.BATCH and self.traffic_classes is not None:
+            raise ValueError("Cannot have traffic_classes with BATCH load type")
+
+        if self.traffic_classes is not None:
+            if len(self.traffic_classes) == 0:
+                raise ValueError("load.traffic_classes must be non-empty when set")
+            if not math.isfinite(sum(tc.weight for tc in self.traffic_classes)):
+                raise ValueError("Sum of load.traffic_classes weights must be finite")
 
         return self

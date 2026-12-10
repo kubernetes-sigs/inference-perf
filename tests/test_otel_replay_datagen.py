@@ -62,7 +62,11 @@ from inference_perf.datagen.replay.replay_graph_session_datagen import (
     SessionInferenceInfo,
     WorkerSessionTracker,
 )
-from inference_perf.config.datagen.replay import BadToolCallHandling, OTelTraceReplayConfig, ToolChoiceMode
+from inference_perf.config.datagen.replay import (
+    BadToolCallHandling,
+    OTelTraceReplayConfig,
+    ToolChoiceMode,
+)
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
     build_graph,
@@ -2233,6 +2237,22 @@ class TestWorkerSessionEviction:
         assert not self._session_is_resident(gen, "s", 0), "session not evicted after all events completed"
         assert "s" not in gen.worker_tracker._drained_events
 
+    # Eviction removes the finish reason alongside the output so a reused
+    # event ID recorded without a stop reason cannot inherit the old one.
+    def test_finish_reason_is_evicted_with_session(self) -> None:
+        gen = _make_generator()
+        gen.initialize_sessions([ReplaySession(session_id="s", source_id="src", session_index=0, graph=_make_simple_graph(1))])
+        event = gen.load_lazy_data(gen.get_session_events(0)[0])
+        assert isinstance(event, SessionChatCompletionAPIData)
+        registry = gen.output_registry
+        registry.record(event.event_id, "", [], finish_reason="length")
+        assert registry.get_finish_reason_by_event_id(event.event_id) == "length"
+
+        gen.evict_worker_session("s")
+        assert registry.get_finish_reason_by_event_id(event.event_id) is None
+        registry.record(event.event_id, "", [])
+        assert registry.get_finish_reason_by_event_id(event.event_id) is None
+
     def test_evicted_after_failure_and_skips_drain(self) -> None:
         """Root failure + successor skips still drain every event, so the session is freed."""
         graph = _make_simple_graph(event_count=3)
@@ -3169,3 +3189,36 @@ class TestTruncatedSessionReporting:
         assert pushed[0]["session_id"] == "session_1"
         assert pushed[0]["partial"] is True
         assert pushed[0]["event_completion_times"] == {"event_0": 10.0, "event_1": 11.0}
+
+
+# Four local wire captures padded to six sessions by duplicate_sessions_target, then cycled
+# to index 12 as a duration-bounded stage would: every index builds. A cycled index can land
+# on a padding duplicate, whose slot is past the corpus; it must resolve to the trace it copies.
+def test_cycling_a_padded_local_corpus_builds_every_index(tmp_path: Path) -> None:
+    from inference_perf.config import DataConfig
+
+    for i in range(4):
+        rows = [
+            {
+                "path": "/v1/chat/completions",
+                "wire": "openai",
+                "start_unix": 1.0 + n,
+                "headers": {"session_id": f"s{i}"},
+                "request": json.dumps({"model": "m", "messages": [{"role": "user", "content": f"hi {n}"}]}),
+                "model": "m",
+                "status": 200,
+                "response": json.dumps({"choices": [{"message": {"role": "assistant", "content": f"ok {n}"}}]}),
+                "total_ms": 5.0,
+            }
+            for n in range(2)
+        ]
+        (tmp_path / f"task{i}-calls.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    replay = OTelTraceReplayConfig(trace_directory=str(tmp_path), duplicate_sessions_target=6)
+    gen = OTelTraceReplayDataGenerator(
+        api_config=APIConfig(type=APIType.Chat, streaming=False),
+        config=DataConfig(type="otel_trace_replay", otel_trace_replay=replay),
+        tokenizer=None,
+        num_workers=1,
+    )
+    for index in range(13):
+        assert gen.is_session_buildable(index)

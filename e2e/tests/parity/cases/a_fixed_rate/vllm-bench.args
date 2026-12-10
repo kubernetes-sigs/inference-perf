@@ -1,13 +1,14 @@
-# Case a, vllm side: 600 requests at an average of 40 per second with random
-# (Poisson) spacing, every prompt 128 tokens, every request asking for 64
-# output tokens. Same workload as inference-perf.yaml next to this file.
+# Case a, vllm side: 600 requests at 40 per second, random gaps rescaled to
+# fill exactly 15 seconds, every prompt 128 tokens, every request asking for
+# 64 output tokens. Same workload as inference-perf.yaml next to this file.
 #
 # These flags are for the vllm version pinned in e2e/utils/vllm_bench.py
 # (VLLM_PINNED_REF). Each was checked against that version's
-# vllm/benchmarks/serve.py and vllm/benchmarks/datasets.py, because what the
-# flags mean has changed between vllm versions. Notes on the non-obvious ones:
-#   --endpoint-type openai picks the code path that sends requests. (There is
-#     also a --backend flag at this version but it does not affect this case.)
+# vllm/benchmarks/serve.py and vllm/benchmarks/datasets/datasets.py, because
+# what the flags mean has changed between vllm versions. Notes on the
+# non-obvious ones:
+#   --backend openai picks the code path that sends requests (the completions
+#     payload). Up to v0.11.0 that was --endpoint-type, which v0.11.1 removed.
 #   --random-range-ratio 0 means "every prompt exactly the requested length".
 #     At this version the length is drawn from [len*(1-r), len*(1+r)], so r=0
 #     pins both ends to len. Older versions read 0 as "anywhere from 0 to len",
@@ -15,13 +16,17 @@
 #   --random-input-len 128 does not quite give 128 tokens: vllm first subtracts
 #     the tokenizer's special tokens (1 for a BOS-adding tokenizer), so the
 #     prompt is 127. That is why expected.yaml has prompt_tokens_rel_tol.
-#   --request-rate 40 spaces requests randomly with an average of 40/s (the
-#     default --burstiness 1.0 is what makes it Poisson).
-#   --ignore-eos is the only way to set ignore_eos in the request body. stream
-#     is always true on this endpoint and cannot be changed from the CLI.
-# The parity test adds --base-url/--model/--tokenizer/--save-result/
-# --result-filename at the end.
---endpoint-type
+#   --request-rate 40 draws random gaps (exponential at the default
+#     --burstiness 1.0) and rescales them so the last request lands at exactly
+#     --num-prompts/40 = 15s when no ramp-up is set: the same construction as
+#     inference-perf's constant load timer (see expected.yaml).
+#   --ignore-eos sets ignore_eos in the request body. This version sets it for
+#     the random dataset anyway, so the flag only states the intent. stream is
+#     always true on this endpoint and cannot be changed from the CLI.
+#   No warmup request: the endpoint ready check (--ready-check-timeout-sec) and
+#     --num-warmups both default to 0 at this version.
+# The parity test adds --base-url/--model/--tokenizer at the end.
+--backend
 openai
 --endpoint
 /v1/completions

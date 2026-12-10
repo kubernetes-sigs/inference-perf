@@ -17,6 +17,12 @@ adds `request_session_id` for the wire identity sent through
 `api.session_id_header_key`. Parent requests omit `request_session_id` because their
 wire identity is already the enclosing `session_id`.
 
+A request that carried a per-request SLO (see [Goodput](goodput.md#2-per-request-via-headers))
+has `ttft_slo_sec`, `tpot_slo_sec` or `request_latency_slo_sec` at the top level of its
+per-request entry, in seconds. They are written whatever `per_request_fields` is set to, and for
+failed and cancelled requests too, so goodput can be recomputed from this file, as
+[grouping by request label](analysis.md#grouping-by-request-label) does.
+
 ## Understanding the Report Structure
 
 Here is an example snippet from a `summary_lifecycle_metrics.json` report:
@@ -45,7 +51,13 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
     "throughput": {
       "requests_per_sec": 1.02,
       "total_tokens_per_sec": 676.12
-    }
+    },
+    "finish_reasons": {
+      "length": 478,
+      "stop": 2
+    },
+    "output_shortfalls": 2,
+    "ignore_eos_shortfalls": 0
   },
   "failures": {
     "count": 3,
@@ -96,11 +108,14 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
 ### Key Sections
 
 - **`load_summary`**: Details about the requested vs achieved load.
-- **`successes`**: Metrics for successful requests.
-- **`failures`**: Metrics for failed requests, including the per-label error breakdown. A request fails on a non-200 status, on a transport error, or on a 200 whose body is not a completion: a body or stream frame carrying a top-level `error` (label `inbanderror`, `error_msg` is the JSON of that body or frame) or one with neither completion content nor `usage` (label `emptyresponseerror`). The body is kept as `response` in the per-request report either way.
+- **`successes`**: Metrics for successful requests. Three fields describe whether those requests ran to the output length they asked for:
+  - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`). `length` and `max_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
+  - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.
+  - `ignore_eos_shortfalls`: how many of those shortfalls came from requests whose wire payload carried `ignore_eos: true` (Anthropic and Ollama requests never send `ignore_eos`, and replay turns that override `ignore_eos: false` per request are excluded). When this count is non-zero, `validation.json` emits a `summary.output_shortfalls` (and per-stage `per_stage.output_shortfalls`) warning and logs it, flagging that the server stopped early, ignored `ignore_eos`, or hit a context cap. Each per-request entry also records `max_tokens` and `ignore_eos` when carried by the request body, alongside `info.response_metrics.finish_reason`.
+- **`failures`**: Metrics for failed requests, including the per-label error breakdown. A request fails on a non-200 status, on a transport error, or on a 200 whose body is not a completion: a body or stream frame carrying a top-level `error` (label `inbanderror`, `error_msg` is the JSON of that body or frame), a unary body whose `choices` or `usage` is not shaped like a completion's (label `validationerror`, for example a choice with no `message` or `text`), or one with neither completion content nor `usage` (label `emptyresponseerror`). The body is kept as `response` in the per-request report in every case.
 
   The `by_label` keys and the `error_type` label on the runtime counter
-  `inference_perf_request_errors_total` ([runtime_metrics.md](./runtime_metrics.md)) start from
+  `inference_perf_requests_total` ([runtime_metrics.md](./runtime_metrics.md)) start from
   the same string on each failed request: the client's exception class, or `HTTP Error <status>`.
   The counter exports that string unchanged. The report shortens it: an HTTP error becomes
   `<code> - <label>`, with the label taken from the status code, else from patterns in the
@@ -108,9 +123,10 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
   else the lowercased exception class. So `HTTP Error 504` on the endpoint is
   `504 - Gateway Timeout` here, and the per-stage counts agree once the labels are mapped.
 - **`cancelled`**: (Only when present) Requests still in flight when the stage's teardown grace
-  ran out. Neither successes nor failures: `count`, `in_flight_sec` (how long each had been
-  waiting, a lower bound on its latency) and `prompt_tokens`. The llm-d benchmark report partial
-  counts them under `requests.incomplete`, not `requests.failures`. See
+  ran out. Neither successes nor failures, and excluded from the throughput window: `count`,
+  `in_flight_sec` (how long each had been waiting, a lower bound on its latency) and
+  `prompt_tokens`. The llm-d benchmark report partial counts them under `requests.incomplete`, not
+  `requests.failures`. See
   [`stage_teardown_grace_seconds`](./otel_trace_replay.md#stage-timing-max_stage_duration-and-stage_teardown_grace_seconds).
 - **`goodput_metrics`**: (Optional) Goodput statistics if constraints were configured.
 
@@ -124,6 +140,12 @@ where the per-chunk client timeline count disagrees with server output usage. Al
 requests had no server number at all, per side. See
 [Token Accounting and Provenance](./metrics.md#token-accounting-and-provenance) for what each
 field is derived from and which one normalizes per-token latency.
+
+Per-request entries in `per_request_lifecycle_metrics.json` use the same names when
+`computed_metrics` is on: `output_tokens` is the server count with the client count as the
+fallback, `output_len` is the client count alone, and `tpot_output_tokens` is the selected count N
+for that request. Measurable TPOT divides by N - 1; NTPOT divides by N. These counts are integers,
+or `null` when response metrics are absent.
 
 ## Session Reports
 
@@ -173,8 +195,9 @@ from splitting into one bucket per failure.
 | `predecessor_failed` | An event this one awaited failed, so the request was skipped. |
 | `predecessor_wait_failed` | Waiting on a predecessor event timed out. |
 | `session_already_failed` | The session was already failed when this event was reached. |
-| `recorded_fallback_malformed` | `bad_tool_call_handling=use_recorded` fired, but the recorded fallback message was also malformed. |
+| `recorded_fallback_malformed` | `bad_tool_call_handling=use_recorded` or `truncated_output_handling=use_recorded` fired, but the recorded fallback message was malformed. |
 | `substitution_tool_call_expected` | The recorded trace expected a tool call at this slot but the live model returned plain text. |
+| `truncated_output` | `truncated_output_handling=fail` fired: the live turn stopped for length without the recorded shape (no text, or no tool call). |
 | `request_failed` | The request to the model server raised; `message` carries the exception type and text. |
 | `unknown` | The session failed without a more specific cause being recorded. |
 | `unreported` | The session was counted as failed but carried no error at all. Should not occur; treat as a bug. |

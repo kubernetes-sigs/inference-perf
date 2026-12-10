@@ -1,6 +1,6 @@
 [project]
 name = "inference-perf"
-version = "0.7.0"
+version = "0.7.1"
 description = "A GenAI inference performance benchmarking tool."
 authors = []
 dependencies = [
@@ -13,7 +13,7 @@ dependencies = [
     "google-cloud-storage>=3.1.0",
     "pyyaml>=6.0.2",
     "boto3>=1.39.0",
-    "uvloop>=0.21.0",
+    "uvloop>=0.21.0; sys_platform != 'win32'",
     "tqdm>=4.67.1",
     "aiofiles>=25.1.0",
     "tiktoken>=0.12.0",
@@ -32,6 +32,7 @@ license = {text = "Apache-2.0"}
 
 [project.scripts]
 inference-perf = "inference_perf:main_cli"
+inference-perf-convert = "inference_perf.tools.convert:main_cli"
 
 [project.optional-dependencies]
 analysis = [
@@ -66,6 +67,7 @@ lint = [
 ]
 test = [
     "pytest>=8.3.4",
+    "hypothesis>=6.146.0",
     "pytest-asyncio>=1.2.0",
     "ipykernel>=6.29.5",
     "pytest-cov>=7.0.0",
@@ -252,16 +254,18 @@ ignore_missing_imports = true
 [tool.coverage.run]
 source = ["inference_perf"]
 omit = ["tests/*", "**/__init__.py", "scripts/*", "scripts/**/*"]
-# Trace subprocesses (e.g. the multiprocessing request-collector Workers in
-# inference_perf/loadgen/load_generator.py) which are otherwise reported as
-# uncovered even when tests exercise them. pytest-cov owns data-file handling
-# here (it already passes data_suffix=True and combines the per-process files),
-# so parallel=true is not set. sigterm=true is deliberately not set either: it
-# installs a SIGTERM handler in every Worker, which makes Process.terminate()
-# asynchronous and lets the load generator fall through to SIGKILL, hanging
-# harness.shutdown() in Condition.notify. Data from a worker killed at the
-# force deadline is lost after SIGKILL regardless.
-concurrency = ["multiprocessing"]
+# Trace both subprocesses (e.g. multiprocessing Workers in load_generator.py)
+# and threads (dataset/tokenizer loaders, run_in_executor queue drains, trace
+# prefetchers). Setting concurrency=["multiprocessing"] alone drops coverage.py's
+# default thread tracer, leaving threaded code reported as 0% covered even when
+# tests execute it. pytest-cov owns data-file handling here (it already passes
+# data_suffix=True and combines the per-process files), so parallel=true is not
+# set. sigterm=true is deliberately not set either: it installs a SIGTERM
+# handler in every Worker, which makes Process.terminate() asynchronous and lets
+# the load generator fall through to SIGKILL, hanging harness.shutdown() in
+# Condition.notify. Data from a worker killed at the force deadline is lost
+# after SIGKILL regardless.
+concurrency = ["multiprocessing", "thread"]
 
 [tool.coverage.report]
 show_missing = true

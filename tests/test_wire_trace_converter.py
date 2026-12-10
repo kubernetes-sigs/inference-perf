@@ -1427,3 +1427,251 @@ def test_flatten_output_name_joins_nested_path(tmp_path: Path) -> None:
     f = nested / "calls.jsonl"
     f.touch()
     assert flatten_output_name(f, root) == "aime_codex_bifrost_2_model_calls.json"
+
+
+# --------------------------------------------------------------------------------------
+# Record-based helpers (shared by local files and remote objects)
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "record,name,expected",
+    [
+        ({"path": "/v1/chat/completions", "request": "{}"}, "calls.jsonl", FORMAT_CHAT_COMPLETIONS_WIRE),
+        ({"path": "/v1/responses", "request": "{}"}, "calls.jsonl.zst", FORMAT_RESPONSES_WIRE),
+        ({"path": "/anthropic", "wire": "anthropic", "request": "{}"}, "calls.jsonl", FORMAT_ANTHROPIC_WIRE),
+        ({"spans": []}, "t.jsonl.zst", FORMAT_OTEL_JSONL),
+        ({"spans": []}, "t.json", FORMAT_OTEL_JSON),
+    ],
+)
+def test_detect_from_record_matches_file_detection(
+    tmp_path: Path, record: Dict[str, object], name: str, expected: str
+) -> None:
+    from pathlib import PurePosixPath
+
+    from inference_perf.datagen.replay.wire_trace_converter import detect_trace_format_from_record
+
+    assert detect_trace_format_from_record(record, PurePosixPath("bucket/dir") / name) == expected
+    plain = tmp_path / name.removesuffix(".zst")
+    plain.write_text(json.dumps(record) + "\n")
+    assert detect_trace_format(plain) == expected
+
+
+def test_detect_from_record_none_is_empty_file() -> None:
+    from pathlib import PurePosixPath
+
+    from inference_perf.datagen.replay.wire_trace_converter import detect_trace_format_from_record
+
+    with pytest.raises(ValueError, match="k/calls.jsonl: file is empty"):
+        detect_trace_format_from_record(None, PurePosixPath("k/calls.jsonl"))
+
+
+def test_trace_id_from_record_header_and_fallback() -> None:
+    import hashlib
+
+    from inference_perf.datagen.replay.wire_trace_converter import trace_id_from_record
+
+    with_header = {"headers": {"session_id": "abcd-ef01"}}
+    assert trace_id_from_record(with_header, "s3://b/k") == "abcdef01"
+    expected = hashlib.sha256(b"s3://b/k").hexdigest()[:32]
+    assert trace_id_from_record({"headers": {}}, "s3://b/k") == expected
+    assert trace_id_from_record(None, "s3://b/k") == expected
+
+
+# --------------------------------------------------------------------------------------
+# Edge cases, conversion helpers, file I/O, and CLI
+# --------------------------------------------------------------------------------------
+
+
+# write_converted_trace creates parent directories, writes formatted OTel JSON, and returns the trace.
+def test_write_converted_trace_creates_parent_dirs_and_writes_json(tmp_path: Path) -> None:
+    inp = tmp_path / "calls.jsonl"
+    inp.write_text(json.dumps(chat_record(content="hi there")) + "\n", encoding="utf-8")
+    out = tmp_path / "nested" / "dir" / "trace.json"
+
+    trace = wire_trace_converter.write_converted_trace(inp, out)
+
+    assert out.exists()
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["trace_id"] == trace["trace_id"]
+    assert written["span_count"] == 1
+
+
+# iter_otel_jsonl_traces skips blank lines, rejects invalid JSON, and rejects non-object JSON lines.
+def test_iter_otel_jsonl_traces_handles_blanks_and_rejects_bad_lines(tmp_path: Path) -> None:
+    good = tmp_path / "good.jsonl"
+    good.write_text('\n{"spans": []}\n   \n{"spans": [1]}\n', encoding="utf-8")
+    assert list(iter_otel_jsonl_traces(good)) == [{"spans": []}, {"spans": [1]}]
+
+    bad_json = tmp_path / "bad_json.jsonl"
+    bad_json.write_text("{not-json\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        list(iter_otel_jsonl_traces(bad_json))
+
+    not_obj = tmp_path / "not_obj.jsonl"
+    not_obj.write_text("[1, 2, 3]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected a JSON object, got list"):
+        list(iter_otel_jsonl_traces(not_obj))
+
+
+# iter_wire_spans skips blank lines and non-dict JSON lines; derive_trace_id falls back on invalid JSON.
+def test_iter_wire_spans_and_derive_trace_id_edge_cases(tmp_path: Path) -> None:
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text("\n[1, 2]\n" + json.dumps(chat_record(content="ok")) + "\n", encoding="utf-8")
+    spans = list(wire_trace_converter.iter_wire_spans(mixed, "trace-123"))
+    assert len(spans) == 1
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{broken", encoding="utf-8")
+    tid = derive_trace_id(corrupt)
+    assert len(tid) == 32
+
+    empty_json = tmp_path / "empty.json"
+    empty_json.write_text("   ", encoding="utf-8")
+    assert wire_trace_converter._probe_file(empty_json) is None
+
+    non_obj_jsonl = tmp_path / "list.jsonl"
+    non_obj_jsonl.write_text("[1]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected a JSON object, got list"):
+        wire_trace_converter._first_json_line(non_obj_jsonl)
+
+
+# _parse_chat_completions_response rejects malformed SSE streams (non-string, non-dict choice/delta,
+# trailing data after [DONE], duplicate finish after finished choice) and preserves explicit delta role.
+def test_parse_chat_completions_response_edge_cases() -> None:
+    parse = wire_trace_converter._parse_chat_completions_response
+
+    assert parse(123) is None  # non-str, non-dict
+    assert parse("data: \ndata: [DONE]\n") is None  # blank payload + no finished choice
+    assert parse('data: {"choices": ["bad"]}\ndata: [DONE]\n') is None
+    assert parse('data: {"choices": [{"index": "x", "delta": {}}]}\ndata: [DONE]\n') is None
+    assert parse('data: {"choices": [{"index": 0, "delta": "bad"}]}\ndata: [DONE]\n') is None
+    assert (
+        parse(
+            'data: {"choices": [{"index": 0, "delta": {"content": "a"}, "finish_reason": "stop"}]}\n'
+            'data: {"choices": [{"index": 0, "delta": {"content": "b"}, "finish_reason": null}]}\n'
+            "data: [DONE]\n"
+        )
+        is None
+    )
+    assert (
+        parse(
+            'data: {"choices": [{"index": 0, "delta": {"content": "a"}, "finish_reason": "stop"}]}\n'
+            "data: [DONE]\n"
+            'data: {"choices": []}\n'
+        )
+        is None
+    )
+
+    # Valid SSE setting explicit role on first delta and inert post-finish usage chunk.
+    valid_sse = (
+        'data: {"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}\n'
+        'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": null}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}\n'
+        "data: [DONE]\n"
+    )
+    parsed = parse(valid_sse)
+    assert parsed is not None
+    assert parsed["choices"][0]["message"] == {"role": "assistant", "content": "hi"}
+    assert parsed["usage"] == {"prompt_tokens": 3, "completion_tokens": 1}
+
+
+# Chat, Responses, and Anthropic conversion helpers ignore malformed non-dict elements and handle string blocks.
+def test_conversion_helper_edge_cases() -> None:
+    # _text_from_content and _text_parts with string, mixed-list, None, and scalar inputs.
+    assert wire_trace_converter._text_from_content("raw") == "raw"
+    assert wire_trace_converter._text_from_content(["a", {"type": "text", "text": "b"}]) == "a\nb"
+    assert wire_trace_converter._text_from_content(None) == ""
+    assert wire_trace_converter._text_from_content(42) == "42"
+    assert wire_trace_converter._text_parts(["hello", ""]) == [{"type": "text", "content": "hello"}]
+
+    # _convert_chat_messages skips non-dict messages and non-dict tool_calls entries.
+    chat_msgs = wire_trace_converter._convert_chat_messages(
+        [
+            "not-a-dict",
+            {
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [
+                    "bad-tc",
+                    {"id": "tc1", "function": {"name": "lookup", "arguments": '{"k": 1}'}},
+                ],
+            },
+        ]
+    )
+    assert len(chat_msgs) == 1
+    assert len(chat_msgs[0]["parts"]) == 2
+
+    # _anthropic_blocks_to_parts accepts bare strings and skips empty strings / non-dicts.
+    anth_parts = wire_trace_converter._anthropic_blocks_to_parts(["hello", "", 42, {"type": "text", "text": "world"}])
+    assert anth_parts == [{"type": "text", "content": "hello"}, {"type": "text", "content": "world"}]
+    assert wire_trace_converter._convert_anthropic_messages(None, ["skip-me"]) == []
+    assert wire_trace_converter._convert_anthropic_output({"content": []}, "end_turn") is None
+    assert wire_trace_converter._extract_anthropic_tool_defs(["skip-me"]) == []
+
+    # _convert_chat_output handles empty choices, non-dict tool_calls, and empty parts.
+    assert wire_trace_converter._convert_chat_output({"choices": []}) == (None, None)
+    assert wire_trace_converter._convert_chat_output(
+        {"choices": [{"finish_reason": "stop", "message": {"content": None}}]}
+    ) == (
+        None,
+        "stop",
+    )
+    msg, fr = wire_trace_converter._convert_chat_output(
+        {"choices": [{"finish_reason": "stop", "message": {"content": "ok", "tool_calls": ["bad"]}}]}
+    )
+    assert msg is not None and fr == "stop"
+
+    # _convert_responses_input/output, _extract_tool_defs, and _parse_arguments fallbacks.
+    assert wire_trace_converter._convert_responses_input(123) == []
+    assert wire_trace_converter._convert_responses_input(["not-a-dict"]) == []
+    assert wire_trace_converter._extract_tool_defs(["not-a-dict"], nested=True) == []
+    assert wire_trace_converter._parse_arguments(123) == {}
+    assert list(wire_trace_converter._iter_sse_json_events("data: \ndata: {bad\n")) == []
+    assert wire_trace_converter._has_sse_terminal_event("data: {}\n", "response.completed") is False
+
+
+# _cli handles single-file conversion, directory batch conversion (with errors), missing path, and empty dir.
+def test_cli_single_file_batch_and_error_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    single_in = tmp_path / "one.jsonl"
+    single_in.write_text(json.dumps(chat_record(content="hello")) + "\n", encoding="utf-8")
+    single_out = tmp_path / "one_out.json"
+
+    monkeypatch.setattr(sys, "argv", ["wire_trace_converter", "--input", str(single_in), "-o", str(single_out)])
+    assert wire_trace_converter._cli() == 0
+    assert single_out.exists()
+    assert "1 spans" in capsys.readouterr().out
+
+    # Nonexistent input returns 1.
+    monkeypatch.setattr(sys, "argv", ["wire_trace_converter", "--input", str(tmp_path / "missing.jsonl")])
+    assert wire_trace_converter._cli() == 1
+    assert "does not exist" in capsys.readouterr().out
+
+    # Empty directory returns 1.
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    monkeypatch.setattr(sys, "argv", ["wire_trace_converter", "--input", str(empty_dir)])
+    assert wire_trace_converter._cli() == 1
+    assert "No .jsonl files found" in capsys.readouterr().out
+
+    # Batch directory with one valid file and one invalid JSON file returns 1 after converting the valid file.
+    batch_dir = tmp_path / "batch"
+    batch_dir.mkdir()
+    (batch_dir / "good.jsonl").write_text(json.dumps(chat_record(content="ok")) + "\n", encoding="utf-8")
+    (batch_dir / "bad.jsonl").write_text("{broken\n", encoding="utf-8")
+    out_dir = tmp_path / "batch_out"
+
+    monkeypatch.setattr(sys, "argv", ["wire_trace_converter", "--input", str(batch_dir), "-o", str(out_dir)])
+    assert wire_trace_converter._cli() == 1
+    out_text = capsys.readouterr().out
+    assert "1 ok, 1 errors" in out_text
+    assert (out_dir / "good.json").exists()
+
+    # Clean batch directory (remove bad file) returns 0.
+    (batch_dir / "bad.jsonl").unlink()
+    monkeypatch.setattr(sys, "argv", ["wire_trace_converter", "--input", str(batch_dir), "-o", str(out_dir)])
+    assert wire_trace_converter._cli() == 0
+    assert "1 ok, 0 errors" in capsys.readouterr().out

@@ -34,6 +34,7 @@ from aiohttp import ClientResponse
 from inference_perf.apis import ChatCompletionAPIData, ChatMessage, CompletionAPIData, StreamedResponseMetrics
 from inference_perf.client.modelserver.openai_client import (
     _SUPPORTED_MODELS_TIMEOUT_SEC,
+    OpenAIMetrics,
     openAIModelServerClient,
     openAIModelServerClientSession,
 )
@@ -749,5 +750,6 @@ class BackendClientSuite:
         # metric_filters is defined per-subclass, not on the shared base client.
         assert cast(Any, client).metric_filters == self.backend.expected_metric_filters
         metadata = client.get_prometheus_metric_metadata()
+        assert isinstance(metadata, OpenAIMetrics)
         assert metadata.queue_length.metric_name == self.backend.queue_metric_name
         assert metadata.filters == ",".join(self.backend.expected_metric_filters)

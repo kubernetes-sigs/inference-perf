@@ -21,6 +21,7 @@ from inference_perf.config import (
     APIType,
     EmbeddingsConfig,
     EmbeddingsEncodingFormat,
+    ModelServerType,
     RerankConfig,
     ResponseFormat,
     ResponseFormatType,
@@ -184,3 +185,65 @@ def test_rerank_config_rejects_matching_field_names() -> None:
 def test_rerank_config_rejects_reserved_field_names(field: str, reserved: str) -> None:
     with pytest.raises(ValidationError, match="may not be 'model' or 'top_n'"):
         RerankConfig(**{field: reserved})
+
+
+# sglang_generate with streaming on -> accepted: /generate streams.
+def test_sglang_generate_accepts_streaming() -> None:
+    cfg = APIConfig(type=APIType.SGLangGenerate, streaming=True)
+    assert cfg.type == APIType.SGLangGenerate
+    assert cfg.streaming is True
+
+
+# sglang_generate with a response_format -> rejected: /generate takes structured output in sampling_params.
+def test_sglang_generate_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the sglang_generate API"):
+        APIConfig(type=APIType.SGLangGenerate, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# api.type sglang_generate from the CLI -> the enum member.
+def test_sglang_generate_read_from_cli() -> None:
+    cfg = read_config(cli_overrides={"api": {"type": "sglang_generate", "streaming": True}})
+    assert cfg.api.type == APIType.SGLangGenerate
+
+
+# Streaming chat and streaming completion both accept return_token_ids. It is off by default.
+@pytest.mark.parametrize("api_type", [APIType.Chat, APIType.Completion])
+def test_return_token_ids_accepted_for_streaming_chat_and_completion(api_type: APIType) -> None:
+    assert APIConfig().return_token_ids is False
+    assert APIConfig(type=api_type, streaming=True, return_token_ids=True).return_token_ids is True
+
+
+# return_token_ids on a chat config without streaming is rejected: a unary
+# response has no token timeline to build.
+def test_return_token_ids_requires_streaming() -> None:
+    with pytest.raises(ValidationError, match="return_token_ids requires streaming"):
+        APIConfig(type=APIType.Chat, streaming=False, return_token_ids=True)
+
+
+# return_token_ids on a streaming Anthropic Messages config is rejected: that API returns no ids.
+def test_return_token_ids_rejected_for_anthropic_messages() -> None:
+    with pytest.raises(ValidationError, match="return_token_ids is not supported for the anthropic_messages API"):
+        APIConfig(type=APIType.AnthropicMessages, streaming=True, return_token_ids=True)
+
+
+# ollama_generate and ollama_chat with streaming on -> accepted: both routes stream NDJSON.
+@pytest.mark.parametrize("api_type", [APIType.OllamaGenerate, APIType.OllamaChat])
+def test_ollama_types_accept_streaming(api_type: APIType) -> None:
+    cfg = APIConfig(type=api_type, streaming=True)
+    assert cfg.streaming is True
+
+
+# ollama_generate or ollama_chat with a response_format -> rejected: Ollama takes structured output as format.
+@pytest.mark.parametrize("api_type", [APIType.OllamaGenerate, APIType.OllamaChat])
+def test_ollama_types_reject_response_format(api_type: APIType) -> None:
+    with pytest.raises(ValidationError, match=f"response_format is not supported for the {api_type.value} API"):
+        APIConfig(type=api_type, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# api.type ollama_chat and server.type ollama from the CLI -> the enum members.
+def test_ollama_read_from_cli() -> None:
+    cfg = read_config(
+        cli_overrides={"api": {"type": "ollama_chat"}, "server": {"type": "ollama", "base_url": "http://localhost:11434"}}
+    )
+    assert cfg.api.type == APIType.OllamaChat
+    assert cfg.server is not None and cfg.server.type == ModelServerType.OLLAMA

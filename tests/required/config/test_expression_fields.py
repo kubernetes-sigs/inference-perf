@@ -1,0 +1,184 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Expression strings as config values for length and IO distribution fields.
+
+The fields that accepted int/Distribution also accept an expression string
+(``"floor(Uniform(256, 768))"``), validated at config-load time. Dataset generators
+use the IO distribution's min/max as filter bounds, so strings there are a
+config error rather than a runtime crash.
+"""
+
+import pickle
+
+import pytest
+from pydantic import ValidationError
+
+from inference_perf.config import (
+    Config,
+    ConversationReplayConfig,
+    DataConfig,
+    DataGenType,
+    Distribution,
+    DistributionType,
+    ImageDatagenConfig,
+    SharedPrefix,
+    SyntheticAgenticConfig,
+    SyntheticMultimodalDatagenConfig,
+)
+from inference_perf.config.common import check_seconds
+
+
+class TestSharedPrefixLengthExpressions:
+    # Each length field accepts an expression string, and the parsed model
+    # stores it verbatim for the datagen to sample from.
+    @pytest.mark.parametrize("field", ["system_prompt_len", "question_len", "output_len"])
+    def test_expression_string_accepted(self, field: str) -> None:
+        sp = SharedPrefix(**{field: "floor(Max(Normal(50, 10), 1))"})
+        assert getattr(sp, field) == "floor(Max(Normal(50, 10), 1))"
+
+    # A misspelled distribution name ("Nrml") fails at config-load time with
+    # a field validation error, not at first sample.
+    def test_unknown_function_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="unknown function"):
+            SharedPrefix(question_len="Nrml(50, 10)")
+
+    # Lengths never vary with stage time, so the time variable t is rejected.
+    def test_time_variable_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="disallowed symbol"):
+            SharedPrefix(question_len="50 + t")
+
+    # An expression on question_len or output_len plus its legacy *_distribution field is
+    # ambiguous, exactly like an inline Distribution plus the legacy field.
+    @pytest.mark.parametrize(
+        ("field", "legacy_field"),
+        [("question_len", "question_distribution"), ("output_len", "output_distribution")],
+    )
+    def test_expression_conflicts_with_legacy_distribution(self, field: str, legacy_field: str) -> None:
+        with pytest.raises(ValidationError, match="one or the other"):
+            SharedPrefix(
+                **{
+                    field: "floor(Max(Normal(50, 10), 1))",
+                    legacy_field: Distribution(mean=50.0, min=1, max=100),
+                }
+            )
+
+    # The pre-existing forms keep working: a plain int and an inline
+    # Distribution parse to their own types, not strings.
+    def test_int_and_distribution_forms_unchanged(self) -> None:
+        sp = SharedPrefix(question_len=50, output_len=Distribution(mean=25.0, min=1, max=100))
+        assert sp.question_len == 50
+        assert isinstance(sp.output_len, Distribution)
+
+
+class TestDataConfigDistributionExpressions:
+    # synthetic and random sample lengths from the field, so an expression
+    # string is a valid value for both IO distribution fields.
+    @pytest.mark.parametrize("gen_type", [DataGenType.Synthetic, DataGenType.Random])
+    def test_expression_string_accepted_for_sampling_types(self, gen_type: DataGenType) -> None:
+        config = DataConfig(
+            type=gen_type,
+            input_distribution="1 + floor(LogNormal(5.0, 0.5))",
+            output_distribution="floor(Uniform(10, 100))",
+        )
+        assert config.input_distribution == "1 + floor(LogNormal(5.0, 0.5))"
+        assert config.output_distribution == "floor(Uniform(10, 100))"
+
+    # shareGPT filters its dataset by the distribution's min/max, which an
+    # expression string does not define; the scope validator rejects either
+    # input_distribution or output_distribution as a string at config-load time.
+    @pytest.mark.parametrize("field", ["input_distribution", "output_distribution"])
+    def test_expression_string_rejected_for_dataset_types(self, field: str) -> None:
+        with pytest.raises(ValidationError, match="only supported by"):
+            DataConfig(type=DataGenType.ShareGPT, **{field: "floor(Uniform(256, 768))"})
+
+    # Invalid expression strings fail field validation before the scope check.
+    def test_invalid_expression_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="unknown function"):
+            DataConfig(type=DataGenType.Synthetic, input_distribution="Nrml(512, 200)")
+
+    # A Distribution stays a Distribution: the widened union does not disturb
+    # the structured form dataset generators rely on.
+    def test_distribution_form_unchanged(self) -> None:
+        config = DataConfig(type=DataGenType.Synthetic, input_distribution=Distribution(mean=512.0, min=10, max=1024))
+        assert isinstance(config.input_distribution, Distribution)
+
+
+class TestWholeNumberExpressions:
+    # A continuous expression on a whole-number field is rejected at config load, and the error carries both
+    # fixes to paste. Input: question_len 'Uniform(10, 100)', in range but fractional. Expected: the message names
+    # 'floor(Uniform(10, 100))' and 'floor(Uniform(10, 100) + 1/2)'.
+    def test_continuous_expression_rejected_with_the_floor_form(self) -> None:
+        with pytest.raises(ValidationError, match=r"floor\(Uniform\(10, 100\)\)'.*floor\(Uniform\(10, 100\) \+ 1/2\)"):
+            SharedPrefix(question_len="Uniform(10, 100)")
+
+    # An unbounded continuous expression misses both rules, and the error gives one form that fixes both.
+    # Input: question_len 'Normal(50, 10)'. Expected: the message names 'Max(floor(Normal(50, 10)), 1)'.
+    def test_unbounded_continuous_expression_gets_one_fix(self) -> None:
+        with pytest.raises(ValidationError, match=r"Max\(floor\(Normal\(50, 10\)\), 1\)"):
+            SharedPrefix(question_len="Normal(50, 10)")
+
+    # A discrete distribution needs no wrapper. Input: question_len '1 + Poisson(50)'. Expected: stored as written.
+    def test_discrete_expression_accepted(self) -> None:
+        assert SharedPrefix(question_len="1 + Poisson(50)").question_len == "1 + Poisson(50)"
+
+    # The IO fields follow the same rule. Input: output_distribution 'Uniform(10, 100)'. Expected: rejected.
+    def test_io_field_rejects_continuous_expression(self) -> None:
+        with pytest.raises(ValidationError, match="not whole numbers"):
+            DataConfig(type=DataGenType.Synthetic, output_distribution="Uniform(10, 100)")
+
+    # check_seconds accepts non-negative numeric durations and rejects negative ones directly.
+    def test_check_seconds_numeric_bounds(self) -> None:
+        check_seconds(0)
+        check_seconds(0.5)
+        with pytest.raises(ValueError, match="below 0"):
+            check_seconds(-0.5)
+
+    # check_seconds also rejects legacy Distribution durations that can go negative: FIXED checks
+    # mean (ignoring min), while all other types check min. Zero boundaries pass on both models.
+    def test_check_seconds_rejects_negative_distribution_durations(self) -> None:
+        check_seconds(Distribution(type=DistributionType.FIXED, mean=0.0, min=-5, max=10))
+        check_seconds(Distribution(type=DistributionType.NORMAL, mean=1.0, min=0, max=5, std_dev=0.5))
+        with pytest.raises(ValueError, match="below 0"):
+            check_seconds(Distribution(type=DistributionType.FIXED, mean=-0.5, min=0, max=5))
+        with pytest.raises(ValueError, match="below 0"):
+            check_seconds(Distribution(type=DistributionType.NORMAL, mean=1.0, min=-1, max=5, std_dev=0.5))
+
+        with pytest.raises(ValidationError, match="below 0"):
+            ConversationReplayConfig(tool_call_latency_sec=Distribution(type=DistributionType.FIXED, mean=-1.0))
+        with pytest.raises(ValidationError, match="below 0"):
+            SyntheticAgenticConfig(
+                num_sessions=1,
+                input_tokens_per_turn="100",
+                output_tokens_per_turn="50",
+                user_think_time_sec=Distribution(type=DistributionType.NORMAL, min=-2, max=5, mean=1.0, std_dev=0.5),
+            )
+
+
+# A Config carrying expression strings survives both JSON dump/validate and pickle round-trips
+# unchanged, which multi-worker spawn/forkserver hand-off and report metadata rely on.
+def test_expression_config_json_and_pickle_roundtrip() -> None:
+    cfg = Config(
+        data=DataConfig(
+            type=DataGenType.Synthetic,
+            input_distribution="Max(floor(Min(LogNormal(6, 0.5), 4096)), 1)",
+            output_distribution="floor(Uniform(8, 25))",
+            multimodal=SyntheticMultimodalDatagenConfig(
+                image=ImageDatagenConfig(count="Poisson(2)", insertion_point="Beta(2, 5)")
+            ),
+        )
+    )
+    via_json = Config.model_validate(cfg.model_dump(mode="json"))
+    via_pickle = pickle.loads(pickle.dumps(cfg))
+    assert via_json == cfg
+    assert via_pickle == cfg

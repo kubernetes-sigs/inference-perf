@@ -17,13 +17,23 @@ from typing import Callable, Generator, List, Optional
 
 import numpy as np
 
-from inference_perf.apis import CompletionAPIData, InferenceAPIData, LazyLoadInferenceAPIData
+from inference_perf.apis import (
+    ChatCompletionAPIData,
+    ChatMessage,
+    CompletionAPIData,
+    InferenceAPIData,
+    LazyLoadInferenceAPIData,
+)
 from inference_perf.config import APIConfig, APIType, DataConfig, TraceFormat
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
-from inference_perf.utils.numeric.distribution import generate_distribution
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from ..base import DataGenerator, LazyLoadDataMixin
-from ..datagen_utils import generate_random_exact_length_text, init_vocab_sampling, random_token_ids
+from ..datagen_utils import (
+    generate_random_exact_length_text,
+    init_vocab_sampling,
+    pregenerate_lengths,
+    random_token_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,37 +47,23 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
         config: DataConfig,
         tokenizer: Optional[CustomTokenizer],
         seed: Optional[int] = None,
+        total_count: Optional[int] = None,
     ) -> None:
         super().__init__(api_config, config, tokenizer)
 
         self.rng: np.random.Generator = np.random.default_rng(seed)
 
         if self.trace is None:
-            # let's read the trace file and get the input and output lengths
-            if self.input_distribution is None or self.output_distribution is None:
+            # Read the raw config values, not the base-class attributes: those
+            # only carry the structured Distribution view, and these fields
+            # may hold expression strings.
+            input_spec = config.input_distribution
+            output_spec = config.output_distribution
+            if input_spec is None or output_spec is None:
                 raise ValueError("Input and Output Distribution are required for RandomDataGenerator")
 
-            if self.input_distribution.total_count is None or self.output_distribution.total_count is None:
-                raise ValueError("IODistribution requires total_count to be set")
-
-            self.input_lengths = generate_distribution(
-                self.input_distribution.min,
-                self.input_distribution.max,
-                self.input_distribution.mean,
-                self.input_distribution.std_dev,
-                self.input_distribution.total_count,
-                dist_type=self.input_distribution.type,
-                rng=self.rng,
-            )
-            self.output_lengths = generate_distribution(
-                self.output_distribution.min,
-                self.output_distribution.max,
-                self.output_distribution.mean,
-                self.output_distribution.std_dev,
-                self.output_distribution.total_count,
-                dist_type=self.output_distribution.type,
-                rng=self.rng,
-            )
+            self.input_lengths = pregenerate_lengths(input_spec, total_count, self.rng)
+            self.output_lengths = pregenerate_lengths(output_spec, total_count, self.rng)
         else:
             # let's read the trace file and get the input and output lengths
             if self.trace.format == TraceFormat.AZURE_PUBLIC_DATASET:
@@ -93,6 +89,12 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.wrap_fn: Optional[Callable[[str], str]] = None
         if config.use_chat_template:
+            if api_config.type == APIType.Chat:
+                raise ValueError(
+                    "data.use_chat_template cannot be combined with api.type: chat. "
+                    "The chat endpoint applies its chat template to the messages array; "
+                    "using both would apply chat templating twice."
+                )
             if not self.tokenizer.has_chat_template():
                 raise ValueError(
                     "data.use_chat_template is set but the tokenizer has no chat template. "
@@ -128,7 +130,7 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
         return min(len(self.input_lengths), len(self.output_lengths))
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion]
+        return [APIType.Completion, APIType.Chat]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -143,18 +145,29 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
             raise ValueError("Tokenizer is required for RandomDataGenerator")
 
         if self.api_config.type == APIType.Completion:
-            length = self.input_lengths[n]
+            length = self.input_lengths[n % len(self.input_lengths)]
             text = self._generate_exact_length_text(length)
             # Templated prompts already embed their special tokens; ask the server
             # not to prepend another BOS so its prefill count matches the target.
             add_special_tokens = False if self.wrap_fn is not None else None
-            return CompletionAPIData(prompt=text, max_tokens=self.output_lengths[n], add_special_tokens=add_special_tokens)
+            return CompletionAPIData(
+                prompt=text,
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+                add_special_tokens=add_special_tokens,
+            )
+        elif self.api_config.type == APIType.Chat:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            text = self._generate_exact_length_text(length)
+            return ChatCompletionAPIData(
+                messages=[ChatMessage(role="user", content=text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
         else:
             raise Exception("Unsupported API type")
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
-        if self.api_config.type != APIType.Completion:
-            raise Exception(f"Unsupported API type: {self.api_config}. RandomDataGenerator only supports Completion.")
+        if self.api_config.type not in self.get_supported_apis():
+            raise Exception(f"Unsupported API type: {self.api_config}. RandomDataGenerator only supports Completion and Chat.")
 
         i = 0
         while True:

@@ -72,3 +72,16 @@ def test_no_stage_files_is_clean() -> None:
 
     assert not result.all_errors() and not result.all_warnings()
     assert not result.reports
+
+
+# Stage 1 carries 1 ignore_eos shortfall while stage 0 has 0: per_stage.output_shortfalls
+# warns on stage 1 only, leaving stage 0 clean.
+def test_ignore_eos_shortfall_warning_is_attributed_to_the_affected_stage() -> None:
+    reports, contents = tampered(make_report_set(), STAGE_1_FILE)
+    contents["successes"]["output_shortfalls"] = 1
+    contents["successes"]["ignore_eos_shortfalls"] = 1
+    contents["successes"]["finish_reasons"] = {"stop": 1, "length": 1}
+
+    result = _validate(reports)
+    assert any(f.check == "per_stage.output_shortfalls" for f in result.reports[STAGE_1_FILE].warnings)
+    assert result.reports[STAGE_0_FILE].is_clean()

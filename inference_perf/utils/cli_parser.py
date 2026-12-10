@@ -18,6 +18,8 @@ import typing
 from enum import Enum
 from pydantic import BaseModel, SecretStr
 
+from inference_perf.analysis.analyze import RATE_CHOICES
+
 
 def unwrap_type(annotation: typing.Any) -> typing.Tuple[typing.Any, bool]:
     origin = typing.get_origin(annotation)
@@ -49,6 +51,34 @@ def add_global_args(
         parser.add_argument("-a", "--analyze", nargs="*", help="Path to a report directories to analyze", required=False),
         parser.add_argument("-u", "--unified_analysis_dir", help="Unified analysis directory path", required=False),
         parser.add_argument(
+            "--analyze-labels",
+            nargs="+",
+            metavar="LABEL",
+            help="Display names for the --analyze report directories, in the same order. The unified analysis legend uses them",
+            required=False,
+        ),
+        parser.add_argument(
+            "--analyze-rate",
+            help="Request rate on the QPS axis of the analysis charts: the achieved rate or the requested (configured) rate",
+            default="achieved",
+            choices=list(RATE_CHOICES),
+        ),
+        parser.add_argument(
+            "--analyze-latency-stat",
+            metavar="STAT",
+            help="Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99",
+            default="mean",
+        ),
+        parser.add_argument(
+            "--analyze-group-by-labels",
+            nargs="+",
+            metavar="LABELS",
+            help="Group the requests of each --analyze report directory by request label and summarize each group. "
+            "Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and "
+            "per (tenant, priority) pair. Needs the per-request report of the run",
+            required=False,
+        ),
+        parser.add_argument(
             "--log-level", help="Logging level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
         ),
     ]
@@ -57,7 +87,7 @@ def add_global_args(
         flags = ", ".join(f"`{opt}`" for opt in action.option_strings)
         if action.choices is not None:
             arg_type = f"Enum ({', '.join(str(choice) for choice in action.choices)})"
-        elif action.nargs == "*":
+        elif action.nargs in ("*", "+"):
             arg_type = "list of str"
         else:
             arg_type = "str"
@@ -135,6 +165,15 @@ def add_pydantic_args(
             else:
                 parser.add_argument(arg_name, type=str, help=f"{help_text} (handled as string)", default=argparse.SUPPRESS)
                 docs.append(f"| `{arg_name}` | string | {help_text} |")
+                # A field that is a model OR a scalar (e.g. a Distribution or an expression
+                # string) keeps the model's nested flags too, so `--x.mean 600` still works.
+                models = [
+                    arg
+                    for arg in typing.get_args(annotation)
+                    if origin is typing.Union and isinstance(arg, type) and issubclass(arg, BaseModel)
+                ]
+                if len(models) == 1:
+                    add_pydantic_args(parser, models[0], prefix=f"{prefix}{name}.", docs=docs)
 
     return docs
 
@@ -149,7 +188,13 @@ def unflatten_dict(flat_dict: dict[str, typing.Any]) -> dict[str, typing.Any]:
             continue
         parts = key.split(".")
         d = result
-        for part in parts[:-1]:
+        for i, part in enumerate(parts[:-1]):
             d = d.setdefault(part, {})
+            if not isinstance(d, dict):
+                raise ValueError(
+                    f"--{key} conflicts with --{'.'.join(parts[: i + 1])}: set the whole value or its fields, not both."
+                )
+        if isinstance(d.get(parts[-1]), dict):
+            raise ValueError(f"--{key} conflicts with --{key}.*: set the whole value or its fields, not both.")
         d[parts[-1]] = value
     return result

@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank)
+  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -40,10 +40,14 @@ api:
   slo_unit: "ms"               # Optional SLO unit (e.g., ms, s), default is ms
   slo_tpot_header: "x-slo-tpot-ms"        # Optional header name for TPOT SLO Header, default is x-slo-tpot-ms
   slo_ttft_header: "x-slo-ttft-ms"        # Optional header name for TTFT SLO Header, default is x-slo-ttft-ms
+  slo_request_latency_header: "x-slo-request-latency-ms" # Optional header name for request latency/deadline SLO, default is x-slo-request-latency-<slo_unit>
   clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
+  return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
 ```  
 
 Tool parameter schemas (from trace replay or agentic datagen) are sent to the server unchanged by default. Some servers reject valid JSON Schema that they do not support. For example, vLLM with the xgrammar backend and llm-d-inference-sim reject `default`, `title`, numeric/array constraints, `anyOf`/`oneOf`, object-valued `additionalProperties` and `type: object` without `properties`. Set `clean_tool_schemas: true` to rewrite each schema into a subset these servers accept. This applies to `chat` (`tools[].function.parameters`) and `anthropic_messages` (`tools[].input_schema`). The rewrite changes the prompt the server tokenizes, so enable it only when the server rejects the recorded schemas. This also means the token count emitted from the server is different from the client-side tokenization.
+
+Set `return_token_ids: true` to send `return_token_ids` with every request. A server that supports it (vLLM) then returns the ids of the tokens each streamed chunk generated, and the token timeline is built from those ids instead of from re-tokenized text. See [token ids from the server](metrics.md#token-ids-from-the-server). It needs `streaming: true` and `type: chat` or `completion`. The first chunk of each response also carries the prompt's ids, so responses to long prompts get larger. A server that does not know the field may reject the request.
 
 With `type: embeddings`, requests go to `/v1/embeddings`. Embeddings responses have no generated tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. Request options go under `embeddings`:
 
@@ -69,6 +73,27 @@ api:
     top_n: 5                   # Optional; ask the server to return only the top N results
 ```
 
+With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
+
+With `type: ollama_generate` or `type: ollama_chat`, requests go to Ollama's native `/api/generate` or `/api/chat` route, with the output length as `options.num_predict`. `/api/generate` sends the prompt with `raw: true`, so the model's prompt template is not applied, as for a completion. Ollama has no `ignore_eos`, so a response can end before the requested length. Streamed responses are newline-delimited JSON, not SSE; each line's new text is timed for TTFT, TPOT and ITL, and `message.thinking`/`thinking` text counts as reasoning. Prompt and completion token counts come from the last line's `prompt_eval_count` and `eval_count`. `response_format` is not supported. These types work with the `ollama` and `mock` server types and the `synthetic` and `mock` data generators.
+
+For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
+
+```yaml
+api:
+  type: chat
+  streaming: false
+  headers:
+    x-llm-d-async-mode: enqueue
+    x-llm-d-tenant: batch
+  async_polling:
+    poll_url_template: /v1/requests/{id}  # Relative path (joined to server.base_url) containing {id}
+    id_json_field: id                     # Dot-separated JSON field in the 202 body
+    poll_interval_sec: 0.5                # Delay between GET polls while the server returns 202
+```
+
+While the server responds `202`, the client polls `poll_url_template` until a terminal `200` (parsed as a standard response), non-`200`/`202` HTTP error (recorded without re-POSTing), or `load.request_timeout` (including one final poll at the deadline). End-to-end request latency spans from initial enqueue dispatch to the terminal poll response; because the first poll fires after `poll_interval_sec` and completions are observed on the next poll, measured latency can read up to `poll_interval_sec` higher than server completion, and polling adds roughly `pending_requests / poll_interval_sec` GET requests per second to the gateway. `api.async_polling` is experimental: its config keys may change until [#800](https://github.com/kubernetes-sigs/inference-perf/issues/800) and [#909](https://github.com/kubernetes-sigs/inference-perf/issues/909) settle where async transport and delivery options live.
+
 ### Data Generation
 
 Configures the test data generation methodology:
@@ -90,6 +115,11 @@ data:
     mean: 50
     std_dev: 10
     total_count: 100
+  # Alternatively (synthetic/random only), either field takes an expression
+  # string (see expressions.md). The expression owns its value range: nothing is clamped or rounded,
+  # so a continuous distribution goes under floor(...).
+  # output_distribution: "1 + floor(LogNormal(5.0, 0.5))"
+  # output_distribution: "100 + floor(Uniform(0, 400))"
   shared_prefix:              # For shared_prefix type
     num_groups: 10            # Number of shared prefix groups
     num_prompts_per_group: 10 # Unique questions per group
@@ -97,6 +127,8 @@ data:
     question_len: 50          # Default question length (tokens), used when question_distribution is absent
     output_len: 50            # Default output length (tokens), used when output_distribution is absent
     max_model_len: 225000     # Optional multi-turn context ceiling; defaults to 225000, matching conversation_replay
+    # system_prompt_len, question_len, and output_len also accept an inline
+    # distribution or an expression string (see expressions.md), e.g. question_len: "floor(Max(Normal(50, 10), 1))"
     question_distribution:    # Optional: distribution for question lengths (overrides question_len)
       min: 10
       max: 1024
@@ -134,6 +166,20 @@ and cannot be cancelled. As with tokenizer loading, the deadline applies to wait
 that release the GIL, such as network and file I/O.
 
 **Note:** For `otel_trace_replay` type, see the [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) section for complete configuration details.
+
+With `enable_multi_turn_chat`, a shared-prefix `output_len` must leave room for a prompt within `max_model_len`. An expression needs a finite upper bound for that check (see [Value ranges](./expressions.md#value-ranges)): `floor(Min(Max(Normal(50, 10), 1), 99))` fits a 300-token context, `floor(Max(Normal(50, 10), 1))`, unbounded above, is rejected.
+
+<!-- checked-example -->
+```yaml
+data:
+  type: shared_prefix
+  shared_prefix:
+    num_groups: 2
+    num_prompts_per_group: 4
+    enable_multi_turn_chat: true
+    max_model_len: 300
+    output_len: "floor(Min(Max(Normal(50, 10), 1), 99))"
+```
 
 #### Multimodal Data Generation
 
@@ -175,6 +221,27 @@ Its `min` and `max` must be within `[0, 1]`; for distributions other than
 throughout the prompt. Token and media count distributions continue to produce
 integers.
 
+`count` and `insertion_point` also take [expression](./expressions.md) strings. An `insertion_point`
+expression must be provably within `[0, 1]` (see [Value ranges](./expressions.md#value-ranges)); bound
+one that isn't with `Min(Max(..., 0), 1)`.
+
+<!-- checked-example -->
+```yaml
+data:
+  type: synthetic
+  input_distribution: "floor(Min(Max(LogNormal(6, 0.5), 1), 4096))"
+  output_distribution: "floor(Uniform(64, 256))"
+  multimodal:
+    image:
+      count: "Poisson(2)"
+      insertion_point: "Beta(2, 5)"
+```
+
+| Rejected insertion_point | Why |
+| --- | --- |
+| `Normal(0.5, 0.1)` | Unbounded, so not provably within [0, 1]. |
+| `Uniform(0, 2)` | Can reach 2. |
+
 The reportgen output adds `throughput.{images,videos,audios}_per_sec`, `request_size_bytes`, and per-modality distribution blocks (`image.{count,pixels,bytes,aspect_ratio}`, `video.{count,frames,pixels,bytes,aspect_ratio,seconds}`, `audio.{count,seconds,bytes}`) to `summary_lifecycle_metrics.json`. A field the client never measured, such as the size of media sent as a URL, is left out of its distribution rather than counted as 0. Media a response returns is reported the same way under `output_image`, `output_video`, `output_audio` and `throughput.output_{images,videos,audios}_per_sec`, present only when some response returned media. The same counts and sizes are exported on `/metrics`, see [runtime_metrics.md](runtime_metrics.md).
 
 ##### Wire formats
@@ -210,12 +277,13 @@ Defines the benchmarking load pattern:
 
 ```yaml
 load:
-  type: constant|poisson|concurrent|trace_session_replay # Load pattern type
+  type: constant|poisson|concurrent|trace_session_replay|batch # Load pattern type
   interval: 1.0                     # Seconds between request batches
   stages:                           # Load progression stages
     - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS)
       duration: 30                  # Seconds to maintain this rate (CONSTANT or POISSON LOADS)
-      concurrency_level: 3          # Level of concurrency/number of worker threads (CONCURRENT LOADS)
+      stop_condition: "t >= 30"     # Alternative to duration (duration: N means "t >= N"): stop admitting requests once this holds, t = stage seconds; may read measured terms, see Stop Conditions (CONSTANT or POISSON LOADS)
+      concurrency_level: 3          # Level of concurrency/number of worker threads (CONCURRENT LOADS, defaults to num_conversations for conversation_replay)
       num_requests: 40              # Number of requests to be processed by concurrency_level worker threads (CONCURRENT LOADS)
   num_workers: 4                    # Concurrent worker threads (default: cgroup-aware CPU count: min(CPU affinity, cgroup CPU quota when present, host CPUs))
   worker_max_concurrency: 10        # Max concurrent requests per worker
@@ -229,9 +297,113 @@ load:
       split: 0.5                    # Traffic weight (must sum to 1.0)
     - name: adapter_2
       split: 0.5
+  traffic_classes:                  # Optional: weighted per-request headers and metric labels
+    - weight: 0.2                   # Relative sampling weight (positive, finite)
+      headers:                      # Optional: HTTP headers applied to sampled requests
+        x-llm-d-tenant: premium
+        x-llm-d-request-timeout-seconds: "30"
+      labels:                       # Optional: metric labels for --analyze-group-by-labels
+        tenant: premium
+    - weight: 0.8
+      headers:
+        x-llm-d-tenant: batch
+        x-llm-d-request-timeout-seconds: "300"
+      labels:
+        tenant: batch
 ```
 
-**Note:** `trace_session_replay` load type has different stage parameters. See [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) for configuration details.
+**Note:** `trace_session_replay` load type has different stage parameters. See [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) for configuration details. So does `batch`; see [Batch Load](#batch-load).
+
+#### Stop Conditions
+
+A constant or Poisson stage ends after exactly one of `duration` (seconds) or `stop_condition`, a condition over stage time `t`. `duration: N` means `stop_condition: "t >= N"`, and existing configs are unchanged. The condition is solved when the config loads, so the stage ends at an exact time, fractional seconds included. See [Conditions](./expressions.md#conditions) for what a condition may contain and what is rejected.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 5
+    duration: 30                              # ends at 30s
+  - rate: 20
+    stop_condition: "t > 90.5"                # ends at 90.5s
+  - rate: 40
+    stop_condition: "(t >= 300) | (t >= 60)"  # whichever first: 60s
+```
+
+A condition can also read what the stage measures: window functions over finished requests such as `quantile_over_time(0.99, ttft[30s])` or `avg_over_last(error, 100)`, and the signals `completed`, `errors`, `in_flight`, `queued` and `since_last_completion`. A signal can be narrowed by a label, `completed{status="failure"}`, and a count can be read as it was earlier, `completed offset 60s`. **Series use short names:** `ttft`, not the report's `time_to_first_token`. See [Measured terms](./expressions.md#measured-terms) for the full list and the rules. A condition must still end on time alone, so a measured term only ever ends a stage before its deadline.
+
+The condition is evaluated on every finished request, and once a second while none finish, so a stalled server still ends the stage. The object form adds `hold`, the number of consecutive evaluations the condition must hold on before it ends the stage. A string holds once.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: constant
+  stages:
+  - rate: 20
+    stop_condition: "(t >= 300) | (errors >= 10)"   # the tenth failure ends it; 300s at the latest
+  - rate: 40
+    stop_condition:
+      condition: "((t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)) | (t >= 600)"   # after 30s, once p99 TTFT over the last 30s exceeds 2s
+      hold: 3                                                                              # on 3 consecutive evaluations
+  - rate: 10
+    stop_condition: "(t >= 600) | ((in_flight > 0) & (since_last_completion > 30))"   # nothing has finished for 30s
+  - rate: 20
+    stop_condition: "(t >= 300) | (avg_over_last(error, 20) >= 1)"   # fail fast once 20 straight requests fail
+```
+
+The last example is useful for catching misconfigurations such as wrong credentials early; when running against a cold-starting server with `server.wait_for: reachable` or `none`, guard it with a warmup window (for example `(t >= 60) & (avg_over_last(error, 20) >= 1)`) so startup 503s do not abort the stage.
+
+A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
+
+A `trace_session_replay` stage takes `stop_condition` too, in place of `duration` or `num_sessions`. At most one of the three is set. Reaching the condition stops admitting sessions and ends the stage COMPLETED, and sessions still running are recorded as truncated, the same as at a `duration` deadline. `_over_sent` windows are rejected on these stages, since a session's events are sent as the requests they wait on finish, not in the order they are queued.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: trace_session_replay
+  stages:
+  - concurrent_sessions: 16
+    stop_condition: "(t >= 1800) | (errors >= 10)"   # the tenth failure ends it, 1800s at the latest
+```
+
+Under `load.type: trace_replay` the trace sets when each request is sent, so `stop_condition` is rejected there.
+
+#### Traffic Classes
+
+`load.traffic_classes` samples one class per request by relative `weight` and attaches its correlated
+`headers` and `labels` to the request.
+
+<!-- checked-example -->
+```yaml
+load:
+  base_seed: 12345
+  traffic_classes:
+    - weight: 0.2
+      headers:
+        x-llm-d-tenant: premium
+        x-llm-d-request-timeout-seconds: "30"
+      labels:
+        tenant: premium
+    - weight: 0.8
+      headers:
+        x-llm-d-tenant: batch
+        x-llm-d-request-timeout-seconds: "300"
+      labels:
+        tenant: batch
+```
+
+- **Sampling & determinism:** Weights are relative (any positive finite floats; they do not need to sum to `1.0`).
+  Sampling uses a dedicated PRNG seeded from `load.base_seed` in the load generator so the same seed assigns the same
+  sequence of traffic classes regardless of `num_workers`.
+- **Header precedence:** Static `api.headers` < sampled `traffic_classes[].headers` < per-request headers emitted by a
+  data generator or trace (for example OTel trace replay), with case-insensitive override. Header values in
+  `traffic_classes[].headers` are subject to the same credential redaction as `api.headers` across startup logs,
+  saved reports, and reload validation (see [Credentials](#credentials)).
+- **Label precedence & grouping:** Sampled `traffic_classes[].labels` < per-request labels emitted by a data generator
+  or trace. Labels are recorded in `per_request_lifecycle_metrics.json` (`info.labels`) and work directly with
+  `--analyze-group-by-labels` (for example `--analyze-group-by-labels tenant`) to slice latency, throughput, and
+  per-class SLO attainment / goodput (including headers matched by `api.slo_request_latency_header`).
 
 #### Retrying Transport Faults
 
@@ -287,23 +459,74 @@ load:
     saturation_percentile: 95   # Percentile of sampled rates to select as saturation point
 ```
 
+#### Batch Load
+
+`load.type: batch` sends records through the OpenAI Batch API (`/v1/files` and `/v1/batches`), as
+llm-d-batch-gateway serves it, instead of one HTTP request per record. A stage lists batch jobs, which are
+submitted together. Stages run in order, and each stage starts the data over, as request stages do. The batch
+load type is experimental: its config keys may change until
+[#800](https://github.com/kubernetes-sigs/inference-perf/issues/800) settles where delivery modes are configured.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: batch
+  stages:
+    - batches:                    # Batch jobs submitted together
+        - batch_size: 1000        # Records in the batch, one input line each
+          completion_window: 30m  # Sent to /v1/batches as given. Default 24h, the only window OpenAI accepts
+        - batch_size: 1000
+      poll_interval_sec: 5        # Seconds between status checks of each batch. Default 5
+```
+
+For each job, the run writes one input line per record, uploads the file, creates the batch, and polls it
+until it is completed, failed, expired or cancelled. It then downloads the output and error files and logs
+how many lines got status 200, how many failed, and how many got no answer, along with any errors the batch
+reports. The line is a warning when any line failed or got no answer. A stage whose batches do not all
+complete is marked failed. The run writes no request lifecycle reports, because a batch gives its lines no
+timings of their own.
+
+- `api.type` must be `completion`, `chat` or `embeddings`, and `api.streaming` must be `false`.
+- A line's body is the one the HTTP path would send for the record, `api.response_format` and
+  `api.clean_tool_schemas` included.
+- `server.type` must be an OpenAI-compatible type (`vllm`, `sglang` or `tgi`). The run sends to its base URL
+  with its API key, `api.headers` and TLS files, and each line names the model a request would. A server with
+  no `/v1/models`, such as llm-d-batch-gateway, needs `server.model_name` and
+  `tokenizer.pretrained_model_name_or_path` set. `load.request_timeout` applies to each Batch API call,
+  uploads and downloads included. Unset, aiohttp's default of 5 minutes per call applies, so raise it for
+  large files.
+- The Batch API calls are made from the main process, so `num_workers` and `worker_max_concurrency` do not
+  apply. `sweep`, `lora_traffic_split` and `traffic_classes` are not supported.
+- A job that fails, for example on a refused call or a dropped connection, fails its stage, and the other
+  jobs and stages go on. Polls are not retried, so one failed poll ends its job. Each batch's id is logged
+  when it is created, so a batch left running can be found on the server.
+- After Ctrl-C no batch is created: a job whose file is still uploading finishes the upload and stops there.
+  The run stops waiting for batches already created after the next poll, and they keep running on the
+  server.
+
 ### Model Server
 
 Configures connection to the model serving backend:
 
 ```yaml
 server:
-  type: vllm                                          # Server type (vllm|sglang|tgi|mock); vLLM, SGLang and TGI verified
+  type: vllm                                          # Server type (vllm|sglang|tgi|ollama|mock); vLLM, SGLang and TGI verified
   model_name: "HuggingFaceTB/SmolLM2-135M-Instruct"   # Optional; auto-detected from /v1/models if unset
   base_url: "http://0.0.0.0:8000"                     # Required server endpoint
   ignore_eos: true                                    # Whether to ignore End-of-Sequence tokens
   api_key: ""                                         # Optional API key for authenticated endpoints
   cert_path: ""                                       # Optional path to a client TLS certificate (mutual TLS)
   key_path: ""                                        # Optional path to the private key for cert_path
+  wait_for: ready                                     # What to wait for before the first request (ready|reachable|none)
+  wait_timeout: 600                                   # Optional; seconds the wait_for wait may last (default 600)
 ```
 
 `server.type` selects the model server (vLLM by default). Verified servers are vLLM,
 SGLang, and TGI; the `mock` type runs against a built-in client that needs no network.
+`ollama` serves the `completion`, `chat`, `ollama_generate` and `ollama_chat` API types and
+exports no Prometheus metrics, so a config with `server.type: ollama` and `metrics.type: prometheus`
+is rejected, as is `load.type: batch`. Ollama model names such as `smollm:135m` are not Hugging Face
+ids, so set `tokenizer.pretrained_model_name_or_path`.
 
 `server.model_name` is optional. When it is unset, the client queries
 `GET {base_url}/v1/models` and uses the first entry's `id` as the model name, so
@@ -328,6 +551,39 @@ servers that serve exactly one model need no model identifier at all. The lookup
 
 The same `/v1/models` lookup validates LoRA adapter names when
 `load.lora_traffic_split` is configured.
+
+`server.wait_for` sets what the client waits for before the first request. The wait
+polls the profile's readiness route (`/health` for vLLM, `/v1/models` for SGLang,
+TGI and Ollama) once a second for up to `server.wait_timeout` seconds, 600 by default:
+
+- `ready` (default): until the route answers 200. A 404 means the route is not served
+  there, and the run starts without waiting.
+- `reachable`: until the route gives any HTTP response. A gateway in front of a pool
+  that has scaled to zero answers 503, and the run's first requests are what bring the
+  servers up. A probe that connects and then gets no response within 5 seconds also
+  counts, since such a gateway may hold it until a backend exists.
+- `none`: no wait.
+
+With `ready`, a route that answers anything other than 200, 404, 401 or 403 is polled for
+the whole budget, and the run then fails. Lower `server.wait_timeout` to fail sooner.
+
+The `reachable` probe is itself a request to the gateway. A gateway that scales up on
+any request starts the cold start at the probe rather than at the first measured
+request, so the run measures only what is left of it. Use `none` when the whole cold
+start has to land inside the run.
+
+With `reachable` or `none`, the client sends nothing else to the server before the
+run. `server.model_name` is required, the tokenizer loads from
+`tokenizer.pretrained_model_name_or_path` or else `server.model_name` with no `root`
+fallback, and LoRA adapter names are not checked.
+
+```yaml
+server:
+  type: vllm
+  base_url: http://gateway:80
+  model_name: Qwen/Qwen3-8B
+  wait_for: reachable
+```
 
 Example — let both the model name and the tokenizer be auto-detected:
 
@@ -435,11 +691,19 @@ In `trace_session_replay` runs, each entry also carries a top-level
 successful entry with `request_latency`, `normalized_time_per_output_token`,
 `time_to_first_token`, `time_per_output_token`, `inter_token_latency` (mean),
 `inter_token_latencies` (per-token deltas), `input_tokens`, `output_tokens`,
-and the request's `ttft_slo_sec`/`tpot_slo_sec` SLOs — the same values (and
-the same tokenizer-based correction from raw streaming chunks) used to compute
-the `summary_lifecycle_metrics.json` / `stage_*_lifecycle_metrics.json`
-aggregates. Non-streamed or non-streamable requests report `null` for
-`time_to_first_token`, `time_per_output_token`, and `inter_token_latency`.
+`output_len`, `tpot_output_tokens`, and the request's
+`ttft_slo_sec`/`tpot_slo_sec` SLOs (plus `request_latency_slo_sec` when a
+request-latency/deadline SLO header is set) — the same values (and the same
+tokenizer-based correction from raw streaming chunks) used to compute the
+`summary_lifecycle_metrics.json` / `stage_*_lifecycle_metrics.json`
+aggregates. Token counts keep the summary's provenance: `output_tokens` is the
+server's `usage` count with the client count as the fallback, `output_len` is
+the client-side re-tokenization, and `tpot_output_tokens` is the count N selected
+by `use_server_output_tokens`. Measurable `time_per_output_token` divides by N - 1;
+`normalized_time_per_output_token` divides by N. These three token counts are
+integers, or `null` when response metrics are absent. Non-streamed or non-streamable
+requests report `null` for `time_to_first_token`, `time_per_output_token`, and
+`inter_token_latency`.
 
 ### Storage
 
@@ -462,6 +726,10 @@ storage:
     region_name: null                 # Optional AWS region name
     addressing_style: null            # Optional: "auto" (default), "virtual", or "path".
 ```
+
+S3 report storage checks each key with `HeadObject` before uploading. It skips existing objects
+and uploads when the check returns `404 Not Found`. For other errors, such as `403 Forbidden`,
+it logs the failed check and skips that report without stopping the remaining uploads.
 
 ### Tokenizer
 
@@ -491,7 +759,7 @@ that server's environment rather than a portable one.
 
 ### Credentials
 
-A config can carry a credential in five places: `server.api_key`, `tokenizer.token`, an authentication header under `api.headers`, `metrics.prometheus.bearer_token`, and an authentication header under `metrics.prometheus.headers`.
+A config can carry a credential in six places: `server.api_key`, `tokenizer.token`, an authentication header under `api.headers`, an authentication header under `load.traffic_classes[].headers`, `metrics.prometheus.bearer_token`, and an authentication header under `metrics.prometheus.headers`.
 
 A run renders its config twice, to the log at startup and to `config.yaml` in the report bundle. Both copies replace these values with `[REDACTED]`, so pod logs and reports uploaded to GCS or S3 do not carry keys. The requests themselves still use the real values.
 
@@ -670,6 +938,9 @@ data:
       - "path/to/trace1.json"
       - "path/to/trace2.json"
     trace_directory: "path/to/traces/"            # OR: all .json files in directory
+    # Either may be s3:// (e.g. "s3://bucket/runs/*/*-calls.jsonl.zst"); credentials come from AWS_* env vars or a profile
+    remote_cache_dir: "/scratch/trace-cache"      # Cache for s3:// traces (default: <temp dir>/inference-perf-<user>/trace-cache)
+    remote_cache_max_gb: 10                       # Cache disk budget; 0 keeps only running sessions' traces
 
     # Model configuration
     use_static_model: true                        # Override recorded model names
@@ -680,13 +951,15 @@ data:
 
     # Generation parameters
     default_max_tokens: 1000                      # Fallback if output tokens are set to 0 in the otel file
+    replay_request_params: [reasoning_effort]      # Optional; defaults to [] (no recorded parameters replayed)
 
     # Error handling
     include_errors: false                         # Skip spans with error status, that is, status != 0 (default)
     skip_invalid_files: true                      # Skip unparseable trace files during replay
 
-    # Tool-call mitigation (client-side, default disabled)
+    # Replay output mitigation for malformed tool calls and truncated turns (off by default)
     bad_tool_call_handling: none                  # none|use_recorded — see docs/otel_trace_replay.md#bad-tool-call-handling
+    truncated_output_handling: none               # none|use_recorded|fail — see docs/otel_trace_replay.md#truncated-turns
 
     # Output replay fidelity (default disabled)
     disable_output_substitution: false            # true = send recorded assistant outputs as-is (no live substitution); conflicts with inject_random_session_id / duplicate_sessions_target
@@ -702,6 +975,17 @@ load:
   num_workers: 4                                  # Worker processes
   worker_max_concurrency: 10                      # Max concurrent requests per worker
 ```
+
+`replay_request_params: [reasoning_effort]` forwards recorded effort from native
+OTel spans or Chat Completions, Responses, and Anthropic Messages wire captures.
+Replay sends it as `reasoning_effort` for Chat Completions or
+`output_config.effort` for Anthropic Messages. Spans do not record which API
+produced them, so the value is passed through unchanged and checked against the
+target API's documented values; a value the target does not accept is omitted,
+with one warning per run. Model-specific support is still up to the target
+server. With the default `[]`, replay sends neither field. Only
+`otel_trace_replay` exposes this option, because the other replay sources have
+no recorded effort to forward.
 
 #### Stage Configuration
 
@@ -724,9 +1008,13 @@ load:
 - Whether the window is filled depends on the data generator. `otel_trace_replay` and `synthetic_agentic` replay their corpus once it is used up, each replay under its own session ID, so the corpus need not be sized by hand — and `duplicate_sessions_target` is rejected with `duration` for these two, since both would mint the same `_dupN` IDs. `weka_trace_replay` builds every session up front and so ends when its corpus does; raise its `duplicate_sessions_target` to cover the window. Either way a stage that falls short logs a warning saying by how much
 - Wall-clock time is `duration` plus teardown, since in-flight requests are given a chance to finish
 
+**`stop_condition`** (optional): End the stage on a condition rather than a fixed `duration`, e.g. `"(t >= 1800) | (errors >= 10)"`
+- `duration: N` means `stop_condition: "t >= N"`, and everything above about `duration` applies to the time the condition holds by
+- At most one of `num_sessions`, `duration` and `stop_condition`. See [Stop Conditions](#stop-conditions)
+
 **`max_stage_duration`** (optional): Wall-clock safety limit
 - If exceeded, in-flight sessions are cancelled and stage exits as FAILED
-- Distinct from `duration`: this is the fault signal, `duration` is the planned stop. Must be longer than `duration` when both are set
+- Distinct from `duration`: this is the fault signal, `duration` is the planned stop. Must be longer than `duration`, or the time `stop_condition` holds by, when both are set
 
 #### Trace File Format
 

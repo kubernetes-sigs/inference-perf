@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from contextvars import ContextVar
 from pathlib import Path
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.datagen.base import BaseGenerator
@@ -18,13 +19,25 @@ from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from inference_perf.utils.request_queue import RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
-from inference_perf.apis import InferenceAPIData
+from inference_perf.apis import InferenceAPIData, RequestLifecycleMetric
+from inference_perf.apis.request_phase import watch_first_token
 from inference_perf.apis.user_session import LocalUserSession
+from inference_perf.client.batch.client import END_STATES, BatchClient
+from inference_perf.client.batch.job import run_batch_job
+from inference_perf.client.batch.jsonl import BatchInput, build_batch_input
 from inference_perf.client.modelserver import ModelServerClient
+from inference_perf.client.modelserver.openai_client import (
+    _update_headers_case_insensitive,
+    openAIModelServerClient,
+    openAIModelServerClientSession,
+)
 from inference_perf.client.modelserver.otel_instrumentation import get_otel_instrumentation
 from inference_perf.circuit_breaker import get_circuit_breaker
+from inference_perf.loadgen.stop_condition import TICK_SECONDS, StopConditionMonitor
 from inference_perf.metrics import SessionMetricsCollector
 from inference_perf.config import (
+    BatchJobConfig,
+    BatchLoadStage,
     LoadConfig,
     LoadType,
     StageGenType,
@@ -32,6 +45,7 @@ from inference_perf.config import (
     ConcurrentLoadStage,
     StandardLoadStage,
     TraceSessionReplayLoadStage,
+    TrafficClass,
 )
 from asyncio import (
     CancelledError,
@@ -57,10 +71,12 @@ else:
     # Runtime usage will still require Python 3.11+.
     TaskGroup = object
 
-from typing import Awaitable, List, Tuple, Optional, NamedTuple, Protocol, Union, Set, Dict, cast
+from typing import Awaitable, Callable, List, Sequence, Tuple, Optional, NamedTuple, Protocol, Union, Set, Dict, cast
 from types import FrameType
 import ctypes
+from itertools import accumulate, islice
 import time
+from bisect import bisect_right
 import traceback
 import multiprocessing as mp
 from queue import Empty
@@ -69,7 +85,15 @@ from multiprocessing.sharedctypes import Synchronized
 from concurrent.futures import TimeoutError
 from functools import partial
 import logging
-import uvloop
+import math
+import random
+import sys
+
+if sys.platform != "win32":
+    import uvloop
+else:
+    uvloop = None
+
 import numpy as np
 from prometheus_client import CollectorRegistry
 import signal
@@ -93,6 +117,13 @@ logger = logging.getLogger(__name__)
 # worker has to rebuild a payload that can include a large tokenizer.
 WORKER_STARTUP_TIMEOUT_SEC = 300.0
 
+# Upper bound on how long the run waits for workers to exit after the stop signal.
+# A worker flushes its queued metrics on exit, so they reach the collector before its sentinel.
+WORKER_EXIT_TIMEOUT_SEC = 60.0
+# How long that wait runs before it logs, once, that it is still waiting.
+# A worker can take several seconds to exit, for example while its tracer retries an unreachable OTLP endpoint.
+WORKER_EXIT_LOG_AFTER_SEC = 1.0
+
 
 # Stage-teardown tuning. The teardown protocol is bounded end to end: workers
 # give in-flight requests `stage_teardown_grace_seconds` (LoadConfig) to finish
@@ -108,6 +139,11 @@ _FORCE_REAP_SECONDS = 20.0
 # ConstantLoadTimer scales its gaps to sum to the stage duration, so its last request is scheduled at the stage end
 # up to float rounding. A request scheduled within this many seconds past the end still belongs to the stage.
 _STAGE_END_TOLERANCE = 1e-6
+
+# A wait for a request's scheduled time logs its remaining time at debug level before each chunk longer than this.
+_WAIT_LOG_AFTER_SEC = 1.0
+# A request scheduled further ahead than this waits in chunks of this length, so a long wait logs again at this interval.
+_WAIT_LOG_INTERVAL_SEC = 60.0
 
 # Log-line verb for each terminal StageStatus; anything not listed reads as "failed".
 _STAGE_STATUS_LOG_VERB: dict[StageStatus, str] = {
@@ -128,6 +164,30 @@ def _counter_value_nolock(counter: "Synchronized[int]") -> int:
     return int(cast("ctypes.c_int", counter.get_obj()).value)
 
 
+async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> bool:
+    """Wait until time.perf_counter() reaches deadline.
+
+    Returns True once the deadline has passed, or False as soon as cancel_event is set.
+    uvloop timers count whole milliseconds and can wake up to about 1 ms early, so the clock is re-checked after each wake.
+    uvloop also runs a delay of 0.5 ms or less at once, so each wait is rounded up to the next millisecond and never spins.
+    A wait longer than _WAIT_LOG_INTERVAL_SEC is split into chunks of that length.
+    A debug line gives the remaining time before each chunk when more than _WAIT_LOG_AFTER_SEC remains.
+    """
+    while (remaining := deadline - time.perf_counter()) > 0:
+        if remaining > _WAIT_LOG_AFTER_SEC:
+            logger.debug("waiting %.1fs more for a request's scheduled time", remaining)
+        timeout = min(math.ceil(remaining * 1000.0) / 1000.0, _WAIT_LOG_INTERVAL_SEC)
+        if cancel_event is None:
+            await sleep(timeout)
+            continue
+        try:
+            await wait_for(cancel_event.wait(), timeout=timeout)
+        except (AsyncioTimeoutError, TimeoutError):
+            continue
+        return False
+    return True
+
+
 class TeardownResult(NamedTuple):
     clean: bool
     dropped_requests: int
@@ -146,11 +206,37 @@ class StageLifecycleObserver(Protocol):
     def on_stage_end(self, context: StageContext) -> None: ...
 
 
+def _apply_traffic_class(
+    request_data: InferenceAPIData,
+    traffic_class: Optional[TrafficClass],
+) -> InferenceAPIData:
+    """Attach sampled traffic-class headers and labels without mutating existing dicts in place.
+
+    Precedence:
+    - Headers: static api.headers < traffic_class.headers < request_data.headers (case-insensitive).
+    - Labels: traffic_class.labels < request_data.labels.
+    """
+    if traffic_class is None:
+        return request_data
+    if traffic_class.headers:
+        merged_headers: dict[str, str] = dict(traffic_class.headers)
+        if request_data.headers:
+            _update_headers_case_insensitive(merged_headers, request_data.headers)
+        request_data.headers = merged_headers
+    if traffic_class.labels:
+        merged_labels: dict[str, str] = dict(traffic_class.labels)
+        if request_data.labels:
+            merged_labels.update(request_data.labels)
+        request_data.labels = merged_labels
+    return request_data
+
+
 class RequestQueueData(NamedTuple):
     stage_id: int
     request_data: InferenceAPIData
     request_time: float
     lora_adapter: Optional[str]
+    traffic_class_idx: Optional[int] = None
 
 
 class WorkerCrash(NamedTuple):
@@ -279,8 +365,14 @@ class Worker(PreloadedForkServerProcess):
         teardown_grace_seconds: float = 120.0,
         crash_queue: Optional["mp.SimpleQueue[WorkerCrash]"] = None,
         ready_event: Optional[SyncEvent] = None,
+        streaming_requests_counter: Optional["Synchronized[int]"] = None,
+        traffic_classes: Sequence[TrafficClass] = (),
     ):
         super().__init__(daemon=True)  # kill worker process if main process exit unexpected
+        # Requests in flight that have received their first token, shared like
+        # active_requests_counter. None leaves the phase untracked.
+        self.streaming_requests_counter = streaming_requests_counter
+        self.traffic_classes: Tuple[TrafficClass, ...] = tuple(traffic_classes)
         self.id = id
         self.client = client
         self.request_queue = request_queue
@@ -399,17 +491,20 @@ class Worker(PreloadedForkServerProcess):
                     permit_acquired: bool,
                 ) -> None:
                     inflight = False
+                    streaming = False
+
+                    def first_token() -> None:
+                        nonlocal streaming
+                        if streaming or self.streaming_requests_counter is None:
+                            return
+                        with self.streaming_requests_counter.get_lock():
+                            self.streaming_requests_counter.value += 1
+                        streaming = True
+
                     try:
-                        current_time = time.perf_counter()
-                        sleep_time = request_time - current_time
-                        if sleep_time > 0:
-                            try:
-                                await wait_for(draining.wait(), timeout=sleep_time)
-                            except (AsyncioTimeoutError, TimeoutError):
-                                pass
-                            else:
-                                logger.debug(f"[Worker {self.id}] stage tearing down, dropping scheduled-ahead request")
-                                return
+                        if not await _wait_until(request_time, draining):
+                            logger.debug(f"[Worker {self.id}] stage tearing down, dropping scheduled-ahead request")
+                            return
 
                         # Wait for dependencies before dispatching (OTel trace replay)
                         if hasattr(request_data, "wait_for_predecessors_and_substitute"):
@@ -466,6 +561,7 @@ class Worker(PreloadedForkServerProcess):
                             self.active_requests_counter.value += 1
                             inflight = True
 
+                        watch_first_token(first_token)
                         await self.client.process_request(request_data, stage_id, request_time, lora_adapter)
                     except CancelledError:
                         pass
@@ -476,6 +572,9 @@ class Worker(PreloadedForkServerProcess):
                         with self.active_requests_counter.get_lock():
                             if inflight:
                                 self.active_requests_counter.value -= 1
+                        if streaming and self.streaming_requests_counter is not None:
+                            with self.streaming_requests_counter.get_lock():
+                                self.streaming_requests_counter.value -= 1
                         try:
                             request_data.on_request_finished()
                         except Exception:
@@ -496,8 +595,10 @@ class Worker(PreloadedForkServerProcess):
                             semaphore.release()
 
                 try:
-                    stage_id, request, request_time, lora_adapter = item
+                    stage_id, request, request_time, lora_adapter, traffic_class_idx = item
                     request_data = LazyLoadDataMixin.get_request(self.datagen, request)
+                    if traffic_class_idx is not None:
+                        request_data = _apply_traffic_class(request_data, self.traffic_classes[traffic_class_idx])
                 except Exception as e:
                     logger.error(f"[Worker {self.id}] Failed to get request: {e}", exc_info=True)
                     with self.skipped_requests_counter.get_lock():
@@ -651,7 +752,8 @@ class Worker(PreloadedForkServerProcess):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         # A fork child inherits the load generator's SIGTERM handler; terminate() needs the default action.
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        set_event_loop_policy(uvloop.EventLoopPolicy())
+        if sys.platform != "win32" and uvloop is not None:
+            set_event_loop_policy(uvloop.EventLoopPolicy())
 
         # Announce that startup is done: the payload has been unpickled and the
         # queue is about to be consumed. The parent waits on this so worker
@@ -694,6 +796,13 @@ class Worker(PreloadedForkServerProcess):
             logger.error("[Worker %d] could not report its crash to the parent process", self.id)
 
 
+# In-process (num_workers=0) completion hook: LocalRequestMetricCollector calls
+# observe_result synchronously inside process_request, before _track_in_flight's
+# finally block runs. Invoking this callback marks the finishing request done so
+# requests_by_phase() does not count it as still in flight.
+_LOCAL_FINISH_CALLBACK: ContextVar[Optional[Callable[[], None]]] = ContextVar("inference_perf_local_finish", default=None)
+
+
 class LoadGenerator:
     def __init__(
         self,
@@ -702,8 +811,11 @@ class LoadGenerator:
         session_metrics_collector: Optional[SessionMetricsCollector] = None,
         stage_observer: Optional[StageLifecycleObserver] = None,
         metrics_registry: Optional[CollectorRegistry] = None,
+        use_server_output_tokens: bool = False,
     ) -> None:
         self.datagen = datagen
+        # The report's output-token rule, so a stop condition's tpot and ntpot are the report's.
+        self.use_server_output_tokens = use_server_output_tokens
         self.stage_observer = stage_observer
         # The registry the progress bars read. Without one the run is silent
         # rather than showing bars built from some second set of counters.
@@ -712,6 +824,12 @@ class LoadGenerator:
         # counter the workers maintain; the in-process run() path counts locally.
         self._active_requests_counter: Optional["Synchronized[int]"] = None
         self._local_in_flight = 0
+        # Of those, the ones that have received their first token.
+        self._streaming_requests_counter: Optional["Synchronized[int]"] = None
+        self._local_streaming = 0
+        # The running rate stage's scheduled send times, in order, and its finished counter:
+        # what queued is derived from. None between stages and for stages with no send schedule.
+        self._stage_schedule: Optional[Tuple[List[float], "Synchronized[int]"]] = None
         # The in-process run() path has no worker counters to sample, so it
         # keeps its own. Reset per stage, like the shared ones.
         self._local_finished = 0
@@ -726,6 +844,10 @@ class LoadGenerator:
         # run window is measured from here rather than from process startup.
         self.load_start_time: Optional[float] = None
         self.circuit_breakers = [get_circuit_breaker(breaker_name) for breaker_name in load_config.circuit_breakers]
+        # The running stage's measured stop condition, fed by observe_result;
+        # None while no stage with one is running.
+        self._stop_monitor: Optional[StopConditionMonitor] = None
+        self._local_stop_event: Optional[Event] = None
         self.sweep_config = load_config.sweep
         self.interrupt_sig = False
         self.session_metrics_collector = session_metrics_collector
@@ -775,6 +897,13 @@ class LoadGenerator:
             self.lora_adapters = [config.name for config in load_config.lora_traffic_split]
             self.lora_weights = [config.split for config in load_config.lora_traffic_split]
         self.base_seed: int = load_config.base_seed
+        self.traffic_classes: Tuple[TrafficClass, ...] = (
+            tuple(load_config.traffic_classes) if load_config.traffic_classes is not None else ()
+        )
+        self._traffic_class_cum_weights: Optional[List[float]] = (
+            list(accumulate(tc.weight for tc in self.traffic_classes)) if self.traffic_classes else None
+        )
+        self._traffic_class_rng = random.Random(self.base_seed)
         self._session_cursor: int = 0
         # Read by _run_reported_stage to close out a stage its runner left open.
         self._open_stage: Optional[StageContext] = None
@@ -786,17 +915,61 @@ class LoadGenerator:
             return int(self._active_requests_counter.value)
         return self._local_in_flight
 
+    def requests_by_phase(self) -> Dict[str, int]:
+        """Requests this run is holding, sampled live, by phase.
+
+        ``waiting`` and ``streaming`` split the requests in flight on whether the
+        first token has arrived. ``queued`` is the requests of the running stage
+        that are due by their schedule and not yet sent: those due, less those
+        finished or in flight. It is 0 where there is no send schedule to be
+        behind: concurrent and session stages, and the in-process path.
+        """
+        in_flight = self.in_flight_requests()
+        if self._streaming_requests_counter is not None:
+            streaming = int(self._streaming_requests_counter.value)
+        else:
+            streaming = self._local_streaming
+        # the two counters are read one after the other, so clamp rather than report a negative phase
+        streaming = max(0, min(streaming, in_flight))
+        queued = 0
+        stage_schedule = self._stage_schedule
+        if stage_schedule is not None:
+            schedule, finished = stage_schedule
+            due = bisect_right(schedule, time.perf_counter())
+            queued = max(0, due - int(finished.value) - in_flight)
+        return {"queued": queued, "waiting": in_flight - streaming, "streaming": streaming}
+
     def stage_count(self) -> int:
         """Stages this run executes, sampled live: a sweep replaces them after preprocess."""
         return len(self.stages)
 
     async def _track_in_flight(self, request: Awaitable[None]) -> None:
         self._local_in_flight += 1
+        streaming = False
+        finished = False
+
+        def first_token() -> None:
+            nonlocal streaming
+            if not streaming and not finished:
+                streaming = True
+                self._local_streaming += 1
+
+        def mark_finished() -> None:
+            nonlocal finished
+            if not finished:
+                finished = True
+                self._local_in_flight -= 1
+                if streaming:
+                    self._local_streaming -= 1
+                self._local_finished += 1
+
+        watch_first_token(first_token)
+        token = _LOCAL_FINISH_CALLBACK.set(mark_finished)
         try:
             await request
         finally:
-            self._local_in_flight -= 1
-            self._local_finished += 1
+            _LOCAL_FINISH_CALLBACK.reset(token)
+            mark_finished()
 
     def _stage_started(self, context: StageContext) -> None:
         self._open_stage = context
@@ -808,6 +981,49 @@ class LoadGenerator:
         self._open_stage = None
         if self.stage_observer is not None:
             self.stage_observer.on_stage_end(context)
+
+    def observe_result(self, metric: RequestLifecycleMetric) -> None:
+        """Feed one observed result to the running stage's stop condition.
+
+        Registered as a request metric collector observer, next to the circuit
+        breakers, so it runs in this process as results are drained.
+        """
+        finish = _LOCAL_FINISH_CALLBACK.get()
+        if finish is not None:
+            finish()
+        if self._stop_monitor is not None:
+            self._stop_monitor.observe(metric, time.perf_counter(), self.requests_by_phase())
+            if self._stop_monitor.met_at is not None and self._local_stop_event is not None:
+                self._local_stop_event.set()
+
+    def _stop_condition_held(self, stage_id: int, stop_monitor: Optional[StopConditionMonitor]) -> bool:
+        """True once the stage's measured stop condition has held; logs when and with what values.
+
+        Called from the stage loop, so it also gives the condition its once-a-second
+        evaluation while no result arrives.
+        """
+        if stop_monitor is None:
+            return False
+        stop_monitor.tick(time.perf_counter(), self.requests_by_phase())
+        if stop_monitor.met_at is None:
+            return False
+        logger.info(
+            "Stage %d: stop condition %r held at t=%.2fs with %s; ending the stage",
+            stage_id,
+            stop_monitor.predicate.raw,
+            stop_monitor.met_at,
+            stop_monitor.values_when_met,
+        )
+        return True
+
+    def _stop_monitor_for(
+        self, stage_id: int, stage: Union[StandardLoadStage, TraceSessionReplayLoadStage]
+    ) -> Optional[StopConditionMonitor]:
+        """A monitor for a stage whose stop condition reads measured terms; None when it ends on its deadline alone."""
+        predicate, settings = stage.predicate, stage.stop_settings
+        if predicate is None or settings is None or not predicate.measured_symbols:
+            return None
+        return StopConditionMonitor(stage_id, predicate, settings.hold, self.use_server_output_tokens)
 
     async def _run_reported_stage(self, stage_id: int, runner: Awaitable[None]) -> None:
         """Run one stage so its observer sees exactly one start and one end, however the runner exits."""
@@ -869,6 +1085,21 @@ class LoadGenerator:
             return str(np.random.choice(self.lora_adapters, p=self.lora_weights))
         return None
 
+    def _get_traffic_class_idx(self) -> Optional[int]:
+        """Return a traffic-class index sampled by relative weight using base_seed, or None if not configured."""
+        if self._traffic_class_cum_weights is None:
+            return None
+        return self._traffic_class_rng.choices(
+            range(len(self._traffic_class_cum_weights)),
+            cum_weights=self._traffic_class_cum_weights,
+            k=1,
+        )[0]
+
+    def _get_traffic_class(self) -> Optional[TrafficClass]:
+        """Return a traffic class sampled by relative weight using base_seed, or None if not configured."""
+        idx = self._get_traffic_class_idx()
+        return self.traffic_classes[idx] if idx is not None else None
+
     def get_timer(self, rate: float, duration: float) -> LoadTimer:
         if self.load_type == LoadType.POISSON:
             return PoissonLoadTimer(rate=rate, duration=duration)
@@ -922,10 +1153,11 @@ class LoadGenerator:
         concurrent_sessions = stage.concurrent_sessions
         session_rate = stage.session_rate
 
-        max_stage_duration = (
-            stage.max_stage_duration if stage.max_stage_duration else stage.timeout
-        )  # timeout is deprecated, kept for legacy
-        duration = stage.duration
+        # The deprecated timeout spelling is folded into max_stage_duration at config
+        # validation (#1123), so runtime code reads only the live field.
+        max_stage_duration = stage.max_stage_duration
+        # The stop condition's deadline: duration itself, or when stop_condition holds on time alone.
+        duration = stage.effective_duration
 
         # A duration-bounded stage draws sessions without limit: indices past the corpus
         # resolve to further plays, so it fills its window instead of ending with the corpus.
@@ -951,6 +1183,11 @@ class LoadGenerator:
             self._stage_started(skipped_stage)
             self._stage_ended(skipped_stage)
             return
+
+        stop_monitor = self._stop_monitor_for(stage_id, stage)
+        if stop_monitor is not None:
+            stop_monitor.start(start_time)
+            self._stop_monitor = stop_monitor
         effective_num_sessions = (
             0
             if cycle_corpus
@@ -1048,6 +1285,9 @@ class LoadGenerator:
             # cut short immediately.
             if duration is not None and time.perf_counter() - start_time >= duration:
                 return False
+            # Same for a measured stop: a result observed mid-burst can make it hold.
+            if stop_monitor is not None and stop_monitor.met_at is not None:
+                return False
 
             # Check concurrency limit (0 = unlimited)
             if concurrent_sessions > 0 and len(active_session_indices) >= concurrent_sessions:
@@ -1117,6 +1357,7 @@ class LoadGenerator:
             dispatched_count = 0
             for lazy_data in events:
                 lora_adapter = self._get_lora_adapter()
+                traffic_class_idx = self._get_traffic_class_idx()
                 worker_id = lazy_data.preferred_worker_id
                 if worker_id >= 0:
                     worker_id = worker_id % active_workers
@@ -1127,7 +1368,7 @@ class LoadGenerator:
                 lazy_data.stage_id = stage_id
 
                 event_time = time.perf_counter()
-                queue_data = RequestQueueData(stage_id, lazy_data, event_time, lora_adapter)
+                queue_data = RequestQueueData(stage_id, lazy_data, event_time, lora_adapter, traffic_class_idx)
                 request_queue.put(queue_data, worker_id)
                 dispatched_count += 1
 
@@ -1263,6 +1504,12 @@ class LoadGenerator:
                 # Clean up completed session data to prevent memory leaks
                 self.datagen.cleanup_session(session_id)
 
+            # A measured stop is a planned stop like the deadline below: status stays RUNNING so
+            # the stage reports COMPLETED, and sessions still running are swept as truncated
+            # after teardown. Checked before admission so nothing starts once it has held.
+            if self._stop_condition_held(stage_id, stop_monitor):
+                break
+
             # Try to start new sessions to fill the pool
             while should_start_next_session():
                 session_idx = next_session_index
@@ -1324,14 +1571,16 @@ class LoadGenerator:
         if stage_task:
             stage_task.close()
             stage_task = None
+        stop_condition_met_at = stop_monitor.met_at if stop_monitor is not None else None
+        self._stop_monitor = None
 
         # A duration-bounded stage that exited before its deadline ran out of corpus, so
         # it measured a shorter window than was asked for. Only a generator that cannot
         # replay its corpus reaches here: a cycling one draws further plays instead of
         # running out. Checked here rather than at each break so every early-exit path is
         # covered, and only while the status is still RUNNING — on a failure the shortfall
-        # is not the story.
-        if duration is not None and stage_status == StageStatus.RUNNING:
+        # is not the story. A measured stop condition that held ended it early on purpose.
+        if duration is not None and stage_status == StageStatus.RUNNING and stop_condition_met_at is None:
             elapsed = time.perf_counter() - start_time
             if elapsed < duration:
                 # Kept generic: weka_trace_replay grows its corpus with
@@ -1467,6 +1716,7 @@ class LoadGenerator:
             dropped_requests_exact=teardown.dropped_requests_exact,
             sessions_not_completed_active=sessions_not_completed_active,
             sessions_not_completed_pending=sessions_not_completed_pending,
+            stop_condition_met_at=stop_condition_met_at,
         )
         logger.info("Stage %d - session-based run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         self._stage_ended(stage_context)
@@ -1617,13 +1867,15 @@ class LoadGenerator:
             teardown_grace_seconds=dead.teardown_grace_seconds,
             crash_queue=dead.crash_queue,
             ready_event=MP_CONTEXT.Event(),
+            streaming_requests_counter=dead.streaming_requests_counter,
+            traffic_classes=dead.traffic_classes,
         )
 
     async def run_stage(
         self,
         stage_id: int,
         rate: float,
-        duration: int,
+        duration: float,
         request_queue: RequestQueue[RequestQueueData],
         active_requests_counter: "Synchronized[int]",
         finished_requests_counter: "Synchronized[int]",
@@ -1634,6 +1886,7 @@ class LoadGenerator:
         concurrency_level: Optional[int] = None,
         progress_ctx: Optional[ProgressBars] = None,
         report_stage: bool = True,
+        stop_monitor: Optional[StopConditionMonitor] = None,
     ) -> None:
         logger.info("Stage %d - run started", stage_id)
 
@@ -1651,6 +1904,9 @@ class LoadGenerator:
         # don't miss the initial scheuled request times
         start_time_epoch = time.time()
         start_time = time.perf_counter() + 1
+        if stop_monitor is not None:
+            stop_monitor.start(start_time)
+            self._stop_monitor = stop_monitor
 
         if isinstance(self.datagen, DataGenerator) and self.datagen.trace is not None:
             num_requests = self.datagen.get_request_count()
@@ -1682,52 +1938,69 @@ class LoadGenerator:
         # requests only ever land on workers that hold a share of it.
         active_workers = self._active_worker_count(concurrency_level)
 
-        for _ in range(num_requests):
-            request_data = next(data_generator)
-            request_data.stage_id = stage_id
-            lora_adapter = self._get_lora_adapter()
-            worker_id = request_data.preferred_worker_id
-            if worker_id >= 0:
-                worker_id = worker_id % active_workers
-            request_queue.put(
-                RequestQueueData(stage_id, request_data, next(time_generator), lora_adapter),
-                worker_id,
-            )
+        # A concurrent stage sends as slots free up, so it has no schedule to fall behind.
+        schedule: Optional[List[float]] = [] if concurrency_level is None else None
+        if schedule is not None:
+            self._stage_schedule = (schedule, finished_requests_counter)
 
-        # Wait until all requests are finished processing
         stage_task = None
-        if progress_ctx:
-            stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
-
         stage_status = StageStatus.RUNNING
-        while finished_requests_counter.value < num_requests:
-            if timeout and start_time + timeout < time.perf_counter():
-                logger.info(f"Loadgen timed out after {timeout:0.2f}s")
-                stage_status = StageStatus.TIMED_OUT
-                break
-            if self.interrupt_sig:
-                logger.info("Loadgen interrupted by a signal")
-                stage_status = StageStatus.INTERRUPTED
-                break
-            if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
-                logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, exit the stage.')
-                stage_status = StageStatus.FAILED
-                break
-            if self.workers and len([w for w in self.workers if w.is_alive()]) < self.num_workers:
-                failures = collect_worker_failures(self.workers, self.worker_crash_queue)
-                for failure in failures:
-                    logger.error("%s", failure.describe())
-                self.worker_failures.extend(failures)
-                if not failures:
-                    logger.error("A worker process died unexpectedly and left no exit status behind!")
-                stage_status = StageStatus.FAILED  # Trigger cleanup
-                break
-            await sleep(1)
-            if progress_ctx:
-                progress_ctx.refresh()
+        try:
+            for _ in range(num_requests):
+                request_data = next(data_generator)
+                request_data.stage_id = stage_id
+                lora_adapter = self._get_lora_adapter()
+                traffic_class_idx = self._get_traffic_class_idx()
+                worker_id = request_data.preferred_worker_id
+                if worker_id >= 0:
+                    worker_id = worker_id % active_workers
+                scheduled_time = next(time_generator)
+                if schedule is not None:
+                    schedule.append(scheduled_time)
+                if stop_monitor is not None:
+                    stop_monitor.dispatched(scheduled_time)
+                request_queue.put(
+                    RequestQueueData(stage_id, request_data, scheduled_time, lora_adapter, traffic_class_idx),
+                    worker_id,
+                )
 
-        if stage_task:
-            stage_task.close()
+            # Wait until all requests are finished processing
+            if progress_ctx:
+                stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
+
+            while finished_requests_counter.value < num_requests:
+                if self._stop_condition_held(stage_id, stop_monitor):
+                    break
+                if timeout and start_time + timeout < time.perf_counter():
+                    logger.info(f"Loadgen timed out after {timeout:0.2f}s")
+                    stage_status = StageStatus.TIMED_OUT
+                    break
+                if self.interrupt_sig:
+                    logger.info("Loadgen interrupted by a signal")
+                    stage_status = StageStatus.INTERRUPTED
+                    break
+                if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
+                    logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, exit the stage.')
+                    stage_status = StageStatus.FAILED
+                    break
+                if self.workers and len([w for w in self.workers if w.is_alive()]) < self.num_workers:
+                    failures = collect_worker_failures(self.workers, self.worker_crash_queue)
+                    for failure in failures:
+                        logger.error("%s", failure.describe())
+                    self.worker_failures.extend(failures)
+                    if not failures:
+                        logger.error("A worker process died unexpectedly and left no exit status behind!")
+                    stage_status = StageStatus.FAILED  # Trigger cleanup
+                    break
+                await sleep(1)
+                if progress_ctx:
+                    progress_ctx.refresh()
+        finally:
+            if stage_task:
+                stage_task.close()
+            # Whatever is still unsent is dropped at teardown, not sent late.
+            self._stage_schedule = None
+            self._stop_monitor = None
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
@@ -1755,6 +2028,7 @@ class LoadGenerator:
             teardown_duration=teardown_duration,
             dropped_requests=teardown.dropped_requests,
             dropped_requests_exact=teardown.dropped_requests_exact,
+            stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
         )
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
@@ -1897,6 +2171,8 @@ class LoadGenerator:
         active_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
         skipped_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
         self._active_requests_counter = active_requests_counter
+        streaming_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
+        self._streaming_requests_counter = streaming_requests_counter
         request_phase: SyncEvent = MP_CONTEXT.Event()
         stop_signal: SyncEvent = MP_CONTEXT.Event()
         cancel_signal: SyncEvent = MP_CONTEXT.Event()
@@ -1948,6 +2224,8 @@ class LoadGenerator:
                     teardown_grace_seconds=self.teardown_grace_seconds,
                     crash_queue=self.worker_crash_queue,
                     ready_event=MP_CONTEXT.Event(),
+                    streaming_requests_counter=streaming_requests_counter,
+                    traffic_classes=self.traffic_classes,
                 )
             )
             self.workers[-1].start()
@@ -1971,6 +2249,7 @@ class LoadGenerator:
             except Exception as e:
                 logger.error(f"Preprocessing exception: {e}")
                 stop_signal.set()
+                await self._await_workers_exit()
                 return
 
         if self.load_type == LoadType.TRACE_SESSION_REPLAY:
@@ -2038,7 +2317,7 @@ class LoadGenerator:
                     )
                 elif self.load_type != LoadType.CONCURRENT and isinstance(stage, StandardLoadStage):
                     rate = stage.rate
-                    duration = stage.duration
+                    duration = stage.effective_duration
                     concurrency_level = None
                     await self._run_reported_stage(
                         stage_id,
@@ -2054,6 +2333,7 @@ class LoadGenerator:
                             cancel_signal,
                             concurrency_level=concurrency_level,
                             progress_ctx=progress,
+                            stop_monitor=self._stop_monitor_for(stage_id, stage),
                         ),
                     )
                 else:
@@ -2072,8 +2352,40 @@ class LoadGenerator:
         # Reset the request phase to get workers out of their final wait()
         request_phase.set()
         stop_signal.set()
+        await self._await_workers_exit()
+
+    async def _await_workers_exit(self) -> None:
+        """Wait, bounded, for the workers to exit before the run returns.
+
+        A worker's record_metric returns once the metric is in its queue's feeder buffer, not in the pipe.
+        The caller puts the collector's None sentinel as soon as this run returns, and the collector stops reading at it.
+        A metric still buffered in a live worker would then be dropped without an error (#913).
+        A worker flushes its feeder threads on exit.
+        """
+        start = time.monotonic()
+        deadline = start + WORKER_EXIT_TIMEOUT_SEC
+        logged_wait = False
+        # Workers are checked before the deadline, so a run whose workers have already exited never warns.
+        while True:
+            alive = [w for w in self.workers if w.is_alive()]
+            if not alive:
+                return
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if not logged_wait and now - start >= WORKER_EXIT_LOG_AFTER_SEC:
+                logger.info(f"Waiting for {len(alive)} worker(s) to exit and flush metrics")
+                logged_wait = True
+            await sleep(0.05)
+        logger.warning(
+            f"{len(alive)} worker(s) still running {WORKER_EXIT_TIMEOUT_SEC}s after stop; "
+            "metrics they had not yet flushed may be missing from the report"
+        )
 
     async def run(self, client: ModelServerClient) -> None:
+        # A batch run makes its Batch API calls from this process, so it starts no worker.
+        if self.load_type == LoadType.BATCH:
+            return await self.run_batch_stages(client)
         if self.num_workers > 0:
             return await self.mp_run(client)
 
@@ -2097,10 +2409,18 @@ class LoadGenerator:
         self, client: ModelServerClient, stage_id: int, stage: StandardLoadStage, progress: ProgressBars
     ) -> None:
         """Send one stage's requests from this process and record its StageRuntimeInfo."""
-        timer = self.get_timer(stage.rate, stage.duration)
+        duration = stage.effective_duration
+        timer = self.get_timer(stage.rate, duration)
         start_time_epoch = time.time()
         start_time = time.perf_counter()
-        end_time = start_time + stage.duration
+        end_time = start_time + duration
+        stop_monitor = self._stop_monitor_for(stage_id, stage)
+        stop_event: Optional[Event] = None
+        if stop_monitor is not None:
+            stop_monitor.start(start_time)
+            self._stop_monitor = stop_monitor
+            stop_event = Event()
+            self._local_stop_event = stop_event
         stage_status = StageStatus.RUNNING
         logger.info("Stage %d - run started", stage_id)
 
@@ -2110,47 +2430,80 @@ class LoadGenerator:
         self._stage_started(
             StageContext(
                 stage_id=stage_id,
-                planned_requests=int(stage.rate * stage.duration),
+                planned_requests=int(stage.rate * duration),
                 requests_finished=lambda: self._local_finished,
             )
         )
         stage_task = progress.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
 
-        if not isinstance(self.datagen, DataGenerator):
-            raise TypeError("Non-multiprocessing run() requires DataGenerator")
+        try:
+            if not isinstance(self.datagen, DataGenerator):
+                raise TypeError("Non-multiprocessing run() requires DataGenerator")
 
-        async with TaskGroup() as tg:
-            time_generator = timer.start_timer(start_time)
-            for data, time_index in zip(self.datagen.get_data(), time_generator, strict=False):
-                if self.interrupt_sig:
-                    logger.info("Loadgen interrupted by a signal")
-                    stage_status = StageStatus.INTERRUPTED
-                    break
-                progress.refresh()
-                data.stage_id = stage_id
-                request_data = LazyLoadDataMixin.get_request(self.datagen, data)
-                lora_adapter = self._get_lora_adapter()
-                if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
-                    logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.')
-                    stage_status = StageStatus.FAILED
-                    break
-                now = time.perf_counter()
-                if time_index < end_time + _STAGE_END_TOLERANCE:
+            async with TaskGroup() as tg:
+                time_generator = timer.start_timer(start_time)
+                for data, time_index in zip(self.datagen.get_data(), time_generator, strict=False):
+                    if self.interrupt_sig:
+                        logger.info("Loadgen interrupted by a signal")
+                        stage_status = StageStatus.INTERRUPTED
+                        break
+                    progress.refresh()
                     if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
                         logger.warning(f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.')
                         stage_status = StageStatus.FAILED
                         break
-                    if time_index > now:
-                        await sleep(time_index - time.perf_counter())
-                    tg.create_task(
-                        self._track_in_flight(client.process_request(request_data, stage_id, time_index, lora_adapter))
-                    )
-                    continue
-                else:
-                    break
-
-        progress.refresh(force=True)
-        stage_task.close()  # Clean up after completion
+                    if self._stop_condition_held(stage_id, stop_monitor):
+                        break
+                    if time_index < end_time + _STAGE_END_TOLERANCE:
+                        if stop_event is not None:
+                            stopped = False
+                            while time_index > time.perf_counter():
+                                if self.interrupt_sig:
+                                    logger.info("Loadgen interrupted by a signal")
+                                    stage_status = StageStatus.INTERRUPTED
+                                    stopped = True
+                                    break
+                                if cb := next((cb for cb in self.circuit_breakers if cb.is_open()), None):
+                                    logger.warning(
+                                        f'Loadgen detects circuit breakers "{cb.name}" open, clean up stage and exit early.'
+                                    )
+                                    stage_status = StageStatus.FAILED
+                                    stopped = True
+                                    break
+                                if self._stop_condition_held(stage_id, stop_monitor):
+                                    stopped = True
+                                    break
+                                remaining = time_index - time.perf_counter()
+                                if remaining <= 0:
+                                    break
+                                timeout = min(math.ceil(remaining * 1000.0) / 1000.0, TICK_SECONDS)
+                                try:
+                                    await wait_for(stop_event.wait(), timeout=timeout)
+                                except (AsyncioTimeoutError, TimeoutError):
+                                    pass
+                            if stopped or self._stop_condition_held(stage_id, stop_monitor):
+                                break
+                        else:
+                            await _wait_until(time_index)
+                        data.stage_id = stage_id
+                        request_data = _apply_traffic_class(
+                            LazyLoadDataMixin.get_request(self.datagen, data),
+                            self._get_traffic_class(),
+                        )
+                        lora_adapter = self._get_lora_adapter()
+                        if stop_monitor is not None:
+                            stop_monitor.dispatched(time_index)
+                        tg.create_task(
+                            self._track_in_flight(client.process_request(request_data, stage_id, time_index, lora_adapter))
+                        )
+                        continue
+                    else:
+                        break
+        finally:
+            progress.refresh(force=True)
+            stage_task.close()  # Clean up after completion
+            self._stop_monitor = None
+            self._local_stop_event = None
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
@@ -2162,7 +2515,136 @@ class LoadGenerator:
             end_time=time.time(),
             status=stage_status,
             concurrency_level=None,
+            stop_condition_met_at=stop_monitor.met_at if stop_monitor is not None else None,
         )
+
+    async def run_batch_stages(self, client: ModelServerClient) -> None:
+        """Run load.type batch: each stage's jobs go to the OpenAI Batch API together, and the stages run in order."""
+        if not isinstance(client, openAIModelServerClient):
+            raise TypeError(
+                f"load.type batch needs an OpenAI-compatible server type, but the client is {type(client).__name__}"
+            )
+        session = openAIModelServerClientSession(client)
+        try:
+            batch_client = session.batch_client()
+            for stage_id, stage in enumerate(self.stages):
+                # A Ctrl-C in the wait before this stage ends the run before the stage writes anything.
+                if self.interrupt_sig:
+                    break
+                if not isinstance(stage, BatchLoadStage):
+                    raise TypeError(f"load.type batch runs BatchLoadStage stages, got {type(stage).__name__}")
+                await self._run_reported_stage(stage_id, self._run_batch_stage(client, batch_client, stage_id, stage))
+                if self.interrupt_sig:
+                    break
+                if self.stageInterval and stage_id < len(self.stages) - 1:
+                    await sleep(self.stageInterval)
+        finally:
+            await session.close()
+
+    async def _run_batch_stage(
+        self, client: openAIModelServerClient, batch_client: BatchClient, stage_id: int, stage: BatchLoadStage
+    ) -> None:
+        """Write the input file of each of the stage's jobs, submit them together and wait for every one to end."""
+        if not isinstance(self.datagen, DataGenerator):
+            raise TypeError("load.type batch requires a DataGenerator")
+        # Each stage starts the data over, as the request stages do.
+        data = self.datagen.get_data()
+        inputs: List[BatchInput] = []
+        for job_index, job in enumerate(stage.batches):
+            # A Ctrl-C while the input files are written stops the stage before anything is submitted.
+            if self.interrupt_sig:
+                break
+            records = [LazyLoadDataMixin.get_request(self.datagen, record) for record in islice(data, job.batch_size)]
+            if len(records) < job.batch_size:
+                raise ValueError(
+                    f"Stage {stage_id} batch {job_index} needs {job.batch_size} records, "
+                    f"but the data generator has only {len(records)} left"
+                )
+            inputs.append(
+                await build_batch_input(
+                    records,
+                    custom_id_prefix=f"s{stage_id}-b{job_index}",
+                    api_config=client.api_config,
+                    model_name=client.model_name,
+                    max_tokens=client.max_completion_tokens,
+                    ignore_eos=client.ignore_eos,
+                )
+            )
+
+        logger.info("Stage %d - run started", stage_id)
+        self._stage_started(StageContext(stage_id=stage_id))
+        start_time = time.time()
+        completed = (
+            []
+            if self.interrupt_sig
+            else await gather(
+                *(
+                    self._run_batch_job(batch_client, stage_id, job_index, job, batch_input, stage.poll_interval_sec)
+                    for job_index, (job, batch_input) in enumerate(zip(stage.batches, inputs, strict=True))
+                )
+            )
+        )
+        if self.interrupt_sig:
+            stage_status = StageStatus.INTERRUPTED
+        elif all(completed):
+            stage_status = StageStatus.COMPLETED
+        else:
+            stage_status = StageStatus.FAILED
+        logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
+        self.stage_runtime_info[stage_id] = StageRuntimeInfo(
+            stage_id=stage_id, rate=0.0, start_time=start_time, end_time=time.time(), status=stage_status
+        )
+
+    async def _run_batch_job(
+        self,
+        batch_client: BatchClient,
+        stage_id: int,
+        job_index: int,
+        job: BatchJobConfig,
+        batch_input: BatchInput,
+        poll_interval_sec: float,
+    ) -> bool:
+        """Run one batch job and log how it ended. True when its batch completed."""
+        try:
+            result = await run_batch_job(
+                batch_client,
+                batch_input,
+                filename=f"s{stage_id}-b{job_index}.jsonl",
+                completion_window=job.completion_window,
+                metadata={"stage": str(stage_id), "batch": str(job_index)},
+                poll_interval_sec=poll_interval_sec,
+                should_stop=lambda: self.interrupt_sig,
+            )
+        # Whatever ends one job, such as a refused call, a dropped connection, a timeout or a reply that is not
+        # what the API documents, fails that job only: the stage's other batches go on, and so does the run.
+        except Exception as e:
+            logger.error("Stage %d batch %d failed: %r", stage_id, job_index, e)
+            return False
+        batch = result.batch
+        if batch is None:
+            logger.info("Stage %d batch %d stopped before it created its batch", stage_id, job_index)
+            return False
+        # Until a batch report exists, this line is the run's only record of lines that did not succeed.
+        level = logging.WARNING if result.failed or result.unanswered else logging.INFO
+        logger.log(
+            level,
+            "Stage %d batch %d (%s) is %s after %.1fs: %d of %d lines succeeded, %d failed, %d unanswered",
+            stage_id,
+            job_index,
+            batch.id,
+            batch.status,
+            result.finished_at - result.submitted_at,
+            result.succeeded,
+            result.lines,
+            result.failed,
+            result.unanswered,
+        )
+        # A batch that failed, such as one whose input file did not validate, says why only here.
+        for error in batch.errors.data if batch.errors is not None else []:
+            logger.warning("Batch %s reported %s: %s", batch.id, error.code, error.message)
+        if batch.status not in END_STATES:
+            logger.warning("Stopped waiting for batch %s, which is still running on the server", batch.id)
+        return batch.status == "completed"
 
     async def stop(self) -> None:
         for worker in self.workers:

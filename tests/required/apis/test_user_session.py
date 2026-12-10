@@ -24,7 +24,9 @@ from typing import Any, List, Optional, Tuple, cast
 from unittest.mock import MagicMock
 
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
-from inference_perf.apis import InferenceAPIData
+from inference_perf.datagen.replay.conversation_replay_datagen import _ConversationReplayAPIData
+from inference_perf.apis import InferenceAPIData, InferenceInfo
+from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.client.modelserver.base import ModelServerClient
 from inference_perf.client.modelserver.metrics import BaseMetrics
 from inference_perf.config import (
@@ -634,3 +636,229 @@ class TestUserSessionTruncation:
 
         assert session.system_prompt == ""
         assert payload["prompt"] == "tok_20"
+
+
+# A turn of session `session_id` with prompt "q<n>".
+def _turn(session_id: str, n: int) -> UserSessionCompletionAPIData:
+    return UserSessionCompletionAPIData(user_session_id=session_id, target_round=n, prompt=f"q{n}")
+
+
+# Builds the turn's request body within the test timeout; a turn left waiting fails the test.
+async def _start(turn: UserSessionCompletionAPIData) -> None:
+    await asyncio.wait_for(turn.to_request_body("model", 8, False, False), timeout=_TURN_TIMEOUT)
+
+
+# Registers session `session_id` with system prompt "tok_5" and history ["tok_3", "tok_4"],
+# under a 220 token model limit. A turn with max_tokens=8 has a prompt budget of
+# 220 - 8 - 200 token buffer = 12 tokens, which fits only the newest history entry.
+def _session_with_two_turn_history(session_id: str) -> LocalUserSession:
+    tok = _mock_tokenizer()
+    hf = tok.get_tokenizer.return_value
+    hf.encode = MagicMock(side_effect=lambda text: [1] * tok.count_tokens(text))
+    session = LocalUserSession(user_session_id=session_id, system_prompt="tok_5", tokenizer=tok, max_model_len=220)
+    session.history = ["tok_3", "tok_4"]
+    session.context = "tok_5 tok_3 tok_4"
+    LocalUserSession._instances[session_id] = session
+    return session
+
+
+class TestUserSessionTurnRelease:
+    """A request gives its session's turn back once, however it ends."""
+
+    # Starts each test with an empty session registry.
+    def setup_method(self) -> None:
+        LocalUserSession.clear_instances()
+
+    # Leaves no session behind for the next test.
+    def teardown_method(self) -> None:
+        LocalUserSession.clear_instances()
+
+    # A turn takes the session, then its task ends with no response and no failure
+    # (cancelled in flight). Expects the session to be free with its context unchanged,
+    # so the next turn starts.
+    async def test_finished_request_still_holding_its_turn_gives_it_back(self) -> None:
+        session = _new_session("s", context="ctx")
+        first = _turn("s", 0)
+        await _start(first)
+
+        first.on_request_finished()
+
+        assert session._in_flight is not None and not session._in_flight.locked()
+        assert session.context == "ctx"
+        await _start(_turn("s", 1))
+
+    # Turn 0 completes with response "r0", turn 1 takes the session, then turn 0's task
+    # ends. Expects turn 1 to still hold the session: a request that already gave its
+    # turn back does not give back the next one's.
+    async def test_finished_request_does_not_release_the_next_turn(self) -> None:
+        session = _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        await first.process_response(_unary_response("r0"), APIConfig(type=APIType.Completion), _mock_tokenizer())
+        await _start(_turn("s", 1))
+
+        first.on_request_finished()
+
+        assert session._in_flight is not None and session._in_flight.locked()
+
+    # Turn 0 completes with response "r0" and is then also reported as failed. Expects
+    # the context to keep the response: the failure does not end the turn a second time
+    # and roll the context back.
+    async def test_failure_after_completion_does_not_roll_the_context_back(self) -> None:
+        session = _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        config = APIConfig(type=APIType.Completion)
+        await first.process_response(_unary_response("r0"), config, _mock_tokenizer())
+        completed_context = session.context
+
+        await first.process_failure(None, config, None, RuntimeError("late"))
+
+        assert "r0" in completed_context
+        assert session.context == completed_context
+
+    # Turn 0 holds session "s" when a later stage re-primes the id with a new session,
+    # whose turn another request takes. Then turn 0's task ends. Expects the new
+    # session to stay held: the turn goes back to the session it was taken from.
+    async def test_turn_is_given_back_to_the_session_it_was_taken_from(self) -> None:
+        old_session = _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        new_session = _new_session("s")
+        await _start(_turn("s", 0))
+
+        first.on_request_finished()
+
+        assert old_session._in_flight is not None and not old_session._in_flight.locked()
+        assert new_session._in_flight is not None and new_session._in_flight.locked()
+
+    # Turn 0 holds session "s", on its first round, when a later stage re-primes the id
+    # with a new session that has served no round. Then turn 0 fails. Expects the
+    # failure to report round 1: the round of the session the turn was taken from.
+    async def test_chat_round_is_read_from_the_session_the_turn_was_taken_from(self) -> None:
+        _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        new_session = _new_session("s")
+
+        info = await first.process_failure(None, APIConfig(type=APIType.Completion), None, RuntimeError("boom"))
+
+        assert info is not None
+        assert info.extra_info["chat_round"] == 1
+        assert new_session._current_round == 0
+
+    # Turn 0 holds session "s", on its first round, when stage teardown clears the
+    # session registry. Then turn 0 fails. Expects the failure to report round 1 and the
+    # registry to stay empty: reporting the round does not look the id up, which would
+    # register a new session and make the next stage skip its re-prime.
+    async def test_reporting_a_turn_does_not_resurrect_a_cleared_session(self) -> None:
+        _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        LocalUserSession.clear_instances()
+
+        info = await first.process_failure(None, APIConfig(type=APIType.Completion), None, RuntimeError("boom"))
+
+        assert info is not None
+        assert info.extra_info["chat_round"] == 1
+        assert LocalUserSession._instances == {}
+
+    # Turn 0 holds the session, turn 1 is cancelled while waiting for it, and turn 2
+    # waits behind turn 1. Then turn 0's task ends. Expects turn 2 to start: the
+    # cancelled waiter neither breaks the release nor uses up the wake-up.
+    async def test_cancelled_waiter_does_not_block_the_turns_behind_it(self) -> None:
+        _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        cancelled = asyncio.create_task(_start(_turn("s", 1)))
+        third = asyncio.create_task(_start(_turn("s", 2)))
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        await asyncio.sleep(0)
+
+        first.on_request_finished()
+
+        await third
+        assert cancelled.cancelled()
+
+    # Turn 0 completes, but storing its response raises (the tokenizer fails on it).
+    # Expects the error to surface and the session to be free, so turn 1 starts.
+    async def test_turn_is_given_back_when_storing_the_response_raises(self) -> None:
+        tok = _mock_tokenizer()
+        session = LocalUserSession(user_session_id="s", system_prompt="tok_5", tokenizer=tok, max_model_len=10_000)
+        LocalUserSession._instances["s"] = session
+        first = _turn("s", 0)
+        await _start(first)
+        tok.count_tokens.side_effect = ValueError("bad response")
+
+        with pytest.raises(ValueError, match="bad response"):
+            first.on_completion(InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0))))
+
+        assert session._in_flight is not None and not session._in_flight.locked()
+
+    # Turn 0 holds the session with turns 1 and 2 queued. Turn 0 ends, which wakes turn
+    # 1, and turn 1 is cancelled before it runs. Expects turn 2 to start: the wake-up
+    # turn 1 could not use is passed on.
+    async def test_turn_woken_then_cancelled_passes_the_wake_up_on(self) -> None:
+        _new_session("s")
+        first = _turn("s", 0)
+        await _start(first)
+        second = asyncio.create_task(_start(_turn("s", 1)))
+        third = asyncio.create_task(_start(_turn("s", 2)))
+        await asyncio.sleep(0)
+
+        first.on_request_finished()
+        second.cancel()
+
+        await third
+        assert second.cancelled()
+
+    # A session with history ["tok_3", "tok_4"] whose next turn has a prompt budget that
+    # only fits the newest entry, so building the request trims the history to ["tok_4"].
+    # The turn then fails. Expects the history to stay ["tok_4"] and the context to stay
+    # "tok_5 tok_4": a failed turn adds nothing to the conversation and does not bring
+    # back the untrimmed context it was given.
+    async def test_failed_turn_adds_nothing_to_a_trimmed_history(self) -> None:
+        session = _session_with_two_turn_history("s")
+        turn = UserSessionCompletionAPIData(user_session_id="s", target_round=2, prompt="tok_2", max_tokens=8)
+        await _start(turn)
+        assert session.history == ["tok_4"]
+
+        await turn.process_failure(None, APIConfig(type=APIType.Completion), None, RuntimeError("boom"))
+
+        assert session.history == ["tok_4"]
+        assert session.context == "tok_5 tok_4"
+        assert session._in_flight is not None and not session._in_flight.locked()
+
+    # The same trimmed session, for a plain session turn and a conversation replay turn.
+    # The turn's task ends with no response and no failure (cancelled in flight). Expects
+    # the history to stay ["tok_4"], the context to stay "tok_5 tok_4" and the session to
+    # be free.
+    @pytest.mark.parametrize("turn_type", [UserSessionCompletionAPIData, _ConversationReplayAPIData])
+    async def test_cancelled_turn_adds_nothing_to_a_trimmed_history(
+        self, turn_type: type[UserSessionCompletionAPIData]
+    ) -> None:
+        session = _session_with_two_turn_history("s")
+        turn = turn_type(user_session_id="s", target_round=2, prompt="tok_2", max_tokens=8)
+        await _start(turn)
+        assert session.history == ["tok_4"]
+
+        turn.on_request_finished()
+
+        assert session.history == ["tok_4"]
+        assert session.context == "tok_5 tok_4"
+        assert session._in_flight is not None and not session._in_flight.locked()
+
+    # A session with a tokenizer and a model limit but no system prompt, so it keeps no
+    # history and its context is the last response, "ctx". Building a turn's request
+    # rewrites that context, then the turn's task ends with no response. Expects the
+    # context to be "ctx" again.
+    async def test_cancelled_turn_restores_the_context_of_a_session_without_history(self) -> None:
+        session = LocalUserSession(user_session_id="s", context="ctx", tokenizer=_mock_tokenizer(), max_model_len=10_000)
+        LocalUserSession._instances["s"] = session
+        turn = _turn("s", 0)
+        await _start(turn)
+
+        turn.on_request_finished()
+
+        assert session.context == "ctx"

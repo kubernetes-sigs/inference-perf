@@ -207,6 +207,49 @@ def goodput_findings(filename: str, contents: Any, check: str) -> List[Finding]:
     if is_number(total) and is_number(successes_count) and total != successes_count:
         findings.append(_error(check, filename, f"goodput total_requests ({total}) != successes.count ({successes_count})"))
 
+    submitted = goodput.get("submitted_requests")
+    load_count = _get(contents, "load_summary", "count")
+    if is_number(submitted):
+        if is_number(total) and submitted < total:
+            findings.append(_error(check, filename, f"goodput submitted_requests ({submitted}) < total_requests ({total})"))
+        if is_number(load_count) and submitted != load_count:
+            findings.append(
+                _error(
+                    check,
+                    filename,
+                    f"goodput submitted_requests ({submitted}) != load_summary.count ({load_count})",
+                )
+            )
+
+    goodput_pct = goodput.get("goodput_percentage")
+    submitted_att_pct = goodput.get("submitted_attainment_percentage")
+    if (
+        is_number(total)
+        and total > 0
+        and is_number(goodput_pct)
+        and is_number(submitted_att_pct)
+        and not approx_le(submitted_att_pct, goodput_pct)
+    ):
+        findings.append(
+            _error(
+                check,
+                filename,
+                f"goodput submitted_attainment_percentage ({submitted_att_pct}) exceeds goodput_percentage ({goodput_pct})",
+            )
+        )
+
+    throughput = _get(contents, "successes", "throughput")
+    if isinstance(throughput, dict):
+        for gp_key, tp_key in (
+            ("request_goodput", "requests_per_sec"),
+            ("output_token_goodput", "output_tokens_per_sec"),
+            ("token_goodput", "total_tokens_per_sec"),
+        ):
+            gp_val = goodput.get(gp_key)
+            tp_val = throughput.get(tp_key)
+            if is_number(gp_val) and is_number(tp_val) and not approx_le(gp_val, tp_val):
+                findings.append(_error(check, filename, f"goodput {gp_key} ({gp_val}) exceeds throughput.{tp_key} ({tp_val})"))
+
     for key, value in goodput.items():
         if key.endswith("percentage") and is_number(value) and not (0 <= value <= 100 + 1e-9):
             findings.append(_error(check, filename, f"goodput {key} outside [0, 100]: {value}"))
@@ -241,6 +284,41 @@ def token_mismatch_findings(filename: str, contents: Any, check: str) -> List[Fi
     return findings
 
 
+def output_shortfall_findings(filename: str, contents: object, check: str) -> List[Finding]:
+    """Warn when requests sent with ignore_eos delivered fewer tokens than max_tokens.
+
+    Under ignore_eos the server was asked to generate the full budget, so a
+    shortfall means the server stopped early, ignored ignore_eos, capped the
+    request (e.g. max_model_len), or the report fell back to client-side
+    tokenization without server usage. Reported as a warning rather than
+    reclassifying HTTP 200 responses as failures so measured throughput and
+    latency stay intact.
+    """
+    shortfalls = _get(contents, "successes", "ignore_eos_shortfalls")
+    if not (is_number(shortfalls) and shortfalls > 0):
+        return []
+    total = _get(contents, "successes", "count")
+    count_part = f"{int(shortfalls)} of {int(total)}" if is_number(total) else f"{int(shortfalls)}"
+    reasons = _get(contents, "successes", "finish_reasons")
+    reason_suffix = ""
+    if isinstance(reasons, dict) and reasons:
+        summary = ", ".join(f"{reason}={count}" for reason, count in reasons.items())
+        reason_suffix = f" (finish_reasons: {summary})"
+    fallback = _get(contents, "successes", "client_fallback_requests", "output")
+    fallback_suffix = ""
+    if is_number(fallback) and fallback > 0:
+        fallback_suffix = f"; {int(fallback)} request(s) used client-side output token counts"
+    return [
+        _warning(
+            check,
+            filename,
+            f"{count_part} successful request(s) delivered fewer output tokens than max_tokens "
+            f"with ignore_eos set{reason_suffix}{fallback_suffix}; the server may have stopped early, "
+            "ignored ignore_eos, or hit a context cap (set server.ignore_eos: false if early stops are expected)",
+        )
+    ]
+
+
 def summary_content_findings(filename: str, contents: Any, check_prefix: str) -> List[Finding]:
     """All shared content checks against one ResponsesSummary-shaped file."""
     findings = list(count_findings(filename, contents, f"{check_prefix}.counts"))
@@ -250,6 +328,7 @@ def summary_content_findings(filename: str, contents: Any, check_prefix: str) ->
     findings += throughput_findings(filename, contents, f"{check_prefix}.throughput")
     findings += goodput_findings(filename, contents, f"{check_prefix}.goodput")
     findings += token_mismatch_findings(filename, contents, f"{check_prefix}.token_mismatches")
+    findings += output_shortfall_findings(filename, contents, f"{check_prefix}.output_shortfalls")
     return findings
 
 
@@ -269,6 +348,7 @@ class SummaryLifecycleValidator(ReportSetValidator):
             self._check_throughput,
             self._check_goodput,
             self._check_token_mismatches,
+            self._check_output_shortfalls,
         ]
 
     def _contents(self, reports: ReportSet) -> Dict[str, Any]:
@@ -309,12 +389,16 @@ class SummaryLifecycleValidator(ReportSetValidator):
     def _check_token_mismatches(self, reports: ReportSet) -> List[Finding]:
         return token_mismatch_findings(SUMMARY_LIFECYCLE_FILENAME, self._contents(reports), f"{self.name}.token_mismatches")
 
+    def _check_output_shortfalls(self, reports: ReportSet) -> List[Finding]:
+        return output_shortfall_findings(SUMMARY_LIFECYCLE_FILENAME, self._contents(reports), f"{self.name}.output_shortfalls")
+
 
 __all__ = [
     "SummaryLifecycleValidator",
     "count_findings",
     "distribution_findings",
     "goodput_findings",
+    "output_shortfall_findings",
     "structure_findings",
     "summary_content_findings",
     "throughput_findings",

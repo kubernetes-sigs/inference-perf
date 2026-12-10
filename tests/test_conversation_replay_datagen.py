@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tests for ConversationReplayDataGenerator."""
 
-from typing import Any, Generator
+from typing import Any, Generator, List
 
 import asyncio
 import pytest
@@ -32,8 +32,9 @@ from inference_perf.datagen.replay.conversation_replay_datagen import (
     ConversationReplayDataGenerator,
     _ConversationReplayAPIData,
 )
-from inference_perf.apis.base import LazyLoadInferenceAPIData
+from inference_perf.apis.base import InferenceInfo, LazyLoadInferenceAPIData
 from inference_perf.apis.user_session import LocalUserSession
+from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.utils.numeric.distribution import generate_distribution
 
 
@@ -171,6 +172,39 @@ class TestConversationReplayDataGenerator:
         body = await result.to_request_body("model", 64, False, False)
         assert body["prompt"] == "SYSTEM  TURN"
 
+    # One conversation with shared_system_prompt_len=0 and no dynamic system prompt:
+    # turn 1 sends "TURN1" and the mock reply is " reply". Turn 2 must send
+    # "TURN1 reply TURN2", not just "TURN2", the same way a non-empty system prompt
+    # carries the history (#1139).
+    @pytest.mark.asyncio
+    async def test_empty_system_prompt_still_carries_history(self) -> None:
+        fixed = Distribution(type="fixed", min=2, max=2, mean=2, std_dev=0)
+        cr_config = ConversationReplayConfig(
+            num_conversations=1,
+            shared_system_prompt_len=0,
+            turns_per_conversation=fixed,
+            input_tokens_per_turn=fixed,
+            output_tokens_per_turn=fixed,
+        )
+        data_config = DataConfig(type=DataGenType.ConversationReplay, conversation_replay=cr_config)
+        tokenizer = _make_mock_tokenizer()
+        tokenizer.get_tokenizer().encode.side_effect = lambda text: list(range(len(text)))
+        gen = ConversationReplayDataGenerator(APIConfig(type=APIType.Completion), data_config, tokenizer)
+        assert gen.user_sessions[0].system_prompt == ""
+
+        prompts = []
+        for data_index, turn_prompt in enumerate(["TURN1", "TURN2"]):
+            request = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=data_index, preferred_worker_id=0))
+            assert isinstance(request, _ConversationReplayAPIData)
+            request.prompt = turn_prompt
+            body = await request.to_request_body("model", 64, False, False)
+            prompts.append(body["prompt"])
+            request.model_response = " reply"
+            request.on_completion(InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0))))
+            request.on_request_finished()
+
+        assert prompts == ["TURN1", "TURN1 reply TURN2"]
+
     def test_turn_recycling(self) -> None:
         """A completed slot wraps to a fresh conversation after its final turn."""
         api_config, data_config = _make_config(num_conversations=1, turns_min=3, turns_max=3, turns_mean=3)
@@ -219,6 +253,197 @@ class TestConversationReplayDataGenerator:
         assert third.user_session_id == "conv_0"
         assert third.target_round == 1
 
+    # Four two-turn blueprints must all finish conversations within 32 requests
+    # at concurrency 1 or 2; concurrency 4 pins the existing full-pool behavior.
+    @pytest.mark.parametrize("concurrency", [1, 2, 4])
+    async def test_completed_conversations_cover_pool_below_pool_size(self, concurrency: int) -> None:
+        api_config, data_config = _make_config(num_conversations=4, turns_min=2, turns_max=2, turns_mean=2)
+        gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
+        prompt_identity: dict[str, tuple[int, int]] = {}
+        for blueprint in gen.blueprints:
+            blueprint.turn_prompts = [f"blueprint_{blueprint.conversation_id}_turn_{turn}" for turn in range(2)]
+            for turn, prompt in enumerate(blueprint.turn_prompts):
+                prompt_identity[prompt] = (blueprint.conversation_id, turn)
+
+        completed_turns: dict[str, list[tuple[int, int]]] = {}
+        completed_blueprints: set[int] = set()
+        data_iter = gen.get_data()
+        for _ in range(32 // concurrency):
+            requests: list[_ConversationReplayAPIData] = []
+            for _ in range(concurrency):
+                lazy = next(data_iter)
+                assert isinstance(lazy, LazyLoadInferenceAPIData)
+                request = gen.load_lazy_data(lazy)
+                assert isinstance(request, _ConversationReplayAPIData)
+                requests.append(request)
+
+            # Complete simulated responses through the session lifecycle before
+            # admitting the next batch; coverage is recorded only after completion.
+            for request in requests:
+                blueprint_id, turn = prompt_identity[request.prompt]
+                session = request.user_session
+                context = await asyncio.wait_for(session.get_context(request.target_round), timeout=1)
+                session.update_context(f"{context} {request.prompt} response")
+                request.on_request_finished()
+                turns = completed_turns.setdefault(request.user_session_id, [])
+                turns.append((blueprint_id, turn))
+                assert turns == [(blueprint_id, expected_turn) for expected_turn in range(len(turns))]
+                if turn == 1:
+                    completed_blueprints.add(blueprint_id)
+
+        assert completed_blueprints == {0, 1, 2, 3}, f"Completed blueprint coverage: {sorted(completed_blueprints)}"
+
+    # Complete tokens 0..3, then overlap 4 and 5 in a four-blueprint pool.
+    # Repeat with blueprint 0 taking two turns so first-pass prioritization alone
+    # cannot hide the ownership bug; fresh slots must also get the chosen context.
+    @pytest.mark.parametrize("first_blueprint_turns", [1, 2])
+    @pytest.mark.parametrize("stage_id", [0, 1])
+    async def test_fresh_slot_does_not_claim_a_blueprint_held_by_another_slot(
+        self, first_blueprint_turns: int, stage_id: int
+    ) -> None:
+        api_config, data_config = _make_config(num_conversations=4, turns_min=2, turns_max=2, turns_mean=2)
+        gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
+        prompt_identity: dict[str, int] = {}
+        for blueprint in gen.blueprints:
+            blueprint.num_turns = first_blueprint_turns if blueprint.conversation_id == 0 else 1
+            blueprint.turn_prompts = [
+                f"blueprint_{blueprint.conversation_id}_turn_{turn}" for turn in range(blueprint.num_turns)
+            ]
+            for prompt in blueprint.turn_prompts:
+                prompt_identity[prompt] = blueprint.conversation_id
+        if stage_id:
+            LocalUserSession.clear_instances()
+
+        for index in range(4):
+            request = gen.load_lazy_data(
+                LazyLoadInferenceAPIData(data_index=index, preferred_worker_id=index % 4, stage_id=stage_id)
+            )
+            assert isinstance(request, _ConversationReplayAPIData)
+            context = await asyncio.wait_for(request.user_session.get_context(request.target_round), timeout=1)
+            request.user_session.update_context(f"{context} {request.prompt} response")
+            request.on_request_finished()
+
+        fourth = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=4, preferred_worker_id=0, stage_id=stage_id))
+        fifth = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=5, preferred_worker_id=1, stage_id=stage_id))
+        assert isinstance(fourth, _ConversationReplayAPIData)
+        assert isinstance(fifth, _ConversationReplayAPIData)
+        assert prompt_identity[fourth.prompt] != prompt_identity[fifth.prompt]
+        assert fourth.user_session_id != fifth.user_session_id
+        for request in (fourth, fifth):
+            blueprint = gen.blueprints[prompt_identity[request.prompt]]
+            expected_context = gen._build_system_prompt(
+                gen._get_or_generate_shared_prompt(stage_id), blueprint.dynamic_system_prompt
+            )
+            assert request.user_session.system_prompt == expected_context
+            assert (
+                await asyncio.wait_for(request.user_session.get_context(request.target_round), timeout=1) == expected_context
+            )
+
+        fourth.on_request_finished()
+        sixth = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=6, preferred_worker_id=2, stage_id=stage_id))
+        assert isinstance(sixth, _ConversationReplayAPIData)
+        assert prompt_identity[sixth.prompt] != prompt_identity[fifth.prompt]
+        active = [slot.blueprint_index for slot in gen._slot_states if slot.busy]
+        assert len(active) == len(set(active)) == 2
+        assert set(active).isdisjoint(gen._available_blueprints)
+        assert len(gen._available_blueprints) == len(set(gen._available_blueprints))
+        fifth.on_request_finished()
+        sixth.on_request_finished()
+
+    # A 30-blueprint, one-turn pool must open all 30 in its first 30 requests
+    # at concurrency 1/6/24/30, including after the stage resets its pool.
+    @pytest.mark.parametrize("concurrency", [1, 6, 24, 30])
+    async def test_one_turn_pool_opens_every_blueprint_on_the_first_pass(self, concurrency: int) -> None:
+        api_config, data_config = _make_config(num_conversations=30, turns_min=1, turns_max=1, turns_mean=1)
+        gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
+        for blueprint in gen.blueprints:
+            blueprint.turn_prompts = [f"blueprint_{blueprint.conversation_id}"]
+
+        for stage_id in (0, 1):
+            LocalUserSession.clear_instances()
+            in_flight: list[_ConversationReplayAPIData] = []
+            opened: set[str] = set()
+            for index in range(30):
+                if len(in_flight) == concurrency:
+                    completed = in_flight.pop(0)
+                    completed.user_session.update_context(f"{completed.prompt} response")
+                    completed.on_request_finished()
+                request = gen.load_lazy_data(
+                    LazyLoadInferenceAPIData(data_index=index, preferred_worker_id=index % 30, stage_id=stage_id)
+                )
+                assert isinstance(request, _ConversationReplayAPIData)
+                await asyncio.wait_for(request.user_session.get_context(request.target_round), timeout=1)
+                in_flight.append(request)
+                opened.add(request.prompt)
+            for completed in in_flight:
+                completed.user_session.update_context(f"{completed.prompt} response")
+                completed.on_request_finished()
+            assert opened == {f"blueprint_{index}" for index in range(30)}
+
+    # A worker is only routed the blueprint indices its own tokens name, so a slot
+    # that rolls over must stay inside that set: tokens for 1 and 3 must only ever
+    # produce conversations for 1 and 3, never for the blueprints it never saw.
+    async def test_rotation_stays_inside_the_tokens_a_worker_sees(self) -> None:
+        api_config, data_config = _make_config(num_conversations=4, turns_min=2, turns_max=2, turns_mean=2)
+        gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
+        identities: dict[str, tuple[int, int]] = {}
+        for blueprint in gen.blueprints:
+            blueprint.turn_prompts = [f"blueprint_{blueprint.conversation_id}_turn_{turn}" for turn in range(2)]
+            for turn, prompt in enumerate(blueprint.turn_prompts):
+                identities[prompt] = (blueprint.conversation_id, turn)
+
+        routed = (index for index in range(200) if index % 4 in (1, 3))
+        dispatched: set[int] = set()
+        sessions: dict[str, list[tuple[int, int]]] = {}
+        for _ in range(40):
+            index = next(routed)
+            request = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=index, preferred_worker_id=index % 4))
+            assert isinstance(request, _ConversationReplayAPIData)
+            blueprint_id, turn = identities[request.prompt]
+            session = request.user_session
+            context = await asyncio.wait_for(session.get_context(request.target_round), timeout=1)
+            if turn == 0:
+                assert context == gen.blueprints[blueprint_id].system_prompt
+            session.update_context(f"{context} {request.prompt} response")
+            request.on_request_finished()
+            turns = sessions.setdefault(request.user_session_id, [])
+            turns.append((blueprint_id, turn))
+            assert turns == [(blueprint_id, expected) for expected in range(len(turns))]
+            dispatched.add(blueprint_id)
+
+        assert dispatched == {1, 3}
+
+    # A blueprint is generated with stage 0's shared prefix. When stage 1 rotates a
+    # slot onto one it has not run in that stage yet, the new conversation must open
+    # with stage 1's shared prefix, not the prefix baked in at startup.
+    async def test_rollover_in_a_later_stage_uses_that_stage_shared_prompt(self) -> None:
+        api_config, data_config = _make_config(num_conversations=3, turns_min=1, turns_max=1, turns_mean=1)
+        gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
+        startup_prompt = gen.blueprints[1].system_prompt
+        shared_stage_0 = gen._get_or_generate_shared_prompt(0)
+
+        stage_0 = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=0, preferred_worker_id=0, stage_id=0))
+        assert isinstance(stage_0, _ConversationReplayAPIData)
+        stage_0.on_request_finished()
+
+        # LoadGenerator clears the session registry between stages; the stage-1
+        # request then rolls slot 0 onto blueprint 1.
+        LocalUserSession.clear_instances()
+        opened = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=0, preferred_worker_id=0, stage_id=1))
+        assert isinstance(opened, _ConversationReplayAPIData)
+        assert opened.user_session_id == "conv_0"
+        opened.on_request_finished()
+
+        rotated = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=1, preferred_worker_id=1, stage_id=1))
+        assert isinstance(rotated, _ConversationReplayAPIData)
+        shared_stage_1 = gen._get_or_generate_shared_prompt(1)
+        assert shared_stage_1 != shared_stage_0
+        assert rotated.user_session_id == "stage_1_slot_0_convo_1"
+        assert rotated.user_session.context == gen._build_system_prompt(
+            shared_stage_1, gen.blueprints[1].dynamic_system_prompt
+        )
+        assert rotated.user_session.context != startup_prompt
+
     def test_materialization_failure_does_not_skip_a_turn(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_config, data_config = _make_config(num_conversations=1, turns_min=1, turns_max=1, turns_mean=1)
         gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
@@ -264,13 +489,15 @@ class TestConversationReplayDataGenerator:
 
         assert list(gen._ready_slots) == [0]
 
+    # A request takes its session's turn by building its body, then its task ends with
+    # no response and no failure. Expects the session to be free and the slot ready.
     async def test_request_finished_releases_a_session_lock_after_early_failure(self) -> None:
         api_config, data_config = _make_config(num_conversations=1)
         gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
         request = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=0, preferred_worker_id=0))
         assert isinstance(request, _ConversationReplayAPIData)
         session = request.user_session
-        await session.get_context(request.target_round)
+        await request.to_request_body("model", 8, False, False)
         assert session._in_flight is not None and session._in_flight.locked()
 
         request.on_request_finished()
@@ -278,22 +505,23 @@ class TestConversationReplayDataGenerator:
         assert not session._in_flight.locked()
         assert list(gen._ready_slots) == [0]
 
+    # A request holds its session's turn and giving the turn back raises. Expects the
+    # error to surface and the slot to be ready all the same.
     async def test_request_finished_releases_slot_when_session_cleanup_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         api_config, data_config = _make_config(num_conversations=1)
         gen = ConversationReplayDataGenerator(api_config, data_config, _make_mock_tokenizer())
         request = gen.load_lazy_data(LazyLoadInferenceAPIData(data_index=0, preferred_worker_id=0))
         assert isinstance(request, _ConversationReplayAPIData)
         session = request.user_session
-        await session.get_context(request.target_round)
+        await request.to_request_body("model", 8, False, False)
 
         def fail_cleanup(context: str) -> None:
             raise RuntimeError("cleanup failed")
 
-        monkeypatch.setattr(session, "update_context", fail_cleanup)
+        monkeypatch.setattr(session, "abandon_turn", fail_cleanup)
         with pytest.raises(RuntimeError, match="cleanup failed"):
             request.on_request_finished()
 
-        assert session._in_flight is not None and not session._in_flight.locked()
         assert list(gen._ready_slots) == [0]
 
     # Stage teardown clears the session registry while scheduled tasks may still finish.
@@ -478,6 +706,66 @@ class TestConversationReplayDataGenerator:
         result = gen.load_lazy_data(lazy)
         assert isinstance(result, _ConversationReplayAPIData)
         assert result.tool_call_latency_sec == 5.0
+
+    # Tool-call latency is seconds, so fractions must survive. Inputs: latency fixed at 0.5s, then normal
+    # (mean 0.5, std 0.1) clipped to [0, 1]. Expected: every turn 0.5 exactly; then values inside [0, 1] with at
+    # least one strictly between 0 and 1. Integer sampling turned these into 0s and 1s.
+    def test_tool_call_latency_keeps_fractional_seconds(self) -> None:
+        fixed = self._tool_latencies(Distribution(type="fixed", min=0, max=1, mean=0.5, std_dev=0))
+        assert fixed and all(x == 0.5 for x in fixed), fixed
+        normal = self._tool_latencies(Distribution(type="normal", min=0, max=1, mean=0.5, std_dev=0.1))
+        assert all(0 <= x <= 1 for x in normal) and any(0 < x < 1 for x in normal), normal
+
+    # Builds a 2-conversation, 3-turn generator with the given tool-call latency and returns every turn's latency.
+    @staticmethod
+    def _tool_latencies(latency: Distribution) -> List[float]:
+        cr_config = ConversationReplayConfig(
+            seed=42,
+            num_conversations=2,
+            shared_system_prompt_len=50,
+            turns_per_conversation=Distribution(type="fixed", min=3, max=3, mean=3, std_dev=0),
+            input_tokens_per_turn=Distribution(type="normal", min=10, max=50, mean=20, std_dev=5),
+            output_tokens_per_turn=Distribution(type="normal", min=10, max=50, mean=20, std_dev=5),
+            tool_call_latency_sec=latency,
+        )
+        data_config = DataConfig(type=DataGenType.ConversationReplay, conversation_replay=cr_config)
+        gen = ConversationReplayDataGenerator(APIConfig(type=APIType.Completion), data_config, _make_mock_tokenizer())
+        return [lat for bp in gen.blueprints for lat in bp.turn_tool_call_latencies]
+
+    # Every conversation_replay Distribution knob also takes an expression string. Inputs: turns '3', dynamic
+    # prompt 'floor(Uniform(20, 40))', input 'floor(Min(Max(Normal(20, 5), 1), 50))', output 'floor(Uniform(10, 50))', latency
+    # 'Uniform(0.1, 0.4)'. Expected: 3 turns per conversation, fractional latencies inside [0.1, 0.4].
+    def test_expression_knobs(self) -> None:
+        cr_config = ConversationReplayConfig(
+            seed=42,
+            num_conversations=2,
+            shared_system_prompt_len=50,
+            dynamic_system_prompt_len="floor(Uniform(20, 40))",
+            turns_per_conversation="3",
+            input_tokens_per_turn="floor(Min(Max(Normal(20, 5), 1), 50))",
+            output_tokens_per_turn="floor(Uniform(10, 50))",
+            tool_call_latency_sec="Uniform(0.1, 0.4)",
+        )
+        data_config = DataConfig(type=DataGenType.ConversationReplay, conversation_replay=cr_config)
+        gen = ConversationReplayDataGenerator(APIConfig(type=APIType.Completion), data_config, _make_mock_tokenizer())
+        assert all(bp.num_turns == 3 for bp in gen.blueprints)
+        lats = [lat for bp in gen.blueprints for lat in bp.turn_tool_call_latencies]
+        assert all(0.1 <= x <= 0.4 for x in lats) and any(x != round(x) for x in lats)
+
+    # The prompt-budget guard covers expression output lengths. Inputs: max_model_len 300 (99-token output
+    # budget). 'floor(Uniform(10, 150))' and the unbounded 'floor(Max(Normal(50, 10), 1))' are rejected; 'floor(Min(Max(Normal(50, 10), 1), 99))' fits.
+    def test_output_expression_prompt_budget(self) -> None:
+        def build(output: str) -> None:
+            cr_config = ConversationReplayConfig(
+                seed=42, num_conversations=1, shared_system_prompt_len=10, output_tokens_per_turn=output, max_model_len=300
+            )
+            data_config = DataConfig(type=DataGenType.ConversationReplay, conversation_replay=cr_config)
+            ConversationReplayDataGenerator(APIConfig(type=APIType.Completion), data_config, _make_mock_tokenizer())
+
+        for bad in ("floor(Uniform(10, 150))", "floor(Max(Normal(50, 10), 1))"):
+            with pytest.raises(ValueError, match="is not provably at most 99 tokens"):
+                build(bad)
+        build("floor(Min(Max(Normal(50, 10), 1), 99))")
 
     def test_load_lazy_data_regenerates_after_clear_instances(self) -> None:
         """After LoadGenerator clears the session registry between stages,
@@ -877,7 +1165,7 @@ class TestRolloverDoesNotOrphanWaiters:
         await live.get_context(0)
         waiter = asyncio.ensure_future(live.get_context(1))
         await asyncio.sleep(0)
-        assert live._waiting_rounds is not None and live._waiting_rounds.qsize() == 1
+        assert not waiter.done()
 
         # A duplicate dispatch while the slot is busy is rejected before it can
         # rebuild the id, so the request never splits across two session objects.
