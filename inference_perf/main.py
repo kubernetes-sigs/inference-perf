@@ -85,6 +85,7 @@ from inference_perf.observability.metrics import PrometheusMetricsServer, RunCon
 from inference_perf.observability.metrics.prometheus import linger_until
 from inference_perf.reportgen import ReportGenerator
 from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
+from inference_perf.reportgen.stack_record import StackRecordCaptureAdapter
 from inference_perf.utils import CustomTokenizer, ReportFile, add_global_args, add_pydantic_args, unflatten_dict
 from inference_perf.utils.cli_summary import extract_stage_id, print_summary_table
 from inference_perf.observability.logging import setup_logging
@@ -595,6 +596,10 @@ def main_cli() -> None:
         )
     )
 
+    # Optional StackRecord capture powered by llmd-benchmark-report.
+    stack_capture = StackRecordCaptureAdapter.from_config(config)
+    stack_capture.start()
+
     # Run Perf Test
     try:
         perfrunner.run()
@@ -604,6 +609,7 @@ def main_cli() -> None:
     run_end = time.monotonic()
 
     end_time = time.time()
+    stack_reports = stack_capture.finish()
 
     # Bringing workers up is process setup, not benchmark work. Under forkserver
     # each worker is rebuilt in a fresh interpreter, so counting that startup
@@ -625,6 +631,8 @@ def main_cli() -> None:
             stages=loadgen.stage_runtime_info,
         ),
     )
+
+    reports.extend(stack_reports)
 
     # Save Reports
     perfrunner.save_reports(reports=reports)
