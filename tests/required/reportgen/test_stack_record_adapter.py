@@ -74,7 +74,6 @@ def test_capture_uses_server_base_url_and_autodiscovers_namespaces() -> None:
     assert checkpoints == 1
     assert captured_kwargs == {
         "namespaces": None,
-        "target_ref": None,
         "target_url": "http://vllm.serving.svc.cluster.local:8000",
         "enable_watch": True,
         "scrub": True,
@@ -83,7 +82,7 @@ def test_capture_uses_server_base_url_and_autodiscovers_namespaces() -> None:
     assert reports[0].contents["kind"] == "stack-record"
 
 
-def test_target_ref_overrides_url_and_scrub_false_exposes_raw_record() -> None:
+def test_scrub_false_exposes_raw_record() -> None:
     captured_kwargs: dict[str, Any] = {}
     fake_rec = _FakeRecord({"kind": "stack-record", "version": "0.2.3", "anonymized": False})
 
@@ -92,8 +91,8 @@ def test_target_ref_overrides_url_and_scrub_false_exposes_raw_record() -> None:
         captured_kwargs.update(kwargs)
         yield SimpleNamespace(record=fake_rec, checkpoint=lambda: None)
 
-    cfg = StackRecordReportConfig(enabled=True, scrub=False, target_ref="InferencePool/serving/pool")
-    adapter = StackRecordCaptureAdapter(cfg, target_url="http://localhost:8000")
+    cfg = StackRecordReportConfig(enabled=True, scrub=False)
+    adapter = StackRecordCaptureAdapter(cfg, target_url="https://model.example.com/v1")
 
     with patch(
         "inference_perf.reportgen.stack_record._load_capture_module",
@@ -102,8 +101,7 @@ def test_target_ref_overrides_url_and_scrub_false_exposes_raw_record() -> None:
         adapter.start()
         reports = adapter.finish()
 
-    assert captured_kwargs["target_ref"] == "InferencePool/serving/pool"
-    assert captured_kwargs["target_url"] is None
+    assert captured_kwargs["target_url"] == "https://model.example.com/v1"
     assert captured_kwargs["scrub"] is False
     assert adapter.raw_record is fake_rec
     assert [r.get_filename() for r in reports] == ["stack-record.json"]
