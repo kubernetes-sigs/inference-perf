@@ -274,7 +274,20 @@ def _build_aggregate(
             (len(m.request_data.encode("utf-8")) for m in successful),
             Units.BYTES,
         ),
-        multimodal=_build_multimodal(successful),
+        response_size=_statistics(
+            (len(m.response_data.encode("utf-8")) for m in successful if m.response_data is not None),
+            Units.BYTES,
+        ),
+        multimodal=_build_multimodal(
+            [m.info.request_metrics.image for m in successful],
+            [m.info.request_metrics.video for m in successful],
+            [m.info.request_metrics.audio for m in successful],
+        ),
+        output_multimodal=_build_multimodal(
+            [m.info.response_metrics.image if m.info.response_metrics is not None else None for m in successful],
+            [m.info.response_metrics.video if m.info.response_metrics is not None else None for m in successful],
+            [m.info.response_metrics.audio if m.info.response_metrics is not None else None for m in successful],
+        ),
     )
 
     request_latencies, ttft, tpot, itl, ntpot = _per_request_latencies(successful, tokenizer, use_server_output_tokens)
@@ -327,6 +340,21 @@ def _build_throughput(
             total_time,
             Units.AUDIO_PER_S,
         ),
+        output_image_rate=_media_rate(
+            (m.info.response_metrics.image if m.info.response_metrics is not None else None for m in successful),
+            total_time,
+            Units.IMAGE_PER_S,
+        ),
+        output_video_rate=_media_rate(
+            (m.info.response_metrics.video if m.info.response_metrics is not None else None for m in successful),
+            total_time,
+            Units.VIDEO_PER_S,
+        ),
+        output_audio_rate=_media_rate(
+            (m.info.response_metrics.audio if m.info.response_metrics is not None else None for m in successful),
+            total_time,
+            Units.AUDIO_PER_S,
+        ),
     )
 
 
@@ -341,10 +369,11 @@ def _media_rate(
     return _scalar_statistics(sum(payload.count for payload in recorded) / total_time, units)
 
 
-def _build_multimodal(successful: List[RequestLifecycleMetric]) -> Optional[MultiModalRequests]:
-    images = [m.info.request_metrics.image for m in successful]
-    videos = [m.info.request_metrics.video for m in successful]
-    audios = [m.info.request_metrics.audio for m in successful]
+def _build_multimodal(
+    images: List[Optional[Images]],
+    videos: List[Optional[Videos]],
+    audios: List[Optional[Audios]],
+) -> Optional[MultiModalRequests]:
     if not any(images) and not any(videos) and not any(audios):
         return None
 
@@ -382,6 +411,7 @@ def _build_multimodal(successful: List[RequestLifecycleMetric]) -> Optional[Mult
                 Units.RATIO,
             ),
             frames=_media_statistics((instance.frames for instance in all_videos), Units.COUNT),
+            duration=_media_statistics((instance.seconds for instance in all_videos), Units.S),
         )
     audio = None
     if any(audios):
