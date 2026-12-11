@@ -19,7 +19,8 @@ from __future__ import annotations
 import importlib
 import logging
 from contextlib import AbstractContextManager
-from typing import Any, List, Optional
+from types import ModuleType
+from typing import List, Optional, Protocol
 
 from inference_perf.config import Config
 from inference_perf.config.reportgen.config import StackRecordReportConfig
@@ -28,7 +29,18 @@ from inference_perf.utils import ReportFile
 logger = logging.getLogger(__name__)
 
 
-def _load_capture_module() -> Any:
+class _StackRecord(Protocol):
+    def model_dump(self, *, mode: str = "json", exclude_none: bool = True) -> dict[str, object]: ...
+
+
+class _CaptureSession(Protocol):
+    @property
+    def record(self) -> Optional[_StackRecord]: ...
+
+    def checkpoint(self) -> None: ...
+
+
+def _load_capture_module() -> ModuleType:
     try:
         return importlib.import_module("llmd_benchmark_report.artifacts.stack_record")
     except ImportError as exc:
@@ -45,18 +57,18 @@ class StackRecordCaptureAdapter:
         config: Optional[StackRecordReportConfig],
         *,
         target_url: Optional[str] = None,
-        reader: Any = None,
+        reader: object = None,
     ) -> None:
         self._config = config
         self._target_url = target_url
         self._reader = reader
-        self._ctx: Optional[AbstractContextManager[Any]] = None
-        self._session: Any = None
-        self._raw_record: Any = None
-        self._record: Any = None
+        self._ctx: Optional[AbstractContextManager[_CaptureSession]] = None
+        self._session: Optional[_CaptureSession] = None
+        self._raw_record: Optional[_StackRecord] = None
+        self._record: Optional[_StackRecord] = None
 
     @classmethod
-    def from_config(cls, config: Config, *, reader: Any = None) -> "StackRecordCaptureAdapter":
+    def from_config(cls, config: Config, *, reader: object = None) -> "StackRecordCaptureAdapter":
         sr_cfg = config.report.stack_record if config.report else None
         base_url = config.server.base_url if config.server else None
         return cls(sr_cfg, target_url=base_url, reader=reader)
@@ -66,11 +78,11 @@ class StackRecordCaptureAdapter:
         return self._config is not None and self._config.enabled
 
     @property
-    def record(self) -> Any:
+    def record(self) -> Optional[_StackRecord]:
         return self._record
 
     @property
-    def raw_record(self) -> Any:
+    def raw_record(self) -> Optional[_StackRecord]:
         """Unscrubbed in-memory record (when scrub=False) for downstream metrics discovery."""
         return self._raw_record
 
@@ -80,15 +92,21 @@ class StackRecordCaptureAdapter:
         cfg = self._config
         try:
             sr_mod = _load_capture_module()
-            kwargs: dict[str, Any] = {
-                "namespaces": None,
-                "target_url": self._target_url,
-                "enable_watch": True,
-                "scrub": cfg.scrub,
-            }
             if self._reader is not None:
-                kwargs["reader"] = self._reader
-            self._ctx = sr_mod.capture(**kwargs)
+                self._ctx = sr_mod.capture(
+                    namespaces=None,
+                    target_url=self._target_url,
+                    enable_watch=True,
+                    scrub=cfg.scrub,
+                    reader=self._reader,
+                )
+            else:
+                self._ctx = sr_mod.capture(
+                    namespaces=None,
+                    target_url=self._target_url,
+                    enable_watch=True,
+                    scrub=cfg.scrub,
+                )
             assert self._ctx is not None
             self._session = self._ctx.__enter__()
         except Exception:
