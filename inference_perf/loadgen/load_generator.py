@@ -20,12 +20,13 @@ from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from inference_perf.utils.request_queue import RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
-from inference_perf.apis import InferenceAPIData, RequestLifecycleMetric
+from inference_perf.apis import ErrorResponseInfo, InferenceAPIData, RequestLifecycleMetric
 from inference_perf.apis.request_phase import watch_first_token
 from inference_perf.apis.user_session import LocalUserSession
 from inference_perf.client.batch.client import END_STATES, BatchClient
 from inference_perf.client.batch.job import run_batch_job
 from inference_perf.client.batch.jsonl import BatchInput, build_batch_input
+from inference_perf.client.batch.models import BatchJobRecord, batch_job_status
 from inference_perf.client.modelserver import ModelServerClient
 from inference_perf.client.modelserver.openai_client import (
     _update_headers_case_insensitive,
@@ -2697,7 +2698,7 @@ class LoadGenerator:
         logger.info("Stage %d - run started", stage_id)
         self._stage_started(StageContext(stage_id=stage_id))
         start_time = time.time()
-        completed = (
+        job_records: List[BatchJobRecord] = (
             []
             if self.interrupt_sig
             else await gather(
@@ -2709,13 +2710,13 @@ class LoadGenerator:
         )
         if self.interrupt_sig:
             stage_status = StageStatus.INTERRUPTED
-        elif all(completed):
+        elif all(batch_job_status(record) == "completed" for record in job_records):
             stage_status = StageStatus.COMPLETED
         else:
             stage_status = StageStatus.FAILED
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
-            stage_id=stage_id, rate=0.0, start_time=start_time, end_time=time.time(), status=stage_status
+            stage_id=stage_id, rate=0.0, start_time=start_time, end_time=time.time(), status=stage_status, batches=job_records
         )
 
     async def _run_batch_job(
@@ -2726,8 +2727,9 @@ class LoadGenerator:
         job: BatchJobConfig,
         batch_input: BatchInput,
         poll_interval_sec: float,
-    ) -> bool:
-        """Run one batch job and log how it ended. True when its batch completed."""
+    ) -> BatchJobRecord:
+        """Run one batch job, log how it ended, and return the record of it."""
+        record = BatchJobRecord(completion_window=job.completion_window, lines=len(batch_input.custom_ids))
         try:
             result = await run_batch_job(
                 batch_client,
@@ -2741,13 +2743,15 @@ class LoadGenerator:
         # Whatever ends one job, such as a refused call, a dropped connection, a timeout or a reply that is not
         # what the API documents, fails that job only: the stage's other batches go on, and so does the run.
         except Exception as e:
+            # Not its repr, which the reports must not hold: an aiohttp error's has the request's headers, API key included.
+            record.error = ErrorResponseInfo(error_type=type(e).__name__, error_msg=str(e))
             logger.error("Stage %d batch %d failed: %r", stage_id, job_index, e)
-            return False
+            return record
+        record.result = result
         batch = result.batch
         if batch is None:
             logger.info("Stage %d batch %d stopped before it created its batch", stage_id, job_index)
-            return False
-        # Until a batch report exists, this line is the run's only record of lines that did not succeed.
+            return record
         level = logging.WARNING if result.failed or result.unanswered else logging.INFO
         logger.log(
             level,
@@ -2762,12 +2766,12 @@ class LoadGenerator:
             result.failed,
             result.unanswered,
         )
-        # A batch that failed, such as one whose input file did not validate, says why only here.
+        # A batch that failed, such as one whose input file did not validate, says why here.
         for error in batch.errors.data if batch.errors is not None else []:
             logger.warning("Batch %s reported %s: %s", batch.id, error.code, error.message)
         if batch.status not in END_STATES:
             logger.warning("Stopped waiting for batch %s, which is still running on the server", batch.id)
-        return batch.status == "completed"
+        return record
 
     async def stop(self) -> None:
         for worker in self.workers:

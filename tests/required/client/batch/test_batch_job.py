@@ -22,9 +22,17 @@ import aiohttp
 import pytest
 from fake_batch_server import FakeBatchServer, Upload
 
+from inference_perf.apis import ErrorResponseInfo
 from inference_perf.client.batch.client import BatchAPIError, BatchClient
 from inference_perf.client.batch.job import run_batch_job
 from inference_perf.client.batch.jsonl import BatchInput
+from inference_perf.client.batch.models import (
+    Batch,
+    BatchJobRecord,
+    BatchJobResult,
+    BatchLineFailure,
+    batch_job_status,
+)
 
 HEADERS = {"Authorization": "Bearer test-key"}
 # Four completion lines, s0-b0-0 to s0-b0-3, for the job to upload.
@@ -158,3 +166,167 @@ async def test_the_batch_id_is_logged_when_the_batch_is_created(caplog: pytest.L
             )
 
     assert any("batch-0" in record.message and "s0-b0.jsonl" in record.message for record in caplog.records)
+
+
+# One line of an output or error file that answers custom_id with any JSON `response` and `error`, such as
+# {"status_code": 200, "body": {"usage": {"prompt_tokens": 5}}} and None.
+def _answer(custom_id: str, response: Optional[dict[str, object]], error: Optional[dict[str, object]] = None) -> bytes:
+    return json.dumps({"custom_id": custom_id, "response": response, "error": error}).encode() + b"\n"
+
+
+# The result of a job of BATCH_INPUT's four lines whose batch completes with `output` as its output file.
+async def _completed_job(output: bytes) -> BatchJobResult:
+    states: list[dict[str, object]] = [{"status": "completed", "output_file_id": "file-out"}]
+    async with FakeBatchServer(states, files={"file-out": output}) as server, aiohttp.ClientSession() as session:
+        return await asyncio.wait_for(
+            run_batch_job(
+                BatchClient(session, server.base_url, HEADERS),
+                BATCH_INPUT,
+                filename="s0-b0.jsonl",
+                completion_window="24h",
+                metadata={},
+                poll_interval_sec=0,
+                should_stop=lambda: False,
+            ),
+            timeout=5,
+        )
+
+
+# Two lines are answered 200 with usage of 5 prompt and 7 completion tokens, and 3 and 2; a third 200 with no usage,
+# and the fourth 400 with usage of 100 and 100. The job adds up 8 input and 9 output tokens, leaving out the 400's,
+# and counts 1 answered line that reported no usage.
+async def test_a_job_adds_up_the_tokens_of_the_lines_that_succeeded() -> None:
+    result = await _completed_job(
+        _answer("s0-b0-0", {"status_code": 200, "body": {"usage": {"prompt_tokens": 5, "completion_tokens": 7}}})
+        + _answer("s0-b0-1", {"status_code": 200, "body": {"usage": {"prompt_tokens": 3, "completion_tokens": 2}}})
+        + _answer("s0-b0-2", {"status_code": 200, "body": {}})
+        + _answer("s0-b0-3", {"status_code": 400, "body": {"usage": {"prompt_tokens": 100, "completion_tokens": 100}}})
+    )
+
+    assert (result.input_tokens, result.output_tokens, result.succeeded_without_usage) == (8, 9, 1)
+
+
+# An answer that reports one of the two counts, as an embeddings answer reports 5 prompt tokens and a missing or null
+# completion count, adds that count and 0 for the other, and is not counted as a line without usage.
+@pytest.mark.parametrize(
+    "usage, tokens",
+    [
+        ({"prompt_tokens": 5}, (5, 0)),
+        ({"prompt_tokens": 5, "completion_tokens": None}, (5, 0)),
+        ({"completion_tokens": 4}, (0, 4)),
+    ],
+)
+async def test_an_answer_that_reports_one_token_count(usage: dict[str, object], tokens: tuple[int, int]) -> None:
+    result = await _completed_job(_answer("s0-b0-0", {"status_code": 200, "body": {"usage": usage}}))
+
+    assert (result.input_tokens, result.output_tokens) == tokens
+    assert result.succeeded_without_usage == 0
+
+
+# A line answered 200 whose usage says nothing about tokens: no body, usage null, not an object, with a count that
+# is not a number, or with no counts in it. The line succeeded, adds no tokens and counts as one without usage.
+@pytest.mark.parametrize(
+    "body",
+    [None, {"usage": None}, {"usage": "n/a"}, {"usage": {"prompt_tokens": "many"}}, {"usage": {"total_time": 1}}],
+)
+async def test_an_answer_without_token_counts_is_counted(body: Optional[dict[str, object]]) -> None:
+    result = await _completed_job(_answer("s0-b0-0", {"status_code": 200, "body": body}))
+
+    assert result.succeeded == 1
+    assert (result.input_tokens, result.output_tokens, result.succeeded_without_usage) == (0, 0, 1)
+
+
+# A count that cannot be right, -1 as some servers send for one they do not know or a JSON true, makes the whole usage
+# unknown, even when the other count is a good 5: the line adds no tokens and counts as one without usage.
+@pytest.mark.parametrize("good, bad", [("prompt_tokens", "completion_tokens"), ("completion_tokens", "prompt_tokens")])
+@pytest.mark.parametrize("count", [-1, True])
+async def test_a_token_count_that_cannot_be_right_is_left_out(good: str, bad: str, count: int) -> None:
+    result = await _completed_job(_answer("s0-b0-0", {"status_code": 200, "body": {"usage": {good: 5, bad: count}}}))
+
+    assert (result.input_tokens, result.output_tokens, result.succeeded_without_usage) == (0, 0, 1)
+
+
+# Two lines fail with a 400 whose bodies differ only in a request id, one with the error code batch_expired, and one
+# with an error that says nothing. They failed for three reasons, kept in the input's order with their lines counted.
+async def test_failed_lines_are_counted_by_reason() -> None:
+    result = await _completed_job(
+        _answer("s0-b0-0", {"status_code": 400, "body": {"id": "r1", "error": {"message": "prompt too long"}}})
+        + _answer("s0-b0-1", None, {"code": "batch_expired", "message": "window passed"})
+        + _answer("s0-b0-2", {"status_code": 400, "body": {"id": "r2", "error": {"message": "prompt too long"}}})
+        + _answer("s0-b0-3", None, {})
+    )
+
+    assert result.failed == 4
+    assert result.failures == [
+        BatchLineFailure(error_type="HTTP Error 400", error_msg="prompt too long", count=2),
+        BatchLineFailure(error_type="batch_expired", error_msg="window passed", count=1),
+        BatchLineFailure(error_type="unknown", error_msg="", count=1),
+    ]
+
+
+# Three lines fail with a 503 "busy", a 503 "draining" and a 429 "busy". No two share both status and message, so
+# each is a reason of its own.
+async def test_failures_that_differ_in_status_or_message_are_apart() -> None:
+    result = await _completed_job(
+        _answer("s0-b0-0", {"status_code": 503, "body": {"error": {"message": "busy"}}})
+        + _answer("s0-b0-1", {"status_code": 503, "body": {"error": {"message": "draining"}}})
+        + _answer("s0-b0-2", {"status_code": 429, "body": {"error": {"message": "busy"}}})
+    )
+
+    assert [(failure.error_type, failure.error_msg, failure.count) for failure in result.failures] == [
+        ("HTTP Error 503", "busy", 1),
+        ("HTTP Error 503", "draining", 1),
+        ("HTTP Error 429", "busy", 1),
+    ]
+
+
+# The message of a line that failed with a status is the one in its body; without one, the body as JSON, and without a
+# body, nothing.
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ({"error": {"message": "prompt too long"}}, "prompt too long"),
+        ({"detail": "no such route"}, '{"detail": "no such route"}'),
+        (None, ""),
+    ],
+)
+async def test_the_message_of_a_failed_line(body: Optional[dict[str, object]], message: str) -> None:
+    result = await _completed_job(_answer("s0-b0-0", {"status_code": 400, "body": body}))
+
+    assert result.failures == [BatchLineFailure(error_type="HTTP Error 400", error_msg=message, count=1)]
+
+
+# A line that comes back with neither a response nor an error failed for a reason that is not known.
+async def test_a_line_with_no_response_and_no_error_failed() -> None:
+    result = await _completed_job(_answer("s0-b0-0", None))
+
+    assert result.failures == [BatchLineFailure(error_type="unknown", error_msg="", count=1)]
+
+
+# The result of a job of one line whose batch was last seen in `status`, or that created no batch when it is None.
+def _result(status: Optional[str]) -> BatchJobResult:
+    batch = None
+    if status is not None:
+        batch = Batch(
+            id="batch-0", status=status, endpoint="/v1/completions", input_file_id="f", completion_window="24h", created_at=0
+        )
+    return BatchJobResult(
+        batch=batch, status_first_seen={}, submitted_at=0, finished_at=1, lines=1, succeeded=0, failed=0, unanswered=1
+    )
+
+
+# A job's status is its batch's, as last seen: expired here. A job that created no batch is "not_created", and one
+# that raised is "error".
+@pytest.mark.parametrize(
+    "record, status",
+    [
+        (BatchJobRecord(completion_window="24h", lines=1, result=_result("expired")), "expired"),
+        (BatchJobRecord(completion_window="24h", lines=1, result=_result(None)), "not_created"),
+        (
+            BatchJobRecord(completion_window="24h", lines=1, error=ErrorResponseInfo(error_type="TimeoutError", error_msg="")),
+            "error",
+        ),
+    ],
+)
+def test_the_status_of_a_job(record: BatchJobRecord, status: str) -> None:
+    assert batch_job_status(record) == status

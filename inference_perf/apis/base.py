@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional
@@ -132,6 +133,24 @@ class InferenceInfo(BaseModel):
 class ErrorResponseInfo(BaseModel):
     error_type: str
     error_msg: str
+
+
+def parse_error_message(raw: str) -> str:
+    """Extract the human-readable message from a raw error_msg string.
+
+    error_msg is typically a JSON body like:
+      {"error": {"message": "...", "type": "...", ...}}
+    Returns the inner message string when present, otherwise raw as-is.
+    """
+    try:
+        body = json.loads(raw)
+        if isinstance(body, dict):
+            error = body.get("error") or body
+            if isinstance(error, dict) and "message" in error:
+                return str(error["message"])
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return raw
 
 
 # Error type of a request the load generator cancelled while it was in flight.

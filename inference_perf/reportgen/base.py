@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 import numpy as np
 from pydantic import BaseModel, ValidationError, model_serializer
 
-from inference_perf.apis.base import is_stage_teardown_cancelled
+from inference_perf.apis.base import is_stage_teardown_cancelled, parse_error_message
 from inference_perf.apis import (
     RequestLifecycleMetric,
     ResponseMetrics,
@@ -102,24 +102,6 @@ _NON_HTTP_ERROR_LABELS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"timeout|timed.?out", re.I), "Timeout"),
     (re.compile(r"connection.?refused|connect", re.I), "Connection Error"),
 ]
-
-
-def parse_error_message(raw: str) -> str:
-    """Extract the human-readable message from a raw error_msg string.
-
-    error_msg is typically a JSON body like:
-      {"error": {"message": "...", "type": "...", ...}}
-    Returns the inner message string when present, otherwise raw as-is.
-    """
-    try:
-        body = json.loads(raw)
-        if isinstance(body, dict):
-            error = body.get("error") or body
-            if isinstance(error, dict) and "message" in error:
-                return str(error["message"])
-    except (json.JSONDecodeError, TypeError, ValueError):
-        pass
-    return raw
 
 
 def make_concise_label(error_type: str, error_msg: str) -> str:
@@ -1608,6 +1590,14 @@ class ReportGenerator:
                 max_error_messages,
             )
             lifecycle_reports.extend(session_reports)
+
+        # Batch reports (load.type batch only). Imported here rather than at module top: that module imports
+        # summarize from this one.
+        from inference_perf.reportgen.batch.lifecycle import batch_lifecycle_reports
+
+        lifecycle_reports.extend(
+            batch_lifecycle_reports(runtime_parameters.stages, report_config.batch_lifecycle, percentiles, max_error_messages)
+        )
 
         lifecycle_reports.append(self.generate_config_report())
 

@@ -36,6 +36,9 @@ class AnalysisOptionError(ValueError):
 _SUMMARY_STATS = ("mean", "median", "min", "max")
 _PERCENTILE_STAT = re.compile(r"p(\d+(?:\.\d+)?)")
 _PLOTTED_LATENCY_METRICS = ("time_to_first_token", "normalized_time_per_output_token", "inter_token_latency")
+# A stage's request report. Its session and batch reports, stage_<N>_session_lifecycle_metrics.json and
+# stage_<N>_batch_lifecycle_metrics.json, have nothing to plot.
+_STAGE_REPORT = re.compile(r"stage_\d+_lifecycle_metrics\.json")
 
 
 def _latency_stat_key(stat: str) -> str:
@@ -196,7 +199,7 @@ def analyze_reports(
     Analyzes performance reports to generate charts.
 
     Args:
-        report_dirs: The directories that contain the stage_*_lifecycle_metrics.json files.
+        report_dirs: The directories that contain the stage_<N>_lifecycle_metrics.json files.
         analysis_dir: The directory for the unified charts that compare all reports. If None, no unified charts.
         labels: Display names for report_dirs, in the same order, for the unified chart legends.
             If None, the names are "Report 1", "Report 2" and so on.
@@ -235,7 +238,7 @@ def analyze_reports(
 
         # Find stage lifecycle metrics files
         report_path = Path(report_dir)
-        stage_files = list(report_path.glob("stage_*_lifecycle_metrics.json"))
+        stage_files = [path for path in report_path.glob("stage_*.json") if _STAGE_REPORT.fullmatch(path.name)]
 
         if not stage_files:
             logger.error(f"No stage lifecycle metrics files found in {report_dir}")

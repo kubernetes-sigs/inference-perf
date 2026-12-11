@@ -314,6 +314,36 @@ def test_missing_percentile_warns_and_skips_points(
     assert str(report / "throughput_vs_qps.png") in figures
 
 
+# Next to the two stages' request reports lies a session report and a batch report of stage 0, which have no latencies
+# to plot. They are passed over without a warning: the chart has the two stages' achieved rates, 0.75 and 1.5.
+def test_session_and_batch_stage_reports_are_passed_over(
+    tmp_path: Path, figures: Dict[str, Figure], caplog: pytest.LogCaptureFixture
+) -> None:
+    report = _write_report(tmp_path, "run")
+    for kind in ("session", "batch"):
+        (report / f"stage_0_{kind}_lifecycle_metrics.json").write_text("{}")
+
+    with caplog.at_level(logging.WARNING, logger="inference_perf.analysis.analyze"):
+        analyze_reports([str(report)])
+
+    assert "Skipping" not in caplog.text
+    _, _, xs, _ = _subplots(figures[str(report / "latency_vs_qps.png")])[0]
+    assert sorted(xs) == [0.75, 1.5]
+
+
+# The folder of a batch run has a stage report, but of batches, so it has no stage report to plot.
+def test_a_folder_of_batch_reports_has_nothing_to_plot(
+    tmp_path: Path, figures: Dict[str, Figure], caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "stage_0_batch_lifecycle_metrics.json").write_text("{}")
+
+    with caplog.at_level(logging.ERROR, logger="inference_perf.analysis.analyze"):
+        analyze_reports([str(tmp_path)])
+
+    assert f"No stage lifecycle metrics files found in {tmp_path}" in caplog.text
+    assert figures == {}
+
+
 # Stage 0 has no requested_rate. With rate="requested" it is skipped with a warning,
 # and only stage 1 (requested 2.0, TTFT 500 ms) is plotted.
 def test_stage_without_requested_rate_is_skipped(

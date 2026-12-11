@@ -66,6 +66,12 @@ class SessionLifecycleReportConfig(StrictBaseModel):
     per_session: Optional[bool] = Field(default=False, description="Generate a report with per-session details.")
 
 
+class BatchLifecycleReportConfig(StrictBaseModel):
+    summary: bool = Field(default=True, description="Generate a summary report across the whole run.")
+    per_stage: bool = Field(default=True, description="Generate a report for each load stage.")
+    per_batch: bool = Field(default=True, description="Generate a report with per-batch details.")
+
+
 class GoodputConfig(StrictBaseModel):
     constraints: Dict[str, float] = Field(
         default={},
@@ -84,6 +90,9 @@ class ReportConfig(StrictBaseModel):
     )
     session_lifecycle: SessionLifecycleReportConfig = Field(
         default=SessionLifecycleReportConfig(), description="Reports on session metrics for multi-turn benchmarks."
+    )
+    batch_lifecycle: BatchLifecycleReportConfig = Field(
+        default=BatchLifecycleReportConfig(), description="Reports on the batches of a batch run (load.type batch)."
     )
     goodput: Optional[GoodputConfig] = Field(
         default=None, description="Goodput reporting: the share of requests meeting the configured SLOs."
