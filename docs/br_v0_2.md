@@ -8,8 +8,8 @@ partials on top to produce a complete BR0.2 document.
 
 inference-perf only writes the fields it can speak to truthfully from the
 run itself: the schema `version`, the `run.uid`, `run.eid`, and `run.time`
-window, and the entire `results` block. Everything else (`scenario.stack`,
-`scenario.load`, `run.{cid, pid, user, description, keywords}`,
+window, `scenario.load`, and the entire `results` block. Everything else
+(`scenario.stack`, `run.{cid, pid, user, description, keywords}`,
 observability beyond what inference-perf measures) is left absent so a
 composer can merge another producer's partial on top without any
 inference-perf field silently overwriting their data.
@@ -39,6 +39,11 @@ run:
     start: "2026-05-20T14:30:12.123+00:00"
     end:   "2026-05-20T14:30:17.456+00:00"
     duration: "PT5.333S"
+scenario:
+  load:
+    metadata: { ... }
+    standardized: { ... }
+    native: { config: { ... } }
 results:
   request_performance:
     aggregate:
@@ -121,6 +126,31 @@ overwrite it during merge.
 `run.time` is the stage's wall-clock window as recorded by the load
 generator (stage start to stage end, including drain), not the span from
 first request start to last request end.
+
+`scenario.load` describes the load the stage sent, from the run's config and
+the stage itself:
+
+| Field | From |
+|---|---|
+| `tool`, `tool_version` | `inference-perf` and its installed version (`unknown` when it is not installed) |
+| `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus, `unknown` for `mock` |
+| `stage` | the stage index |
+| `input_seq_len` | `data.input_distribution` for `synthetic`, and for `random` without a trace; otherwise the mean input length of the stage's successful requests, as `other` |
+| `output_seq_len` | `data.output_distribution`, `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only with `server.ignore_eos` on |
+| `prefix` | `shared_prefix`: the system prompt length, the groups and the prompts per group, one prefix per group |
+| `multi_turn` | `conversation_replay`, with `max_turns` from `turns_per_conversation`, and `shared_prefix` with `enable_multi_turn_chat`, without `max_turns`: each prompt is its own session, and its turns follow the stage's request count |
+| `rate_qps`, `concurrency` | the stage's rate for `constant` and `poisson`, its concurrency level for `concurrent`; neither for the trace load types or `batch` |
+| `native.config` | the run's config as in `config.yaml`, without its null fields |
+
+Lengths map `normal` to `gaussian`, `uniform` to `uniform` (valued at the
+midpoint of `min` and `max`), `fixed` to `fixed`, and the other distribution
+types to `other`. A length written as an expression string is `fixed` when it
+is a constant, and otherwise `other` with its exact mean and the bounds that
+can be proven. An expression whose mean cannot be derived (`floor`, `Min`, a
+product of draws) is treated as not configured: `input_seq_len` falls back to
+the mean of the requests sent, and `output_seq_len`, `prefix` and `max_turns`
+are left out. A stage with no configured input length and no successful
+request has no `scenario`.
 
 ## Composing with other producers
 

@@ -28,7 +28,7 @@ from unittest.mock import Mock
 from inference_perf.client.server_metrics import PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.apis.base import RequestLifecycleMetric, SessionLifecycleMetric, stage_teardown_cancelled_error
-from inference_perf.config import Config
+from inference_perf.config import Config, DataConfig
 from inference_perf.config.loadgen.config import LoadConfig, LoadType
 from inference_perf.config.reportgen.config import ReportConfig, RequestLifecycleMetricsReportConfig
 from inference_perf.metrics.request_collector import RequestMetricCollector
@@ -54,6 +54,7 @@ def _generate_reports(stage_metrics: Optional[Dict[int, List[RequestLifecycleMet
     config.tokenizer = None
     # a real LoadConfig: Mock(spec=Config) has no pydantic fields, and the report reads load.type
     config.load = LoadConfig(type=LoadType.CONSTANT)
+    config.data = DataConfig()
     config.model_dump.return_value = {"load": {"stages": [{"rate": 1.0}, {"rate": 1.0}]}}
 
     generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=cast(Config, config))
@@ -273,6 +274,7 @@ def _reports_with_sessions() -> Dict[str, Any]:
     config.tokenizer = None
     # session stages are not rate stages, so a stage that sent nothing gets no request report
     config.load = LoadConfig(type=LoadType.TRACE_SESSION_REPLAY)
+    config.data = DataConfig()
     config.model_dump.return_value = {"load": {"stages": [{"rate": 1.0}] * 4}}
 
     generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=cast(Config, config))

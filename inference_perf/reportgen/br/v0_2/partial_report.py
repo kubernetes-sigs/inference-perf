@@ -16,12 +16,12 @@
 Inference-perf only speaks to the sections of a BR0.2 report it can fill
 truthfully from a run: the schema ``version``, the ``run`` block (a generated
 ``uid``, an ``eid`` shared by every stage of the invocation, and the
-wall-clock ``time`` window of the stage), and the ``results`` block built
-from the actual request metrics. Everything else (stack, scenario,
-observability beyond what we measure, user/cid/pid/description) is left
-absent so a downstream composer can merge another producer's partial
-on top with ``yq '. * load("other.yaml")'`` and have no inference-perf field
-silently overwrite the composer's data.
+wall-clock ``time`` window of the stage), ``scenario.load`` (the load the
+stage sent), and the ``results`` block built from the actual request
+metrics. Everything else (the stack, observability beyond what we measure,
+user/cid/pid/description) is left absent so a downstream composer can merge
+another producer's partial on top with ``yq '. * load("other.yaml")'`` and
+have no inference-perf field silently overwrite the composer's data.
 
 Convention: emitted maps omit ``None`` values entirely (``exclude_none=True``)
 so a deep-merge never overwrites a real value with ``null``. Datetimes are
@@ -37,10 +37,13 @@ from typing import Any, Dict, List, Mapping
 
 from inference_perf.apis import RequestLifecycleMetric, SessionLifecycleMetric
 from inference_perf.client.server_metrics import ModelServerMetrics
+from inference_perf.client.server_metrics.base import StageRuntimeInfo
+from inference_perf.config import Config
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 from .adapter import build_results
-from .schema import VERSION, Run, RunTime
+from .scenario import build_load
+from .schema import VERSION, Run, RunTime, Scenario
 
 
 def generate_run_uid(stage_id: int) -> str:
@@ -72,6 +75,8 @@ def build_partial_report(
     sessions_not_completed: int = 0,
     server_metrics: Mapping[str, ModelServerMetrics] | None = None,
     dropped_requests: int | None = None,
+    config: Config | None = None,
+    stage_info: StageRuntimeInfo | None = None,
 ) -> Dict[str, Any]:
     """Build the inference-perf partial of a BR0.2 report for one stage.
 
@@ -109,6 +114,10 @@ def build_partial_report(
 
     ``dropped_requests`` is the stage's exact count of requests never
     dispatched and fills ``results.observability.drop_rate``.
+
+    ``config`` is the run's config and ``stage_info`` the stage's runtime
+    info. Together they fill ``scenario.load``; without both the partial has
+    no ``scenario``.
     """
     run = Run(uid=run_uid, eid=run_eid, time=_build_run_time(stage_start, stage_end))
     results = build_results(
@@ -120,10 +129,15 @@ def build_partial_report(
         server_metrics=server_metrics,
         dropped_requests=dropped_requests,
     )
+    load = build_load(config, stage_info, results) if config is not None and stage_info is not None else None
+    scenario = (
+        {"scenario": Scenario(load=load).model_dump(mode="json", by_alias=True, exclude_none=True)} if load is not None else {}
+    )
 
     return {
         "version": VERSION,
         "run": run.model_dump(mode="json", by_alias=True, exclude_none=True),
+        **scenario,
         "results": results.model_dump(mode="json", by_alias=True, exclude_none=True),
     }
 

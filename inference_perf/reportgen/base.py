@@ -1589,6 +1589,8 @@ class ReportGenerator:
                     ),
                     # A lower bound would read as the stage's drop rate, so only an exact count is used.
                     dropped_requests=stage_info.dropped_requests if stage_info and stage_info.dropped_requests_exact else None,
+                    config=self.config,
+                    stage_info=stage_info,
                 )
                 lifecycle_reports.append(
                     ReportFile(
