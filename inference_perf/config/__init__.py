@@ -95,6 +95,7 @@ from inference_perf.config.observability import (
 from inference_perf.config.reportgen import (
     BatchLifecycleReportConfig,
     GoodputConfig,
+    MetricTimeSeriesReportConfig,
     PerRequestFieldsConfig,
     PrometheusMetricsReportConfig,
     ReportConfig,
@@ -132,6 +133,7 @@ __all__ = [
     "LoadStage",
     "LoadType",
     "MediaDatagenConfig",
+    "MetricTimeSeriesReportConfig",
     "MetricsClientConfig",
     "MetricsClientType",
     "MetricsSpec",

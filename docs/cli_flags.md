@@ -562,6 +562,8 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.goodput.constraints` | JSON | SLO thresholds in seconds that a request must meet to count as good. Keys: 'ttft', 'tpot', 'itl', 'ntpot', 'request_latency'. |
 | `--report.stack_record.enabled` | boolean | Capture a privacy-scrubbed StackRecord (from llmd-benchmark-report) alongside benchmark reports. |
 | `--report.stack_record.scrub` | boolean | Apply the default privacy scrub policy before writing stack-record.json. |
+| `--report.metric_time_series.enabled` | boolean | Scrape discovered /metrics endpoints and provider hardware telemetry into a MetricTimeSeries Parquet artifact. |
+| `--report.metric_time_series.interval_seconds` | float | Scrape interval in seconds for live /metrics polling (hardware providers may clamp to their native cadence). |
 | `--storage.local_storage.path` | str | Directory or object key prefix where report files are written. '{timestamp}' is replaced with the run's start time. |
 | `--storage.local_storage.report_file_prefix` | str | Prefix added to every report file name. |
 | `--storage.google_cloud_storage.path` | str | Directory or object key prefix where report files are written. '{timestamp}' is replaced with the run's start time. |
