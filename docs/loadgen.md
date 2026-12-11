@@ -64,7 +64,7 @@ graph TD
 
 Choose the right machine to run inference-perf on. The maximum concurrency you can get from the benchmarking tool and the ability to hit the desired QPS relies on the machine on which you are running on. Especially the number of CPUs / cores and the clock speed help with the concurrency. 
 
-**For rate-based load types (`constant`, `poisson`):**
+**For rate-based load types (`constant`, deprecated `poisson`):**
 Maximum concurrency you can reach is bounded by `num_workers * worker_max_concurrency`. You can only have as many in-flight requests. Our recommendation is to not change `num_workers` since it is automatically set by inference-perf to `min(CPU affinity, cgroup CPU quota when present, host CPUs)` and change `worker_max_concurrency` when needed. It is set to `100` by default. But more powerful CPUs can handle up to 1000. Note that a fractional CPU quota (e.g. `limits.cpu: "500m"`) yields `num_workers=1`, which lowers the `num_workers * worker_max_concurrency` ceiling; the resolved value and its source are logged at debug level on startup, and the effective config is printed on startup.
 
 **For concurrent load type (`concurrent`):**
@@ -99,6 +99,19 @@ load:
   stages:
   - rate: 100      # requests per second
     duration: 60   # duration in seconds
+  num_workers: 32
+  worker_max_concurrency: 250
+```
+
+### Generate a specific arrival pattern
+
+Set `request_interval` instead of `rate` to choose how requests are spaced: a number sends them exactly that many seconds apart, and a distribution draws each gap. Either may vary with stage time `t`. `request_interval: "Exponential(r)"` is a Poisson process at `r` requests per second; a gamma gap with shape below 1 sends the same average load in bursts. Works with `load.type: constant` (the default) or with `load.type` omitted, since the gap distribution is the arrival process. See [Request interval](./config.md#request-interval) for the forms accepted.
+
+```yaml
+load:
+  stages:
+  - request_interval: "Exponential(100)"   # 100 per second on average, Poisson spaced
+    duration: 60
   num_workers: 32
   worker_max_concurrency: 250
 ```

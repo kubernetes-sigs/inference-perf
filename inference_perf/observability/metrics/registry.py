@@ -128,13 +128,16 @@ class ObservedRequest:
     for, from the report's own formulas (``series_values``). ``output_tokens`` is
     the count the report uses under ``use_server_output_tokens``, 0 for a failure.
     ``stage_last_end_time`` is the latest ``end_time`` among the requests seen so
-    far in this one's stage, itself included.
+    far in this one's stage, itself included. ``end_time_wall`` carries calibrated
+    Unix wall seconds when the caller already translated ``end_time`` off
+    ``time.perf_counter()``.
     """
 
     metric: RequestLifecycleMetric
     series: Mapping[str, float]
     output_tokens: int
     stage_last_end_time: float
+    end_time_wall: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,11 @@ class MetricSpec(Generic[MetricT]):
     on_stage_start: Optional[Callable[[MetricT, StageContext], None]] = None
     on_stage_end: Optional[Callable[[MetricT, StageContext], None]] = None
     on_request: Optional[Callable[[MetricT, ObservedRequest], None]] = None
+    on_run_failed: Optional[Callable[[MetricT, str], None]] = None
+    on_chunk_received: Optional[Callable[[MetricT, int], None]] = None
+    on_chunk_compressed: Optional[Callable[[MetricT, float], None]] = None
+    on_chunk_uploaded: Optional[Callable[[MetricT, int, int], None]] = None
+    on_chunk_upload_failed: Optional[Callable[[MetricT, int], None]] = None
 
     def __post_init__(self) -> None:
         if self.buckets is not None and self.metric_type is not Histogram:
@@ -203,6 +211,9 @@ class MetricsHub:
     ) -> None:
         self.registry = registry
         self._bindings = tuple(bindings)
+        self._request_bindings = tuple(
+            (spec, prom_metric) for spec, prom_metric in self._bindings if spec.on_request is not None
+        )
         self._config = config
         self._use_server_output_tokens = (
             config.report.request_lifecycle.use_server_output_tokens if config is not None else False
@@ -221,6 +232,21 @@ class MetricsHub:
     def on_stage_end(self, context: StageContext) -> None:
         self._dispatch("on_stage_end", context)
 
+    def on_run_failed(self, cause: str) -> None:
+        self._dispatch("on_run_failed", cause)
+
+    def on_chunk_received(self, stage_id: int) -> None:
+        self._dispatch("on_chunk_received", stage_id)
+
+    def on_chunk_compressed(self, duration_sec: float) -> None:
+        self._dispatch("on_chunk_compressed", duration_sec)
+
+    def on_chunk_uploaded(self, stage_id: int, byte_size: int) -> None:
+        self._dispatch("on_chunk_uploaded", stage_id, byte_size)
+
+    def on_chunk_upload_failed(self, stage_id: int) -> None:
+        self._dispatch("on_chunk_upload_failed", stage_id)
+
     def _dispatch(self, event: str, *args: Any) -> None:
         for spec, prom_metric in self._bindings:
             hook = getattr(spec, event)
@@ -231,19 +257,33 @@ class MetricsHub:
             except Exception:
                 logger.exception("%s hook for metric %r failed", event, spec.name)
 
-    def observe_request(self, metric: RequestLifecycleMetric) -> None:
+    def observe_request(
+        self,
+        metric: RequestLifecycleMetric,
+        *,
+        series: Optional[Mapping[str, float]] = None,
+        output_tokens: Optional[int] = None,
+        end_time_wall: Optional[float] = None,
+    ) -> None:
         # results arrive in queue order, so this one can have finished before one already seen
         stage_last_end_time = max(self._stage_last_end_times.get(metric.stage_id, metric.end_time), metric.end_time)
         try:
-            request = ObservedRequest(
-                metric=metric,
-                series=series_values(metric, self._use_server_output_tokens),
-                output_tokens=(
+            resolved_series = series if series is not None else series_values(metric, self._use_server_output_tokens)
+            resolved_output_tokens = (
+                output_tokens
+                if output_tokens is not None
+                else (
                     effective_output_tokens(metric.info.response_metrics, self._use_server_output_tokens)
                     if metric.error is None
                     else 0
-                ),
+                )
+            )
+            request = ObservedRequest(
+                metric=metric,
+                series=resolved_series,
+                output_tokens=resolved_output_tokens,
                 stage_last_end_time=stage_last_end_time,
+                end_time_wall=end_time_wall,
             )
         except Exception:
             if "<values>" not in self._failed_request_hooks:
@@ -251,9 +291,8 @@ class MetricsHub:
                 logger.exception("valuing a request for the runtime metrics failed; suppressing further logs")
             return
         self._stage_last_end_times[metric.stage_id] = stage_last_end_time
-        for spec, prom_metric in self._bindings:
-            if spec.on_request is None:
-                continue
+        for spec, prom_metric in self._request_bindings:
+            assert spec.on_request is not None
             try:
                 spec.on_request(prom_metric, request)
             except Exception:
@@ -272,9 +311,15 @@ def build_metrics(config: Config, specs: Optional[Sequence[MetricSpec[Any]]] = N
     """
     if specs is None:
         # Imported lazily: the sets modules import MetricSpec from here.
-        from inference_perf.observability.metrics.sets import ALL_SPECS
+        from inference_perf.config import DistributedRole
+        from inference_perf.observability.metrics.sets import ALL_SPECS, COORDINATOR_SPECS, WORKER_SPECS
 
-        specs = ALL_SPECS
+        if config.distributed is not None and config.distributed.role == DistributedRole.COORDINATOR:
+            specs = COORDINATOR_SPECS
+        elif config.distributed is not None and config.distributed.role == DistributedRole.WORKER:
+            specs = WORKER_SPECS
+        else:
+            specs = ALL_SPECS
 
     names = [spec.name for spec in specs]
     duplicates = sorted({name for name in names if names.count(name) > 1})

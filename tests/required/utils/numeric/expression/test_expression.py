@@ -11,10 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import numpy as np
 import pytest
+import sympy
 
 from inference_perf.utils.numeric.expression import Expression
+from inference_perf.utils.numeric.expression.expression import _T, _interval
 
 
 class TestConstant:
@@ -415,3 +418,210 @@ def test_bounds_through_rounding_and_finite_support(raw: str, expected: tuple[fl
 )
 def test_is_within(raw: str, minimum: float | None, maximum: float | None, expected: bool) -> None:
     assert Expression(raw).is_within(minimum, maximum) is expected
+
+
+# An Expression that may take t in a distribution's parameters, as request_interval does.
+def _over_time(raw: str, minimum: float | None = None, duration: float | None = None) -> Expression:
+    return Expression(raw, minimum=minimum, duration=duration, time_in_parameters=True)
+
+
+# t inside a distribution's parameters is opt-in and then counts as t: "Exponential(5 + t/10)" varies with time
+# and lists t among its symbols, "Exponential(5)" does not. Without the opt-in the parameter must be a constant,
+# and a parameter may read t only, not another draw.
+def test_time_in_a_distribution_parameter_is_seen() -> None:
+    assert _over_time("Exponential(5 + t/10)").varies_with_time
+    assert _over_time("Exponential(5 + t/10)").free_symbols == {"t"}
+    assert not _over_time("Exponential(5)").varies_with_time
+    assert _over_time("t + Exponential(5)").varies_with_time
+    with pytest.raises(ValueError, match="rate must be a finite constant, got t/10 \\+ 5"):
+        Expression("Exponential(5 + t/10)")
+    with pytest.raises(ValueError, match="disallowed symbol"):
+        Expression("Normal(t, 1)", allow_time=False, time_in_parameters=True)
+    with pytest.raises(ValueError, match="mean must be a constant or an expression of t"):
+        _over_time("Normal(Uniform(0, 1) + t, 1)")
+    with pytest.raises(ValueError, match="requires std > 0, got std = 0"):
+        _over_time("Normal(512, 0)")
+
+
+# A draw uses the parameters as they stand at the given t: 2000 seeded draws of "Exponential(10 + t)"
+# average 0.1 at t=0 and 0.01 at t=90 (within 10%), which is also what mean(t) gives. Drawing without a t is an error.
+def test_draw_uses_the_parameters_at_t() -> None:
+    expression = _over_time("Exponential(10 + t)")
+    assert expression.mean(0.0) == pytest.approx(0.1) and expression.mean(90.0) == pytest.approx(0.01)
+    for t, mean in ((0.0, 0.1), (90.0, 0.01)):
+        draws = np.asarray(expression.sample(t, rng=np.random.default_rng(0), size=2000))
+        assert float(draws.mean()) == pytest.approx(mean, rel=0.1)
+    with pytest.raises(ValueError, match="requires \\['t'\\]"):
+        expression.sample(rng=np.random.default_rng(0))
+
+
+# A support that moves with t is bounded over the window: "Uniform(t, t + 1)" over 60s lies in [0, 61],
+# and "0.05 + Exponential(20 + t)" is at least 0.05.
+def test_bounds_of_a_support_that_moves_with_time() -> None:
+    assert _over_time("Uniform(t, t + 1)", duration=60).bounds == (0.0, 61.0)
+    assert _over_time("0.05 + Exponential(20 + t)", duration=60).bounds == (0.05, float("inf"))
+
+
+# Random expressions over t that can be drawn from at every t in a 60s window pass the check, and so
+# do expressions the check does not apply to. A LogNormal passes with or without t, since its mean comes
+# from the table, and a gap with t and no distribution passes although its bounds are undecidable.
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Exponential(5 + t/10)",
+        "Exponential(0.1 + t)",
+        "Gamma(2, 0.1 + t)",
+        "Uniform(t, t + 1)",
+        "0.05 + Exponential(20 + t)",
+        "Max(0, Normal(1 + t, 0.1))",
+        "Exponential(10)",
+        "LogNormal(-2.55, 0.7)",
+        "LogNormal(-2.55 + t/100, 0.7)",
+        "Pareto(1 + t, 2)",
+        "DiscreteUniform([0.1, 0.2]) + t/100",
+        "1/t",
+        "Piecewise((oo, t < 5), (0.1, True))",
+    ],
+)
+def test_valid_draws_over_time_are_accepted(raw: str) -> None:
+    _over_time(raw, minimum=0, duration=60).require_valid_draws()
+
+
+# Over a 60s window each of these is rejected, naming the condition and a t where one is found: a rate of 0 at
+# t=0, a rate that reaches 0 at t=10, a rate with a pole at t=5 that cannot be shown finite, a rate that is
+# infinite at t=0, a distribution with no row, a Pareto with no finite mean, and a gap that cannot be shown to
+# stay at or above 0.
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("Exponential(t)", "Exponential\\(rate\\) requires 'rate > 0', which fails at t = 0 over \\[0, 60\\]"),
+        ("Exponential(10 - t)", "Exponential\\(rate\\) requires 'rate > 0', which fails at t = 10 over \\[0, 60\\]"),
+        ("Exponential(1/(t - 5))", "requires 'rate is a finite real', which could not be proved over \\[0, 60\\]"),
+        ("Exponential(1/t)", "requires 'rate is a finite real', which fails at t = 0 over \\[0, 60\\]"),
+        ("Abs(Cauchy(1 + t, 1))", "Distribution 'Cauchy' is not supported"),
+        ("Pareto(1 + t, 1)", "requires 'alpha > 1 for a finite mean', which fails at t = 0 over \\[0, 60\\]"),
+        ("Exponential(5 + t) - 0.01", "cannot be shown to stay inside the permitted range"),
+    ],
+)
+def test_invalid_draws_over_time_are_rejected(raw: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _over_time(raw, minimum=0, duration=60).require_valid_draws()
+
+
+# The check needs a window: a random expression over t built with no duration is refused.
+def test_valid_draws_need_a_duration() -> None:
+    with pytest.raises(ValueError, match="needs a duration"):
+        _over_time("Exponential(5 + t)", minimum=0).require_valid_draws()
+
+
+# With t allowed in parameters, a parameter that cannot follow a curve is still refused when parsed, by name:
+# a gamma's shape, and any parameter of Beta, Poisson, Binomial or Geometric.
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("Gamma(2 + t, 0.1)", "shape of Gamma\\(shape, scale\\) cannot vary with t. Only scale can."),
+        ("Beta(2 + t, 5)", "the parameters of Beta\\(alpha, beta\\) cannot vary with t"),
+        ("Poisson(3 + t)", "the parameters of Poisson\\(mean\\) cannot vary with t"),
+        ("Binomial(10, 1/(2 + t))", "the parameters of Binomial\\(n, p\\) cannot vary with t"),
+        ("Geometric(1/(2 + t))", "the parameters of Geometric\\(p\\) cannot vary with t"),
+    ],
+)
+def test_parameters_that_cannot_follow_a_curve_are_rejected(raw: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _over_time(raw)
+
+
+# sample_base and value_given split a draw from the time it is read at. For "0.05 + Exponential(20 + t)" the
+# base is one Exponential(1) draw per value, and a row z reads as 0.05 + z/20 at t=0 and 0.05 + z/80 at t=60.
+# For "Poisson(3)/(10 + t)" the base is the Poisson draw itself. A value with no draw has no columns.
+def test_a_draw_is_read_at_any_time() -> None:
+    moving = _over_time("0.05 + Exponential(20 + t)")
+    base = moving.sample_base(np.random.default_rng(0), 4)
+    np.testing.assert_array_equal(base[:, 0], np.random.default_rng(0).standard_exponential(4))
+    z = float(base[0, 0])
+    assert moving.value_given([z], 0.0) == pytest.approx(0.05 + z / 20)
+    assert moving.value_given([z], 60.0) == pytest.approx(0.05 + z / 80)
+    still = _over_time("Poisson(3)/(10 + t)")
+    draws = still.sample_base(np.random.default_rng(1), 4)
+    np.testing.assert_array_equal(draws[:, 0], np.random.default_rng(1).poisson(3, 4))
+    assert still.value_given([6.0], 2.0) == pytest.approx(0.5)
+    assert Expression("1/(1 + t)").sample_base(np.random.default_rng(0), 3).shape == (3, 0)
+    assert Expression("1/(1 + t)").value_given([], 1.0) == pytest.approx(0.5)
+    # division by zero reads as an infinite value
+    assert Expression("1/t").value_given([], 0.0) == math.inf
+
+
+# Weibull with a time-varying shape proves its finite mean via gamma interval bounds over [0, 10].
+def test_weibull_with_time_varying_shape_passes_require_valid_draws() -> None:
+    _over_time("Weibull(0.1, 2 + t/10)", minimum=0, duration=10).require_valid_draws()
+
+
+# require_valid_draws also validates time-free random expressions: finite mean (rejecting
+# Pareto(1, 1)), provable range bounds (rejecting 0.5 + Normal(0.5, 0.1), an unprovable
+# Piecewise with a draw, and an upper-bound violation).
+@pytest.mark.parametrize(
+    ("raw", "minimum", "maximum", "match"),
+    [
+        ("Pareto(1, 1)", 0, None, "finite mean"),
+        ("0.5 + Normal(0.5, 0.1)", 0, None, "permitted range"),
+        ("Piecewise((Exponential(1), t < 5), (0.1, True))", 0, None, "permitted range"),
+        ("Uniform(1, 5)", 0, 3, "permitted range"),
+    ],
+)
+def test_require_valid_draws_checks_time_free_and_bounds(
+    raw: str, minimum: float | None, maximum: float | None, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        Expression(raw, minimum=minimum, maximum=maximum, duration=10, time_in_parameters=True).require_valid_draws()
+
+
+# Expression.sample rejects NaN draws (such as 0/0 from Poisson/Poisson) instead of letting
+# NaN slip past (samples < lo) | (samples > hi).
+def test_sample_rejects_nan_draws() -> None:
+    expr = Expression("Poisson(0.5)/Poisson(0.5)", minimum=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        with pytest.raises(ValueError, match="drew nan"):
+            expr.sample(rng=np.random.default_rng(0), size=200)
+
+
+# Expression.mean(t) substitutes t outside random variables before checking linearity: a Piecewise
+# that mixes a time-varying Exponential branch with a constant branch evaluates cleanly at both times.
+def test_mean_substitutes_t_outside_random_variables() -> None:
+    expr = _over_time("Piecewise((Exponential(5 + t), t < 5), (0.1, True))")
+    assert expr.mean(t=2.0) == pytest.approx(1.0 / 7.0)
+    assert expr.mean(t=6.0) == pytest.approx(0.1)
+
+
+# _interval bounds sympy.gamma on [0, hi], [lo, oo), and returns None when the lower bound is negative.
+def test_gamma_interval_bounds_edge_cases() -> None:
+    zero_wide = _interval(sympy.gamma(_T), 5.0)
+    assert zero_wide is not None
+    assert float(zero_wide[0]) == pytest.approx(0.8856031944, abs=1e-6)
+    assert zero_wide[1] == sympy.oo
+
+    zero_narrow = _interval(sympy.gamma(_T), 1.0)
+    assert zero_narrow is not None
+    assert float(zero_narrow[0]) == pytest.approx(1.0)
+    assert zero_narrow[1] == sympy.oo
+
+    inf_from_one = _interval(sympy.gamma(1 + _T), None)
+    assert inf_from_one is not None
+    assert float(inf_from_one[0]) == pytest.approx(0.8856031944, abs=1e-6)
+    assert inf_from_one[1] == sympy.oo
+
+    inf_from_two = _interval(sympy.gamma(2 + _T), None)
+    assert inf_from_two is not None
+    assert float(inf_from_two[0]) == pytest.approx(1.0)
+    assert inf_from_two[1] == sympy.oo
+
+    assert _interval(sympy.gamma(-1 + _T), 5.0) is None
+
+
+# require_valid_draws accepts a time-free random expression when duration is omitted, and sample()
+# rejects deterministic non-real values (sqrt(-1)) and NaN values (sin(t)/t at t=0) under bounds.
+def test_require_valid_draws_without_duration_and_nonreal_or_nan_sample() -> None:
+    Expression("Exponential(10)", minimum=0).require_valid_draws()
+    with pytest.raises(ValueError, match="is not real"):
+        Expression("sqrt(-1)").sample()
+    with pytest.raises(ValueError, match="outside the permitted range"):
+        Expression("sin(t)/t", minimum=0).sample(t=0.0)

@@ -1,0 +1,109 @@
+# Live-cluster server manifest for the distributed/chat suite (discovered by
+# tests/optional/test_live.py). Uses the same H100 SKU and ungated Qwen3-0.6B
+# model as text/cases/chat/vllm.yaml, with optional hf-secret so clusters
+# without a HuggingFace token secret can run ungated models cleanly.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen3-distributed-vllm-deployment
+  labels:
+    app: qwen3-distributed-vllm-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: qwen3-distributed-vllm-server
+      deployment: qwen3-distributed-vllm-deployment
+  template:
+    metadata:
+      labels:
+        app: qwen3-distributed-vllm-server
+        deployment: qwen3-distributed-vllm-deployment
+    spec:
+      containers:
+        - name: inference-server
+          image: vllm/vllm-openai:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - exec python3 -m vllm.entrypoints.openai.api_server "$@"
+            - dummy-arg
+          args:
+            - --model=$(MODEL_ID)
+          env:
+            - name: MODEL_ID
+              value: Qwen/Qwen3-0.6B
+            - name: HUGGING_FACE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  key: hf_api_token
+                  name: hf-secret
+                  optional: true
+            - name: TENSOR_PARALLEL_SIZE
+              value: "1"
+          ports:
+            - containerPort: 8000
+              name: metrics
+              protocol: TCP
+          readinessProbe:
+            failureThreshold: 60
+            httpGet:
+              path: /health
+              port: 8000
+              scheme: HTTP
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 1
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+            requests:
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - mountPath: /dev/shm
+              name: dshm
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              # GFD clusters (EKS / AKS / on-prem NVIDIA GPU Operator).
+              - matchExpressions:
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-H100-80GB-HBM3
+              # GKE managed GPU nodes.
+              - matchExpressions:
+                  - key: cloud.google.com/gke-accelerator
+                    operator: In
+                    values:
+                      - nvidia-h100-80gb
+                      - nvidia-h100-mega-80gb
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      terminationGracePeriodSeconds: 30
+      tolerations:
+        - effect: NoSchedule
+          key: nvidia.com/gpu
+          operator: Equal
+          value: present
+      volumes:
+        - emptyDir:
+            medium: Memory
+          name: dshm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen3-distributed-vllm-service
+spec:
+  ports:
+    - port: 8000
+      protocol: TCP
+      targetPort: 8000
+  selector:
+    app: qwen3-distributed-vllm-server
+    deployment: qwen3-distributed-vllm-deployment
+  type: ClusterIP

@@ -1,0 +1,120 @@
+# inference-perf/templates/distributed-worker-job.yaml
+{{- if include "inference-perf.distributedEnabled" . }}
+{{- include "inference-perf.validateDistributed" . }}
+{{- $dist := .Values.distributed | default dict }}
+{{- $worker := $dist.worker | default dict }}
+{{- $port := include "inference-perf.distributedPort" . }}
+{{- $numWorkers := include "inference-perf.distributedNumWorkers" . }}
+{{- $sharedMount := $dist.sharedArtifactMountPath | default "/artifacts" }}
+{{- $nodeSelector := $worker.nodeSelector | default .Values.job.nodeSelector }}
+{{- $resources := $worker.resources | default .Values.job.resources }}
+{{- $spread := true }}
+{{- if and (hasKey $worker "spreadAcrossNodes") (eq $worker.spreadAcrossNodes false) }}
+{{- $spread = false }}
+{{- end }}
+{{- $initContainers := trim (include "inference-perf.distributedDatasetInitContainers" .) }}
+{{- $hfEnv := trim (include "inference-perf.hfTokenEnv" .) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "inference-perf.workersName" . }}
+  labels:
+    {{- include "inference-perf.labels" . | nindent 4 }}
+    app: inference-perf
+    app.kubernetes.io/component: worker
+spec:
+  completionMode: Indexed
+  completions: {{ $numWorkers }}
+  parallelism: {{ $numWorkers }}
+  # Strict validity policy: never restart a dead worker mid-run.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "inference-perf.selectorLabels" . | nindent 8 }}
+        app: inference-perf
+        app.kubernetes.io/component: worker
+{{- if include "inference-perf.annotationsEnabled" . }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ include "inference-perf.metricsPort" . | quote }}
+        prometheus.io/path: /metrics
+{{- end }}
+    spec:
+      restartPolicy: Never
+      {{- with .Values.job.serviceAccountName }}
+      serviceAccountName: {{ . }}
+      {{- end }}
+      {{- with $nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $worker.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml $worker.topologySpreadConstraints | nindent 8 }}
+      {{- else if $spread }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "inference-perf.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: worker
+      {{- end }}
+      {{- with $worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $initContainers }}
+      initContainers:
+        {{- $initContainers | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: inference-perf-worker
+          image: "{{ .Values.job.image.repository }}:{{ .Values.job.image.tag | default .Chart.AppVersion }}"
+          command: ["inference-perf"]
+          args:
+            - "--config_file"
+            - "{{ include "inference-perf.configMount" . }}/config.yml"
+            - "--log-level"
+            - {{ .Values.logLevel | quote }}
+            - "--distributed.role"
+            - "worker"
+            - "--distributed.coordinator_address"
+            - "{{ include "inference-perf.coordinatorName" . }}:{{ $port }}"
+            - "--distributed.worker_id"
+            - "$(POD_NAME)"
+            {{- if ne $dist.startupTimeoutSec nil }}
+            - "--distributed.startup_timeout_sec"
+            - {{ $dist.startupTimeoutSec | quote }}
+            {{- end }}
+            {{- if $dist.sharedArtifactPvc }}
+            - "--distributed.shared_artifact_dir"
+            - {{ $sharedMount | quote }}
+            {{- end }}
+{{- if eq (include "inference-perf.metricsEnabled" .) "true" }}
+          ports:
+            - name: metrics
+              containerPort: {{ include "inference-perf.metricsPort" . }}
+              protocol: TCP
+{{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if $hfEnv }}
+            {{- $hfEnv | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            {{- include "inference-perf.distributedVolumeMounts" . | nindent 12 }}
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+      volumes:
+        {{- include "inference-perf.distributedVolumes" . | nindent 8 }}
+{{- end }}

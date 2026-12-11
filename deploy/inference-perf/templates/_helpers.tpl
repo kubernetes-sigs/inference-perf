@@ -121,3 +121,189 @@ annotation would otherwise collect the pod twice and double-count.
 {{- $monitored := or (include "inference-perf.podMonitorEnabled" .) (include "inference-perf.podMonitoringEnabled" .) -}}
 {{- if and (eq (include "inference-perf.metricsEnabled" .) "true") $metrics.annotations (not $monitored) }}true{{ end -}}
 {{- end -}}
+
+{{/*
+Whether opt-in multi-pod distributed load generation is enabled.
+Defaults to empty (disabled) even when .Values.distributed is nulled.
+*/}}
+{{- define "inference-perf.distributedEnabled" -}}
+{{- $dist := .Values.distributed | default dict -}}
+{{- if $dist.enabled }}true{{ end -}}
+{{- end -}}
+
+{{/*
+DNS-safe resource names for distributed coordinator Service/Job and Indexed worker Job.
+Each stays within the 63-character Kubernetes DNS label limit.
+*/}}
+{{- define "inference-perf.coordinatorName" -}}
+{{- printf "%s-coordinator" (include "inference-perf.fullname" . | trunc 51 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "inference-perf.workersName" -}}
+{{- printf "%s-workers" (include "inference-perf.fullname" . | trunc 55 | trimSuffix "-") -}}
+{{- end -}}
+
+{{/*
+Validated worker count (>= 1) for distributed mode.
+*/}}
+{{- define "inference-perf.distributedNumWorkers" -}}
+{{- $dist := .Values.distributed | default dict -}}
+{{- $raw := $dist.numWorkers -}}
+{{- if or (eq $raw nil) (not (regexMatch "^[0-9]+$" (toString $raw))) -}}
+{{- fail (printf "distributed.numWorkers must be a positive integer, got %q" (toString $raw)) -}}
+{{- end -}}
+{{- $n := int $raw -}}
+{{- if lt $n 1 -}}
+{{- fail (printf "distributed.numWorkers must be >= 1, got %d" $n) -}}
+{{- end -}}
+{{- $n -}}
+{{- end -}}
+
+{{/*
+Validated gRPC control-plane port (1..65535) for distributed mode.
+Defaults to 50051 when unset or null.
+*/}}
+{{- define "inference-perf.distributedPort" -}}
+{{- $dist := .Values.distributed | default dict -}}
+{{- $raw := 50051 -}}
+{{- if and (hasKey $dist "port") (ne $dist.port nil) -}}
+{{- $raw = $dist.port -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+$" (toString $raw)) -}}
+{{- fail (printf "distributed.port must be a port number, got %q" (toString $raw)) -}}
+{{- end -}}
+{{- $port := int $raw -}}
+{{- if or (lt $port 1) (gt $port 65535) -}}
+{{- fail (printf "distributed.port must be between 1 and 65535, got %d" $port) -}}
+{{- end -}}
+{{- $port -}}
+{{- end -}}
+
+{{/*
+Fail-fast checks for distributed v0 chart configuration.
+Mirrors inference_perf/config/config.py:_validate_distributed_load so unsupported
+load modes fail at `helm template` / `helm install` time instead of spawning
+doomed coordinator and worker pods.
+*/}}
+{{- define "inference-perf.validateDistributed" -}}
+{{- $dist := .Values.distributed | default dict -}}
+{{- $_ := include "inference-perf.distributedNumWorkers" . -}}
+{{- $_ = include "inference-perf.distributedPort" . -}}
+{{- $load := (.Values.config | default dict).load | default dict -}}
+{{- $loadType := toString ($load.type | default "") -}}
+{{- if has $loadType (list "concurrent" "batch" "trace_replay") -}}
+{{- fail (printf "distributed mode does not support config.load.type %q in v0; use rate or request_interval stages (constant, poisson, or omitted load.type for expressions) or trace_session_replay" $loadType) -}}
+{{- end -}}
+{{- if ne $load.sweep nil -}}
+{{- fail "distributed mode does not support config.load.sweep in v0" -}}
+{{- end -}}
+{{- if ne $dist.heartbeatIntervalSec nil -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?$" (toString $dist.heartbeatIntervalSec)) -}}
+{{- fail (printf "distributed.heartbeatIntervalSec must be a positive number, got %q" (toString $dist.heartbeatIntervalSec)) -}}
+{{- end -}}
+{{- if le (float64 $dist.heartbeatIntervalSec) 0.0 -}}
+{{- fail (printf "distributed.heartbeatIntervalSec must be > 0, got %v" $dist.heartbeatIntervalSec) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $dist.leaseTtlSec nil -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?$" (toString $dist.leaseTtlSec)) -}}
+{{- fail (printf "distributed.leaseTtlSec must be a positive number, got %q" (toString $dist.leaseTtlSec)) -}}
+{{- end -}}
+{{- if le (float64 $dist.leaseTtlSec) 0.0 -}}
+{{- fail (printf "distributed.leaseTtlSec must be > 0, got %v" $dist.leaseTtlSec) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (ne $dist.heartbeatIntervalSec nil) (ne $dist.leaseTtlSec nil) -}}
+{{- if le (float64 $dist.leaseTtlSec) (float64 $dist.heartbeatIntervalSec) -}}
+{{- fail (printf "distributed.leaseTtlSec (%v) must be greater than distributed.heartbeatIntervalSec (%v)" $dist.leaseTtlSec $dist.heartbeatIntervalSec) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Shared dataset initContainers (GCS / S3) for distributed coordinator and worker pods.
+*/}}
+{{- define "inference-perf.distributedDatasetInitContainers" -}}
+{{- if .Values.gcsPath }}
+- name: fetch-gcs-dataset
+  image: google/cloud-sdk:latest
+  command: ["sh", "-c", "gsutil cp gs://{{ .Values.gcsPath }} /gcsDataset/gcs-dataset.json"]
+  volumeMounts:
+    - name: gcs-dataset-volume
+      mountPath: /gcsDataset
+{{- end }}
+{{- if .Values.s3Path }}
+- name: fetch-s3-dataset
+  image: google/cloud-sdk:latest
+  command: ["sh", "-c", "aws s3 cp s3://{{ .Values.s3Path }} /s3Dataset/s3-dataset.json"]
+  volumeMounts:
+    - name: s3-dataset-volume
+      mountPath: /s3Dataset
+{{- end -}}
+{{- end -}}
+
+{{/*
+Shared HF_TOKEN env block for distributed pods.
+*/}}
+{{- define "inference-perf.hfTokenEnv" -}}
+{{- $token := .Values.token | default dict -}}
+{{- $hfSecret := $token.hfSecret | default dict -}}
+{{- if and $hfSecret.name $hfSecret.key }}
+- name: HF_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ $hfSecret.name }}
+      key: {{ $hfSecret.key }}
+{{- else if $token.hfToken }}
+- name: HF_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "inference-perf.hfSecret" . }}
+      key: {{ include "inference-perf.hfKey" . }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Shared volumeMounts for distributed pods (config, optional GCS/S3, optional shared artifact PVC).
+*/}}
+{{- define "inference-perf.distributedVolumeMounts" -}}
+{{- $dist := .Values.distributed | default dict -}}
+- name: config-volume
+  mountPath: {{ include "inference-perf.configMount" . }}
+  readOnly: true
+{{- if .Values.gcsPath }}
+- name: gcs-dataset-volume
+  mountPath: /gcsDataset
+{{- end }}
+{{- if .Values.s3Path }}
+- name: s3-dataset-volume
+  mountPath: /s3Dataset
+{{- end }}
+{{- if $dist.sharedArtifactPvc }}
+- name: shared-artifacts
+  mountPath: {{ $dist.sharedArtifactMountPath | default "/artifacts" }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Shared volumes for distributed pods.
+*/}}
+{{- define "inference-perf.distributedVolumes" -}}
+{{- $dist := .Values.distributed | default dict -}}
+- name: config-volume
+  configMap:
+    name: {{ include "inference-perf.fullname" . }}-config
+{{- if .Values.gcsPath }}
+- name: gcs-dataset-volume
+  emptyDir: {}
+{{- end }}
+{{- if .Values.s3Path }}
+- name: s3-dataset-volume
+  emptyDir: {}
+{{- end }}
+{{- if $dist.sharedArtifactPvc }}
+- name: shared-artifacts
+  persistentVolumeClaim:
+    claimName: {{ $dist.sharedArtifactPvc }}
+{{- end -}}
+{{- end -}}

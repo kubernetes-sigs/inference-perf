@@ -30,7 +30,48 @@ from .core import CORE_SPECS
 from .latency import LATENCY_SPECS
 from .media import MEDIA_SPECS
 from .progress import PROGRESS_SPECS
+from .workers import COORDINATOR_WORKER_SPECS, WORKER_RUNTIME_SPECS, WORKERS_SPECS
 
-ALL_SPECS: Tuple[MetricSpec[Any], ...] = (*CORE_SPECS, *PROGRESS_SPECS, *LATENCY_SPECS, *MEDIA_SPECS)
+# Disjoint partition of CORE_SPECS across coordinator and worker pods so
+# multi-pod scraping never double-counts fleet vs. per-worker series.
+COORDINATOR_CORE_NAMES = frozenset(
+    {
+        "inference_perf_run_elapsed_seconds",
+        "inference_perf_stages",
+        "inference_perf_stage_running",
+        "inference_perf_stage_start_timestamp_seconds",
+        "inference_perf_stage_end_timestamp_seconds",
+        "inference_perf_workers_lost",
+    }
+)
+WORKER_CORE_NAMES = frozenset(
+    {
+        "inference_perf_requests_in_flight",
+        "inference_perf_requests_queued",
+        "inference_perf_requests",
+        "inference_perf_last_completion_timestamp_seconds",
+        "inference_perf_prompt_tokens",
+        "inference_perf_output_tokens",
+    }
+)
 
-__all__ = ["ALL_SPECS", "CORE_SPECS", "LATENCY_SPECS", "MEDIA_SPECS", "PROGRESS_SPECS"]
+ALL_SPECS: Tuple[MetricSpec[Any], ...] = (*CORE_SPECS, *PROGRESS_SPECS, *LATENCY_SPECS, *MEDIA_SPECS, *WORKERS_SPECS)
+COORDINATOR_SPECS = (
+    tuple(spec for spec in CORE_SPECS if spec.name in COORDINATOR_CORE_NAMES) + PROGRESS_SPECS + COORDINATOR_WORKER_SPECS
+)
+WORKER_SPECS = (
+    tuple(spec for spec in CORE_SPECS if spec.name in WORKER_CORE_NAMES) + LATENCY_SPECS + MEDIA_SPECS + WORKER_RUNTIME_SPECS
+)
+
+__all__ = [
+    "ALL_SPECS",
+    "COORDINATOR_SPECS",
+    "COORDINATOR_WORKER_SPECS",
+    "CORE_SPECS",
+    "LATENCY_SPECS",
+    "MEDIA_SPECS",
+    "PROGRESS_SPECS",
+    "WORKERS_SPECS",
+    "WORKER_RUNTIME_SPECS",
+    "WORKER_SPECS",
+]

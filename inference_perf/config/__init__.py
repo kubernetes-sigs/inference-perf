@@ -42,6 +42,7 @@ from inference_perf.config.client.modelserver import (
 from inference_perf.config.client.server_metrics import PrometheusClientConfig
 from inference_perf.config.common import Distribution, DistributionType
 from inference_perf.config.config import Config, deep_merge, read_config
+from inference_perf.config.distributed import DistributedConfig, DistributedRole
 from inference_perf.config.datagen import (
     AnyResolution,
     AudioDatagenConfig,
@@ -115,6 +116,8 @@ __all__ = [
     "CustomTokenizerConfig",
     "DataConfig",
     "DataGenType",
+    "DistributedConfig",
+    "DistributedRole",
     "Distribution",
     "DistributionType",
     "EmbeddingsConfig",

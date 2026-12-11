@@ -575,3 +575,16 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--circuit_breakers` | JSON | Circuit breakers that stop the run when observed metrics cross configured thresholds. |
 | `--observability.metrics.port` | int | Port the runtime metrics endpoint listens on. Setting it turns the endpoint on. 0 picks an ephemeral port, logged at startup. |
 | `--observability.metrics.linger_seconds` | float | Seconds the runtime metrics endpoint stays up after the run ends, counted from the end of the load, so a scrape can collect the final values. Report generation and saving happen inside this window. Set it to at least the scrape interval. 0 stops the endpoint once the reports are saved. SIGINT or SIGTERM ends the wait. |
+| `--distributed.role` | Enum (standalone, coordinator, worker) | Execution role: 'standalone' runs single-host load generation, 'coordinator' drives a multi-worker run over gRPC, and 'worker' connects to a coordinator to execute assigned load. |
+| `--distributed.coordinator_address` | str | gRPC address in 'host:port' form. The coordinator binds to this address (port 0 binds an ephemeral port); workers dial it to register. |
+| `--distributed.num_workers` | int | Number of remote worker pods the coordinator waits for before starting any stage. Every worker must register and pass clock calibration before load begins. |
+| `--distributed.worker_id` | str | Optional stable worker identifier reported during registration. Defaults to hostname and PID. |
+| `--distributed.startup_timeout_sec` | float | Seconds the coordinator waits for all configured workers to register and reach readiness. |
+| `--distributed.heartbeat_interval_sec` | float | Seconds between worker heartbeat and lease-renewal messages on the control stream. |
+| `--distributed.lease_ttl_sec` | float | Worker lease lifetime in seconds. A worker whose lease is not renewed before expiry self-fences immediately; the coordinator fails the run if any worker misses its lease. |
+| `--distributed.max_clock_skew_ms` | float | Maximum allowed absolute clock offset in milliseconds between any worker and the coordinator. A run fails readiness before sending load if observed skew exceeds this budget. |
+| `--distributed.start_lead_time_sec` | float | Seconds ahead of the readiness barrier at which the coordinator schedules stage start time t0. |
+| `--distributed.artifact_chunk_requests` | int | Maximum compact request records buffered on a worker before flushing a closed gzip chunk. |
+| `--distributed.artifact_chunk_interval_sec` | float | Maximum seconds between closed gzip request-log chunk flushes on a worker. |
+| `--distributed.telemetry_interval_sec` | float | Seconds between compact telemetry and circuit-breaker hit batches sent from workers. |
+| `--distributed.shared_artifact_dir` | str | Optional shared directory or PVC mount where workers write closed gzip request-log chunks directly. When unset, workers stream closed compressed chunks to the coordinator over gRPC. |

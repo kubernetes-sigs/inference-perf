@@ -42,7 +42,10 @@ logger = logging.getLogger(__name__)
 
 def random_rate_error(raw: Union[str, int, float]) -> str:
     """The message for a rate that draws from a distribution."""
-    return f"Rate {raw!r} is random. A rate is never random."
+    return (
+        f"Rate {raw!r} is random. A rate is never random. For random arrivals set request_interval instead, "
+        'such as request_interval: "Exponential(10)".'
+    )
 
 
 # Grid spacing for integrating a time-varying rate, in seconds, and a cap on the
@@ -142,17 +145,28 @@ def _build_integration_grid(duration: float, breakpoints: list[float]) -> NDArra
     return np.unique(np.concatenate((base_grid, np.asarray(extra, dtype=np.float64))))
 
 
-def _evaluate_real(rate: Expression, t: Union[float, NDArray[np.float64]]) -> NDArray[np.float64]:
+def _evaluate_real(
+    expression: Expression,
+    t: Union[float, NDArray[np.float64]],
+    *,
+    label: str = "Rate",
+) -> NDArray[np.float64]:
     with warnings.catch_warnings():
         warnings.simplefilter("error", np.exceptions.ComplexWarning)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             try:
-                values = rate.evaluate(t)
+                values = expression.evaluate(t)
             except (TypeError, KeyError, np.exceptions.ComplexWarning) as exc:
-                raise ValueError(f"Rate {rate.raw!r} is not real.") from exc
+                raise ValueError(f"{label} {expression.raw!r} is not real.") from exc
     if np.iscomplexobj(values):
-        raise ValueError(f"Rate {rate.raw!r} is not real.")
+        raise ValueError(f"{label} {expression.raw!r} is not real.")
     return values
+
+
+def integration_grid(duration: float, expression: Union[Expression, None] = None) -> NDArray[np.float64]:
+    """The stage times a time-varying schedule is evaluated at, from 0 to ``duration`` inclusive."""
+    breakpoints = _expression_breakpoints(expression, duration) if expression is not None else []
+    return _build_integration_grid(duration, breakpoints)
 
 
 class RateSchedule:
