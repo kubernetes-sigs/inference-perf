@@ -17,7 +17,7 @@ from itertools import islice
 import numpy as np
 import pytest
 
-from inference_perf.apis import ChatCompletionAPIData, CompletionAPIData, LazyLoadInferenceAPIData
+from inference_perf.apis import ChatCompletionAPIData, CompletionAPIData, LazyLoadInferenceAPIData, VLLMGenerateAPIData
 from inference_perf.config import APIConfig, APIType, DataConfig, Distribution, DataGenType, DistributionType
 from inference_perf.datagen.synthetic.random_datagen import RandomDataGenerator
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -283,4 +283,53 @@ def test_random_datagen_use_chat_template_rejects_chat_api() -> None:
     )
 
     with pytest.raises(ValueError, match="cannot be combined with api.type: chat"):
+        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())
+
+
+# api.type vllm_generate with five random prompts -> each request carries exactly input_lengths[i] token ids,
+# none of them a special id (1, 2, 3) or outside the 1000-id vocabulary, and sends them to
+# /inference/v1/generate as drawn, with the request's own output length in sampling_params.
+async def test_random_datagen_vllm_generate_yields_token_ids() -> None:
+    api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
+    data_config = DataConfig(
+        type=DataGenType.Random,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+    )
+    generator = RandomDataGenerator(api_config, data_config, DummyCustomTokenizer())
+
+    assert APIType.VLLMGenerate in generator.get_supported_apis()
+
+    for i, lazy_data in enumerate(islice(generator.get_data(), 5)):
+        assert isinstance(lazy_data, LazyLoadInferenceAPIData)
+        data = generator.load_lazy_data(lazy_data)
+
+        assert isinstance(data, VLLMGenerateAPIData)
+        assert data.get_route() == "/inference/v1/generate"
+        assert len(data.token_ids) == generator.input_lengths[i]
+        assert all(isinstance(token_id, int) and 0 <= token_id < 1000 for token_id in data.token_ids)
+        assert not {1, 2, 3} & set(data.token_ids)
+        assert data.max_tokens == generator.output_lengths[i]
+
+        body = await data.to_request_body(effective_model_name="m", max_tokens=999, ignore_eos=True, streaming=False)
+        assert body["token_ids"] == data.token_ids
+        assert body["sampling_params"] == {
+            "max_tokens": generator.output_lengths[i],
+            "ignore_eos": True,
+            "detokenize": False,
+        }
+
+
+# api.type vllm_generate plus data.use_chat_template=true -> construction fails: the prompt is token ids, and
+# the option would otherwise be ignored without a word.
+def test_random_datagen_use_chat_template_rejects_vllm_generate_api() -> None:
+    api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
+    data_config = DataConfig(
+        type=DataGenType.Random,
+        use_chat_template=True,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+    )
+
+    with pytest.raises(ValueError, match="not supported with api.type: vllm_generate"):
         RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())

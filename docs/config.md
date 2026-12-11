@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation)
+  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -78,6 +78,8 @@ With `type: sglang_generate`, requests go to SGLang's native `/generate` route a
 With `type: ollama_generate` or `type: ollama_chat`, requests go to Ollama's native `/api/generate` or `/api/chat` route, with the output length as `options.num_predict`. `/api/generate` sends the prompt with `raw: true`, so the model's prompt template is not applied, as for a completion. Ollama has no `ignore_eos`, so a response can end before the requested length. Streamed responses are newline-delimited JSON, not SSE; each line's new text is timed for TTFT, TPOT and ITL, and `message.thinking`/`thinking` text counts as reasoning. Prompt and completion token counts come from the last line's `prompt_eval_count` and `eval_count`. `response_format` is not supported. These types work with the `ollama` and `mock` server types and the `synthetic` and `mock` data generators.
 
 With `type: audio_transcription` or `type: audio_translation`, requests upload a WAV clip as `multipart/form-data` (`file` and `model` fields) to `/v1/audio/transcriptions` or `/v1/audio/translations` and parse the JSON `{"text": ...}` reply. `streaming` and `response_format` are not supported in v1. It works with the `vllm`, `sglang` and `mock` server types and with `data.type: synthetic` (using `data.multimodal.audio.durations`, no `input_distribution` or `output_distribution` required) or `data.type: mock`. Synthetic audio clips are silent 16 kHz mono PCM WAVs, so benchmarking real ASR decoding requires a future speech-file input loader. See `examples/audio/`.
+
+With `type: vllm_generate`, requests go to vLLM's `/inference/v1/generate` route, which takes the prompt as `token_ids` and returns the generated `token_ids`, so no text is tokenized on either side. The output length and `ignore_eos` go in `sampling_params` (`max_tokens`, `ignore_eos`), with `detokenize: false`, since the response carries ids only. Output tokens are the returned ids, counted. A streamed response gets one token time per returned id, as with `return_token_ids` (see [token ids from the server](metrics.md#token-ids-from-the-server)). Prompt tokens are the server's `usage.prompt_tokens`, or the number of ids sent when the response carries no `usage`. vLLM serves the route when started with `--enable-scale-out` or `--tokens-only`. `response_format`, `return_token_ids` and `data.use_chat_template` are not supported. It works with the `vllm` and `mock` server types and the `random` data generator, which sends the ids it draws as the prompt, with no BOS or chat template added.
 
 For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
 

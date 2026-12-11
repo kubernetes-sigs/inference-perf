@@ -72,7 +72,7 @@ therefore keeps both and records which is which.
 | `client_fallback_requests` | n/a | Per side (`prompt`, `output`), how many successful requests carry a client count because the server reported none. Counts requests, not tokens. Nonzero means that distribution mixes sources |
 | `token_count_mismatches` | n/a | Streamed turns without tool calls whose per-chunk client count differs from server usage |
 | `tool_token_count_mismatches` | n/a | Streamed tool turns whose per-chunk client count differs from server usage by more than both 16 tokens and 25% of the larger count. Exact, with no tolerance, for turns that returned token ids |
-| `requests_with_token_ids` | n/a | How many successful requests returned token ids, so their timeline and mismatch check use the ids. 0 unless `api.return_token_ids` is set and the server supports it |
+| `requests_with_token_ids` | n/a | How many successful requests returned token ids, so their timeline and mismatch check use the ids. 0 unless `api.return_token_ids` is set and the server supports it, or `api.type` is `vllm_generate` |
 
 Usage keys differ by API: OpenAI-compatible servers report `prompt_tokens` and
 `completion_tokens`, the Anthropic Messages API reports `input_tokens` and `output_tokens`.
@@ -129,6 +129,9 @@ For a response that returned ids:
 mismatch counters next to it: a zero from requests that returned ids is an exact agreement,
 a zero from the rest is agreement within the re-tokenized path's limits. A response without
 ids falls back to re-tokenizing, request by request.
+
+With `api.type: vllm_generate` the response is token ids only, so every streamed response
+takes this path without `api.return_token_ids`, and `output_len` is the number of ids returned.
 
 ---
 
