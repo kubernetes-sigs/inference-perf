@@ -4,7 +4,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 
 | Flag | Type | Description |
 | --- | --- | --- |
-| `-c`, `--config-file`, `--config_file` | str | Config File (--config_file is deprecated; use --config-file or -c) |
+| `-c`, `--config-file` | str | Config File (--config_file is deprecated; use --config-file or -c) |
 | `-a`, `--analyze` | list of str | Path to a report directories to analyze |
 | `-u`, `--unified_analysis_dir` | str | Unified analysis directory path |
 | `--analyze-labels` | list of str | Display names for the --analyze report directories, in the same order. The unified analysis legend uses them |
