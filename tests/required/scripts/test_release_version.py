@@ -312,17 +312,19 @@ def test_changelog_config_and_release_workflows_are_wired() -> None:
     assert configured_labels == rv.ALLOWED_KIND_LABELS
     assert cfg.get("uncategorized_label")
 
-    rel_wf = yaml.safe_load((REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8"))
+    rel_wf_text = (REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8")
+    rel_wf = yaml.safe_load(rel_wf_text)
     jobs = rel_wf["jobs"]
     assert "verify-tag" in jobs
     for job_name in ("build-and-publish", "python-package", "docker", "helm-chart"):
         needs = jobs[job_name]["needs"]
         needs_list = [needs] if isinstance(needs, str) else list(needs)
         assert "verify-tag" in needs_list
+    assert "helm registry copy" not in rel_wf_text
 
     change_wf = (REPO_ROOT / ".github/workflows/publish-on-change.yml").read_text(encoding="utf-8")
     assert (
         'DOCKER_TAGS="quay.io/inference-perf/inference-perf:${SHA_SHORT},quay.io/inference-perf/inference-perf:main"'
         in change_wf
     )
-    assert 'TAG_LATEST="false"' in change_wf
+    assert "helm registry copy" not in change_wf

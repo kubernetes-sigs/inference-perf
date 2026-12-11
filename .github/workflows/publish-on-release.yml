@@ -200,20 +200,12 @@ jobs:
           helm package deploy/inference-perf -d helm-releases --version $CHART_VERSION --app-version ${{ github.ref_name }}
 
       - name: Push Helm chart to OCI registry
-        env:
-          IS_LATEST: ${{ needs.verify-tag.outputs.is_latest }}
         run: |
           # Login to Quay.io Helm registry
           echo "${{ secrets.QUAY_PASSWORD }}" | helm registry login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
 
           OCI_BASE_URL="oci://quay.io/inference-perf/charts"
-          OCI_CHART_REPO="oci://quay.io/inference-perf/charts/inference-perf"
           CHART_VERSION=${GITHUB_REF#refs/tags/v} # Remove 'v' prefix from version
 
           echo "Pushing Helm chart ${CHART_VERSION} to ${OCI_BASE_URL}"
           helm push helm-releases/inference-perf-${CHART_VERSION}.tgz ${OCI_BASE_URL}
-
-          if [[ "${IS_LATEST}" == "true" ]]; then
-            echo "Tagging Helm chart ${CHART_VERSION} as latest..."
-            helm registry copy "${OCI_CHART_REPO}:${CHART_VERSION}" "${OCI_CHART_REPO}:latest"
-          fi

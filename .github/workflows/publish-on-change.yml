@@ -24,7 +24,6 @@ jobs:
     outputs:
       chart_version: ${{ steps.get_version.outputs.CHART_VERSION }}
       app_version: ${{ steps.get_version.outputs.APP_VERSION }}
-      tag_latest: ${{ steps.get_version.outputs.TAG_LATEST }}
       
     steps:
       - name: Checkout code
@@ -53,7 +52,6 @@ jobs:
             DOCKER_TAGS="quay.io/inference-perf/inference-perf:${VERSION},quay.io/inference-perf/inference-perf:latest"
             CHART_VERSION="${VERSION}"
             APP_VERSION="${VERSION}"
-            TAG_LATEST="true"
 
           else
             # --- PUSH-BASED DEV VERSION (or manual run without version) ---
@@ -67,13 +65,11 @@ jobs:
             DOCKER_TAGS="quay.io/inference-perf/inference-perf:${SHA_SHORT},quay.io/inference-perf/inference-perf:main"
             CHART_VERSION="${LATEST_VERSION}-${SHA_SHORT}"
             APP_VERSION="${SHA_SHORT}"
-            TAG_LATEST="false"
           fi
 
           echo "DOCKER_TAGS=$DOCKER_TAGS" >> $GITHUB_OUTPUT
           echo "CHART_VERSION=$CHART_VERSION" >> $GITHUB_OUTPUT
           echo "APP_VERSION=$APP_VERSION" >> $GITHUB_OUTPUT
-          echo "TAG_LATEST=$TAG_LATEST" >> $GITHUB_OUTPUT
 
       - name: Build and push Docker image
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
@@ -120,15 +116,9 @@ jobs:
           echo "${{ secrets.QUAY_PASSWORD }}" | helm registry login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
           
           OCI_BASE_URL="oci://quay.io/inference-perf/charts"
-          OCI_CHART_REPO="oci://quay.io/inference-perf/charts/inference-perf"
           CHART_VERSION="${{ needs.docker.outputs.chart_version }}"
 
           echo "Pushing Helm chart ${CHART_VERSION} to ${OCI_BASE_URL}"
           helm push helm-releases/inference-perf-${CHART_VERSION}.tgz ${OCI_BASE_URL}
-
-          if [[ "${{ needs.docker.outputs.tag_latest }}" == "true" ]]; then
-            echo "Tagging Helm chart ${CHART_VERSION} as latest..."
-            helm registry copy "${OCI_CHART_REPO}:${CHART_VERSION}" "${OCI_CHART_REPO}:latest"
-          fi
 
 
