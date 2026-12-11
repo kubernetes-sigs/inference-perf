@@ -172,14 +172,36 @@ def _load_artifacts_module() -> ModuleType:
         raise RuntimeError("report.metric_time_series requires llmd-benchmark-report>=0.2.3 with artifact support") from exc
 
 
+_INCLUSTER_SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+
+
+def _read_incluster_sa_token() -> Optional[str]:
+    try:
+        token = _INCLUSTER_SA_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        return token or None
+    except OSError:
+        return None
+
+
 def _default_http_get(url: str, timeout_sec: float) -> tuple[int, str]:
-    req = urllib.request.Request(url, headers={"Accept": "text/plain; version=0.0.4, */*;q=0.1"})
+    headers = {"Accept": "text/plain; version=0.0.4, */*;q=0.1"}
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             status_code = int(getattr(resp, "status", 200))
             body = resp.read().decode("utf-8", errors="replace")
             return status_code, body
     except urllib.error.HTTPError as err:
+        if int(err.code) == 401:
+            sa_token = _read_incluster_sa_token()
+            if sa_token is not None:
+                auth_req = urllib.request.Request(url, headers={**headers, "Authorization": f"Bearer {sa_token}"})
+                try:
+                    with urllib.request.urlopen(auth_req, timeout=timeout_sec) as resp:
+                        return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
+                except urllib.error.HTTPError as auth_err:
+                    auth_body = auth_err.read().decode("utf-8", errors="replace") if auth_err.fp is not None else ""
+                    return int(auth_err.code), auth_body
         body = err.read().decode("utf-8", errors="replace") if err.fp is not None else ""
         return int(err.code), body
 
