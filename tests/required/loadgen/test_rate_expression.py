@@ -552,7 +552,6 @@ async def test_run_stage_timeout_reports_prefix_mean_rate() -> None:
         datagen, LoadConfig(stages=[stage], num_workers=1, worker_max_concurrency=4, stage_teardown_grace_seconds=0.1)
     )
     request_queue: RequestQueue[RequestQueueData] = RequestQueue(1)
-    active_counter = MP_CONTEXT.Value("i", 0)
     finished_counter = MP_CONTEXT.Value("i", 0)
     skipped_counter = MP_CONTEXT.Value("i", 0)
     request_phase = MP_CONTEXT.Event()
@@ -562,7 +561,6 @@ async def test_run_stage_timeout_reports_prefix_mean_rate() -> None:
         rate=stage.rate_schedule,
         duration=10.0,
         request_queue=request_queue,
-        active_requests_counter=active_counter,
         finished_requests_counter=finished_counter,
         skipped_requests_counter=skipped_counter,
         request_phase=request_phase,

@@ -36,7 +36,7 @@ from inference_perf.apis.request_phase import notify_first_token
 from inference_perf.client.modelserver import ModelServerClient
 from inference_perf.datagen import DataGenerator
 from inference_perf.loadgen import load_generator
-from inference_perf.loadgen.load_generator import RequestQueueData, Worker
+from inference_perf.loadgen.load_generator import RequestQueueData, RequestSlots, Worker
 from inference_perf.utils.request_queue import RequestQueue
 
 
@@ -94,9 +94,8 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
         # Lets a stage end cancel in-flight work now instead of after the worker's 120 s teardown grace.
         self.force_stop_signal = mp.Event()
         self.finished_counter = mp.Value("i", 0)
-        self.active_counter = mp.Value("i", 0)
+        self.request_slots = RequestSlots(1)
         self.skipped_counter = mp.Value("i", 0)
-        self.streaming_counter = mp.Value("i", 0)
         self.datagen = MagicMock(spec=DataGenerator)
         # The stage rendezvous is a published sequence number, not a Barrier:
         # the main side publishes stage_boundary_seq and each worker copies it
@@ -127,14 +126,13 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
             self.cancel_signal,
             self.request_phase,
             self.finished_counter,
-            self.active_counter,
+            self.request_slots,
             self.skipped_counter,
             shared_max_concurrency,
             base_seed=42,
             force_stop_signal=self.force_stop_signal,
             stage_done_counter=self.stage_done_counter,
             stage_boundary_seq=self.stage_boundary_seq,
-            streaming_requests_counter=self.streaming_counter,
         )
 
     # Queues n requests on channel 0, scheduled at time 0.0, so they dispatch at once.
@@ -226,7 +224,7 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scheduled_time, 0.0)
             self.assertEqual(lora_adapter, "adapter-a")
         self.assertEqual(self.finished_counter.value, 3)
-        self.assertEqual(self.active_counter.value, 0)
+        self.assertEqual(self.request_slots.in_flight(), 0)
 
     # A lazy item the datagen cannot materialize (it is not a LazyLoadDataMixin), then 1 normal request.
     # Expects 1 client call and finished=2: the failed item still counts and the loop keeps serving.
@@ -243,7 +241,7 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(client.calls), 1, "only the materializable request reaches the client")
         self.assertEqual(self.finished_counter.value, 2, "the failed request still counts as finished")
-        self.assertEqual(self.active_counter.value, 0)
+        self.assertEqual(self.request_slots.in_flight(), 0)
 
     # 6 requests at 50 ms each with max_concurrency=2. Expects all 6 served and never more than 2 in flight.
     async def test_semaphore_bounds_in_flight_concurrency(self) -> None:
@@ -268,16 +266,16 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
         self._put(2)
 
         task = asyncio.get_event_loop().create_task(worker.loop())
-        await self._wait_until(lambda: self.active_counter.value == 2)
-        self.assertEqual(self.streaming_counter.value, 0)
+        await self._wait_until(lambda: self.request_slots.in_flight() == 2)
+        self.assertEqual(self.request_slots.streaming(), 0)
         client.first_token.set()
-        await self._wait_until(lambda: self.streaming_counter.value == 2)
-        self.assertEqual(self.active_counter.value, 2)
+        await self._wait_until(lambda: self.request_slots.streaming() == 2)
+        self.assertEqual(self.request_slots.in_flight(), 2)
         client.finish.set()
         await self._wait_until(lambda: self.finished_counter.value == 2)
         await self._end_stage(task)
 
-        self.assertEqual((self.active_counter.value, self.streaming_counter.value), (0, 0))
+        self.assertEqual((self.request_slots.in_flight(), self.request_slots.streaming()), (0, 0))
 
     # 2 requests cancelled at a stage end while streaming. Expects the streaming counter back at 0.
     async def test_cancelled_streaming_requests_leave_the_streaming_counter(self) -> None:
@@ -288,27 +286,10 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
         self._put(2)
 
         task = asyncio.get_event_loop().create_task(worker.loop())
-        await self._wait_until(lambda: self.streaming_counter.value == 2)
+        await self._wait_until(lambda: self.request_slots.streaming() == 2)
         await self._end_stage(task, cancel=True)
 
-        self.assertEqual((self.active_counter.value, self.streaming_counter.value), (0, 0))
-
-    # A worker built without a streaming counter serves a request that reports its first token.
-    # Expects the request to finish as usual.
-    async def test_worker_without_a_streaming_counter_ignores_the_first_token(self) -> None:
-        client = _StreamingClient()
-        client.first_token.set()
-        client.finish.set()
-        worker = self._make_worker(client)
-        worker.streaming_requests_counter = None
-        self.request_phase.set()
-        self._put(1)
-
-        task = asyncio.get_event_loop().create_task(worker.loop())
-        await self._wait_until(lambda: self.finished_counter.value == 1)
-        await self._end_stage(task)
-
-        self.assertEqual(self.streaming_counter.value, 0)
+        self.assertEqual((self.request_slots.in_flight(), self.request_slots.streaming()), (0, 0))
 
     # 2 requests that would each run 30 s, then a stage end with cancel and force set.
     # Expects both cancelled right away (active=0, finished=2) and the boundary acked.
@@ -319,11 +300,11 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
         self._put(2)
 
         task = asyncio.get_event_loop().create_task(worker.loop())
-        await self._wait_until(lambda: self.active_counter.value == 2)
+        await self._wait_until(lambda: self.request_slots.in_flight() == 2)
 
         await self._end_stage(task, cancel=True)
 
-        self.assertEqual(self.active_counter.value, 0, "cancelled requests are no longer in flight")
+        self.assertEqual(self.request_slots.in_flight(), 0, "cancelled requests are no longer in flight")
         self.assertEqual(self.finished_counter.value, 2, "cancelled requests still count as finished")
 
     # CONCURRENT load, shared concurrency 0, 2 queued requests. Expects no calls after 0.3 s,

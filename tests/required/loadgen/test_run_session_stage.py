@@ -146,7 +146,6 @@ def _make_load_generator(
 class TestRunSessionStage(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.collector = MagicMock(spec=SessionMetricsCollector)
-        self.active_counter = mp.Value("i", 0)
         self.finished_counter = mp.Value("i", 0)
         self.request_phase = mp.Event()
         self.cancel_signal = mp.Event()
@@ -168,7 +167,6 @@ class TestRunSessionStage(unittest.IsolatedAsyncioTestCase):
                 stage_id,
                 stage,
                 request_queue,
-                self.active_counter,
                 self.finished_counter,
                 self.request_phase,
                 self.cancel_signal,
