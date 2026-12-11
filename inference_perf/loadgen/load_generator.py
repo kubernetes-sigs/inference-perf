@@ -2105,6 +2105,7 @@ class LoadGenerator:
         self,
         client: ModelServerClient,
         request_queue: RequestQueue[RequestQueueData],
+        request_slots: RequestSlots,
         finished_requests_counter: "Synchronized[int]",
         skipped_requests_counter: "Synchronized[int]",
         request_phase: SyncEvent,
@@ -2130,8 +2131,7 @@ class LoadGenerator:
         # clear() runs on this event loop, so it cannot fall between the two reads.
         async def aggregator() -> None:
             while True:
-                slot_clears = self._request_slots.clears if self._request_slots is not None else 0
-                results.append((time.perf_counter(), self.in_flight_requests(), slot_clears))
+                results.append((time.perf_counter(), request_slots.in_flight(), request_slots.clears))
                 await sleep(0.5)
 
         aggregator_task = create_task(aggregator())
@@ -2310,6 +2310,7 @@ class LoadGenerator:
                 await self.preprocess(
                     client,
                     request_queue,
+                    request_slots,
                     finished_requests_counter,
                     skipped_requests_counter,
                     request_phase,

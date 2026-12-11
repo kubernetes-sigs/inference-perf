@@ -274,12 +274,12 @@ def _sweep_loadgen(num_workers: int, saturation_percentile: float = 95) -> LoadG
     return LoadGenerator(datagen, load_config)
 
 
-# Runs loadgen.preprocess with the probe stage stubbed out and a fake clock, and returns the rates of the stages it plans.
+# Runs loadgen.preprocess on slots with the probe stage stubbed out and a fake clock, and returns the planned stage rates.
 # Each of the sampler's sleeps moves the clock by 0.5 s and runs the next of steps, so the next sample reads what it left.
 # The probe returns once the sampler has slept once more than there are steps, so it has read every count.
 # It logs once after 1 s of real time how far the sampler got, and fails after 10 s naming that progress.
 async def _sweep_stage_rates(
-    loadgen: LoadGenerator, steps: List[Callable[[], None]], tmp_path: object
+    loadgen: LoadGenerator, slots: "lg_module.RequestSlots", steps: List[Callable[[], None]], tmp_path: object
 ) -> List[Union[float, str]]:
     pending = list(steps)
     clock = [100.0]
@@ -316,6 +316,7 @@ async def _sweep_stage_rates(
         await loadgen.preprocess(
             _ScriptedClient(os.path.join(str(tmp_path), "release")),
             RequestQueue(1),
+            slots,
             MP_CONTEXT.Value("i", 0),
             MP_CONTEXT.Value("i", 0),
             MP_CONTEXT.Event(),
@@ -329,10 +330,9 @@ async def _sweep_stage_rates(
 async def test_sweep_derives_its_stages_from_the_in_flight_samples(tmp_path: object) -> None:
     loadgen = _sweep_loadgen(1)
     slots = lg_module.RequestSlots(1)
-    loadgen._request_slots = slots
     slots.add_in_flight(0, 8)
     steps: List[Callable[[], None]] = [lambda: slots.add_in_flight(0, -2)] * 4
-    assert await _sweep_stage_rates(loadgen, steps, tmp_path) == [1.0, 2.0, 3.0, 4.0]
+    assert await _sweep_stage_rates(loadgen, slots, steps, tmp_path) == [1.0, 2.0, 3.0, 4.0]
 
 
 # Sweep preprocessing on two workers, taking the fastest sampled rate as saturation.
@@ -345,7 +345,6 @@ async def test_sweep_derives_its_stages_from_the_in_flight_samples(tmp_path: obj
 async def test_sweep_leaves_out_the_drop_from_clearing_a_dead_workers_slot(tmp_path: object) -> None:
     loadgen = _sweep_loadgen(2, saturation_percentile=100)
     slots = lg_module.RequestSlots(2)
-    loadgen._request_slots = slots
     slots.add_in_flight(0, 4)
     slots.add_in_flight(1, 10)
     dead = Worker(
@@ -379,7 +378,7 @@ async def test_sweep_leaves_out_the_drop_from_clearing_a_dead_workers_slot(tmp_p
         slots.add_in_flight(1, -4)
 
     steps = [finish_two, finish_two, respawn_dead_worker, finish_four]
-    assert await _sweep_stage_rates(loadgen, steps, tmp_path) == [1.0, 3.33, 5.67, 8.0]
+    assert await _sweep_stage_rates(loadgen, slots, steps, tmp_path) == [1.0, 3.33, 5.67, 8.0]
     assert slots.in_flight() == 0
 
 
