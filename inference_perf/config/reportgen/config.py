@@ -88,3 +88,21 @@ class ReportConfig(StrictBaseModel):
     goodput: Optional[GoodputConfig] = Field(
         default=None, description="Goodput reporting: the share of requests meeting the configured SLOs."
     )
+    stack_record: Optional["StackRecordReportConfig"] = Field(
+        default=None,
+        description="Optional StackRecord capture powered by llmd-benchmark-report.",
+    )
+
+
+class StackRecordReportConfig(StrictBaseModel):
+    enabled: bool = Field(
+        default=False,
+        description="Capture a privacy-scrubbed StackRecord (from llmd-benchmark-report) alongside benchmark reports.",
+    )
+    scrub: bool = Field(
+        default=True,
+        description="Apply the default privacy scrub policy before writing stack-record.json.",
+    )
+
+
+ReportConfig.model_rebuild()
