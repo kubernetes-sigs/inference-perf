@@ -20,7 +20,7 @@ from unittest.mock import Mock
 from inference_perf.apis import ErrorResponseInfo, InferenceInfo, RequestLifecycleMetric, StreamedResponseMetrics
 from inference_perf.client.server_metrics import PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
-from inference_perf.config import Config
+from inference_perf.config import Config, LoadConfig
 from inference_perf.config.reportgen.config import ReportConfig
 from inference_perf.metrics.request_collector import RequestMetricCollector
 from inference_perf.payloads import RequestMetrics, Text
@@ -78,6 +78,7 @@ def generate_reports(report_config: ReportConfig) -> Dict[str, object]:
     collector.get_metrics.return_value = [m for metrics in stage_metrics.values() for m in metrics]
     config = Mock(spec=Config)
     config.tokenizer = None
+    config.load = LoadConfig()
     config.model_dump.return_value = {"load": {"stages": [{"rate": 1.0}, {"rate": 1.0}]}}
     generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=config)
     stages = {
