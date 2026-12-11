@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections import deque
+from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
@@ -52,7 +54,7 @@ from inference_perf.config import (
 from asyncio import (
     CancelledError,
     Event,
-    Semaphore,
+    Future,
     Task,
     TimeoutError as AsyncioTimeoutError,
     create_task,
@@ -111,6 +113,7 @@ from inference_perf.observability.progress import (
     ProgressBars,
 )
 from inference_perf.utils.mp_context import MP_CONTEXT, PreloadedForkServerProcess
+from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +249,63 @@ async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> 
             continue
         return False
     return True
+
+
+class _ConcurrencyLimit:
+    """A semaphore whose limit can change while permits are held.
+
+    Raising the limit lets waiters in at once. Lowering it never touches
+    requests already in flight: new acquisitions wait until enough of them
+    finish to bring the count under the new limit. A limit of 0 parks the
+    worker without ending its stage. asyncio.Semaphore cannot do this, and
+    rebuilding one means waiting for every in-flight request to finish first.
+    """
+
+    # How often a worker re-reads its shared limit, in seconds.
+    POLL_INTERVAL = 0.01
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.in_use = 0
+        self._waiters: deque["Future[None]"] = deque()
+
+    async def acquire(self) -> None:
+        while self.in_use >= self.limit:
+            waiter: "Future[None]" = get_event_loop().create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            except BaseException:
+                if waiter.done() and not waiter.cancelled():
+                    # Woken for an available permit, then cancelled before
+                    # taking it; pass the wakeup to the next waiter.
+                    self._wake()
+                raise
+            finally:
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    pass
+        self.in_use += 1
+
+    def release(self) -> None:
+        self.in_use -= 1
+        self._wake()
+
+    def set_limit(self, limit: int) -> None:
+        if limit != self.limit:
+            self.limit = limit
+            self._wake()
+
+    def _wake(self) -> None:
+        # Wake only as many waiters as there are free permits so callers with
+        # many waiting tasks (e.g. SessionGenerator) avoid O(N) thundering herd.
+        available = max(0, self.limit - self.in_use)
+        while available > 0 and self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                available -= 1
 
 
 class TeardownResult(NamedTuple):
@@ -441,7 +501,6 @@ class Worker(PreloadedForkServerProcess):
         self.request_slots = request_slots
         self.skipped_requests_counter = skipped_requests_counter
         self.shared_max_concurrency = shared_max_concurrency
-        self.skip = False
         self.base_seed = base_seed
         self.force_stop_signal = force_stop_signal
         self.stage_done_counter = stage_done_counter
@@ -459,261 +518,266 @@ class Worker(PreloadedForkServerProcess):
         self._log_level = logging.getLogger().getEffectiveLevel()
 
     async def loop(self) -> None:
-        # The self.shared_max_concurrency is initialized to self.max_concurrency
-        semaphore = Semaphore(self.max_concurrency)
+        # Start at the shared value when there is one: the main process may have
+        # set it before this loop ran, and the follower only catches up a poll later.
+        initial_limit = (
+            _counter_value_nolock(self.shared_max_concurrency) if self.shared_max_concurrency else self.max_concurrency
+        )
+        semaphore = _ConcurrencyLimit(initial_limit)
         draining = Event()
-        current_concurrency = self.max_concurrency
+        # Concurrent load type: the main process can change this worker's
+        # limit at any time, including mid-stage, so follow it continuously.
+        follower = create_task(self._follow_shared_limit(semaphore)) if self.shared_max_concurrency else None
         tasks = []
         event_loop = get_event_loop()
         item = None
         timeout = 0.5
 
-        while not self.stop_signal.is_set():
-            # Check if max_concurrency has been updated and recreate semaphore if needed (concurrent load type)
-            if self.shared_max_concurrency and not self.skip:
-                with self.shared_max_concurrency.get_lock():
-                    new_concurrency = self.shared_max_concurrency.value
-                if new_concurrency == 0:
-                    self.skip = True
-                elif new_concurrency != current_concurrency:
-                    logger.debug(f"[Worker {self.id}] updating semaphore from {current_concurrency} to {new_concurrency}")
-                    # Wait for all current semaphore permits to be released
-                    for _ in range(current_concurrency):
-                        await semaphore.acquire()
-                    # Create new semaphore with updated limit
-                    semaphore = Semaphore(new_concurrency)
-                    current_concurrency = new_concurrency
-
-            if not self.skip:
-                logger.debug(f"Worker {self.id} is currently working")
-            else:
-                await sleep(0)
-
-            # Process requests in loop
-            while (
-                self.request_phase.is_set()
-                and not self.cancel_signal.is_set()
-                and not self.skip
-                and not self.stop_signal.is_set()
-            ):
-                permit_preacquired = False
-                if not isinstance(self.datagen, SessionGenerator):
-                    # Preserve bounded queue admission for ordinary request
-                    # loads. The timeout lets a worker saturated with hung
-                    # requests re-check the loop condition, reach the stage
-                    # boundary, and cancel them after the teardown grace.
-                    # Session replay acquires only after dependencies.
+        try:
+            while not self.stop_signal.is_set():
+                # Synchronously pick up any new stage limit before entering the
+                # dispatch loop: request_phase.wait() above blocks the event loop,
+                # so relying on _follow_shared_limit would let a burst slip out
+                # under the previous stage's higher limit.
+                if self.shared_max_concurrency is not None:
+                    semaphore.set_limit(_counter_value_nolock(self.shared_max_concurrency))
+                # Process requests in loop
+                while self.request_phase.is_set() and not self.cancel_signal.is_set() and not self.stop_signal.is_set():
+                    permit_preacquired = False
+                    if not isinstance(self.datagen, SessionGenerator):
+                        # Preserve bounded queue admission for ordinary request
+                        # loads. The timeout lets a worker saturated with hung
+                        # requests re-check the loop condition, reach the stage
+                        # boundary, and cancel them after the teardown grace.
+                        # Session replay acquires only after dependencies.
+                        try:
+                            await wait_for(semaphore.acquire(), timeout=timeout)
+                            permit_preacquired = True
+                        except (AsyncioTimeoutError, TimeoutError):
+                            continue
                     try:
-                        await wait_for(semaphore.acquire(), timeout=timeout)
-                        permit_preacquired = True
-                    except (AsyncioTimeoutError, TimeoutError):
-                        continue
-                try:
-                    # Non-blocking get: a blocking get(timeout=...) holds the
-                    # queue's shared reader lock across the poll, so a worker
-                    # killed abruptly (OOM, terminate) mid-poll would strand
-                    # the lock and starve every consumer of this channel,
-                    # including its own respawned replacement. get_nowait
-                    # holds the lock only while actually transferring an item.
-                    item = await event_loop.run_in_executor(None, self.request_queue.get_nowait)
-                    if item is not None:
-                        self._current_stage_id = item.stage_id
-                    if item is None:
+                        # Non-blocking get: a blocking get(timeout=...) holds the
+                        # queue's shared reader lock across the poll, so a worker
+                        # killed abruptly (OOM, terminate) mid-poll would strand
+                        # the lock and starve every consumer of this channel,
+                        # including its own respawned replacement. get_nowait
+                        # holds the lock only while actually transferring an item.
+                        item = await event_loop.run_in_executor(None, self.request_queue.get_nowait)
+                        if item is not None:
+                            self._current_stage_id = item.stage_id
+                        if item is None:
+                            if permit_preacquired:
+                                semaphore.release()
+                            continue
+                    except TimeoutError:
+                        logger.debug(f"[Worker {self.id}] timed out getting request from queue")
                         if permit_preacquired:
                             semaphore.release()
                         continue
-                except TimeoutError:
-                    logger.debug(f"[Worker {self.id}] timed out getting request from queue")
-                    if permit_preacquired:
-                        semaphore.release()
-                    continue
-                except Empty:
-                    if permit_preacquired:
-                        semaphore.release()
-                    await sleep(0.02)
-                    continue
-                except Exception as e:
-                    logger.info(f"[Worker {self.id}] hit exception {e}")
-                    if permit_preacquired:
-                        semaphore.release()
-                    continue
+                    except Empty:
+                        if permit_preacquired:
+                            semaphore.release()
+                        await sleep(0.02)
+                        continue
+                    except Exception as e:
+                        logger.info(f"[Worker {self.id}] hit exception {e}")
+                        if permit_preacquired:
+                            semaphore.release()
+                        continue
 
-                async def schedule_client(
-                    request_data: InferenceAPIData,
-                    request_time: float,
-                    stage_id: int,
-                    semaphore: Semaphore,
-                    lora_adapter: Optional[str],
-                    permit_acquired: bool,
-                ) -> None:
-                    inflight = False
-                    streaming = False
+                    async def schedule_client(
+                        request_data: InferenceAPIData,
+                        request_time: float,
+                        stage_id: int,
+                        semaphore: _ConcurrencyLimit,
+                        lora_adapter: Optional[str],
+                        permit_acquired: bool,
+                    ) -> None:
+                        inflight = False
+                        streaming = False
 
-                    def first_token() -> None:
-                        nonlocal streaming
-                        if streaming:
-                            return
-                        self.request_slots.add_streaming(self.id, 1)
-                        streaming = True
+                        def first_token() -> None:
+                            nonlocal streaming
+                            if streaming:
+                                return
+                            self.request_slots.add_streaming(self.id, 1)
+                            streaming = True
+
+                        try:
+                            if not await _wait_until(request_time, draining):
+                                logger.debug(f"[Worker {self.id}] stage tearing down, dropping scheduled-ahead request")
+                                return
+
+                            # Wait for dependencies before dispatching (OTel trace replay)
+                            if hasattr(request_data, "wait_for_predecessors_and_substitute"):
+                                await request_data.wait_for_predecessors_and_substitute()
+
+                            # Check if request should be skipped (e.g., session failed in OTel replay)
+                            if hasattr(request_data, "skip_request") and request_data.skip_request:
+                                logger.debug(
+                                    f"Skipping request - session failure detected: {getattr(request_data, 'event_id', 'unknown')}"
+                                )
+                                return  # Exit this task, finally block will clean up
+
+                            # Stage is winding down: in-flight requests may finish,
+                            # but nothing new is sent to the model server. This also
+                            # unwinds session-replay dependency chains quickly - a
+                            # successor woken by its predecessor exits here instead
+                            # of dispatching.
+                            if draining.is_set():
+                                logger.debug(f"[Worker {self.id}] stage tearing down, not dispatching new request")
+                                return
+
+                            # Dependency and schedule waits do not consume request
+                            # concurrency. Poll so stage teardown can stop tasks that
+                            # are waiting for a permit without dispatching them.
+                            while (
+                                not permit_acquired
+                                and not draining.is_set()
+                                and self.request_phase.is_set()
+                                and not self.cancel_signal.is_set()
+                            ):
+                                try:
+                                    await wait_for(semaphore.acquire(), timeout=timeout)
+                                    permit_acquired = True
+                                except (AsyncioTimeoutError, TimeoutError):
+                                    continue
+                            # The stage signals may change while acquire() is
+                            # pending, before the worker loop observes teardown.
+                            if (
+                                not permit_acquired
+                                or draining.is_set()
+                                or not self.request_phase.is_set()
+                                or self.cancel_signal.is_set()
+                            ):
+                                return
+
+                            # A parallel branch may have failed the session while
+                            # this request was waiting for request capacity.
+                            if hasattr(request_data, "skip_if_session_failed") and request_data.skip_if_session_failed(
+                                "post-permit check"
+                            ):
+                                return
+
+                            self.request_slots.add_in_flight(self.id, 1)
+                            inflight = True
+
+                            watch_first_token(first_token)
+                            await self.client.process_request(request_data, stage_id, request_time, lora_adapter)
+                        except CancelledError:
+                            pass
+                        except Exception as e:
+                            logger.error(f"[DEBUG] Exception in task: {type(e).__name__}: {e}", exc_info=True)
+                            raise
+                        finally:
+                            if inflight:
+                                self.request_slots.add_in_flight(self.id, -1)
+                            if streaming:
+                                self.request_slots.add_streaming(self.id, -1)
+                            try:
+                                request_data.on_request_finished()
+                            except Exception:
+                                logger.exception("[Worker %d] request finalization failed", self.id)
+                            if not inflight:
+                                # Retired without being sent: the session had already
+                                # failed, the stage was winding down, or the task was
+                                # cancelled while waiting for its scheduled time or its
+                                # predecessors. No lifecycle metric will exist for it, so
+                                # it is counted here, on every such path, so the finished
+                                # total the progress bar reads still reconciles against
+                                # the outcome counters the report is built from.
+                                with self.skipped_requests_counter.get_lock():
+                                    self.skipped_requests_counter.value += 1
+                            with self.finished_requests_counter.get_lock():
+                                self.finished_requests_counter.value += 1
+                            if permit_acquired:
+                                semaphore.release()
 
                     try:
-                        if not await _wait_until(request_time, draining):
-                            logger.debug(f"[Worker {self.id}] stage tearing down, dropping scheduled-ahead request")
-                            return
-
-                        # Wait for dependencies before dispatching (OTel trace replay)
-                        if hasattr(request_data, "wait_for_predecessors_and_substitute"):
-                            await request_data.wait_for_predecessors_and_substitute()
-
-                        # Check if request should be skipped (e.g., session failed in OTel replay)
-                        if hasattr(request_data, "skip_request") and request_data.skip_request:
-                            logger.debug(
-                                f"Skipping request - session failure detected: {getattr(request_data, 'event_id', 'unknown')}"
-                            )
-                            return  # Exit this task, finally block will clean up
-
-                        # Stage is winding down: in-flight requests may finish,
-                        # but nothing new is sent to the model server. This also
-                        # unwinds session-replay dependency chains quickly - a
-                        # successor woken by its predecessor exits here instead
-                        # of dispatching.
-                        if draining.is_set():
-                            logger.debug(f"[Worker {self.id}] stage tearing down, not dispatching new request")
-                            return
-
-                        # Dependency and schedule waits do not consume request
-                        # concurrency. Poll so stage teardown can stop tasks that
-                        # are waiting for a permit without dispatching them.
-                        while (
-                            not permit_acquired
-                            and not draining.is_set()
-                            and self.request_phase.is_set()
-                            and not self.cancel_signal.is_set()
-                        ):
-                            try:
-                                await wait_for(semaphore.acquire(), timeout=timeout)
-                                permit_acquired = True
-                            except (AsyncioTimeoutError, TimeoutError):
-                                continue
-                        # The stage signals may change while acquire() is
-                        # pending, before the worker loop observes teardown.
-                        if (
-                            not permit_acquired
-                            or draining.is_set()
-                            or not self.request_phase.is_set()
-                            or self.cancel_signal.is_set()
-                        ):
-                            return
-
-                        # A parallel branch may have failed the session while
-                        # this request was waiting for request capacity.
-                        if hasattr(request_data, "skip_if_session_failed") and request_data.skip_if_session_failed(
-                            "post-permit check"
-                        ):
-                            return
-
-                        self.request_slots.add_in_flight(self.id, 1)
-                        inflight = True
-
-                        watch_first_token(first_token)
-                        await self.client.process_request(request_data, stage_id, request_time, lora_adapter)
-                    except CancelledError:
-                        pass
+                        stage_id, request, request_time, lora_adapter, traffic_class_idx = item
+                        request_data = LazyLoadDataMixin.get_request(self.datagen, request)
+                        if traffic_class_idx is not None:
+                            request_data = _apply_traffic_class(request_data, self.traffic_classes[traffic_class_idx])
                     except Exception as e:
-                        logger.error(f"[DEBUG] Exception in task: {type(e).__name__}: {e}", exc_info=True)
-                        raise
-                    finally:
-                        if inflight:
-                            self.request_slots.add_in_flight(self.id, -1)
-                        if streaming:
-                            self.request_slots.add_streaming(self.id, -1)
-                        try:
-                            request_data.on_request_finished()
-                        except Exception:
-                            logger.exception("[Worker %d] request finalization failed", self.id)
-                        if not inflight:
-                            # Retired without being sent: the session had already
-                            # failed, the stage was winding down, or the task was
-                            # cancelled while waiting for its scheduled time or its
-                            # predecessors. No lifecycle metric will exist for it, so
-                            # it is counted here, on every such path, so the finished
-                            # total the progress bar reads still reconciles against
-                            # the outcome counters the report is built from.
-                            with self.skipped_requests_counter.get_lock():
-                                self.skipped_requests_counter.value += 1
+                        logger.error(f"[Worker {self.id}] Failed to get request: {e}", exc_info=True)
+                        with self.skipped_requests_counter.get_lock():
+                            self.skipped_requests_counter.value += 1
                         with self.finished_requests_counter.get_lock():
                             self.finished_requests_counter.value += 1
-                        if permit_acquired:
+                        if permit_preacquired:
                             semaphore.release()
+                        continue
 
-                try:
-                    stage_id, request, request_time, lora_adapter, traffic_class_idx = item
-                    request_data = LazyLoadDataMixin.get_request(self.datagen, request)
-                    if traffic_class_idx is not None:
-                        request_data = _apply_traffic_class(request_data, self.traffic_classes[traffic_class_idx])
-                except Exception as e:
-                    logger.error(f"[Worker {self.id}] Failed to get request: {e}", exc_info=True)
-                    with self.skipped_requests_counter.get_lock():
-                        self.skipped_requests_counter.value += 1
-                    with self.finished_requests_counter.get_lock():
-                        self.finished_requests_counter.value += 1
-                    if permit_preacquired:
-                        semaphore.release()
-                    continue
-
-                task = create_task(
-                    schedule_client(
-                        request_data,
-                        request_time,
-                        stage_id,
-                        semaphore,
-                        lora_adapter,
-                        permit_preacquired,
+                    task = create_task(
+                        schedule_client(
+                            request_data,
+                            request_time,
+                            stage_id,
+                            semaphore,
+                            lora_adapter,
+                            permit_preacquired,
+                        )
                     )
-                )
-                logging.debug(
-                    f"creating inference task with request data {request_data}", extra={"request_data": request_data}
-                )
-                tasks.append(task)
-                await sleep(0)
+                    logging.debug(
+                        f"creating inference task with request data {request_data}", extra={"request_data": request_data}
+                    )
+                    tasks.append(task)
+                    await sleep(0)
 
-            # Reset skip
-            self.skip = False
+                if self.cancel_signal.is_set() or not self.request_phase.is_set():
+                    await self._wind_down_stage(tasks, draining)
+                    tasks = []
+                    LocalUserSession.clear_instances()
+                    if self.stage_done_counter is not None and self.stage_boundary_seq is not None:
+                        # Assign the main-published boundary sequence rather than
+                        # incrementing: a worker that enters this block without
+                        # having served the stage (e.g. respawned between stages)
+                        # then converges on the current boundary instead of
+                        # running permanently ahead of the rendezvous.
+                        with self.stage_done_counter.get_lock():
+                            self.stage_done_counter.value = _counter_value_nolock(self.stage_boundary_seq)
+                        logger.debug(f"[Worker {self.id}] waiting for next phase")
+                        # Hold until the next stage is running, or until a newer
+                        # boundary is published. The latter covers a stage that
+                        # started and finished entirely between two samples of
+                        # these events (e.g. zero requests, or a circuit breaker
+                        # opening immediately): the worker then re-enters the
+                        # boundary block and acknowledges the new sequence instead
+                        # of waiting out a signal edge it never observed.
+                        while not self.stop_signal.is_set():
+                            if self.request_phase.is_set() and not self.cancel_signal.is_set():
+                                break
+                            if _counter_value_nolock(self.stage_boundary_seq) > _counter_value_nolock(self.stage_done_counter):
+                                break
+                            self.request_phase.wait(timeout=0.05)
+                    else:
+                        while self.cancel_signal.is_set() and not self.stop_signal.is_set():
+                            await sleep(0.05)
+                        logger.debug(f"[Worker {self.id}] waiting for next phase")
+                        while not self.request_phase.is_set() and not self.stop_signal.is_set():
+                            self.request_phase.wait(timeout=0.5)
 
-            if self.cancel_signal.is_set() or not self.request_phase.is_set():
-                await self._wind_down_stage(tasks, draining)
-                tasks = []
-                LocalUserSession.clear_instances()
-                if self.stage_done_counter is not None and self.stage_boundary_seq is not None:
-                    # Assign the main-published boundary sequence rather than
-                    # incrementing: a worker that enters this block without
-                    # having served the stage (e.g. respawned between stages)
-                    # then converges on the current boundary instead of
-                    # running permanently ahead of the rendezvous.
-                    with self.stage_done_counter.get_lock():
-                        self.stage_done_counter.value = _counter_value_nolock(self.stage_boundary_seq)
-                    logger.debug(f"[Worker {self.id}] waiting for next phase")
-                    # Hold until the next stage is running, or until a newer
-                    # boundary is published. The latter covers a stage that
-                    # started and finished entirely between two samples of
-                    # these events (e.g. zero requests, or a circuit breaker
-                    # opening immediately): the worker then re-enters the
-                    # boundary block and acknowledges the new sequence instead
-                    # of waiting out a signal edge it never observed.
-                    while not self.stop_signal.is_set():
-                        if self.request_phase.is_set() and not self.cancel_signal.is_set():
-                            break
-                        if _counter_value_nolock(self.stage_boundary_seq) > _counter_value_nolock(self.stage_done_counter):
-                            break
-                        self.request_phase.wait(timeout=0.05)
-                else:
-                    while self.cancel_signal.is_set() and not self.stop_signal.is_set():
-                        await sleep(0.05)
-                    logger.debug(f"[Worker {self.id}] waiting for next phase")
-                    while not self.request_phase.is_set() and not self.stop_signal.is_set():
-                        self.request_phase.wait(timeout=0.5)
-
+        finally:
+            if follower is not None:
+                follower.cancel()
+                with suppress(CancelledError):
+                    await follower
         logger.debug(f"[Worker {self.id}] stopped")
+
+    async def _follow_shared_limit(self, limit: _ConcurrencyLimit) -> None:
+        """Keep ``limit`` equal to the shared value the main process writes.
+
+        Read without the lock: it is a single int written only by the main
+        process, and a worker killed while polling must not strand the lock
+        the main process takes to write it.
+        """
+        assert self.shared_max_concurrency is not None
+        while not self.stop_signal.is_set():
+            new_limit = _counter_value_nolock(self.shared_max_concurrency)
+            if new_limit != limit.limit:
+                logger.debug(f"[Worker {self.id}] concurrency limit {limit.limit} -> {new_limit}")
+                limit.set_limit(new_limit)
+            await sleep(_ConcurrencyLimit.POLL_INTERVAL)
 
     async def _wind_down_stage(self, tasks: List["Task[None]"], draining: Event) -> None:
         """Bounded end-of-stage wind-down; always returns.
@@ -1111,9 +1175,11 @@ class LoadGenerator:
                 active = min(active, pinned)
         return max(1, active)
 
-    def _set_worker_concurrency(self, concurrency_level: int) -> None:
+    def _set_worker_concurrency(self, concurrency_level: int, max_workers: Optional[int] = None) -> None:
         """Determines the per worker concurrency, handling cases where concurrency_level % num_workers != 0."""
         active_workers = self._active_worker_count(concurrency_level)
+        if max_workers is not None:
+            active_workers = min(active_workers, max_workers)
         # Calculate new concurrency for worker (concurrency_level will always be > 0)
         new_concurrency = concurrency_level // active_workers
         # Calculate index cutoff for workers with +1 concurrency
@@ -1932,7 +1998,7 @@ class LoadGenerator:
         request_phase: SyncEvent,
         cancel_signal: Optional[SyncEvent] = None,
         timeout: Optional[float] = None,
-        concurrency_level: Optional[int] = None,
+        concurrency: Optional[ConcurrencySchedule] = None,
         progress_ctx: Optional[ProgressBars] = None,
         report_stage: bool = True,
         stop_monitor: Optional[StopConditionMonitor] = None,
@@ -1995,12 +2061,14 @@ class LoadGenerator:
             data_generator = self.datagen.get_data()
         else:
             raise TypeError("run_stage requires DataGenerator, use run_session_stage for SessionGenerator")
-        # Same count _set_worker_concurrency split the level over, so pinned
-        # requests only ever land on workers that hold a share of it.
-        active_workers = self._active_worker_count(concurrency_level)
-
+        active_workers = self._routable_workers(concurrency)
+        follower = (
+            create_task(self._follow_concurrency_schedule(concurrency, start_time))
+            if concurrency is not None and not concurrency.is_constant
+            else None
+        )
         # A concurrent stage sends as slots free up, so it has no schedule to fall behind.
-        schedule: Optional[List[float]] = [] if concurrency_level is None else None
+        schedule: Optional[List[float]] = [] if concurrency is None else None
         if schedule is not None:
             self._stage_schedule = (schedule, finished_requests_counter)
 
@@ -2028,7 +2096,6 @@ class LoadGenerator:
             # Wait until all requests are finished processing
             if progress_ctx:
                 stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
-
             while finished_requests_counter.value < num_requests or (
                 idle_until is not None and time.perf_counter() < idle_until
             ):
@@ -2067,6 +2134,10 @@ class LoadGenerator:
             # Whatever is still unsent is dropped at teardown, not sent late.
             self._stage_schedule = None
             self._stop_monitor = None
+            if follower is not None:
+                follower.cancel()
+                with suppress(CancelledError):
+                    await follower
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
@@ -2091,7 +2162,8 @@ class LoadGenerator:
             start_time=start_time_epoch,
             end_time=end_time_epoch,
             status=stage_status,
-            concurrency_level=concurrency_level,
+            concurrency_level=concurrency.peak if concurrency is not None else None,
+            concurrency_expression=None if concurrency is None or concurrency.is_constant else str(concurrency.raw),
             max_stage_duration=timeout,
             teardown_duration=teardown_duration,
             dropped_requests=teardown.dropped_requests,
@@ -2101,6 +2173,39 @@ class LoadGenerator:
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
             self._stage_ended(stage_context)
+
+    def _routable_workers(self, concurrency: Optional[ConcurrencySchedule]) -> int:
+        """How many workers preferred-worker requests are spread over.
+
+        The same count _set_worker_concurrency splits a level over, so pinned
+        requests only land on workers that keep at least one permit throughout
+        the stage. Taken at min_level: routing across more workers than
+        min_level would park a worker holding pinned queued requests at limit 0
+        when concurrency drops, deadlocking the stage.
+        """
+        return self._active_worker_count(concurrency.min_level if concurrency is not None else None)
+
+    async def _follow_concurrency_schedule(self, concurrency: ConcurrencySchedule, start_time: float) -> None:
+        """Move the workers' limits at each time the stage's concurrency level changes.
+
+        ``start_time`` is the stage's ``t = 0`` on the ``perf_counter`` clock.
+        The level only changes at exact times, so this sleeps until the next one
+        instead of polling. After a late wake-up it applies the level in effect
+        now, skipping any it overslept.
+        """
+        pinned_workers = self._routable_workers(concurrency) if self.datagen.is_preferred_worker_requested() else None
+        t = 0.0
+        while True:
+            change = concurrency.next_change_after(t)
+            if change is None:
+                return
+            delay = start_time + change - time.perf_counter()
+            if delay > 0:
+                await sleep(delay)
+            t = max(change, time.perf_counter() - start_time)
+            level = concurrency.level_at(t)
+            logger.debug(f"Stage concurrency -> {level} at t={t:.3f}s")
+            self._set_worker_concurrency(level, max_workers=pinned_workers)
 
     async def preprocess(
         self,
@@ -2362,13 +2467,16 @@ class LoadGenerator:
                     )
                 # Update worker concurrency for concurrent load type
                 elif self.load_type == LoadType.CONCURRENT and isinstance(stage, ConcurrentLoadStage):
-                    logger.debug(f"Setting worker concurrency to {stage.concurrency_level} for stage {stage_id}")
-                    self._set_worker_concurrency(stage.concurrency_level)
+                    concurrency = stage.concurrency_schedule
+                    pinned_workers = (
+                        self._routable_workers(concurrency) if self.datagen.is_preferred_worker_requested() else None
+                    )
+                    logger.debug(f"Setting worker concurrency to {concurrency.initial} for stage {stage_id}")
+                    self._set_worker_concurrency(concurrency.initial, max_workers=pinned_workers)
 
                     # Use the dynamically set rate/duration from main.py
                     rate = getattr(stage, "rate", stage.num_requests)
                     duration = getattr(stage, "duration", 1)
-                    concurrency_level = stage.concurrency_level
                     await self._run_reported_stage(
                         stage_id,
                         self.run_stage(
@@ -2380,13 +2488,12 @@ class LoadGenerator:
                             skipped_requests_counter,
                             request_phase,
                             cancel_signal,
-                            concurrency_level=concurrency_level,
+                            concurrency=concurrency,
                             progress_ctx=progress,
                         ),
                     )
                 elif self.load_type != LoadType.CONCURRENT and isinstance(stage, StandardLoadStage):
                     duration = stage.effective_duration
-                    concurrency_level = None
                     await self._run_reported_stage(
                         stage_id,
                         self.run_stage(
@@ -2398,7 +2505,6 @@ class LoadGenerator:
                             skipped_requests_counter,
                             request_phase,
                             cancel_signal,
-                            concurrency_level=concurrency_level,
                             progress_ctx=progress,
                             stop_monitor=self._stop_monitor_for(stage_id, stage),
                         ),

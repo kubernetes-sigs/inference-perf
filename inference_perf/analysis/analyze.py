@@ -272,6 +272,12 @@ def analyze_reports(
                 with open(stage_file, "r") as f:
                     report_data = json.load(f)
 
+                # Skip stages with time-varying concurrency expressions: they do not
+                # have a single steady-state concurrency or QPS operating point to plot.
+                if report_data.get("load_summary", {}).get("concurrency_expression") is not None:
+                    logger.info(f"Skipping time-varying concurrency stage {stage_file.name} in steady-state charts.")
+                    continue
+
                 # Get concurrency
                 concurrency = report_data.get("load_summary", {}).get("concurrency", None)
 

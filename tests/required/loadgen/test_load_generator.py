@@ -24,6 +24,7 @@ from typing import Any, Iterator, Optional
 
 from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData
 from inference_perf.config import LoadConfig, LoadType, TraceConfig, TraceFormat, StandardLoadStage
+from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
 from inference_perf.client.modelserver import ModelServerClient
 from inference_perf.apis import InferenceAPIData
 from inference_perf.apis.base import ErrorResponseInfo, InferenceInfo, RequestLifecycleMetric
@@ -169,6 +170,27 @@ class TestLoadGeneratorConcurrency(unittest.TestCase):
         self.assertEqual(self.load_generator.workers[1].shared_max_concurrency.value, 1)  # type: ignore[union-attr]
         self.assertEqual(self.load_generator.workers[2].shared_max_concurrency.value, 1)  # type: ignore[union-attr]
         self.assertEqual(self.load_generator.workers[3].shared_max_concurrency.value, 0)  # type: ignore[union-attr]
+
+        # max_workers=1 keeps all 4 permits on worker 0 so workers 1..3 get 0.
+        self.load_generator._set_worker_concurrency(4, max_workers=1)
+        w0 = self.load_generator.workers[0].shared_max_concurrency
+        w1 = self.load_generator.workers[1].shared_max_concurrency
+        assert w0 is not None and w1 is not None
+        self.assertEqual(w0.value, 4)
+        self.assertEqual(w1.value, 0)
+
+    # 4 workers. Preferred-worker requests are spread over the workers guaranteed
+    # to hold at least 1 permit throughout the stage (min_level): all 4 with no
+    # level, 3 at fixed level 3, 1 for a ramp starting at 1, 2 for a schedule
+    # spanning [2, 8], and capped by preferred_worker_count when smaller.
+    def test_routable_workers_counts_the_min_level(self) -> None:
+        self.assertEqual(self.load_generator._routable_workers(None), 4)
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule(3)), 3)
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule("floor(Min(1 + t, 8))")), 1)
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule("Piecewise((2, t < 5), (8, True))")), 2)
+        self.mock_datagen.is_preferred_worker_requested.return_value = True
+        self.mock_datagen.preferred_worker_count.return_value = 2
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule("Piecewise((4, t < 5), (8, True))")), 2)
 
 
 class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
