@@ -198,7 +198,6 @@ async def _run_stage(
     request_queue = MagicMock()
     # Real shared counters: run_session_stage takes their locks.
     finished = mp.Value("i", 0)
-    active = mp.Value("i", 0)
     request_phase = mp.Event()
 
     # `sleep` patched so the dispatch loop spins instead of yielding for real time; the
@@ -208,7 +207,6 @@ async def _run_stage(
             stage_id,
             stage,
             request_queue,
-            active,
             finished,
             request_phase,
             cancel_signal=None,

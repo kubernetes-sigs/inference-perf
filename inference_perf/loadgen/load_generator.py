@@ -182,6 +182,47 @@ def _counter_value_nolock(counter: "Synchronized[int]") -> int:
     return int(cast("ctypes.c_int", counter.get_obj()).value)
 
 
+# Ints between the starts of two workers' slots, so each worker writes its own 64-byte cache line.
+_SLOT_STRIDE = 16
+
+
+class RequestSlots:
+    """Each worker's count of requests in flight and of those that have received their first token.
+
+    A worker writes only its own slot, from its single-threaded event loop, so the counts need no lock.
+    A cross-process lock here could be left taken for good by a worker killed while holding it.
+    Readers sum the slots, so a worker killed mid-request stops counting once its slot is cleared.
+    """
+
+    def __init__(self, num_workers: int) -> None:
+        self.num_workers = num_workers
+        self._counts = MP_CONTEXT.RawArray(ctypes.c_int, num_workers * _SLOT_STRIDE)
+        # Calls to clear(), which only the parent makes and reads, so a plain int is enough.
+        # The sweep sampler uses it to tell a cleared slot from requests finishing.
+        self.clears = 0
+
+    def add_in_flight(self, worker_id: int, delta: int) -> None:
+        self._counts[worker_id * _SLOT_STRIDE] += delta
+
+    def add_streaming(self, worker_id: int, delta: int) -> None:
+        self._counts[worker_id * _SLOT_STRIDE + 1] += delta
+
+    def in_flight(self) -> int:
+        return sum(int(self._counts[worker_id * _SLOT_STRIDE]) for worker_id in range(self.num_workers))
+
+    def streaming(self) -> int:
+        return sum(int(self._counts[worker_id * _SLOT_STRIDE + 1]) for worker_id in range(self.num_workers))
+
+    def clear(self, worker_id: int) -> None:
+        """Drop a dead worker's counts, which its unfinished requests never gave back.
+
+        Only the parent calls this, after the worker died or was SIGKILLed, so no write to the slot can follow.
+        """
+        self._counts[worker_id * _SLOT_STRIDE] = 0
+        self._counts[worker_id * _SLOT_STRIDE + 1] = 0
+        self.clears += 1
+
+
 async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> bool:
     """Wait until time.perf_counter() reaches deadline.
 
@@ -373,7 +414,7 @@ class Worker(PreloadedForkServerProcess):
         cancel_signal: SyncEvent,
         request_phase: SyncEvent,
         finished_requests_counter: "Synchronized[int]",
-        active_requests_counter: "Synchronized[int]",
+        request_slots: RequestSlots,
         skipped_requests_counter: "Synchronized[int]",
         shared_max_concurrency: Optional["Synchronized[int]"],
         base_seed: int,
@@ -383,13 +424,9 @@ class Worker(PreloadedForkServerProcess):
         teardown_grace_seconds: float = 120.0,
         crash_queue: Optional["mp.SimpleQueue[WorkerCrash]"] = None,
         ready_event: Optional[SyncEvent] = None,
-        streaming_requests_counter: Optional["Synchronized[int]"] = None,
         traffic_classes: Sequence[TrafficClass] = (),
     ):
         super().__init__(daemon=True)  # kill worker process if main process exit unexpected
-        # Requests in flight that have received their first token, shared like
-        # active_requests_counter. None leaves the phase untracked.
-        self.streaming_requests_counter = streaming_requests_counter
         self.traffic_classes: Tuple[TrafficClass, ...] = tuple(traffic_classes)
         self.id = id
         self.client = client
@@ -400,7 +437,7 @@ class Worker(PreloadedForkServerProcess):
         self.cancel_signal = cancel_signal
         self.request_phase = request_phase
         self.finished_requests_counter = finished_requests_counter
-        self.active_requests_counter = active_requests_counter
+        self.request_slots = request_slots
         self.skipped_requests_counter = skipped_requests_counter
         self.shared_max_concurrency = shared_max_concurrency
         self.skip = False
@@ -513,10 +550,9 @@ class Worker(PreloadedForkServerProcess):
 
                     def first_token() -> None:
                         nonlocal streaming
-                        if streaming or self.streaming_requests_counter is None:
+                        if streaming:
                             return
-                        with self.streaming_requests_counter.get_lock():
-                            self.streaming_requests_counter.value += 1
+                        self.request_slots.add_streaming(self.id, 1)
                         streaming = True
 
                     try:
@@ -575,9 +611,8 @@ class Worker(PreloadedForkServerProcess):
                         ):
                             return
 
-                        with self.active_requests_counter.get_lock():
-                            self.active_requests_counter.value += 1
-                            inflight = True
+                        self.request_slots.add_in_flight(self.id, 1)
+                        inflight = True
 
                         watch_first_token(first_token)
                         await self.client.process_request(request_data, stage_id, request_time, lora_adapter)
@@ -587,12 +622,10 @@ class Worker(PreloadedForkServerProcess):
                         logger.error(f"[DEBUG] Exception in task: {type(e).__name__}: {e}", exc_info=True)
                         raise
                     finally:
-                        with self.active_requests_counter.get_lock():
-                            if inflight:
-                                self.active_requests_counter.value -= 1
-                        if streaming and self.streaming_requests_counter is not None:
-                            with self.streaming_requests_counter.get_lock():
-                                self.streaming_requests_counter.value -= 1
+                        if inflight:
+                            self.request_slots.add_in_flight(self.id, -1)
+                        if streaming:
+                            self.request_slots.add_streaming(self.id, -1)
                         try:
                             request_data.on_request_finished()
                         except Exception:
@@ -784,7 +817,7 @@ class Worker(PreloadedForkServerProcess):
     def _report_crash(self, exc: BaseException) -> None:
         """Log the failure locally and hand a structured copy to the parent before exiting."""
         try:
-            in_flight = int(self.active_requests_counter.value)
+            in_flight = self.request_slots.in_flight()
         except (AttributeError, OSError, ValueError):
             in_flight = -1
         record = WorkerCrash(
@@ -838,12 +871,10 @@ class LoadGenerator:
         # The registry the progress bars read. Without one the run is silent
         # rather than showing bars built from some second set of counters.
         self.metrics_registry = metrics_registry
-        # Requests sent and not yet finished. Multiprocess runs read the shared
-        # counter the workers maintain; the in-process run() path counts locally.
-        self._active_requests_counter: Optional["Synchronized[int]"] = None
+        # Requests sent and not yet finished, and of those the ones that have received their first token.
+        # Multiprocess runs sum the slots the workers maintain; the in-process run() path counts locally.
+        self._request_slots: Optional[RequestSlots] = None
         self._local_in_flight = 0
-        # Of those, the ones that have received their first token.
-        self._streaming_requests_counter: Optional["Synchronized[int]"] = None
         self._local_streaming = 0
         # The running rate stage's scheduled send times, in order, and its finished counter:
         # what queued is derived from. None between stages and for stages with no send schedule.
@@ -929,8 +960,8 @@ class LoadGenerator:
 
     def in_flight_requests(self) -> int:
         """Requests sent to the server and not yet finished, sampled live."""
-        if self._active_requests_counter is not None:
-            return int(self._active_requests_counter.value)
+        if self._request_slots is not None:
+            return self._request_slots.in_flight()
         return self._local_in_flight
 
     def requests_by_phase(self) -> Dict[str, int]:
@@ -943,8 +974,8 @@ class LoadGenerator:
         behind: concurrent and session stages, and the in-process path.
         """
         in_flight = self.in_flight_requests()
-        if self._streaming_requests_counter is not None:
-            streaming = int(self._streaming_requests_counter.value)
+        if self._request_slots is not None:
+            streaming = self._request_slots.streaming()
         else:
             streaming = self._local_streaming
         # the two counters are read one after the other, so clamp rather than report a negative phase
@@ -1133,7 +1164,6 @@ class LoadGenerator:
         stage_id: int,
         stage: TraceSessionReplayLoadStage,
         request_queue: RequestQueue[RequestQueueData],
-        active_requests_counter: "Synchronized[int]",
         finished_requests_counter: "Synchronized[int]",
         request_phase: SyncEvent,
         cancel_signal: Optional[SyncEvent] = None,
@@ -1865,6 +1895,8 @@ class LoadGenerator:
         dispatching again.
         """
         stage_done_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", self._expected_stage_done)
+        # The replacement takes over the dead worker's slot, which still counts the requests the dead worker never finished.
+        dead.request_slots.clear(dead.id)
         return Worker(
             dead.id,
             dead.client,
@@ -1875,7 +1907,7 @@ class LoadGenerator:
             dead.cancel_signal,
             dead.request_phase,
             dead.finished_requests_counter,
-            dead.active_requests_counter,
+            dead.request_slots,
             dead.skipped_requests_counter,
             dead.shared_max_concurrency,
             dead.base_seed,
@@ -1885,7 +1917,6 @@ class LoadGenerator:
             teardown_grace_seconds=dead.teardown_grace_seconds,
             crash_queue=dead.crash_queue,
             ready_event=MP_CONTEXT.Event(),
-            streaming_requests_counter=dead.streaming_requests_counter,
             traffic_classes=dead.traffic_classes,
         )
 
@@ -1895,7 +1926,6 @@ class LoadGenerator:
         rate: Union[float, RateSchedule],
         duration: float,
         request_queue: RequestQueue[RequestQueueData],
-        active_requests_counter: "Synchronized[int]",
         finished_requests_counter: "Synchronized[int]",
         skipped_requests_counter: "Synchronized[int]",
         request_phase: SyncEvent,
@@ -2075,7 +2105,7 @@ class LoadGenerator:
         self,
         client: ModelServerClient,
         request_queue: RequestQueue[RequestQueueData],
-        active_requests_counter: "Synchronized[int]",
+        request_slots: RequestSlots,
         finished_requests_counter: "Synchronized[int]",
         skipped_requests_counter: "Synchronized[int]",
         request_phase: SyncEvent,
@@ -2090,15 +2120,18 @@ class LoadGenerator:
         sampled burn down rates.
         """
         logger.info("Running preprocessing stage")
-        results: List[Tuple[float, int]] = []
+        results: List[Tuple[float, int, int]] = []
 
         if self.sweep_config is None:
             raise Exception("sweep_config cannot be none")
 
         # Aggregator collects timestamped value of active_requests throughout the preprocessing
+        # Each sample also records how many times a dead worker's slot has been cleared.
+        # A clear lowers the count with no request finishing, so the interval spanning one is left out of the rates.
+        # clear() runs on this event loop, so it cannot fall between the two reads.
         async def aggregator() -> None:
             while True:
-                results.append((time.perf_counter(), active_requests_counter.value))
+                results.append((time.perf_counter(), request_slots.in_flight(), request_slots.clears))
                 await sleep(0.5)
 
         aggregator_task = create_task(aggregator())
@@ -2113,7 +2146,6 @@ class LoadGenerator:
             rate,
             duration,
             request_queue,
-            active_requests_counter,
             finished_requests_counter,
             skipped_requests_counter,
             request_phase,
@@ -2129,14 +2161,18 @@ class LoadGenerator:
             pass
 
         # Ensure that we don't calculate saturation based on the post-timeout drain
-        results = [(timestamp, requests) for timestamp, requests in results if timestamp < start_time + timeout]
+        results = [
+            (timestamp, requests, clears) for timestamp, requests, clears in results if timestamp < start_time + timeout
+        ]
         # Calculate the sampled QPS by interval between the samples
         rates = [
             abs((current_requests - previous_requests) / (current_timestamp - previous_timestamp))
-            for (current_timestamp, current_requests), (previous_timestamp, previous_requests) in zip(
-                results[1:], results[:-1], strict=True
-            )
-            if current_requests - previous_requests < 0
+            for (current_timestamp, current_requests, current_clears), (
+                previous_timestamp,
+                previous_requests,
+                previous_clears,
+            ) in zip(results[1:], results[:-1], strict=True)
+            if current_requests - previous_requests < 0 and current_clears == previous_clears
         ]
 
         if len(rates) <= 1:
@@ -2205,11 +2241,9 @@ class LoadGenerator:
             self.num_workers if self.datagen.is_preferred_worker_requested() else 1
         )
         finished_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
-        active_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
         skipped_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
-        self._active_requests_counter = active_requests_counter
-        streaming_requests_counter: "Synchronized[int]" = MP_CONTEXT.Value("i", 0)
-        self._streaming_requests_counter = streaming_requests_counter
+        request_slots = RequestSlots(self.num_workers)
+        self._request_slots = request_slots
         request_phase: SyncEvent = MP_CONTEXT.Event()
         stop_signal: SyncEvent = MP_CONTEXT.Event()
         cancel_signal: SyncEvent = MP_CONTEXT.Event()
@@ -2251,7 +2285,7 @@ class LoadGenerator:
                     cancel_signal,
                     request_phase,
                     finished_requests_counter,
-                    active_requests_counter,
+                    request_slots,
                     skipped_requests_counter,
                     shared_max_concurrency,
                     self.base_seed,
@@ -2261,7 +2295,6 @@ class LoadGenerator:
                     teardown_grace_seconds=self.teardown_grace_seconds,
                     crash_queue=self.worker_crash_queue,
                     ready_event=MP_CONTEXT.Event(),
-                    streaming_requests_counter=streaming_requests_counter,
                     traffic_classes=self.traffic_classes,
                 )
             )
@@ -2277,7 +2310,7 @@ class LoadGenerator:
                 await self.preprocess(
                     client,
                     request_queue,
-                    active_requests_counter,
+                    request_slots,
                     finished_requests_counter,
                     skipped_requests_counter,
                     request_phase,
@@ -2320,7 +2353,6 @@ class LoadGenerator:
                             stage_id,
                             stage,
                             request_queue,
-                            active_requests_counter,
                             finished_requests_counter,
                             request_phase,
                             cancel_signal,
@@ -2343,7 +2375,6 @@ class LoadGenerator:
                             rate,
                             duration,
                             request_queue,
-                            active_requests_counter,
                             finished_requests_counter,
                             skipped_requests_counter,
                             request_phase,
@@ -2362,7 +2393,6 @@ class LoadGenerator:
                             stage.rate_schedule,
                             duration,
                             request_queue,
-                            active_requests_counter,
                             finished_requests_counter,
                             skipped_requests_counter,
                             request_phase,

@@ -639,7 +639,6 @@ async def test_run_session_stage_dispatches_traffic_class_indices() -> None:
             stage,
             mock_queue,
             mp.Value("i", 0),
-            mp.Value("i", 0),
             mp.Event(),
             mp.Event(),
         )
