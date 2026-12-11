@@ -14,11 +14,13 @@
 import argparse
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from inference_perf import main
 from inference_perf.config import Config
+from inference_perf.utils import ReportFile
 from inference_perf.utils.cli_parser import add_global_args, add_pydantic_args
 
 
@@ -321,3 +323,26 @@ def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path)
     assert cfg_num.data.multimodal is not None and cfg_num.data.multimodal.image is not None
     assert cfg_num.data.multimodal.image.insertion_point == "0.5"
     assert sample_insertion_point(cfg_num.data.multimodal.image.insertion_point, np.random.default_rng(0)) == 0.5
+
+
+# A run that reports stage 0's requests, its sessions and its batches prints one stage block, with the request report:
+# a harness that reads the block between "=== START_STAGE_0 ===" and "=== END_STAGE_0 ===" finds the report it knows.
+def test_main_cli_prints_the_request_report_of_a_stage(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], quiet_main: None
+) -> None:
+    names = ["stage_0_lifecycle_metrics", "stage_0_session_lifecycle_metrics", "stage_0_batch_lifecycle_metrics"]
+    runner = Mock()
+    runner.generate_reports.return_value = [ReportFile(name=name, contents={"report": name}) for name in names]
+    monkeypatch.setattr(main, "InferencePerfRunner", Mock(return_value=runner))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["inference-perf", "--server.type", "mock", "--server.base_url", "http://localhost:8000", "--data.type", "mock"]
+        + ["--load.num_workers", "0", "--load.stages", '[{"rate": 1, "duration": 1}]'],
+    )
+
+    main.main_cli()
+
+    stdout = capsys.readouterr().out
+    assert stdout.count("=== START_STAGE_0 ===") == 1
+    assert '=== START_STAGE_0 ===\n{\n  "report": "stage_0_lifecycle_metrics"\n}\n=== END_STAGE_0 ===' in stdout

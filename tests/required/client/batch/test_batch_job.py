@@ -24,14 +24,15 @@ from fake_batch_server import FakeBatchServer, Upload
 
 from inference_perf.apis import ErrorResponseInfo
 from inference_perf.client.batch.client import BatchAPIError, BatchClient
-from inference_perf.client.batch.job import (
+from inference_perf.client.batch.job import run_batch_job
+from inference_perf.client.batch.jsonl import BatchInput
+from inference_perf.client.batch.models import (
+    Batch,
     BatchJobRecord,
     BatchJobResult,
+    BatchLineFailure,
     batch_job_status,
-    run_batch_job,
 )
-from inference_perf.client.batch.jsonl import BatchInput
-from inference_perf.client.batch.models import Batch
 
 HEADERS = {"Authorization": "Bearer test-key"}
 # Four completion lines, s0-b0-0 to s0-b0-3, for the job to upload.
@@ -235,31 +236,71 @@ async def test_an_answer_without_token_counts_is_counted(body: Optional[dict[str
     assert (result.input_tokens, result.output_tokens, result.succeeded_without_usage) == (0, 0, 1)
 
 
-# The four lines fail with a 400 and a body, a 500 without one, the error code batch_expired, and an error that says
-# nothing. Each keeps its kind and message, in the input's order: an HTTP failure its status and its body as JSON, and
-# the others their code, or "unknown" without one.
-async def test_each_failed_line_keeps_why_it_failed() -> None:
+# A count that cannot be right, -1 as some servers send for one they do not know or a JSON true, makes the whole usage
+# unknown, even when the other count is a good 5: the line adds no tokens and counts as one without usage.
+@pytest.mark.parametrize("good, bad", [("prompt_tokens", "completion_tokens"), ("completion_tokens", "prompt_tokens")])
+@pytest.mark.parametrize("count", [-1, True])
+async def test_a_token_count_that_cannot_be_right_is_left_out(good: str, bad: str, count: int) -> None:
+    result = await _completed_job(_answer("s0-b0-0", {"status_code": 200, "body": {"usage": {good: 5, bad: count}}}))
+
+    assert (result.input_tokens, result.output_tokens, result.succeeded_without_usage) == (0, 0, 1)
+
+
+# Two lines fail with a 400 whose bodies differ only in a request id, one with the error code batch_expired, and one
+# with an error that says nothing. They failed for three reasons, kept in the input's order with their lines counted.
+async def test_failed_lines_are_counted_by_reason() -> None:
     result = await _completed_job(
-        _answer("s0-b0-0", {"status_code": 400, "body": {"error": {"message": "prompt too long"}}})
-        + _answer("s0-b0-1", {"status_code": 500})
-        + _answer("s0-b0-2", None, {"code": "batch_expired", "message": "window passed"})
+        _answer("s0-b0-0", {"status_code": 400, "body": {"id": "r1", "error": {"message": "prompt too long"}}})
+        + _answer("s0-b0-1", None, {"code": "batch_expired", "message": "window passed"})
+        + _answer("s0-b0-2", {"status_code": 400, "body": {"id": "r2", "error": {"message": "prompt too long"}}})
         + _answer("s0-b0-3", None, {})
     )
 
     assert result.failed == 4
     assert result.failures == [
-        ErrorResponseInfo(error_type="HTTP Error 400", error_msg='{"error": {"message": "prompt too long"}}'),
-        ErrorResponseInfo(error_type="HTTP Error 500", error_msg=""),
-        ErrorResponseInfo(error_type="batch_expired", error_msg="window passed"),
-        ErrorResponseInfo(error_type="unknown", error_msg=""),
+        BatchLineFailure(error_type="HTTP Error 400", error_msg="prompt too long", count=2),
+        BatchLineFailure(error_type="batch_expired", error_msg="window passed", count=1),
+        BatchLineFailure(error_type="unknown", error_msg="", count=1),
     ]
+
+
+# Three lines fail with a 503 "busy", a 503 "draining" and a 429 "busy". No two share both status and message, so
+# each is a reason of its own.
+async def test_failures_that_differ_in_status_or_message_are_apart() -> None:
+    result = await _completed_job(
+        _answer("s0-b0-0", {"status_code": 503, "body": {"error": {"message": "busy"}}})
+        + _answer("s0-b0-1", {"status_code": 503, "body": {"error": {"message": "draining"}}})
+        + _answer("s0-b0-2", {"status_code": 429, "body": {"error": {"message": "busy"}}})
+    )
+
+    assert [(failure.error_type, failure.error_msg, failure.count) for failure in result.failures] == [
+        ("HTTP Error 503", "busy", 1),
+        ("HTTP Error 503", "draining", 1),
+        ("HTTP Error 429", "busy", 1),
+    ]
+
+
+# The message of a line that failed with a status is the one in its body; without one, the body as JSON, and without a
+# body, nothing.
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ({"error": {"message": "prompt too long"}}, "prompt too long"),
+        ({"detail": "no such route"}, '{"detail": "no such route"}'),
+        (None, ""),
+    ],
+)
+async def test_the_message_of_a_failed_line(body: Optional[dict[str, object]], message: str) -> None:
+    result = await _completed_job(_answer("s0-b0-0", {"status_code": 400, "body": body}))
+
+    assert result.failures == [BatchLineFailure(error_type="HTTP Error 400", error_msg=message, count=1)]
 
 
 # A line that comes back with neither a response nor an error failed for a reason that is not known.
 async def test_a_line_with_no_response_and_no_error_failed() -> None:
     result = await _completed_job(_answer("s0-b0-0", None))
 
-    assert result.failures == [ErrorResponseInfo(error_type="unknown", error_msg="")]
+    assert result.failures == [BatchLineFailure(error_type="unknown", error_msg="", count=1)]
 
 
 # The result of a job of one line whose batch was last seen in `status`, or that created no batch when it is None.

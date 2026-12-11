@@ -24,8 +24,9 @@ from inference_perf.apis import ErrorResponseInfo, InferenceAPIData, RequestLife
 from inference_perf.apis.request_phase import watch_first_token
 from inference_perf.apis.user_session import LocalUserSession
 from inference_perf.client.batch.client import END_STATES, BatchClient
-from inference_perf.client.batch.job import BatchJobRecord, batch_job_status, run_batch_job
+from inference_perf.client.batch.job import run_batch_job
 from inference_perf.client.batch.jsonl import BatchInput, build_batch_input
+from inference_perf.client.batch.models import BatchJobRecord, batch_job_status
 from inference_perf.client.modelserver import ModelServerClient
 from inference_perf.client.modelserver.openai_client import (
     _update_headers_case_insensitive,
@@ -2712,9 +2713,9 @@ class LoadGenerator:
         # Whatever ends one job, such as a refused call, a dropped connection, a timeout or a reply that is not
         # what the API documents, fails that job only: the stage's other batches go on, and so does the run.
         except Exception as e:
-            # Not its repr: an aiohttp error's holds the request's headers, API key included.
+            # Not its repr, which the reports must not hold: an aiohttp error's has the request's headers, API key included.
             record.error = ErrorResponseInfo(error_type=type(e).__name__, error_msg=str(e))
-            logger.error("Stage %d batch %d failed: %s: %s", stage_id, job_index, type(e).__name__, e)
+            logger.error("Stage %d batch %d failed: %r", stage_id, job_index, e)
             return record
         record.result = result
         batch = result.batch

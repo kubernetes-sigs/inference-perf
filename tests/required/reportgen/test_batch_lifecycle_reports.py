@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from inference_perf.apis import ErrorResponseInfo
-from inference_perf.client.batch.job import BatchJobRecord, BatchJobResult
+from inference_perf.client.batch.models import BatchJobRecord, BatchJobResult
 from inference_perf.client.modelserver.metrics import BaseMetrics
 from inference_perf.client.server_metrics.base import PerfRuntimeParameters, StageRuntimeInfo, StageStatus
 from inference_perf.config import (
@@ -82,13 +82,15 @@ def _stage(stage_id: int, *records: BatchJobRecord, end_time: float = 230) -> St
 
 
 # The batch reports of a run of `stages`, by name. A distribution has its median as its only percentile, and each
-# failure label keeps one message.
-def _reports(*stages: StageRuntimeInfo, report_config: Optional[BatchLifecycleReportConfig] = None) -> dict[str, object]:
+# failure label keeps one message unless `max_error_messages` says more.
+def _reports(
+    *stages: StageRuntimeInfo, report_config: Optional[BatchLifecycleReportConfig] = None, max_error_messages: int = 1
+) -> dict[str, object]:
     reports = batch_lifecycle_reports(
         {stage.stage_id: stage for stage in stages},
         report_config or BatchLifecycleReportConfig(),
         percentiles=[50],
-        max_error_messages=1,
+        max_error_messages=max_error_messages,
     )
     return {report.name: report.contents for report in reports}
 
@@ -187,13 +189,14 @@ def test_a_window_is_met_up_to_its_last_second(completed_at: int, met: bool) -> 
 
 
 # A batch that ended failed, expired or cancelled missed its window, and one still in progress when the run stopped
-# waiting for it may yet meet it. None of them has a makespan or an end-to-end time, even if the server sent one.
+# waiting for it may yet meet it. None of them has a makespan, a finalize time or an end-to-end time, even if the
+# server sent a completed_at.
 @pytest.mark.parametrize("status, met", [("failed", False), ("expired", False), ("cancelled", False), ("in_progress", None)])
 def test_a_batch_that_did_not_complete_has_no_makespan(status: str, met: Optional[bool]) -> None:
     entry = _entry(_record(batch={"status": status}))
 
     assert (entry["status"], entry["completion_window_met"]) == (status, met)
-    assert (entry["makespan_sec"], entry["end_to_end_sec"]) == (None, None)
+    assert (entry["makespan_sec"], entry["finalize_sec"], entry["end_to_end_sec"]) == (None, None, None)
 
 
 # A server that sends no completed_at leaves a completed batch without a makespan, so whether it met its window is
@@ -235,9 +238,11 @@ def test_a_phase_within_one_second_takes_no_time() -> None:
     assert _entry(_record(batch={"in_progress_at": 1000}))["queue_sec"] == 0.0
 
 
-# A server that sends 0 for a start it did not record leaves that phase out rather than counting from 1970.
-def test_a_phase_that_starts_at_zero_is_left_out() -> None:
-    assert _entry(_record(batch={"in_progress_at": 0}))["run_sec"] is None
+# A server that sends 0 or -1 for a start it did not record leaves that phase out rather than counting from 1970. The
+# first second after that, 1, is a time: with finalizing_at 1090 the batch ran 1089 s.
+@pytest.mark.parametrize("in_progress_at, run_sec", [(-1, None), (0, None), (1, 1089.0)])
+def test_a_phase_with_no_real_start_is_left_out(in_progress_at: int, run_sec: Optional[float]) -> None:
+    assert _entry(_record(batch={"in_progress_at": in_progress_at}))["run_sec"] == run_sec
 
 
 # Windows as OpenAI ("24h") and llm-d-batch-gateway (any Go duration, such as "1h30m") take them, in seconds, and
@@ -264,28 +269,33 @@ def test_a_window_in_seconds(window: str, seconds: Optional[float]) -> None:
 
 
 # A run of four jobs of 10 lines: a batch that completed in 100 s (120 s end to end); one that completed in 2000 s
-# (2020 s end to end), past its 30m window; one that expired with 4 lines succeeded and 6 failed; and one that raised.
-# The summary adds up all four, over the stage's 130 s, and takes the times of the two that completed.
+# (2020 s end to end), past its 30m window; one that queued 40 s and ran 50 s, then expired with 4 lines succeeded and 6
+# failed; and one that raised. The summary adds up all four over the stage's 130 s. A time's distribution is over the
+# batches that have it: two a makespan, a finalize time and an end-to-end time, and three a queue and a run time.
 def test_the_summary_adds_up_the_batches() -> None:
     slow = _record(batch={"completed_at": 3000}, result={"finished_at": 2025.0})
     expired = _record(
-        batch={"status": "expired", "completed_at": None},
+        batch={"status": "expired", "in_progress_at": 1040, "completed_at": None},
         result={
             "succeeded": 4,
             "failed": 6,
             "input_tokens": 20,
             "output_tokens": 8,
             "succeeded_without_usage": 1,
-            "failures": [{"error_type": "batch_expired", "error_msg": "window passed"}] * 6,
+            "failures": [{"error_type": "batch_expired", "error_msg": "window passed", "count": 6}],
         },
     )
 
     assert _report("summary_batch_lifecycle_metrics", _record(), slow, expired, RAISED) == {
+        "benchmark_time_seconds": 130.0,
         "num_batches": 4,
         "batches_by_status": {"completed": 2, "expired": 1, "error": 1},
         "completion_windows": {"met": 1, "missed": 2, "unknown": 1},
         "makespan_sec": {"mean": 1050.0, "min": 100.0, "max": 2000.0, "median": 1050.0},
         "end_to_end_sec": {"mean": 1070.0, "min": 120.0, "max": 2020.0, "median": 1070.0},
+        "queue_sec": {"mean": 20.0, "min": 10.0, "max": 40.0, "median": 10.0},
+        "run_sec": {"mean": 70.0, "min": 50.0, "max": 80.0, "median": 80.0},
+        "finalize_sec": {"mean": 960.0, "min": 10.0, "max": 1910.0, "median": 960.0},
         "lines": {"total": 40, "succeeded": 24, "failed": 6, "unanswered": 10},
         "tokens": {"input": 120, "output": 48, "lines_without_usage": 1},
         "throughput": {
@@ -306,11 +316,12 @@ def test_the_summary_covers_every_stage() -> None:
     summary = reports["summary_batch_lifecycle_metrics"]
     assert isinstance(summary, dict)
     assert (summary["num_batches"], summary["lines"]["succeeded"]) == (2, 20)
-    assert summary["throughput"]["lines_per_sec"] == 20 / 200
+    assert (summary["benchmark_time_seconds"], summary["throughput"]["lines_per_sec"]) == (200.0, 20 / 200)
 
 
-# A stage that took half a second does 10 lines at 20 a second, and one that took no time at all at 0.
-@pytest.mark.parametrize("seconds, rate", [(0.5, 20.0), (0.0, 0.0)])
+# A stage that took half a second does 10 lines at 20 a second, and one that took no time at all, or that a clock
+# stepping back made look 30 s shorter than nothing, at 0.
+@pytest.mark.parametrize("seconds, rate", [(0.5, 20.0), (0.0, 0.0), (-30.0, 0.0)])
 def test_the_throughput_of_a_short_stage(seconds: float, rate: float) -> None:
     summary = _reports(_stage(0, _record(), end_time=100 + seconds))["summary_batch_lifecycle_metrics"]
 
@@ -318,28 +329,61 @@ def test_the_throughput_of_a_short_stage(seconds: float, rate: float) -> None:
     assert summary["throughput"]["lines_per_sec"] == rate
 
 
-# A run in which no batch completed has no makespan and no end-to-end time to summarize.
+# The wall clock steps back 30 s during stage 1, which then counts as taking no time: its report says 0 s, and the
+# summary's 20 lines took stage 0's 130 s.
+def test_a_stage_whose_clock_stepped_back_took_no_time() -> None:
+    reports = _reports(_stage(0, _record()), _stage(1, _record(), end_time=70))
+
+    stage_1, summary = reports["stage_1_batch_lifecycle_metrics"], reports["summary_batch_lifecycle_metrics"]
+    assert isinstance(stage_1, dict) and isinstance(summary, dict)
+    assert stage_1["stage_metadata"]["actual_duration"] == 0.0
+    assert (summary["benchmark_time_seconds"], summary["throughput"]["lines_per_sec"]) == (130.0, 20 / 130)
+
+
+# A run in which no batch completed has no makespan, finalize time or end-to-end time to summarize.
 def test_a_run_without_a_completed_batch_has_no_times() -> None:
     summary = _report("summary_batch_lifecycle_metrics", _record(batch={"status": "failed"}))
 
-    assert (summary["makespan_sec"], summary["end_to_end_sec"]) == (None, None)
+    assert (summary["makespan_sec"], summary["finalize_sec"], summary["end_to_end_sec"]) == (None, None, None)
+
+
+# A run whose only job raised knows nothing of its batch, so it has no queue or run time to summarize either.
+def test_a_run_without_a_batch_has_no_phases() -> None:
+    summary = _report("summary_batch_lifecycle_metrics", RAISED)
+
+    assert (summary["queue_sec"], summary["run_sec"]) == (None, None)
 
 
 # Failed lines are grouped as request failures are: an HTTP 500 by its status, whatever its message says. A Batch API
-# error keeps its own code, even when its message mentions a timeout. One message is kept per label.
-def test_failed_lines_are_grouped_by_reason() -> None:
+# error keeps its own code, even when its message mentions a timeout. The label of the most lines, 2 + 1 of the 500s,
+# comes first, and one message is kept per label.
+def test_failed_lines_are_grouped_by_label() -> None:
     failures = [
-        {"error_type": "HTTP Error 500", "error_msg": '{"error": {"message": "worker died"}}'},
-        {"error_type": "HTTP Error 500", "error_msg": '{"error": {"message": "out of memory"}}'},
-        {"error_type": "batch_expired", "error_msg": "timed out"},
+        {"error_type": "batch_expired", "error_msg": "timed out", "count": 1},
+        {"error_type": "HTTP Error 500", "error_msg": "worker died", "count": 2},
+        {"error_type": "HTTP Error 500", "error_msg": "out of memory", "count": 1},
     ]
 
-    entry = _entry(_record(result={"succeeded": 7, "failed": 3, "failures": failures}))
+    line_failures = _entry(_record(result={"succeeded": 6, "failed": 4, "failures": failures}))["line_failures"]
 
-    assert entry["line_failures"] == {
-        "500 - Internal Server Error": {"count": 2, "messages": [{"message": "worker died"}]},
-        "batch_expired": {"count": 1, "messages": [{"message": "timed out"}]},
-    }
+    assert isinstance(line_failures, dict)
+    assert list(line_failures.items()) == [
+        ("500 - Internal Server Error", {"count": 3, "messages": [{"message": "worker died"}]}),
+        ("batch_expired", {"count": 1, "messages": [{"message": "timed out"}]}),
+    ]
+
+
+# Two batches have 4 and 2 lines refused as "busy", and the second 1 more as "gone". The summary counts the 7 and
+# gives both messages once, with room for a third.
+def test_the_failures_of_several_batches_are_added_up() -> None:
+    busy, gone = {"error_type": "refused", "error_msg": "busy"}, {"error_type": "refused", "error_msg": "gone"}
+    first = _record(result={"succeeded": 6, "failed": 4, "failures": [{**busy, "count": 4}]})
+    second = _record(result={"succeeded": 7, "failed": 3, "failures": [{**busy, "count": 2}, {**gone, "count": 1}]})
+
+    summary = _reports(_stage(0, first), _stage(1, second), max_error_messages=3)["summary_batch_lifecycle_metrics"]
+
+    assert isinstance(summary, dict)
+    assert summary["line_failures"] == {"refused": {"count": 7, "messages": [{"message": "busy"}, {"message": "gone"}]}}
 
 
 # A run of stage 0 with two jobs and stage 1 with one writes a summary, a report per stage and one per-batch report,
@@ -417,7 +461,7 @@ async def test_a_batch_run_writes_its_batch_reports() -> None:
     generator = ReportGenerator(
         metrics_client=None, metrics_collector=Mock(get_metrics=Mock(return_value=[])), config=Config(load=load)
     )
-    failures = [{"error_type": "oops", "error_msg": "one"}, {"error_type": "oops", "error_msg": "two"}]
+    failures = [{"error_type": "oops", "error_msg": message, "count": 1} for message in ("one", "two")]
     record = _record(result={"succeeded": 8, "failed": 2, "failures": failures})
 
     reports = await generator.generate_reports(

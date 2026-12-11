@@ -25,11 +25,10 @@ from typing import Mapping, Optional, Sequence
 from pydantic import BaseModel
 
 from inference_perf.apis import ErrorResponseInfo
-from inference_perf.client.batch.job import BatchJobRecord, BatchJobResult, batch_job_status
-from inference_perf.client.batch.models import Batch
+from inference_perf.client.batch.models import Batch, BatchJobRecord, BatchJobResult, batch_job_status
 from inference_perf.client.server_metrics.base import StageRuntimeInfo
 from inference_perf.config import BatchLifecycleReportConfig
-from inference_perf.reportgen.base import build_error_counts, make_concise_label, summarize
+from inference_perf.reportgen.base import make_concise_label, summarize
 from inference_perf.utils import ReportFile
 
 _WINDOW_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
@@ -72,7 +71,7 @@ class BatchEntry(BaseModel):
     # end of the last download, on the client's. Both only for a batch that completed.
     makespan_sec: Optional[float]
     end_to_end_sec: Optional[float]
-    # The makespan's phases, as far as the server timed them.
+    # The makespan's phases, as far as the server timed them. The last only for a batch that completed.
     queue_sec: Optional[float]
     run_sec: Optional[float]
     finalize_sec: Optional[float]
@@ -93,7 +92,7 @@ class BatchWindows(BaseModel):
 
 
 class BatchThroughput(BaseModel):
-    """What the batches got done per second of their stages' time."""
+    """What the batches got done per second of benchmark_time_seconds."""
 
     input_tokens_per_sec: float
     output_tokens_per_sec: float
@@ -104,12 +103,17 @@ class BatchThroughput(BaseModel):
 class BatchSummary(BaseModel):
     """The batches of a stage, or of the run, together."""
 
+    # The wall-clock time of the batches' stages, added up.
+    benchmark_time_seconds: float
     num_batches: int
     batches_by_status: dict[str, int]
     completion_windows: BatchWindows
-    # Distributions over the batches that completed. None when none did.
+    # Distributions, each over the batches whose entry has that time. None when none has.
     makespan_sec: Optional[dict[str, float]]
     end_to_end_sec: Optional[dict[str, float]]
+    queue_sec: Optional[dict[str, float]]
+    run_sec: Optional[dict[str, float]]
+    finalize_sec: Optional[dict[str, float]]
     lines: BatchLines
     tokens: BatchTokens
     throughput: BatchThroughput
@@ -142,9 +146,9 @@ def _window_met(status: str, makespan_sec: Optional[float], window: str) -> Opti
 def _seconds_between(start: Optional[int], end: Optional[int]) -> Optional[float]:
     """The seconds from one of the server's timestamps to a later one, or None when either is missing.
 
-    A server may send 0 for a time it did not set, and clocks that disagree can put the end before the start.
+    A server may send 0 or -1 for a time it did not set, and clocks that disagree can put the end before the start.
     """
-    if not start or not end or end < start:
+    if start is None or end is None or start <= 0 or end < start:
         return None
     return float(end - start)
 
@@ -177,10 +181,20 @@ def _failure_label(error_type: str, message: str) -> str:
 
 
 def _line_failures(records: Sequence[BatchJobRecord], max_error_messages: int) -> dict[str, object]:
-    failures: list[tuple[str, str, Optional[str]]] = [
-        (failure.error_type, failure.error_msg, None) for result in _results(records) for failure in result.failures
-    ]
-    return build_error_counts(failures, max_error_messages, _failure_label)
+    """How many lines failed under each label, the most first, with at most `max_error_messages` of their messages."""
+    counts: Counter[str] = Counter()
+    messages: dict[str, list[str]] = {}
+    for result in _results(records):
+        for failure in result.failures:
+            label = _failure_label(failure.error_type, failure.error_msg)
+            counts[label] += failure.count
+            kept = messages.setdefault(label, [])
+            if failure.error_msg not in kept and len(kept) < max_error_messages:
+                kept.append(failure.error_msg)
+    return {
+        label: {"count": count, "messages": [{"message": message} for message in messages[label]]}
+        for label, count in counts.most_common()
+    }
 
 
 def _per_second(amount: int, seconds: float) -> float:
@@ -204,8 +218,8 @@ def _entry(stage_id: int, batch_index: int, record: BatchJobRecord, max_error_me
         batch = record.result.batch
         queue_sec = _seconds_between(batch.created_at, batch.in_progress_at)
         run_sec = _seconds_between(batch.in_progress_at, batch.finalizing_at)
-        finalize_sec = _seconds_between(batch.finalizing_at, batch.completed_at)
         if batch.status == "completed":
+            finalize_sec = _seconds_between(batch.finalizing_at, batch.completed_at)
             makespan_sec = _seconds_between(batch.created_at, batch.completed_at)
             end_to_end_sec = record.result.finished_at - record.result.submitted_at
     return BatchEntry(
@@ -227,6 +241,11 @@ def _entry(stage_id: int, batch_index: int, record: BatchJobRecord, max_error_me
     )
 
 
+def _distribution(times: Sequence[Optional[float]], percentiles: list[float]) -> Optional[dict[str, float]]:
+    """How the times that are known are distributed, or None when none is."""
+    return summarize([time for time in times if time is not None], percentiles)
+
+
 def _summary(jobs: Sequence[_Job], seconds: float, percentiles: list[float], max_error_messages: int) -> BatchSummary:
     """The totals of `jobs`, whose stages took `seconds` together."""
     records = [job.record for job in jobs]
@@ -235,11 +254,15 @@ def _summary(jobs: Sequence[_Job], seconds: float, percentiles: list[float], max
     tokens = _tokens(records)
     windows = Counter(entry.completion_window_met for entry in entries)
     return BatchSummary(
+        benchmark_time_seconds=seconds,
         num_batches=len(jobs),
         batches_by_status=dict(Counter(entry.status for entry in entries)),
         completion_windows=BatchWindows(met=windows[True], missed=windows[False], unknown=windows[None]),
-        makespan_sec=summarize([entry.makespan_sec for entry in entries if entry.makespan_sec is not None], percentiles),
-        end_to_end_sec=summarize([entry.end_to_end_sec for entry in entries if entry.end_to_end_sec is not None], percentiles),
+        makespan_sec=_distribution([entry.makespan_sec for entry in entries], percentiles),
+        end_to_end_sec=_distribution([entry.end_to_end_sec for entry in entries], percentiles),
+        queue_sec=_distribution([entry.queue_sec for entry in entries], percentiles),
+        run_sec=_distribution([entry.run_sec for entry in entries], percentiles),
+        finalize_sec=_distribution([entry.finalize_sec for entry in entries], percentiles),
         lines=lines,
         tokens=tokens,
         throughput=_throughput(lines, tokens, seconds),
@@ -266,7 +289,8 @@ def batch_lifecycle_reports(
     if not jobs:
         return reports
     all_jobs = [job for stage_jobs in jobs.values() for job in stage_jobs]
-    stage_seconds = {stage_id: stages[stage_id].end_time - stages[stage_id].start_time for stage_id in jobs}
+    # A stage's ends are wall-clock times, so a clock that stepped back can put its end before its start.
+    stage_seconds = {stage_id: max(0.0, stages[stage_id].end_time - stages[stage_id].start_time) for stage_id in jobs}
     if report_config.summary:
         summary = _summary(all_jobs, sum(stage_seconds.values()), percentiles, max_error_messages)
         reports.append(ReportFile(name="summary_batch_lifecycle_metrics", contents=summary.model_dump()))

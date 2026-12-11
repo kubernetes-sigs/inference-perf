@@ -24,16 +24,18 @@ import re
 import pytest
 
 from utils.benchmark import run_benchmark_minimal
-from utils.fake_batch_gateway import FakeBatchGateway
+from utils.fake_batch_gateway import EXPIRING_WINDOW, FakeBatchGateway
 from utils.testdata import TEST_E2E_TESTDATA, extract_tarball
 
 
-# Two stages: jobs of 3 lines (30m window) and 2 lines, then one job of 2 lines. The gateway answers every line
-# 200 except custom_ids ending in "-1". The run exits 0 and logs each batch: 2 of 3, 1 of 2 and 1 of 2 lines
-# succeeded. It writes the batch reports, which count the 3 batches, their 4 lines that succeeded with 4 input and
-# 1 output token each and their 3 that failed, and no request reports, since a batch run collects no request metrics.
-# The gateway got three files, whose lines are completion requests for model "m" with stream false, and stage 1
-# started the mock prompts over.
+# What a stage's or the run's batch report counts, without the times, which differ from run to run.
+def _counts(report: dict[str, object]) -> dict[str, object]:
+    return {key: report[key] for key in ("batches_by_status", "completion_windows", "lines", "tokens", "line_failures")}
+
+
+# Stage 0 runs batches of 3 lines (30m window) and 2. Stage 1 runs one of 2, and one of 3 that expires after its first
+# line. The gateway refuses custom_ids ending in "-1" and answers the other lines. The run exits 0, logs each batch and
+# writes the batch reports but no request ones; its lines are completion requests, and stage 1 starts the data over.
 @pytest.mark.asyncio
 async def test_batch_load_runs_each_stage_through_the_batch_api() -> None:
     tokenizer = extract_tarball(TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz")
@@ -50,7 +52,10 @@ async def test_batch_load_runs_each_stage_through_the_batch_api() -> None:
                             "batches": [{"batch_size": 3, "completion_window": "30m"}, {"batch_size": 2}],
                             "poll_interval_sec": 0.1,
                         },
-                        {"batches": [{"batch_size": 2}], "poll_interval_sec": 0.1},
+                        {
+                            "batches": [{"batch_size": 2}, {"batch_size": 3, "completion_window": EXPIRING_WINDOW}],
+                            "poll_interval_sec": 0.1,
+                        },
                     ],
                 },
                 "server": {"type": "vllm", "base_url": gateway.base_url, "model_name": "m"},
@@ -60,10 +65,17 @@ async def test_batch_load_runs_each_stage_through_the_batch_api() -> None:
         )
 
     assert result.success, result.stdout
-    for stage, job, outcome in [(0, 0, "2 of 3"), (0, 1, "1 of 2"), (1, 0, "1 of 2")]:
+    for stage, job, status, outcome in [
+        (0, 0, "completed", "2 of 3"),
+        (0, 1, "completed", "1 of 2"),
+        (1, 0, "completed", "1 of 2"),
+        (1, 1, "expired", "1 of 3"),
+    ]:
         assert re.search(
-            rf"Stage {stage} batch {job} \(batch-\d\) is completed after .*: {outcome} lines succeeded", result.stdout
+            rf"Stage {stage} batch {job} \(batch-\d\) is {status} after .*: {outcome} lines succeeded", result.stdout
         )
+    # A batch report is not the request report a reader of these blocks expects.
+    assert "=== START_STAGE_" not in result.stdout
     assert result.reports is not None and sorted(result.reports) == [
         "config.yaml",
         "per_batch_lifecycle_metrics.json",
@@ -72,19 +84,47 @@ async def test_batch_load_runs_each_stage_through_the_batch_api() -> None:
         "summary_batch_lifecycle_metrics.json",
         "validation.json",
     ]
-    summary = result.reports["summary_batch_lifecycle_metrics.json"]
-    assert summary["batches_by_status"] == {"completed": 3}
-    assert summary["completion_windows"] == {"met": 3, "missed": 0, "unknown": 0}
-    assert summary["lines"] == {"total": 7, "succeeded": 4, "failed": 3, "unanswered": 0}
-    assert summary["tokens"] == {"input": 16, "output": 4, "lines_without_usage": 0}
-    assert summary["line_failures"] == {"400 - other": {"count": 3, "messages": [{"message": "refused"}]}}
-    batches = result.reports["per_batch_lifecycle_metrics.json"]
-    assert [(entry["stage_id"], entry["batch_index"], entry["lines"]["total"]) for entry in batches] == [
-        (0, 0, 3),
-        (0, 1, 2),
-        (1, 0, 2),
+
+    refused, late = [{"message": "refused"}], [{"message": "too late"}]
+    stage_0 = result.reports["stage_0_batch_lifecycle_metrics.json"]
+    assert stage_0["stage_metadata"]["status"] == "COMPLETED"
+    assert _counts(stage_0) == {
+        "batches_by_status": {"completed": 2},
+        "completion_windows": {"met": 2, "missed": 0, "unknown": 0},
+        "lines": {"total": 5, "succeeded": 3, "failed": 2, "unanswered": 0},
+        "tokens": {"input": 12, "output": 3, "lines_without_usage": 0},
+        "line_failures": {"400 - other": {"count": 2, "messages": refused}},
+    }
+    stage_1 = result.reports["stage_1_batch_lifecycle_metrics.json"]
+    assert stage_1["stage_metadata"]["status"] == "FAILED"
+    assert _counts(stage_1) == {
+        "batches_by_status": {"completed": 1, "expired": 1},
+        "completion_windows": {"met": 1, "missed": 1, "unknown": 0},
+        "lines": {"total": 5, "succeeded": 2, "failed": 3, "unanswered": 0},
+        "tokens": {"input": 8, "output": 2, "lines_without_usage": 0},
+        "line_failures": {"batch_expired": {"count": 2, "messages": late}, "400 - other": {"count": 1, "messages": refused}},
+    }
+    assert _counts(result.reports["summary_batch_lifecycle_metrics.json"]) == {
+        "batches_by_status": {"completed": 3, "expired": 1},
+        "completion_windows": {"met": 3, "missed": 1, "unknown": 0},
+        "lines": {"total": 10, "succeeded": 5, "failed": 5, "unanswered": 0},
+        "tokens": {"input": 20, "output": 5, "lines_without_usage": 0},
+        "line_failures": {"400 - other": {"count": 3, "messages": refused}, "batch_expired": {"count": 2, "messages": late}},
+    }
+    for report in (stage_0, stage_1):
+        assert report["benchmark_time_seconds"] == report["stage_metadata"]["actual_duration"] > 0
+        assert report["makespan_sec"]["min"] >= 0 and report["end_to_end_sec"]["min"] > 0
+
+    entries = result.reports["per_batch_lifecycle_metrics.json"]
+    assert [(entry["stage_id"], entry["batch_index"], entry["status"]) for entry in entries] == [
+        (0, 0, "completed"),
+        (0, 1, "completed"),
+        (1, 0, "completed"),
+        (1, 1, "expired"),
     ]
-    assert all(entry["makespan_sec"] is not None and entry["end_to_end_sec"] > 0 for entry in batches)
+    times = [(entry["makespan_sec"], entry["finalize_sec"], entry["end_to_end_sec"]) for entry in entries]
+    assert all(makespan >= 0 and finalize >= 0 and end_to_end > 0 for makespan, finalize, end_to_end in times[:3])
+    assert times[3] == (None, None, None)
 
     lines = [json.loads(line) for upload in gateway.uploads for line in upload.splitlines()]
     assert sorted(line["custom_id"] for line in lines) == [
@@ -95,9 +135,12 @@ async def test_batch_load_runs_each_stage_through_the_batch_api() -> None:
         "s0-b1-1",
         "s1-b0-0",
         "s1-b0-1",
+        "s1-b1-0",
+        "s1-b1-1",
+        "s1-b1-2",
     ]
     assert {(line["url"], line["body"]["model"], line["body"]["stream"]) for line in lines} == {
         ("/v1/completions", "m", False)
     }
-    stage_1 = sorted(line["body"]["prompt"] for line in lines if line["custom_id"].startswith("s1-"))
-    assert stage_1 == ["1 2 3 1", "1 2 3 2"]
+    prompts = sorted(line["body"]["prompt"] for line in lines if line["custom_id"].startswith("s1-b0-"))
+    assert prompts == ["1 2 3 1", "1 2 3 2"]

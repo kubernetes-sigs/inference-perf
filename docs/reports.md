@@ -261,13 +261,18 @@ An entry of `per_batch_lifecycle_metrics.json`, with the batch object cut short:
 - `batch`: The fields of the server's batch object that inference-perf reads, as it last sent them. It is `null` for a
   batch whose `status` is `error` or `not_created`; the log has the id of a batch that was created.
 
-A value that is not known is `null`, such as the makespan of a batch that did not complete, or a phase whose
-timestamps the server left out.
+A value that is not known is `null`. A batch that did not complete has no `makespan_sec`, `finalize_sec` or
+`end_to_end_sec`, and a phase is also `null` when the server left out one of its timestamps.
 
 The summary and the stage reports give the `lines`, `tokens` and `line_failures` of their batches added up, and:
 
+- `benchmark_time_seconds`: The wall-clock time of the stages, added up without the wait between them. It includes the
+  uploads, the downloads, and the wait of up to `poll_interval_sec` until a poll sees a batch done.
 - `num_batches` and `batches_by_status`: How many batches there were, and how many in each `status`.
 - `completion_windows`: How many batches met their window, how many missed it, and for how many that is unknown.
-- `makespan_sec` and `end_to_end_sec`: Their distribution over the batches that completed.
-- `throughput`: The tokens, and the lines that succeeded, per second of the stages' wall-clock time. The wait between
-  stages is left out.
+- `makespan_sec`, `end_to_end_sec`, `queue_sec`, `run_sec` and `finalize_sec`: Their distributions, each over the
+  batches that have that time.
+- `throughput`: The tokens, and the lines that succeeded, per second of `benchmark_time_seconds`.
+
+The distributions have the percentiles of `report.request_lifecycle.percentiles`, and `line_failures` keeps up to
+`report.request_lifecycle.max_error_messages` messages per label, as the request reports do.

@@ -84,7 +84,7 @@ from inference_perf.observability.metrics import PrometheusMetricsServer, RunCon
 from inference_perf.observability.metrics.prometheus import linger_until
 from inference_perf.reportgen import ReportGenerator
 from inference_perf.utils import CustomTokenizer, ReportFile, add_global_args, add_pydantic_args, unflatten_dict
-from inference_perf.utils.cli_summary import print_summary_table
+from inference_perf.utils.cli_summary import extract_stage_id, print_summary_table
 from inference_perf.observability.logging import setup_logging
 import asyncio
 import time
@@ -628,7 +628,8 @@ def main_cli() -> None:
             print("=== START_SUMMARY ===")
             print(json.dumps(report.contents, indent=2))
             print("=== END_SUMMARY ===")
-        elif report.name.startswith("stage_") and report.name.endswith("_lifecycle_metrics"):
+        # Only a stage's request report: its session and batch reports have other fields.
+        elif extract_stage_id(report.name) is not None:
             try:
                 stage_id = report.name.split("_")[1]
                 print(f"=== START_STAGE_{stage_id} ===")

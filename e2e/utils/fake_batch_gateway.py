@@ -14,17 +14,40 @@
 """An in-process stand-in for an OpenAI Batch API server, for running the CLI with `load.type: batch`.
 
 It serves /health, /v1/files and /v1/batches over real HTTP, for any number of batches. A batch is in_progress
-at its first poll and completed at its second, and its output file then answers every input line with status
-200 and a usage of 4 prompt and 1 completion tokens, except lines whose custom_id ends in "-1", which get 400.
-Every upload is kept, so a test can check the lines the CLI wrote.
+at its first poll and over at its second. It has then completed, and its output file answers every input line
+with status 200 and a usage of 4 prompt and 1 completion tokens, except lines whose custom_id ends in "-1", which
+get 400. A batch with a window of "1s" has expired instead: only its first line is answered, and its error file
+gives the others as expired, as llm-d-batch-gateway does. Every upload is kept, so a test can check the lines the
+CLI wrote.
 """
 
 import json
 import time
 from types import TracebackType
-from typing import Optional, Type
+from typing import Iterable, Optional, Type
 
 from aiohttp import web
+
+# The completion_window of a batch that expires.
+EXPIRING_WINDOW = "1s"
+
+
+# The output file's line for custom_id: a 200 that used 4 prompt and 1 completion tokens, or for "s0-b0-1" a 400.
+def _answer(custom_id: str) -> dict[str, object]:
+    response: dict[str, object] = {"status_code": 200, "body": {"usage": {"prompt_tokens": 4, "completion_tokens": 1}}}
+    if custom_id.endswith("-1"):
+        response = {"status_code": 400, "body": {"error": {"message": "refused"}}}
+    return {"custom_id": custom_id, "response": response}
+
+
+# The error file's line for a custom_id that was not answered in time.
+def _expiry(custom_id: str) -> dict[str, object]:
+    return {"custom_id": custom_id, "response": None, "error": {"code": "batch_expired", "message": "too late"}}
+
+
+# The lines as the bytes of a JSONL file.
+def _jsonl(lines: Iterable[dict[str, object]]) -> bytes:
+    return "".join(json.dumps(line) + "\n" for line in lines).encode()
 
 
 class FakeBatchGateway:
@@ -97,27 +120,25 @@ class FakeBatchGateway:
         self.polls[batch_id] = 0
         return web.json_response(self.batches[batch_id])
 
-    # GET /v1/batches/{id}: in_progress at the first poll; at the second, completed with an output file that
-    # answers each input line 200 and its usage, or 400 and an error when its custom_id ends in "-1".
+    # GET /v1/batches/{id}: in_progress at the first poll. At the second, completed with every line in its output file,
+    # or expired with its first line there and the others in its error file.
     async def _retrieve(self, request: web.Request) -> web.Response:
         batch = self.batches[request.match_info["batch_id"]]
         batch_id = str(batch["id"])
+        now = int(time.time())
         self.polls[batch_id] += 1
         if self.polls[batch_id] == 1:
-            batch.update(status="in_progress", in_progress_at=int(time.time()))
-        elif batch["status"] != "completed":
-            answers = []
-            for line in self.files[str(batch["input_file_id"])].splitlines():
-                custom_id = json.loads(line)["custom_id"]
-                response: dict[str, object] = {
-                    "status_code": 200,
-                    "body": {"usage": {"prompt_tokens": 4, "completion_tokens": 1}},
-                }
-                if custom_id.endswith("-1"):
-                    response = {"status_code": 400, "body": {"error": {"message": "refused"}}}
-                answers.append(json.dumps({"custom_id": custom_id, "response": response}))
-            self.files[f"output-{batch_id}"] = ("\n".join(answers) + "\n").encode()
-            batch.update(status="completed", completed_at=int(time.time()), output_file_id=f"output-{batch_id}")
+            batch.update(status="in_progress", in_progress_at=now)
+        elif batch["status"] == "in_progress":
+            answered = [json.loads(line)["custom_id"] for line in self.files[str(batch["input_file_id"])].splitlines()]
+            if batch["completion_window"] == EXPIRING_WINDOW:
+                answered, late = answered[:1], answered[1:]
+                self.files[f"error-{batch_id}"] = _jsonl(_expiry(custom_id) for custom_id in late)
+                batch.update(status="expired", expired_at=now, error_file_id=f"error-{batch_id}")
+            else:
+                batch.update(status="completed", finalizing_at=now, completed_at=now)
+            self.files[f"output-{batch_id}"] = _jsonl(_answer(custom_id) for custom_id in answered)
+            batch.update(output_file_id=f"output-{batch_id}")
         return web.json_response(batch)
 
     # GET /v1/files/{id}/content: the stored bytes.

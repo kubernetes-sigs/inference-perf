@@ -32,9 +32,8 @@ from yarl import URL
 
 from inference_perf.apis import CompletionAPIData, InferenceAPIData
 from inference_perf.client.batch.client import BatchAPIError
-from inference_perf.client.batch.job import BatchJobResult
 from inference_perf.client.batch.jsonl import BatchInput, build_batch_input
-from inference_perf.client.batch.models import Batch, BatchError, BatchErrors
+from inference_perf.client.batch.models import Batch, BatchError, BatchErrors, BatchJobResult
 from inference_perf.client.modelserver import MockModelServerClient
 from inference_perf.client.modelserver.openai_client import openAIModelServerClient
 from inference_perf.client.server_metrics.base import StageStatus
@@ -654,9 +653,9 @@ async def test_a_job_stopped_before_its_batch_is_created_is_recorded() -> None:
     assert (record.result, record.error) == (stopped, None)
 
 
-# A call fails with an error that holds the request it answers, API key header included. The error is logged and
-# recorded by type and message, without the key.
-async def test_the_api_key_of_a_failed_call_is_not_kept(caplog: pytest.LogCaptureFixture) -> None:
+# A call fails with an error that holds the request it answers, API key header included. The record the reports are
+# built from keeps the error's type and message, without the key.
+async def test_the_api_key_of_a_failed_call_is_not_recorded() -> None:
     headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer sk-secret"}))
     url = URL("http://gateway/v1/files")
 
@@ -667,10 +666,8 @@ async def test_the_api_key_of_a_failed_call_is_not_kept(caplog: pytest.LogCaptur
     recorder.answer = {"s0-b0.jsonl": redirect_loop}
     loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
 
-    with caplog.at_level(logging.ERROR, logger="inference_perf.loadgen.load_generator"):
-        await _run(loadgen, recorder)
+    await _run(loadgen, recorder)
 
     (record,) = loadgen.stage_runtime_info[0].batches
     assert record.error is not None and record.error.error_type == "TooManyRedirects"
-    assert "TooManyRedirects" in caplog.text and "http://gateway/v1/files" in caplog.text
-    assert "sk-secret" not in caplog.text + record.error.error_msg
+    assert "http://gateway/v1/files" in record.error.error_msg and "sk-secret" not in record.error.error_msg

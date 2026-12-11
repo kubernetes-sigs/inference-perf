@@ -10,7 +10,7 @@ To generate analysis charts, use the `--analyze` flag followed by the path to th
 inference-perf --analyze <path-to-reports-dir>
 ```
 
-This command will read all `stage_*_lifecycle_metrics.json` files in the directory and generate a set of PNG charts.
+This command will read all `stage_N_lifecycle_metrics.json` files in the directory and generate a set of PNG charts.
 
 ## Comparing Runs
 
