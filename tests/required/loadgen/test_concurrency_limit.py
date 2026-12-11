@@ -48,7 +48,7 @@ from inference_perf.config import (
     StandardLoadStage,
 )
 from inference_perf.datagen import MockDataGenerator
-from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, Worker, _ConcurrencyLimit
+from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, RequestSlots, Worker, _ConcurrencyLimit
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import ReportGenerator, summarize_requests
 from inference_perf.utils.mp_context import MP_CONTEXT
@@ -204,7 +204,7 @@ class _WorkerHarness:
         self.loadgen = LoadGenerator(self.datagen, load_config)
         self.request_queue: RequestQueue[RequestQueueData] = RequestQueue(1)
         self.finished_counter = MP_CONTEXT.Value("i", 0)
-        self.active_counter = MP_CONTEXT.Value("i", 0)
+        self.request_slots = RequestSlots(1)
         self.skipped_counter = MP_CONTEXT.Value("i", 0)
         self.shared_limit = MP_CONTEXT.Value("i", initial_limit)
         self.request_phase = MP_CONTEXT.Event()
@@ -223,7 +223,7 @@ class _WorkerHarness:
             self.cancel_signal,
             self.request_phase,
             self.finished_counter,
-            self.active_counter,
+            self.request_slots,
             self.skipped_counter,
             self.shared_limit,
             base_seed=42,
@@ -240,7 +240,7 @@ class _WorkerHarness:
             self.shared_limit.value = limit
 
     def in_flight(self) -> int:
-        return int(self.active_counter.value)
+        return self.request_slots.in_flight()
 
     async def run_stage(self, num_requests: int, concurrency: Optional[ConcurrencySchedule] = None) -> None:
         # Same shape main.py gives a concurrent stage: rate = num_requests over 1s.
@@ -249,7 +249,6 @@ class _WorkerHarness:
             rate=num_requests,
             duration=1,
             request_queue=self.request_queue,
-            active_requests_counter=self.active_counter,
             finished_requests_counter=self.finished_counter,
             skipped_requests_counter=self.skipped_counter,
             request_phase=self.request_phase,
@@ -454,8 +453,8 @@ async def test_multi_stage_drop_does_not_burst_above_new_limit() -> None:
 
     async def poll_stage1() -> None:
         while not done.is_set():
-            if 0 in loadgen.stage_runtime_info and loadgen._active_requests_counter is not None:
-                stage1_samples.append(int(loadgen._active_requests_counter.value))
+            if 0 in loadgen.stage_runtime_info and loadgen._request_slots is not None:
+                stage1_samples.append(loadgen.in_flight_requests())
             await asyncio.sleep(0.01)
 
     poller = asyncio.create_task(poll_stage1())
