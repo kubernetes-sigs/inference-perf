@@ -634,3 +634,123 @@ def test_unscrubbed_mode_and_missing_gcp_adc_reconcile(tmp_path: Path) -> None:
     assert mts_obj.provenance.skipped is not None
     assert any(s.plane == "node-hardware" and s.reason == "NoCredentials" for s in mts_obj.provenance.skipped)
     assert mts_mod.reconcile_stack_and_metrics(sr_obj, mts_obj, base_dir=tmp_path, check_coverage=True) == []
+
+
+# Verifies PromQL regex escaping does not escape '-' (rejected by GMP as U+002D) and that DCGM
+# pod attribution filtering supports both GKE managed (`pod`/`namespace`) and OSS Prometheus
+# (`exported_pod`/`exported_namespace`) while excluding unrelated pods on shared GPU nodes.
+def test_gke_gmp_promql_regex_and_pod_attribution_filtering(tmp_path: Path) -> None:
+    from inference_perf.reportgen.hardware_providers import _promql_regex_union
+
+    regex = _promql_regex_union(["gke-cluster-pool-1-ab12", "node.with.dots"])
+    assert r"\-" not in regex
+    assert "gke-cluster-pool-1-ab12" in regex
+    assert r"node\\.with\\.dots" in regex
+
+    mts_mod, sr_mod, k8s_mod = _import_mts_and_stack_modules()
+    seen_queries: list[str] = []
+
+    def _fake_token() -> tuple[str, Optional[str]]:
+        return ("tok-test", "proj-hyphen-1")
+
+    def _fake_post(
+        url: str,
+        form: Mapping[str, str],
+        headers: Mapping[str, str],
+        timeout: float,
+    ) -> tuple[int, str]:
+        del url, headers, timeout
+        q = form["query"]
+        seen_queries.append(q)
+        assert r"\-" not in q
+        ts = (float(form["start"]) + float(form["end"])) / 2.0
+        if q.startswith("DCGM_FI_DEV_GPU_UTIL"):
+            return (
+                200,
+                json.dumps(
+                    {
+                        "status": "success",
+                        "data": {
+                            "resultType": "matrix",
+                            "result": [
+                                # GKE managed DCGM style (`pod` / `namespace`) -> kept
+                                {
+                                    "metric": {
+                                        "__name__": "DCGM_FI_DEV_GPU_UTIL",
+                                        "Hostname": "gke-demo-gpu-01",
+                                        "namespace": "bench-ns",
+                                        "pod": "vllm-prefill-0",
+                                        "gpu": "0",
+                                    },
+                                    "values": [[ts, "88"]],
+                                },
+                                # OSS Prometheus style (`exported_pod` / `exported_namespace`) -> kept
+                                {
+                                    "metric": {
+                                        "__name__": "DCGM_FI_DEV_GPU_UTIL",
+                                        "Hostname": "gke-demo-gpu-01",
+                                        "exported_namespace": "bench-ns",
+                                        "exported_pod": "vllm-prefill-0",
+                                        "gpu": "1",
+                                    },
+                                    "values": [[ts, "77"]],
+                                },
+                                # Unrelated pod on the same GPU node -> filtered out
+                                {
+                                    "metric": {
+                                        "__name__": "DCGM_FI_DEV_GPU_UTIL",
+                                        "Hostname": "gke-demo-gpu-01",
+                                        "namespace": "other-ns",
+                                        "pod": "unrelated-train-0",
+                                        "gpu": "2",
+                                    },
+                                    "values": [[ts, "99"]],
+                                },
+                            ],
+                        },
+                    }
+                ),
+            )
+        return (200, json.dumps({"status": "success", "data": {"resultType": "matrix", "result": []}}))
+
+    with _FakeMetricsHttpServer("vllm:num_requests_running 1\n") as srv:
+        ns = "bench-ns"
+        pod = _serving_pod("vllm-prefill-0", ns, uid="uid-prefill-0", port=srv.port, node_name="gke-demo-gpu-01")
+        svc = _serving_service(ns, srv.port)
+        node = _gke_node("gke-demo-gpu-01", project="proj-hyphen-1")
+        snap = k8s_mod.RawClusterSnapshot(cluster_id="cluster-hyphen-1", objects=[pod, svc], nodes=[node])
+        reader = _ScriptedK8sReader([snap, snap])
+
+        cfg = Config(
+            report=ReportConfig(
+                stack_record=StackRecordReportConfig(enabled=True, scrub=False),
+                metric_time_series=MetricTimeSeriesReportConfig(enabled=True, interval_seconds=0.1),
+            ),
+            server=ModelServerClientConfig(
+                base_url=f"http://vllm-demo-svc.{ns}.svc.cluster.local:{srv.port}",
+                model_name="Qwen/Qwen3-32B",
+            ),
+        )
+        collector = MetricTimeSeriesCollector.from_config(
+            cfg,
+            base_dir=tmp_path,
+            hardware_providers=[GkeGmpHardwareProvider(token_provider=_fake_token, http_post=_fake_post)],
+        )
+        collector.start()
+        adapter = StackRecordCaptureAdapter.from_config(cfg, reader=reader, defer_scrub=True)
+        adapter.start(on_snapshot=collector.on_snapshot)
+        time.sleep(0.15)
+        adapter.finish()
+        final_mts, final_sr = collector.finish(raw_stack_record=adapter.raw_record)
+
+    assert final_mts is not None and final_sr is not None
+    assert any(
+        q.startswith('DCGM_FI_DEV_GPU_UTIL{Hostname="') or q.startswith('DCGM_FI_DEV_GPU_UTIL{Hostname=~"')
+        for q in seen_queries
+    )
+    sr_obj = sr_mod.StackRecord.model_validate(final_sr.model_dump(mode="json", exclude_none=True))
+    mts_obj = mts_mod.MetricTimeSeries.from_json((tmp_path / "metric-time-series.json").read_text(encoding="utf-8"))
+    rows = mts_mod.read_metric_time_series_rows(mts_obj, tmp_path).to_pylist()
+    dcgm_vals = sorted(float(r["value"]) for r in rows if r["metric_name"] == "DCGM_FI_DEV_GPU_UTIL")
+    assert dcgm_vals == [77.0, 88.0]
+    assert mts_mod.reconcile_stack_and_metrics(sr_obj, mts_obj, base_dir=tmp_path, check_coverage=True) == []
