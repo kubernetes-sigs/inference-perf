@@ -60,7 +60,7 @@ vllm serve BAAI/bge-reranker-base
 Then run the benchmark:
 
 ```bash
-inference-perf --config_file examples/rerank/config.yml
+inference-perf --config-file examples/rerank/config.yml
 ```
 
 ## Sweeping document counts
@@ -70,7 +70,7 @@ batch shapes is a loop over the same config:
 
 ```bash
 for docs in 10 25 50 100; do
-  inference-perf --config_file examples/rerank/config.yml \
+  inference-perf --config-file examples/rerank/config.yml \
     --api.rerank.document_count "$docs" \
     --storage.local_storage.path "reports/rerank-docs$docs"
 done

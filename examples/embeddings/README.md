@@ -50,7 +50,7 @@ vllm serve BAAI/bge-small-en-v1.5
 Then run the benchmark:
 
 ```bash
-inference-perf --config_file examples/embeddings/config.yml
+inference-perf --config-file examples/embeddings/config.yml
 ```
 
 ### With SGLang
@@ -69,7 +69,7 @@ may not need it.
 Then run the benchmark with the server type set to `sglang`:
 
 ```bash
-inference-perf --config_file examples/embeddings/config.yml --server.type sglang
+inference-perf --config-file examples/embeddings/config.yml --server.type sglang
 ```
 
 ## Sweeping batch sizes
@@ -79,7 +79,7 @@ sizes is a loop over the same config:
 
 ```bash
 for bs in 1 8 32 64; do
-  inference-perf --config_file examples/embeddings/config.yml \
+  inference-perf --config-file examples/embeddings/config.yml \
     --api.embeddings.batch_size "$bs" \
     --storage.local_storage.path "reports/embeddings-bs$bs"
 done

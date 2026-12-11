@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import logging
+import sys
 from argparse import ArgumentParser
 
 import yaml
@@ -83,7 +84,14 @@ from inference_perf.circuit_breaker import feed_breakers, init_circuit_breakers
 from inference_perf.observability.metrics import PrometheusMetricsServer, RunContext, build_metrics
 from inference_perf.observability.metrics.prometheus import linger_until
 from inference_perf.reportgen import ReportGenerator
-from inference_perf.utils import CustomTokenizer, ReportFile, add_global_args, add_pydantic_args, unflatten_dict
+from inference_perf.utils import (
+    CustomTokenizer,
+    ReportFile,
+    add_global_args,
+    add_pydantic_args,
+    normalize_deprecated_global_args,
+    unflatten_dict,
+)
 from inference_perf.utils.cli_summary import print_summary_table
 from inference_perf.observability.logging import setup_logging
 import asyncio
@@ -198,9 +206,13 @@ def main_cli() -> None:
     base_args = add_global_args(parser)
     add_pydantic_args(parser, Config)
 
-    args = parser.parse_args()
+    normalized_argv, cli_warnings = normalize_deprecated_global_args(sys.argv[1:])
+    args = parser.parse_args(normalized_argv)
 
     setup_logging(args.log_level)
+
+    for warning in cli_warnings:
+        logger.warning(warning)
 
     if args.analyze and len(args.analyze) > 0:
         try:

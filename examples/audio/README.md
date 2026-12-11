@@ -34,12 +34,12 @@ vllm serve openai/whisper-large-v3
 Run transcription:
 
 ```bash
-inference-perf --config_file examples/audio/config.yml
+inference-perf --config-file examples/audio/config.yml
 ```
 
 Run translation by overriding `api.type`:
 
 ```bash
-inference-perf --config_file examples/audio/config.yml \
+inference-perf --config-file examples/audio/config.yml \
   --api.type audio_translation
 ```

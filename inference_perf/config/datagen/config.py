@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from enum import Enum
+import logging
 from typing import Optional, Union
 
 from pydantic import AliasChoices, ConfigDict, Field, field_validator, model_validator
 
-from inference_perf.config.common import Distribution, StrictBaseModel, check_whole_number
+from inference_perf.config.common import Distribution, StrictBaseModel, check_whole_number, fold_deprecated_aliases
 from inference_perf.config.datagen.multimodal import SyntheticMultimodalDatagenConfig
 from inference_perf.config.datagen.replay import (
     ConversationReplayConfig,
@@ -27,6 +28,13 @@ from inference_perf.config.datagen.replay import (
     TraceConfig,
 )
 from inference_perf.config.datagen.visionarena import VisionArenaConfig
+
+logger = logging.getLogger(__name__)
+
+_SHARED_PREFIX_DEPRECATED_ALIASES: dict[str, str] = {
+    "num_groups": "num_unique_system_prompts",
+    "num_prompts_per_group": "num_users_per_system_prompt",
+}
 
 
 class DataGenType(Enum):
@@ -105,6 +113,17 @@ class SharedPrefix(StrictBaseModel):
     multimodal: Optional[SyntheticMultimodalDatagenConfig] = Field(
         default=None, description="Attach synthetic multimodal content (images, video, audio) to generated prompts."
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def fold_deprecated_group_aliases(cls, data: object) -> object:
+        """Warn on deprecated ``num_groups`` / ``num_prompts_per_group`` spellings and reject duplicates."""
+        return fold_deprecated_aliases(
+            data,
+            _SHARED_PREFIX_DEPRECATED_ALIASES,
+            "data.shared_prefix",
+            log=logger,
+        )
 
     @field_validator("system_prompt_len", mode="after")
     @classmethod

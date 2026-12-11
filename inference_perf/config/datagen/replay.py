@@ -14,7 +14,7 @@
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union, cast
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from inference_perf.config.common import Distribution, StrictBaseModel, check_seconds, check_whole_number
 
@@ -564,7 +564,7 @@ class TraceLabTraceReplayConfig(SessionReplayConfig):
         return self
 
 
-class ContextCompactionConfig(BaseModel):
+class ContextCompactionConfig(StrictBaseModel):
     """Context compaction policy: model long-horizon agents that COMPACT
     instead of growing the transcript forever.
 
@@ -601,7 +601,7 @@ class ContextCompactionConfig(BaseModel):
         return value
 
 
-class ThemeSpec(BaseModel):
+class ThemeSpec(StrictBaseModel):
     """Explicit per-theme entry in `theme_mix`: `{weight: W}`. A bare float in
     `theme_mix` is also accepted and is equivalent to `{weight: <float>}`. The
     block form leaves room for future per-theme overrides."""
