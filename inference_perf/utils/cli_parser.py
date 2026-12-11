@@ -13,12 +13,51 @@
 # limitations under the License.
 
 import argparse
+from collections.abc import Sequence
 import json
 import typing
 from enum import Enum
 from pydantic import BaseModel, SecretStr
 
 from inference_perf.analysis.analyze import RATE_CHOICES
+
+_DEPRECATED_GLOBAL_FLAGS: dict[str, str] = {
+    "--config_file": "--config-file",
+}
+
+
+def normalize_deprecated_global_args(argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Rewrite deprecated global CLI flags to their canonical spellings before argparse runs.
+
+    Rewriting in argv keeps argparse prefix matching (such as ``--config``) unambiguous while
+    still accepting legacy spellings with a single deprecation warning per flag.
+    """
+    normalized: list[str] = []
+    warnings: list[str] = []
+    warned: set[str] = set()
+    after_double_dash = False
+    for arg in argv:
+        if after_double_dash:
+            normalized.append(arg)
+            continue
+        if arg == "--":
+            after_double_dash = True
+            normalized.append(arg)
+            continue
+        replaced = False
+        for old, canonical in _DEPRECATED_GLOBAL_FLAGS.items():
+            if arg == old or arg.startswith(f"{old}="):
+                normalized.append(canonical + arg[len(old) :])
+                if old not in warned:
+                    warned.add(old)
+                    warnings.append(
+                        f"{old} is deprecated and will be removed in a future release; use {canonical} or -c instead."
+                    )
+                replaced = True
+                break
+        if not replaced:
+            normalized.append(arg)
+    return normalized, warnings
 
 
 def unwrap_type(annotation: typing.Any) -> typing.Tuple[typing.Any, bool]:
@@ -50,7 +89,6 @@ def add_global_args(
         parser.add_argument(
             "-c",
             "--config-file",
-            "--config_file",
             dest="config_file",
             help="Config File (--config_file is deprecated; use --config-file or -c)",
             required=False,

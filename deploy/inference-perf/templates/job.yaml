@@ -48,7 +48,7 @@ spec:
           image: "{{ .Values.job.image.repository }}:{{ .Values.job.image.tag | default .Chart.AppVersion }}"
           command: ["inference-perf"]
           args:
-            - "--config_file"
+            - "-c"
             - "{{ include "inference-perf.configMount" . }}/config.yml"
             - "--log-level"
             - {{ .Values.logLevel }}

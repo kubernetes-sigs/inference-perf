@@ -342,7 +342,7 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
         with open(config_file, "r") as stream:
             cfg = yaml.safe_load(stream) or {}
 
-    default_cfg = Config().model_dump(mode="json")
+    default_cfg = Config().model_dump(mode="json", by_alias=True)
     merged_cfg = deep_merge(default_cfg, cfg)
 
     if cli_overrides:

@@ -216,9 +216,10 @@ class ConcurrentLoadStage(LoadStage):
     num_requests: int = Field(..., gt=0, description="Number of requests to send")
     concurrency_level: int = Field(..., gt=0, description="Concurrency level")
 
-    # These fields are set at runtime for load generation but should not be configured
-    rate: Optional[float] = Field(None, description="Set at runtime for load generation")
-    duration: Optional[int] = Field(None, description="Set at runtime for load generation")
+    # These fields are set at runtime for load generation; they should not be configured
+    # or serialized into the saved report bundle's config.yaml.
+    rate: Optional[float] = Field(None, exclude=True, description="Set at runtime for load generation")
+    duration: Optional[int] = Field(None, exclude=True, description="Set at runtime for load generation")
 
     @model_validator(mode="before")
     @classmethod

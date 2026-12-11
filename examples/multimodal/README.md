@@ -36,7 +36,7 @@ on per-model resolution and modality limits.
 From the repo root, with your model server reachable at `server.base_url`:
 
 ```bash
-inference-perf --config_file examples/multimodal/image.yaml
+inference-perf --config-file examples/multimodal/image.yaml
 ```
 
 The lifecycle report (`summary_lifecycle_metrics.json`) will include

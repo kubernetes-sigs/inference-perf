@@ -123,8 +123,8 @@ data:
   # output_distribution: "1 + floor(LogNormal(5.0, 0.5))"
   # output_distribution: "100 + floor(Uniform(0, 400))"
   shared_prefix:              # For shared_prefix type
-    num_groups: 10            # Number of shared prefix groups
-    num_prompts_per_group: 10 # Unique questions per group
+    num_unique_system_prompts: 10   # Number of shared prefix groups
+    num_users_per_system_prompt: 10 # Unique questions per group
     system_prompt_len: 100    # Shared prefix length (tokens)
     question_len: 50          # Default question length (tokens), used when question_distribution is absent
     output_len: 50            # Default output length (tokens), used when output_distribution is absent
@@ -176,8 +176,8 @@ With `enable_multi_turn_chat`, a shared-prefix `output_len` must leave room for 
 data:
   type: shared_prefix
   shared_prefix:
-    num_groups: 2
-    num_prompts_per_group: 4
+    num_unique_system_prompts: 2
+    num_users_per_system_prompt: 4
     enable_multi_turn_chat: true
     max_model_len: 300
     output_len: "floor(Min(Max(Normal(50, 10), 1), 99))"
@@ -825,7 +825,7 @@ Config validation errors name the setting that failed but do not quote its value
 Because the saved `config.yaml` is redacted, re-running from it needs the credentials supplied again. Loading a config whose credentials still hold `[REDACTED]`, or the `**********` pydantic writes for a secret, fails with an error naming each setting. Supply the value in the file or with its flag, or remove the setting:
 
 ```bash
-inference-perf --config_file reports-20260914-101500/config.yaml --server.api_key "$API_KEY"
+inference-perf --config-file reports-20260914-101500/config.yaml --server.api_key "$API_KEY"
 ```
 
 ### Observability

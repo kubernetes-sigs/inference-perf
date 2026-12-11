@@ -127,7 +127,7 @@ async def _start_run(work_dir: Path, linger_seconds: float) -> Tuple["asyncio.su
     cfg_path = await _process_yaml_config(config, work_dir)
     proc = await asyncio.create_subprocess_exec(
         "inference-perf",
-        "--config_file",
+        "--config-file",
         str(cfg_path),
         cwd=str(work_dir),
         stdout=asyncio.subprocess.PIPE,

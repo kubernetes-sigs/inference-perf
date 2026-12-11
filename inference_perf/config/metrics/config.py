@@ -37,5 +37,8 @@ class MetricsClientConfig(StrictBaseModel):
     @model_validator(mode="after")
     def warn_deprecated_default(self) -> "MetricsClientConfig":
         if self.type == MetricsClientType.DEFAULT:
-            logger.warning("metrics.type 'default' is deprecated and is a no-op; omit the 'metrics' section instead.")
+            logger.warning(
+                "metrics.type 'default' is deprecated and will be removed in a future release; "
+                "it is a no-op, so omit the 'metrics' section instead."
+            )
         return self

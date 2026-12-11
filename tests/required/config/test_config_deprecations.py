@@ -20,9 +20,11 @@ import logging
 import pkgutil
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
+import unittest.mock
 
 import pytest
+import yaml
 from pydantic import BaseModel, Field, ValidationError
 
 import inference_perf.config as config_pkg
@@ -32,6 +34,7 @@ from inference_perf.config import (
     ConcurrentLoadStage,
     Config,
     DataGenType,
+    LoadType,
     MetricsClientConfig,
     SharedPrefix,
     read_config,
@@ -39,7 +42,13 @@ from inference_perf.config import (
 from inference_perf.config.common import StrictBaseModel, fold_deprecated_aliases
 from inference_perf.config.circuit_breaker.config import MetricsSpec, TriggerConsecutive, TriggerRateOverWindow
 from inference_perf.config.datagen.replay import ContextCompactionConfig, ThemeSpec
-from inference_perf.utils.cli_parser import add_global_args, add_pydantic_args, unflatten_dict
+from inference_perf.reportgen.base import ReportGenerator
+from inference_perf.utils.cli_parser import (
+    add_global_args,
+    add_pydantic_args,
+    normalize_deprecated_global_args,
+    unflatten_dict,
+)
 
 
 # Walk every module under inference_perf.config and collect every concrete BaseModel subclass.
@@ -83,23 +92,55 @@ def test_formerly_nonstrict_models_reject_unknown_keys(model_cls: type[BaseModel
         model_cls.model_validate(payload)
 
 
-# A StrictBaseModel subclass with a Field(deprecated=...) logs a warning only when that field is set.
-# Inputs: model with deprecated string reason and boolean flag, constructed unset vs set. Expected: 0 warnings unset, 1 each when set.
+# A StrictBaseModel subclass with Field(deprecated=...) warns only on non-default or required fields.
+# Inputs: unset, explicit defaults (including default-merge dumps and None), non-default values, and required fields.
+# Expected: zero warnings for unset or default values; one warning per non-default or required deprecated field.
 def test_strict_base_model_warns_on_deprecated_field(caplog: pytest.LogCaptureFixture) -> None:
     class _SampleDeprecatedModel(StrictBaseModel):
         old_with_msg: Optional[int] = Field(default=None, deprecated="Use new_field instead.")
         old_bool_flag: Optional[int] = Field(default=None, deprecated=True)
+        old_default_false: bool = Field(default=False, deprecated="Use new_field instead.")
+        old_default_list: list[str] = Field(default_factory=list, deprecated="Use new_field instead.")
+        old_union_zero: Union[bool, int] = Field(default=0, deprecated="Use new_field instead.")
         new_field: Optional[int] = Field(default=None)
+
+    class _DefaultPresentParent(StrictBaseModel):
+        child: _SampleDeprecatedModel = Field(default_factory=_SampleDeprecatedModel)
+
+    class _RequiredDeprecatedModel(StrictBaseModel):
+        required_old: int = Field(..., deprecated="Use required_new instead.")
 
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.common"):
         _SampleDeprecatedModel(new_field=1)
+        _SampleDeprecatedModel.model_validate(
+            {"old_with_msg": None, "old_bool_flag": None, "old_default_false": False, "old_default_list": []}
+        )
+        # Simulates read_config's full default dump + merge into a default-present section.
+        _DefaultPresentParent.model_validate(_DefaultPresentParent().model_dump(mode="json"))
     assert caplog.records == []
 
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.common"):
-        _SampleDeprecatedModel(old_with_msg=2, old_bool_flag=3)
+        _SampleDeprecatedModel(old_with_msg=2, old_bool_flag=3, old_default_false=True, old_default_list=["a"])
     messages = [r.message for r in caplog.records]
-    assert any("old_with_msg is deprecated: Use new_field instead." in m for m in messages)
-    assert any("old_bool_flag is deprecated." in m for m in messages)
+    assert any(
+        "old_with_msg is deprecated and will be removed in a future release: Use new_field instead." in m for m in messages
+    )
+    assert any("old_bool_flag is deprecated and will be removed in a future release." in m for m in messages)
+    assert any("old_default_false is deprecated" in m for m in messages)
+    assert any("old_default_list is deprecated" in m for m in messages)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="inference_perf.config.common"):
+        _SampleDeprecatedModel(old_union_zero=False)
+    assert any("old_union_zero is deprecated" in r.message for r in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="inference_perf.config.common"):
+        _RequiredDeprecatedModel(required_old=0)
+    assert any(
+        "required_old is deprecated and will be removed in a future release: Use required_new instead." in r.message
+        for r in caplog.records
+    )
 
 
 # Canonical SharedPrefix keys produce zero deprecation warnings; legacy num_groups / num_prompts_per_group warn and still load.
@@ -114,9 +155,14 @@ def test_shared_prefix_deprecated_group_aliases_warn(caplog: pytest.LogCaptureFi
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.datagen.config"):
         legacy = SharedPrefix.model_validate({"num_groups": 3, "num_prompts_per_group": 8})
     messages = [r.message for r in caplog.records]
-    assert any("data.shared_prefix.num_groups is deprecated; use num_unique_system_prompts instead." in m for m in messages)
     assert any(
-        "data.shared_prefix.num_prompts_per_group is deprecated; use num_users_per_system_prompt instead." in m
+        "data.shared_prefix.num_groups is deprecated and will be removed in a future release; "
+        "use num_unique_system_prompts instead." in m
+        for m in messages
+    )
+    assert any(
+        "data.shared_prefix.num_prompts_per_group is deprecated and will be removed in a future release; "
+        "use num_users_per_system_prompt instead." in m
         for m in messages
     )
     assert legacy.num_groups == 3
@@ -129,8 +175,8 @@ def test_shared_prefix_deprecated_group_aliases_warn(caplog: pytest.LogCaptureFi
     assert null_legacy.num_groups == 5
 
 
-# Supplying both a deprecated SharedPrefix alias and its canonical name raises ValueError instead of silently dropping one.
-# Inputs: num_groups + num_unique_system_prompts, and num_prompts_per_group + num_users_per_system_prompt. Expected: ValueError.
+# Supplying both a deprecated SharedPrefix alias and its canonical name raises ValueError without logging a warning first.
+# Inputs: num_groups + num_unique_system_prompts, and num_prompts_per_group + num_users_per_system_prompt. Expected: ValueError, 0 warnings.
 @pytest.mark.parametrize(
     "payload",
     [
@@ -138,9 +184,13 @@ def test_shared_prefix_deprecated_group_aliases_warn(caplog: pytest.LogCaptureFi
         {"num_prompts_per_group": 4, "num_users_per_system_prompt": 6},
     ],
 )
-def test_shared_prefix_rejects_duplicate_alias_and_canonical(payload: dict[str, int]) -> None:
-    with pytest.raises(ValidationError, match="two spellings of the same setting"):
-        SharedPrefix.model_validate(payload)
+def test_shared_prefix_rejects_duplicate_alias_and_canonical(
+    payload: dict[str, int], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="inference_perf.config.datagen.config"):
+        with pytest.raises(ValidationError, match="two spellings of the same setting"):
+            SharedPrefix.model_validate(payload)
+    assert caplog.records == []
 
 
 # Both canonical and legacy SharedPrefix CLI flags parse cleanly; canonical flags appear in docs, legacy flags trigger warning.
@@ -197,9 +247,11 @@ def test_shared_prefix_cli_canonical_and_legacy_flags(caplog: pytest.LogCaptureF
     assert cfg_legacy.data.shared_prefix.num_prompts_per_group == 11
 
 
-# ConcurrentLoadStage rejects rate or duration when supplied at validation time, while keeping runtime assignment working.
-# Inputs: rate=10 or duration=60 in dict payload. Expected: ValidationError; clean stage starts None and accepts runtime assignment.
-def test_concurrent_load_stage_rejects_configured_rate_and_duration() -> None:
+# ConcurrentLoadStage rejects rate or duration when supplied at validation time, while keeping runtime assignment
+# working and omitting runtime rate/duration from the saved report bundle config.yaml so it reloads cleanly.
+# Inputs: rate=10 or duration=60 in dict payload; valid concurrent config mutated like main.py and dumped by ReportGenerator.
+# Expected: ValidationError on configured rate/duration; dumped config.yaml excludes rate/duration and reloads via read_config.
+def test_concurrent_load_stage_rejects_configured_rate_and_duration(tmp_path: Path) -> None:
     with pytest.raises(ValidationError, match="rate should not be set for CONCURRENT load types"):
         ConcurrentLoadStage.model_validate({"num_requests": 10, "concurrency_level": 2, "rate": 10})
     with pytest.raises(ValidationError, match="duration should not be set for CONCURRENT load types"):
@@ -211,6 +263,31 @@ def test_concurrent_load_stage_rejects_configured_rate_and_duration() -> None:
     stage.rate = 10
     stage.duration = 1
     assert (stage.rate, stage.duration) == (10, 1)
+
+    source_cfg = tmp_path / "concurrent.yaml"
+    source_cfg.write_text("load:\n  type: concurrent\n  stages:\n    - num_requests: 10\n      concurrency_level: 2\n")
+    cfg = read_config(str(source_cfg))
+    assert cfg.load.type == LoadType.CONCURRENT
+    for loaded_stage in cfg.load.stages:
+        assert isinstance(loaded_stage, ConcurrentLoadStage)
+        loaded_stage.duration = 1
+        loaded_stage.rate = loaded_stage.num_requests
+
+    report = ReportGenerator(None, unittest.mock.Mock(), config=cfg).generate_config_report()
+    contents = report.get_contents()
+    assert isinstance(contents, dict)
+    dumped_stages = contents["load"]["stages"]
+    assert dumped_stages == [{"num_requests": 10, "concurrency_level": 2}]
+
+    saved_cfg = tmp_path / "saved_config.yaml"
+    saved_cfg.write_text(yaml.safe_dump(contents, sort_keys=False))
+    reloaded = read_config(str(saved_cfg))
+    assert reloaded.load.type == LoadType.CONCURRENT
+    assert len(reloaded.load.stages) == 1
+    reloaded_stage = reloaded.load.stages[0]
+    assert isinstance(reloaded_stage, ConcurrentLoadStage)
+    assert (reloaded_stage.num_requests, reloaded_stage.concurrency_level) == (10, 2)
+    assert (reloaded_stage.rate, reloaded_stage.duration) == (None, None)
 
 
 # metrics.type: default is a deprecated no-op and logs a warning; metrics.type: prometheus does not warn.
@@ -226,16 +303,30 @@ def test_metrics_client_type_default_warns(caplog: pytest.LogCaptureFixture) -> 
     assert any("metrics.type 'default' is deprecated" in r.message for r in caplog.records)
 
 
-# --config-file is the canonical CLI flag while --config_file remains accepted with a deprecation warning.
-# Inputs: --config-file vs --config_file in argv (short-circuited via --analyze). Expected: warning only for --config_file.
+# --config-file is the canonical CLI flag, --config prefix abbreviation stays unambiguous, and --config_file is
+# rewritten before argparse with one deprecation warning (leaving args after -- untouched).
+# Inputs: --config-file, --config, -c, --config_file (separate and = form), and -- --config_file.
+# Expected: canonical and abbreviated flags parse with 0 warnings; --config_file parses with 1 warning.
 def test_config_file_cli_flag_deprecation(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
 ) -> None:
     parser = argparse.ArgumentParser()
     add_global_args(parser)
     assert parser.parse_args(["--config-file", "a.yaml"]).config_file == "a.yaml"
-    assert parser.parse_args(["--config_file", "b.yaml"]).config_file == "b.yaml"
+    assert parser.parse_args(["--config", "d.yaml"]).config_file == "d.yaml"
     assert parser.parse_args(["-c", "c.yaml"]).config_file == "c.yaml"
+
+    rewritten, warnings = normalize_deprecated_global_args(["--config_file", "b.yaml", "--config_file=e.yaml"])
+    assert rewritten == ["--config-file", "b.yaml", "--config-file=e.yaml"]
+    assert len(warnings) == 1
+    assert (
+        "--config_file is deprecated and will be removed in a future release; use --config-file or -c instead." in warnings[0]
+    )
+    assert parser.parse_args(rewritten).config_file == "e.yaml"
+
+    passthrough, passthrough_warnings = normalize_deprecated_global_args(["--analyze", "run", "--", "--config_file"])
+    assert passthrough == ["--analyze", "run", "--", "--config_file"]
+    assert passthrough_warnings == []
 
     monkeypatch.setattr(main, "setup_logging", lambda level: None)
     monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: None)
@@ -248,7 +339,10 @@ def test_config_file_cli_flag_deprecation(
     monkeypatch.setattr(sys, "argv", ["inference-perf", "--config_file", str(tmp_path / "x.yml"), "--analyze", "run"])
     with caplog.at_level(logging.WARNING, logger="inference_perf.main"):
         main.main_cli()
-    assert any("--config_file is deprecated; use --config-file or -c instead." in r.message for r in caplog.records)
+    assert any(
+        "--config_file is deprecated and will be removed in a future release; use --config-file or -c instead." in r.message
+        for r in caplog.records
+    )
 
 
 # Deprecated Field metadata on a config model renders "(Deprecated: ...)" in add_pydantic_args docs.
@@ -287,4 +381,7 @@ def test_fold_deprecated_aliases_default_logger_and_nondict(caplog: pytest.LogCa
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.common"):
         out = fold_deprecated_aliases({"old": 1}, {"old": "new"}, "section")
     assert out == {"new": 1}
-    assert any("section.old is deprecated; use new instead." in r.message for r in caplog.records)
+    assert any(
+        "section.old is deprecated and will be removed in a future release; use new instead." in r.message
+        for r in caplog.records
+    )
