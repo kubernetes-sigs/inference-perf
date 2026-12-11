@@ -103,7 +103,7 @@ class TestSyntheticDatagenExpressionLengths:
     # An expression string has no total_count attribute to fall back on, so
     # constructing without the run-derived count raises the existing error.
     def test_expression_without_total_count_raises(self) -> None:
-        with pytest.raises(ValueError, match="total_count"):
+        with pytest.raises(ValueError, match="run_count"):
             SyntheticDataGenerator(
                 APIConfig(type=APIType.Completion),
                 _expression_data_config(DataGenType.Synthetic),
