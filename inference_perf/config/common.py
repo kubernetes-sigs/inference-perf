@@ -47,11 +47,16 @@ def fold_deprecated_aliases(
         value = updated.pop(old)
         if value is None:
             continue
-        active_logger.warning("%s.%s is deprecated; use %s instead.", path, old, new)
         if updated.get(new) is not None:
             raise ValueError(
                 f"{old} and {new} are two spellings of the same {conflict_noun}. Set only {new}; {old} is deprecated."
             )
+        active_logger.warning(
+            "%s.%s is deprecated and will be removed in a future release; use %s instead.",
+            path,
+            old,
+            new,
+        )
         updated[new] = value
     return updated
 
@@ -71,11 +76,22 @@ class StrictBaseModel(BaseModel):
     def _warn_deprecated_fields(self) -> Self:
         for name in self.model_fields_set:
             field_info = type(self).model_fields.get(name)
-            if field_info is not None and field_info.deprecated:
-                if isinstance(field_info.deprecated, str):
-                    logger.warning("%s.%s is deprecated: %s", type(self).__name__, name, field_info.deprecated)
-                else:
-                    logger.warning("%s.%s is deprecated.", type(self).__name__, name)
+            if field_info is None or not field_info.deprecated:
+                continue
+            if not field_info.is_required():
+                default_val = field_info.get_default(call_default_factory=True)
+                value = self.__dict__[name]
+                if value == default_val and type(value) is type(default_val):
+                    continue
+            if isinstance(field_info.deprecated, str):
+                logger.warning(
+                    "%s.%s is deprecated and will be removed in a future release: %s",
+                    type(self).__name__,
+                    name,
+                    field_info.deprecated,
+                )
+            else:
+                logger.warning("%s.%s is deprecated and will be removed in a future release.", type(self).__name__, name)
         return self
 
 

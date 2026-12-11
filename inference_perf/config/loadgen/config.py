@@ -377,9 +377,10 @@ class ConcurrentLoadStage(LoadStage):
         "numbers. At least 1. See docs/config.md#concurrency-expressions.",
     )
 
-    # These fields are set at runtime for load generation but should not be configured
-    rate: Optional[float] = Field(None, description="Set at runtime for load generation")
-    duration: Optional[int] = Field(None, description="Set at runtime for load generation")
+    # These fields are set at runtime for load generation; they should not be configured
+    # or serialized into the saved report bundle's config.yaml.
+    rate: Optional[float] = Field(None, exclude=True, description="Set at runtime for load generation")
+    duration: Optional[int] = Field(None, exclude=True, description="Set at runtime for load generation")
 
     # Compiled from concurrency_level, and rebuilt if it is reassigned (pydantic
     # does not re-validate on assignment).
