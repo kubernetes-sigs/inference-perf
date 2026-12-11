@@ -107,7 +107,7 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
 
 ### Key Sections
 
-- **`load_summary`**: Details about the requested vs achieved load.
+- **`load_summary`**: Details about the requested vs achieved load (for stages configured with `request_interval`, carries `request_interval` in place of `requested_rate`).
 - **`successes`**: Metrics for successful requests. Three fields describe whether those requests ran to the output length they asked for:
   - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`). `length` and `max_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
   - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.

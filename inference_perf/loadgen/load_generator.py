@@ -15,10 +15,11 @@ from contextvars import ContextVar
 from pathlib import Path
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.datagen.base import BaseGenerator
+from inference_perf.utils.numeric.request_schedule import RequestSchedule
 from inference_perf.utils.numeric.rate_schedule import RateSchedule
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from inference_perf.utils.request_queue import RequestQueue
-from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
+from .load_timer import LoadTimer, ConstantLoadTimer, RequestIntervalLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
 from inference_perf.apis import InferenceAPIData, RequestLifecycleMetric
 from inference_perf.apis.request_phase import watch_first_token
@@ -1149,7 +1150,10 @@ class LoadGenerator:
         idx = self._get_traffic_class_idx()
         return self.traffic_classes[idx] if idx is not None else None
 
-    def get_timer(self, rate: Union[float, RateSchedule], duration: float) -> LoadTimer:
+    def get_timer(self, rate: Union[float, RateSchedule, RequestSchedule], duration: float) -> LoadTimer:
+        # A request_interval stage carries its own arrival process, overriding load.type.
+        if isinstance(rate, RequestSchedule):
+            return RequestIntervalLoadTimer(rate)
         if self.load_type == LoadType.POISSON:
             return PoissonLoadTimer(rate=rate, duration=duration)
         elif self.load_type == LoadType.TRACE_REPLAY:
@@ -1923,7 +1927,7 @@ class LoadGenerator:
     async def run_stage(
         self,
         stage_id: int,
-        rate: Union[float, RateSchedule],
+        rate: Union[float, RateSchedule, RequestSchedule],
         duration: float,
         request_queue: RequestQueue[RequestQueueData],
         finished_requests_counter: "Synchronized[int]",
@@ -1959,18 +1963,20 @@ class LoadGenerator:
         if isinstance(self.datagen, DataGenerator) and self.datagen.trace is not None:
             num_requests = self.datagen.get_request_count()
         else:
-            num_requests = rate.expected_requests if isinstance(rate, RateSchedule) else int(rate * duration)
+            num_requests = rate.expected_requests if not isinstance(rate, (float, int)) else int(rate * duration)
         # Hold the stage window until start_time + duration when the stage sends
         # nothing (zero rate or sub-1 area) or uses a rate expression whose
         # final send precedes the window end (e.g., a cooldown to zero).
         # TRACE_REPLAY gets its timing from the trace rather than stage.rate.
         is_trace_replay = self.load_type == LoadType.TRACE_REPLAY
         idle_until: Optional[float] = None
-        zero_requests_reason = rate.zero_requests_reason if not is_trace_replay and isinstance(rate, RateSchedule) else None
+        zero_requests_reason = None if is_trace_replay or isinstance(rate, (float, int)) else rate.zero_requests_reason
         if num_requests == 0 and zero_requests_reason is not None:
             idle_until = start_time + duration
             logger.warning("Stage %d sends zero requests: %s.", stage_id, zero_requests_reason)
-        elif not is_trace_replay and isinstance(rate, RateSchedule) and rate.is_expression:
+        elif not is_trace_replay and (
+            isinstance(rate, RequestSchedule) or (isinstance(rate, RateSchedule) and rate.is_expression)
+        ):
             idle_until = start_time + duration
 
         stage_status = StageStatus.RUNNING
@@ -2074,7 +2080,12 @@ class LoadGenerator:
         # load, so including it would stretch every server-side rate average.
         end_time_epoch = time.time()
         met_at = stop_monitor.met_at if stop_monitor is not None else None
-        report_rate = _reported_stage_rate(rate, stage_status, time.perf_counter() - start_time, met_at)
+        if isinstance(rate, RequestSchedule):
+            report_rate: Optional[float] = None
+            report_request_interval: Optional[str] = str(rate.request_interval.raw)
+        else:
+            report_rate = _reported_stage_rate(rate, stage_status, time.perf_counter() - start_time, met_at)
+            report_request_interval = None
 
         # Bounded teardown: stop dispatching, give in-flight requests the
         # configured grace to complete, then force the stage boundary.
@@ -2087,6 +2098,7 @@ class LoadGenerator:
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id,
             rate=report_rate,
+            request_interval=report_request_interval,
             start_time=start_time_epoch,
             end_time=end_time_epoch,
             status=stage_status,
@@ -2390,7 +2402,7 @@ class LoadGenerator:
                         stage_id,
                         self.run_stage(
                             stage_id,
-                            stage.rate_schedule,
+                            stage.schedule,
                             duration,
                             request_queue,
                             finished_requests_counter,
@@ -2515,7 +2527,7 @@ class LoadGenerator:
     ) -> None:
         """Send one stage's requests from this process and record its StageRuntimeInfo."""
         duration = stage.effective_duration
-        timer = self.get_timer(stage.rate_schedule, duration)
+        timer = self.get_timer(stage.schedule, duration)
         start_time_epoch = time.time()
         start_time = time.perf_counter()
         end_time = start_time + duration
@@ -2608,9 +2620,11 @@ class LoadGenerator:
                             continue
                         else:
                             break
-                    # Hold the rest of the dispatch window for expression stages
-                    # whose final send precedes end_time (e.g., a cooldown to 0).
-                    if not stopped_early and self.load_type != LoadType.TRACE_REPLAY and stage.rate_schedule.is_expression:
+                    # Hold the rest of the dispatch window for expression and
+                    # request_interval stages whose final send precedes end_time
+                    # (e.g., a cooldown to 0 or an infinite-gap tail).
+                    hold_window = stage.request_interval is not None or stage.rate_schedule.is_expression
+                    if not stopped_early and self.load_type != LoadType.TRACE_REPLAY and hold_window:
                         early_status, stopped = await self._wait_in_process_until(
                             stage_id, end_time, stop_monitor, stop_event, progress
                         )
@@ -2633,7 +2647,12 @@ class LoadGenerator:
         elapsed = (dispatch_end_perf if dispatch_end_perf is not None else time.perf_counter()) - start_time
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id,
-            rate=_reported_stage_rate(stage.rate_schedule, stage_status, elapsed, met_at),
+            rate=(
+                _reported_stage_rate(stage.rate_schedule, stage_status, elapsed, met_at)
+                if stage.request_interval is None
+                else None
+            ),
+            request_interval=None if stage.request_interval is None else str(stage.request_interval),
             start_time=start_time_epoch,
             end_time=time.time(),
             status=stage_status,
