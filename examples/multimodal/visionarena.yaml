@@ -25,7 +25,7 @@ data:
     # VisionArena-Chat is single-image; cap kept at 1.
     max_images_per_request: 1
     # Place the image at the start of the prompt (0.0). Use 1.0 for suffix
-    # placement, or a Distribution to vary placement per request.
+    # placement, or an expression string to vary placement per request.
     insertion_point: 0.0
 
 load:

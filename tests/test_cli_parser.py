@@ -266,7 +266,7 @@ def test_whole_value_and_field_flags_conflict() -> None:
 def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path) -> None:
     import numpy as np
 
-    from inference_perf.config import Distribution, read_config
+    from inference_perf.config import read_config
     from inference_perf.datagen.multimodal_sampling import sample_insertion_point
     from inference_perf.utils.cli_parser import unflatten_dict
     from inference_perf.utils.numeric.distribution import sample_lengths
@@ -297,8 +297,7 @@ def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path)
     )
     nested_override = unflatten_dict(vars(parser.parse_args(["--data.input_distribution.mean", "600"])))
     cfg_nested = read_config(str(yaml_expr), cli_overrides=nested_override)
-    assert isinstance(cfg_nested.data.input_distribution, Distribution)
-    assert cfg_nested.data.input_distribution.mean == 600.0
+    assert cfg_nested.data.input_distribution == "floor(Min(Max(Normal(600, 200), 10), 1024) + 1/2)"
 
     numeric_cli = unflatten_dict(
         vars(
@@ -321,3 +320,7 @@ def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path)
     assert cfg_num.data.multimodal is not None and cfg_num.data.multimodal.image is not None
     assert cfg_num.data.multimodal.image.insertion_point == "0.5"
     assert sample_insertion_point(cfg_num.data.multimodal.image.insertion_point, np.random.default_rng(0)) == 0.5
+
+    # Non-optional LengthValue (field.metadata path in add_pydantic_args) also exposes nested legacy flags.
+    sp_nested = unflatten_dict(vars(parser.parse_args(["--data.shared_prefix.question_len.mean", "128"])))
+    assert sp_nested == {"data": {"shared_prefix": {"question_len": {"mean": 128.0}}}}
