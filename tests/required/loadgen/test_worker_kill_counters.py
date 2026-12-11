@@ -20,9 +20,12 @@ import os
 import signal
 import threading
 import time
+from functools import partial
 from multiprocessing.synchronize import Event as SyncEvent
 from typing import Callable, List, Optional, Union
 from unittest.mock import patch
+
+import pytest
 
 import inference_perf.loadgen.load_generator as lg_module
 from inference_perf.apis.base import InferenceAPIData
@@ -72,13 +75,20 @@ class _ScriptedClient(ModelServerClient):
         raise NotImplementedError("not used in these tests")
 
     # Streams one token, then dies or holds the request open as the message asks.
+    # A held request logs once, after _WAIT_LOG_AFTER_SEC, that it still waits for the release file.
     async def process_request(
         self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
     ) -> None:
         notify_first_token()
         if isinstance(data, ChatCompletionAPIData) and data.messages[0].content == _DIE:
             os.kill(os.getpid(), signal.SIGKILL)
+        start = time.monotonic()
+        logged = False
         while not os.path.exists(self.release_flag):
+            elapsed = time.monotonic() - start
+            if not logged and elapsed > _WAIT_LOG_AFTER_SEC:
+                logger.warning("request still held after %.1fs, waiting for the release file %s", elapsed, self.release_flag)
+                logged = True
             await asyncio.sleep(0.01)
 
 
@@ -94,6 +104,16 @@ class _DiesOnceClient(_ScriptedClient):
             with open(self.release_flag, "w") as f:
                 f.write("died\n")
             os.kill(os.getpid(), signal.SIGKILL)
+
+
+# A client that holds each request for 1 s after its first token, so a sweep's probe sees its in-flight count rise and fall.
+class _HoldsBrieflyClient(_ScriptedClient):
+    # Streams one token, then answers after 1 s.
+    async def process_request(
+        self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
+    ) -> None:
+        notify_first_token()
+        await asyncio.sleep(1.0)
 
 
 # Polls condition every 0.01 s until it holds.
@@ -134,11 +154,15 @@ async def test_run_stops_counting_the_requests_of_a_killed_worker(tmp_path: obje
         await loadgen.stop()
 
 
-# Worker 1 holds one request past its first token, and worker 0 holds one, then is SIGKILLed mid-way through a second.
-# In flight and streaming then read 3, two of them worker 0's.
-# Respawning worker 0 drops its two and keeps worker 1's: both read 1, and worker 1 is still alive.
+# Of two workers, the survivor holds one request past its first token.
+# The worker dead_id holds one, then is SIGKILLed mid-way through a second.
+# Run once with dead_id 0 and once with 1, so clearing a slot other than the first is checked too.
+# In flight and streaming then read 3, two of them the dead worker's.
+# Respawning it drops its two and keeps the survivor's: both read 1, and the survivor is still alive.
 # The replacement then counts a request of its own (2, 2), and once both end, both read 0, not -1.
-async def test_respawning_a_killed_worker_drops_only_its_own_requests(tmp_path: object) -> None:
+@pytest.mark.parametrize("dead_id", [0, 1])
+async def test_respawning_a_killed_worker_drops_only_its_own_requests(tmp_path: object, dead_id: int) -> None:
+    survivor = 1 - dead_id
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
     load_config = LoadConfig(type=LoadType.CONSTANT, stages=[StandardLoadStage(rate=1, duration=1)], num_workers=2)
@@ -186,26 +210,26 @@ async def test_respawning_a_killed_worker_drops_only_its_own_requests(tmp_path: 
         for worker in loadgen.workers:
             worker.start()
         await loadgen._await_workers_ready()
-        send(0)
-        send(1)
+        send(dead_id)
+        send(survivor)
         await _wait_for(lambda: counts() == (2, 2), "one streaming request on each worker")
 
-        dead = loadgen.workers[0]
-        send(0, _DIE)
-        await _wait_for(lambda: dead.exitcode is not None, "worker 0 to die from its request")
+        dead = loadgen.workers[dead_id]
+        send(dead_id, _DIE)
+        await _wait_for(lambda: dead.exitcode is not None, f"worker {dead_id} to die from its request")
         assert dead.exitcode == -signal.SIGKILL
-        # The kill skips the finally of both of worker 0's requests, so they still count.
+        # The kill skips the finally of both of the dead worker's requests, so they still count.
         assert counts() == (3, 3)
 
-        replacement = loadgen._respawn_worker(dead, request_channel=request_queue.replace_channel(0))
-        loadgen.workers[0] = replacement
+        replacement = loadgen._respawn_worker(dead, request_channel=request_queue.replace_channel(dead_id))
+        loadgen.workers[dead_id] = replacement
         assert counts() == (1, 1)
         assert (loadgen.in_flight_requests(), loadgen.requests_by_phase()["streaming"]) == (1, 1)
-        assert loadgen.workers[1].is_alive(), "worker 1 must still hold its request"
+        assert loadgen.workers[survivor].is_alive(), f"worker {survivor} must still hold its request"
 
         replacement.start()
         await loadgen._await_workers_ready([replacement])
-        send(0)
+        send(dead_id)
         await _wait_for(lambda: counts() == (2, 2), "the replacement's request")
 
         with open(release_flag, "w") as f:
@@ -257,15 +281,15 @@ async def test_run_counts_a_held_request_as_in_flight_and_streaming(tmp_path: ob
     assert (loadgen.in_flight_requests(), loadgen.requests_by_phase()["streaming"]) == (0, 0)
 
 
-# A sweep over num_workers workers, with a linear plan of 4 stages from a probe of 8 requests and a 60 s timeout.
-# Its saturation is the given percentile of the sampled rates.
-def _sweep_loadgen(num_workers: int, saturation_percentile: float = 95) -> LoadGenerator:
+# A sweep over num_workers workers, with a linear plan of 4 stages from a probe of 8 requests.
+# Its saturation is the given percentile of the sampled rates, and its probe times out after timeout seconds.
+def _sweep_loadgen(num_workers: int, saturation_percentile: float = 95, timeout: float = 60.0) -> LoadGenerator:
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
     sweep = SweepConfig(
         type=StageGenType.LINEAR,
         num_requests=8,
-        timeout=60.0,
+        timeout=timeout,
         num_stages=4,
         stage_duration=1,
         saturation_percentile=saturation_percentile,
@@ -275,6 +299,7 @@ def _sweep_loadgen(num_workers: int, saturation_percentile: float = 95) -> LoadG
 
 
 # Runs loadgen.preprocess on slots with the probe stage stubbed out and a fake clock, and returns the planned stage rates.
+# The fake clock starts at 100 s, so the probe's deadline is 100 s plus the sweep timeout.
 # Each of the sampler's sleeps moves the clock by 0.5 s and runs the next of steps, so the next sample reads what it left.
 # The probe returns once the sampler has slept once more than there are steps, so it has read every count.
 # It logs once after 1 s of real time how far the sampler got, and fails after 10 s naming that progress.
@@ -335,22 +360,59 @@ async def test_sweep_derives_its_stages_from_the_in_flight_samples(tmp_path: obj
     assert await _sweep_stage_rates(loadgen, slots, steps, tmp_path) == [1.0, 2.0, 3.0, 4.0]
 
 
+# Sweep preprocessing on one worker with a 2 s timeout, taking the fastest sampled rate as saturation.
+# Before the deadline the sampler reads in flight at 10, 8, 6 and 4, 0.5 s apart.
+# At the deadline it reads 0, then 8 and 0 after it, so the two late drops come at 8 and 16 requests/s.
+# Expects only the drops of 2 before the deadline to count, so saturation is 4 requests/s.
+# The stages are then linear at rates 1, 2, 3 and 4.
+async def test_sweep_leaves_out_the_samples_from_its_timeout_on(tmp_path: object) -> None:
+    loadgen = _sweep_loadgen(1, saturation_percentile=100, timeout=2.0)
+    slots = lg_module.RequestSlots(1)
+    slots.add_in_flight(0, 10)
+    deltas = [-2, -2, -2, -4, 8, -8]
+    steps: List[Callable[[], None]] = [partial(slots.add_in_flight, 0, delta) for delta in deltas]
+    assert await _sweep_stage_rates(loadgen, slots, steps, tmp_path) == [1.0, 2.0, 3.0, 4.0]
+
+
+# A full run() with a sweep on two workers, whose probe sends 40 requests over 5 s and holds each for 1 s.
+# Expects the sweep to plan 2 linear stages from the workers' in-flight counts, starting at 1 request/s.
+# Each drop the sampler counts is at least 1 request in 0.5 s, so the last stage is at least 2 requests/s.
+# Sampling counts the workers do not write would read 0 throughout, and the sweep would refuse and plan no stage.
+async def test_sweep_through_run_plans_its_stages_from_the_workers_counts(tmp_path: object) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    sweep = SweepConfig(type=StageGenType.LINEAR, num_requests=40, timeout=30.0, num_stages=2, stage_duration=1)
+    load_config = LoadConfig(type=LoadType.CONSTANT, stages=[], sweep=sweep, num_workers=2)
+    loadgen = LoadGenerator(datagen, load_config)
+    try:
+        await asyncio.wait_for(loadgen.run(_HoldsBrieflyClient(os.path.join(str(tmp_path), "release"))), timeout=120)
+    finally:
+        await loadgen.stop()
+    rates = [stage.rate for stage in loadgen.stages if isinstance(stage, StandardLoadStage)]
+    assert len(rates) == 2, f"the sweep planned {rates}"
+    assert rates[0] == 1.0
+    assert isinstance(rates[1], float) and rates[1] >= 2.0, f"the sweep planned {rates}"
+
+
 # Sweep preprocessing on two workers, taking the fastest sampled rate as saturation.
-# Worker 1 finishes 2 requests in each of the first three 0.5 s intervals and 4 in the last.
-# Worker 0 dies holding 4, and the respawn clears its slot in the third interval.
+# The survivor finishes 2 requests in each of the first three 0.5 s intervals and 4 in the last.
+# The worker dead_id dies holding 4, and the respawn clears its slot in the third interval.
+# Run once with dead_id 0 and once with 1, so clearing a slot other than the first is checked too.
 # The sampler reads in flight at 14, 12, 10, then 4 and 0.
 # Expects the drop of 6 across the respawn to be left out, and the later drop of 4 kept.
 # Saturation is then 8 requests/s, and the stages are linear at rates 1, 3.33, 5.67 and 8.
 # Counting the drop across the respawn as finished requests would make it 12 requests/s instead.
-async def test_sweep_leaves_out_the_drop_from_clearing_a_dead_workers_slot(tmp_path: object) -> None:
+@pytest.mark.parametrize("dead_id", [0, 1])
+async def test_sweep_leaves_out_the_drop_from_clearing_a_dead_workers_slot(tmp_path: object, dead_id: int) -> None:
+    survivor = 1 - dead_id
     loadgen = _sweep_loadgen(2, saturation_percentile=100)
     slots = lg_module.RequestSlots(2)
-    slots.add_in_flight(0, 4)
-    slots.add_in_flight(1, 10)
+    slots.add_in_flight(dead_id, 4)
+    slots.add_in_flight(survivor, 10)
     dead = Worker(
-        0,
+        dead_id,
         _ScriptedClient(os.path.join(str(tmp_path), "release")),
-        RequestQueue[RequestQueueData](1).get_channel(0),
+        RequestQueue[RequestQueueData](2).get_channel(dead_id),
         loadgen.datagen,
         4,
         MP_CONTEXT.Event(),
@@ -364,18 +426,18 @@ async def test_sweep_leaves_out_the_drop_from_clearing_a_dead_workers_slot(tmp_p
         ready_event=MP_CONTEXT.Event(),
     )
 
-    # Clears worker 0's slot the way the stage teardown does, through the real respawn, and lets worker 1 finish 2.
+    # Clears the dead worker's slot the way the stage teardown does, through the real respawn, and lets the survivor finish 2.
     def respawn_dead_worker() -> None:
         loadgen._respawn_worker(dead)
-        slots.add_in_flight(1, -2)
+        slots.add_in_flight(survivor, -2)
 
-    # Lets worker 1 finish 2 requests.
+    # Lets the survivor finish 2 requests.
     def finish_two() -> None:
-        slots.add_in_flight(1, -2)
+        slots.add_in_flight(survivor, -2)
 
-    # Lets worker 1 finish its last 4 requests.
+    # Lets the survivor finish its last 4 requests.
     def finish_four() -> None:
-        slots.add_in_flight(1, -4)
+        slots.add_in_flight(survivor, -4)
 
     steps = [finish_two, finish_two, respawn_dead_worker, finish_four]
     assert await _sweep_stage_rates(loadgen, slots, steps, tmp_path) == [1.0, 3.33, 5.67, 8.0]
