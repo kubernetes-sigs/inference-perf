@@ -1,0 +1,48 @@
+name: Require Kind Label
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions: {}
+
+concurrency:
+  group: require-kind-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# explicit bash runs every step with -eo pipefail, so a pipe can't swallow a
+# failure. tests/test_check_workflow_shell.py holds every workflow to it.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  require-kind:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for at least one canonical kind/* label
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const ALLOWED = new Set([
+              'kind/api-change',
+              'kind/deprecation',
+              'kind/feature',
+              'kind/bug',
+              'kind/documentation',
+              'kind/cleanup',
+            ]);
+            const names = (context.payload.pull_request?.labels ?? []).map(l => l.name);
+            const matched = names.filter(n => ALLOWED.has(n));
+            if (matched.length > 0) {
+              core.info(`Valid kind label(s) present: ${matched.join(', ')}`);
+              return;
+            }
+            const otherKinds = names.filter(n => n.startsWith('kind/'));
+            const extra = otherKinds.length
+              ? ` Ignored non-release kind labels: ${otherKinds.join(', ')}.`
+              : '';
+            core.setFailed(
+              `PR must carry at least one canonical kind/* label (${[...ALLOWED].join(', ')}).${extra} ` +
+              `Comment '/kind <feature|bug|deprecation|api-change|documentation|cleanup>' to apply one.`
+            );
