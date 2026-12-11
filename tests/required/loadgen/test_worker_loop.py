@@ -84,6 +84,22 @@ class _StreamingClient:
         await self.finish.wait()
 
 
+class _RaisingClient:
+    """Client double whose requests raise RuntimeError, after reporting their first token when streamed is True."""
+
+    # streamed=True reports a first token before raising, streamed=False raises before any.
+    def __init__(self, streamed: bool) -> None:
+        self.streamed = streamed
+
+    # Raises RuntimeError("stream dropped") for every request, after notify_first_token() when streamed is True.
+    async def process_request(
+        self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
+    ) -> None:
+        if self.streamed:
+            notify_first_token()
+        raise RuntimeError("stream dropped")
+
+
 class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.request_queue: RequestQueue[RequestQueueData] = RequestQueue(1)
@@ -306,6 +322,72 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.request_slots.in_flight(), 0, "cancelled requests are no longer in flight")
         self.assertEqual(self.finished_counter.value, 2, "cancelled requests still count as finished")
+
+    # 3 requests that finish without ever reporting a first token.
+    # Expects the raw streaming count at 0, not -3, and in flight at 0.
+    async def test_requests_without_a_first_token_leave_the_streaming_slot_at_zero(self) -> None:
+        worker = self._make_worker(_ProbeClient())
+        self.request_phase.set()
+        self._put(3)
+
+        task = asyncio.get_event_loop().create_task(worker.loop())
+        await self._wait_until(lambda: self.finished_counter.value == 3)
+        await self._end_stage(task)
+
+        self.assertEqual((self.request_slots.in_flight(), self.request_slots.streaming()), (0, 0))
+
+    # 2 requests whose client raises before any first token.
+    # Expects both to finish and both raw counts back at 0.
+    async def test_requests_that_raise_before_their_first_token_leave_both_slots_at_zero(self) -> None:
+        worker = self._make_worker(_RaisingClient(streamed=False))
+        self.request_phase.set()
+        self._put(2)
+
+        task = asyncio.get_event_loop().create_task(worker.loop())
+        await self._wait_until(lambda: self.finished_counter.value == 2)
+        await self._end_stage(task)
+
+        self.assertEqual((self.request_slots.in_flight(), self.request_slots.streaming()), (0, 0))
+
+    # 2 requests whose client raises after reporting a first token.
+    # Expects both to finish and both raw counts back at 0.
+    async def test_requests_that_raise_after_their_first_token_leave_both_slots_at_zero(self) -> None:
+        worker = self._make_worker(_RaisingClient(streamed=True))
+        self.request_phase.set()
+        self._put(2)
+
+        task = asyncio.get_event_loop().create_task(worker.loop())
+        await self._wait_until(lambda: self.finished_counter.value == 2)
+        await self._end_stage(task)
+
+        self.assertEqual((self.request_slots.in_flight(), self.request_slots.streaming()), (0, 0))
+
+    # Worker 0 shares slots with worker 1: worker 0 holds 2 requests and worker 1 holds 3.
+    # Expects worker 0's crash report and its log line to give 5, the run-wide sum.
+    def test_crash_report_counts_the_requests_of_every_worker(self) -> None:
+        self.request_slots = RequestSlots(2)
+        worker = self._make_worker(_ProbeClient())
+        worker.crash_queue = mp.SimpleQueue()
+        self.request_slots.add_in_flight(0, 2)
+        self.request_slots.add_in_flight(1, 3)
+
+        with self.assertLogs("inference_perf.loadgen.load_generator", level="ERROR") as logs:
+            worker._report_crash(RuntimeError("boom"))
+
+        self.assertEqual(worker.crash_queue.get().in_flight, 5)
+        self.assertIn("with 5 request(s) in flight run-wide", logs.output[0])
+
+    # The slots raise OSError when read, as a torn-down shared memory segment would.
+    # Expects the crash report to carry in_flight -1 instead of failing to report.
+    def test_crash_report_records_minus_one_when_the_slots_cannot_be_read(self) -> None:
+        worker = self._make_worker(_ProbeClient())
+        worker.crash_queue = mp.SimpleQueue()
+
+        with patch.object(worker.request_slots, "in_flight", side_effect=OSError("segment gone")):
+            with self.assertLogs("inference_perf.loadgen.load_generator", level="ERROR"):
+                worker._report_crash(RuntimeError("boom"))
+
+        self.assertEqual(worker.crash_queue.get().in_flight, -1)
 
     # CONCURRENT load, shared concurrency 0, 2 queued requests. Expects no calls after 0.3 s,
     # then both served once the shared value is raised to 2.

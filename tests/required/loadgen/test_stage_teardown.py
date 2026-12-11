@@ -844,6 +844,7 @@ async def test_wedged_worker_terminated_and_respawned(monkeypatch: pytest.Monkey
         assert harness.loadgen.stage_runtime_info[0].status.name == "TIMED_OUT"
         assert harness.worker_pids() != pids_before, "wedged worker should be respawned"
         assert harness.loadgen.workers[0].is_alive(), "replacement worker should be running"
+        assert harness.request_slots.in_flight() == 0, "the terminated worker's request should no longer count"
 
         # Multi-stage: the respawned worker serves the next stage, which wedges
         # and is bounded again.

@@ -1,0 +1,380 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for the in-flight and streaming counts when a worker is killed mid-request (#1148)."""
+
+import asyncio
+import logging
+import os
+import signal
+import threading
+import time
+from multiprocessing.synchronize import Event as SyncEvent
+from typing import Callable, List, Optional
+from unittest.mock import patch
+
+import inference_perf.loadgen.load_generator as lg_module
+from inference_perf.apis.base import InferenceAPIData
+from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
+from inference_perf.apis.request_phase import notify_first_token
+from inference_perf.client.modelserver.base import ModelServerClient
+from inference_perf.client.modelserver.metrics import BaseMetrics
+from inference_perf.config import (
+    APIConfig,
+    APIType,
+    DataConfig,
+    DataGenType,
+    LoadConfig,
+    LoadType,
+    StageGenType,
+    StandardLoadStage,
+    SweepConfig,
+)
+from inference_perf.datagen import MockDataGenerator
+from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, Worker
+from inference_perf.utils.mp_context import MP_CONTEXT
+from inference_perf.utils.request_queue import RequestQueue
+
+_WAIT_TIMEOUT_SEC = 30.0
+# How long a wait runs before it logs, once, what it is still waiting for.
+_WAIT_LOG_AFTER_SEC = 5.0
+
+logger = logging.getLogger(__name__)
+_DIE = "die"
+
+
+# A client whose request reports its first token at once.
+# _DIE SIGKILLs the worker, and any other message stays open until the file at release_flag exists.
+# Defined at module level so the forkserver child can unpickle it.
+class _ScriptedClient(ModelServerClient):
+    # Serves chat requests; release_flag is a path that does not exist yet.
+    def __init__(self, release_flag: str) -> None:
+        super().__init__(APIConfig(type=APIType.Chat))
+        self.release_flag = release_flag
+
+    # Returns [APIType.Chat].
+    def get_supported_apis(self) -> List[APIType]:
+        return [APIType.Chat]
+
+    # Not reached: these tests read no server metrics.
+    def get_prometheus_metric_metadata(self) -> BaseMetrics:
+        raise NotImplementedError("not used in these tests")
+
+    # Streams one token, then dies or holds the request open as the message asks.
+    async def process_request(
+        self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
+    ) -> None:
+        notify_first_token()
+        if isinstance(data, ChatCompletionAPIData) and data.messages[0].content == _DIE:
+            os.kill(os.getpid(), signal.SIGKILL)
+        while not os.path.exists(self.release_flag):
+            await asyncio.sleep(0.01)
+
+
+# A client that SIGKILLs its worker after the first token of the run's first request, and answers every later one.
+# The file at died_flag records the death, so the respawned worker does not die again.
+class _DiesOnceClient(_ScriptedClient):
+    # Dies on the first request it ever sees, across processes.
+    async def process_request(
+        self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
+    ) -> None:
+        notify_first_token()
+        if not os.path.exists(self.release_flag):
+            with open(self.release_flag, "w") as f:
+                f.write("died\n")
+            os.kill(os.getpid(), signal.SIGKILL)
+
+
+# Polls condition every 0.01 s until it holds.
+# Logs once what it still waits for after _WAIT_LOG_AFTER_SEC.
+# Fails after _WAIT_TIMEOUT_SEC, naming what it waited for and for how long.
+async def _wait_for(condition: Callable[[], bool], what: str) -> None:
+    start = time.monotonic()
+    logged = False
+    while not condition():
+        elapsed = time.monotonic() - start
+        if elapsed > _WAIT_TIMEOUT_SEC:
+            raise AssertionError(f"timed out waiting for {what} after {elapsed:.1f}s")
+        if not logged and elapsed > _WAIT_LOG_AFTER_SEC:
+            logger.warning("still waiting for %s after %.1fs", what, elapsed)
+            logged = True
+        await asyncio.sleep(0.01)
+
+
+# A one-stage run with one worker, which is SIGKILLed after the first token of its first request.
+# The stage's teardown respawns it, and the run ends with that stage.
+# Expects the run's in-flight and streaming counts to read 0 once it returns, not the dead worker's request.
+async def test_run_stops_counting_the_requests_of_a_killed_worker(tmp_path: object) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    load_config = LoadConfig(
+        type=LoadType.CONSTANT,
+        stages=[StandardLoadStage(rate=4, duration=1)],
+        num_workers=1,
+        stage_teardown_grace_seconds=1.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    died_flag = os.path.join(str(tmp_path), "died")
+    try:
+        await asyncio.wait_for(loadgen.run(_DiesOnceClient(died_flag)), timeout=120)
+        assert os.path.exists(died_flag), "the worker should have been killed mid-request"
+        assert (loadgen.in_flight_requests(), loadgen.requests_by_phase()["streaming"]) == (0, 0)
+    finally:
+        await loadgen.stop()
+
+
+# Worker 1 holds one request past its first token, and worker 0 holds one, then is SIGKILLed mid-way through a second.
+# In flight and streaming then read 3, two of them worker 0's.
+# Respawning worker 0 drops its two and keeps worker 1's: both read 1, and worker 1 is still alive.
+# The replacement then counts a request of its own (2, 2), and once both end, both read 0, not -1.
+async def test_respawning_a_killed_worker_drops_only_its_own_requests(tmp_path: object) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    load_config = LoadConfig(type=LoadType.CONSTANT, stages=[StandardLoadStage(rate=1, duration=1)], num_workers=2)
+    loadgen = LoadGenerator(datagen, load_config)
+    slots = lg_module.RequestSlots(2)
+    loadgen._request_slots = slots
+    request_queue: RequestQueue[RequestQueueData] = RequestQueue(2)
+    stop_signal = MP_CONTEXT.Event()
+    request_phase = MP_CONTEXT.Event()
+    request_phase.set()
+    finished = MP_CONTEXT.Value("i", 0)
+    release_flag = os.path.join(str(tmp_path), "release")
+    client = _ScriptedClient(release_flag)
+    loadgen.workers = [
+        Worker(
+            worker_id,
+            client,
+            request_queue.get_channel(worker_id),
+            datagen,
+            4,
+            stop_signal,
+            MP_CONTEXT.Event(),
+            request_phase,
+            finished,
+            slots,
+            MP_CONTEXT.Value("i", 0),
+            None,
+            base_seed=42,
+            ready_event=MP_CONTEXT.Event(),
+        )
+        for worker_id in (0, 1)
+    ]
+
+    # Puts one chat request with the given message on the channel of worker_id, due now.
+    def send(worker_id: int, content: str = "hold") -> None:
+        request = ChatCompletionAPIData(messages=[ChatMessage(role="user", content=content)])
+        request_queue.put(RequestQueueData(0, request, time.perf_counter(), None), worker_id)
+
+    # Reads in flight and streaming from the slots directly.
+    # requests_by_phase() clamps streaming to in flight, which would hide a streaming count left behind.
+    def counts() -> tuple[int, int]:
+        return slots.in_flight(), slots.streaming()
+
+    try:
+        for worker in loadgen.workers:
+            worker.start()
+        await loadgen._await_workers_ready()
+        send(0)
+        send(1)
+        await _wait_for(lambda: counts() == (2, 2), "one streaming request on each worker")
+
+        dead = loadgen.workers[0]
+        send(0, _DIE)
+        await _wait_for(lambda: dead.exitcode is not None, "worker 0 to die from its request")
+        assert dead.exitcode == -signal.SIGKILL
+        # The kill skips the finally of both of worker 0's requests, so they still count.
+        assert counts() == (3, 3)
+
+        replacement = loadgen._respawn_worker(dead, request_channel=request_queue.replace_channel(0))
+        loadgen.workers[0] = replacement
+        assert counts() == (1, 1)
+        assert (loadgen.in_flight_requests(), loadgen.requests_by_phase()["streaming"]) == (1, 1)
+        assert loadgen.workers[1].is_alive(), "worker 1 must still hold its request"
+
+        replacement.start()
+        await loadgen._await_workers_ready([replacement])
+        send(0)
+        await _wait_for(lambda: counts() == (2, 2), "the replacement's request")
+
+        with open(release_flag, "w") as f:
+            f.write("release\n")
+        await _wait_for(lambda: finished.value == 2, "both held requests to finish")
+        assert counts() == (0, 0)
+    finally:
+        stop_signal.set()
+        for worker in loadgen.workers:
+            # A replacement is unstarted when an assertion before its start() failed.
+            if worker.pid is None:
+                continue
+            logger.info("waiting up to 5 s for worker %d to stop", worker.id)
+            worker.join(timeout=5.0)
+            if worker.is_alive():
+                logger.warning("worker %d did not stop within 5 s; killing it", worker.id)
+                worker.kill()
+                worker.join(timeout=5.0)
+
+
+# A one-stage run with one worker, whose request stays open past its first token until the release flag exists.
+# Expects in_flight_requests() and requests_by_phase()["streaming"] to count that request while the run is going.
+# Once it is released and the run returns, both read 0.
+async def test_run_counts_a_held_request_as_in_flight_and_streaming(tmp_path: object) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    load_config = LoadConfig(
+        type=LoadType.CONSTANT,
+        stages=[StandardLoadStage(rate=1, duration=1)],
+        num_workers=1,
+        stage_teardown_grace_seconds=60.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    release_flag = os.path.join(str(tmp_path), "release")
+    run = asyncio.get_running_loop().create_task(loadgen.run(_ScriptedClient(release_flag)))
+    try:
+        await _wait_for(
+            lambda: loadgen.in_flight_requests() >= 1 and loadgen.requests_by_phase()["streaming"] >= 1,
+            "the held request to count as in flight and streaming",
+        )
+        assert not run.done(), "the run should still be waiting on the held request"
+    finally:
+        try:
+            with open(release_flag, "w") as f:
+                f.write("release\n")
+            await asyncio.wait_for(run, timeout=120)
+        finally:
+            await loadgen.stop()
+    assert (loadgen.in_flight_requests(), loadgen.requests_by_phase()["streaming"]) == (0, 0)
+
+
+# Sweep preprocessing with the probe stage stubbed out and a fake clock.
+# The sampler reads in flight at 8, 6, 4, 2 and 0, 0.5 s apart: each of its sleeps moves the clock and the next count
+# into the worker's slot.
+# Expects a saturation of 4 requests/s, from the drop of 2 per 0.5 s, and linear stages at rates 1, 2, 3 and 4.
+async def test_sweep_derives_its_stages_from_the_in_flight_samples(tmp_path: object) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    load_config = LoadConfig(
+        type=LoadType.CONSTANT,
+        stages=[],
+        sweep=SweepConfig(type=StageGenType.LINEAR, num_requests=8, timeout=60.0, num_stages=4, stage_duration=1),
+        num_workers=1,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    slots = lg_module.RequestSlots(1)
+    loadgen._request_slots = slots
+    slots.add_in_flight(0, 8)
+    next_counts = [6, 4, 2, 0]
+    clock = [100.0]
+    sleeps = [0]
+
+    # Moves the fake clock by the sampler's interval and puts the next count in worker 0's slot.
+    async def sampler_sleep(seconds: float) -> None:
+        sleeps[0] += 1
+        clock[0] += seconds
+        if next_counts:
+            slots.clear(0)
+            slots.add_in_flight(0, next_counts.pop(0))
+        await asyncio.sleep(0)
+
+    # Stands in for the probe stage and returns once the sampler has slept 5 times, so it has read all 5 counts.
+    # Logs once after 1 s of real time how far the sampler got.
+    # Fails after 10 s naming that progress, so a sampler that died does not hang the test.
+    async def probe_stage(*args: object, **kwargs: object) -> None:
+        start = time.monotonic()
+        logged = False
+        while sleeps[0] < 5:
+            elapsed = time.monotonic() - start
+            if elapsed > 10.0:
+                raise AssertionError(f"the sampler slept {sleeps[0]} of 5 times in {elapsed:.1f}s, so it stalled or died")
+            if not logged and elapsed > 1.0:
+                logger.warning("still waiting for the sampler: %d of 5 sleeps after %.1fs", sleeps[0], elapsed)
+                logged = True
+            await asyncio.sleep(0.01)
+
+    with (
+        patch.object(lg_module, "sleep", sampler_sleep),
+        patch.object(time, "perf_counter", lambda: clock[0]),
+        patch.object(loadgen, "run_stage", probe_stage),
+    ):
+        await loadgen.preprocess(
+            _ScriptedClient(os.path.join(str(tmp_path), "release")),
+            RequestQueue(1),
+            MP_CONTEXT.Value("i", 0),
+            MP_CONTEXT.Value("i", 0),
+            MP_CONTEXT.Event(),
+            MP_CONTEXT.Event(),
+        )
+
+    rates = [stage.rate for stage in loadgen.stages if isinstance(stage, StandardLoadStage)]
+    assert rates == [1.0, 2.0, 3.0, 4.0]
+
+
+# Puts one request in worker 0's slot as a marker and sets updated, then raises and lowers the slot forever.
+# From the marker on the slot reads 1 or 2, so the parent can tell the child really wrote to it.
+# Runs in a forkserver child, so it is defined at module level.
+def _update_slot_forever(slots: "lg_module.RequestSlots", updated: SyncEvent) -> None:
+    slots.add_in_flight(0, 1)
+    updated.set()
+    while True:
+        slots.add_in_flight(0, 1)
+        slots.add_in_flight(0, -1)
+
+
+# Reads in flight on a daemon thread and returns it, or None if the read has not returned within 2 s.
+# Logs before it waits, and logs the time waited if the read did not return.
+def _in_flight_within_2s(slots: "lg_module.RequestSlots") -> Optional[int]:
+    result: List[int] = []
+    reader = threading.Thread(target=lambda: result.append(slots.in_flight()), daemon=True)
+    logger.info("reading the slots on a thread, waiting up to 2 s")
+    start = time.monotonic()
+    reader.start()
+    reader.join(2.0)
+    if not result:
+        logger.error("reading the slots had not returned after %.1fs", time.monotonic() - start)
+        return None
+    return result[0]
+
+
+# The slots hold no lock, so a worker killed in the middle of an update cannot leave one taken for every later reader.
+# Expects the slot storage to offer no get_lock().
+# Then 5 times, a child confirms it wrote to worker 0's slot, keeps updating it in a tight loop, and is SIGKILLed.
+# After each kill the parent's read returns 1 or 2 within 2 s.
+def test_request_slots_hold_no_lock_a_killed_writer_could_leave_taken() -> None:
+    slots = lg_module.RequestSlots(1)
+    assert not hasattr(slots._counts, "get_lock"), "the slots must not carry a cross-process lock"
+
+    for kill in range(1, 6):
+        updated = MP_CONTEXT.Event()
+        writer = MP_CONTEXT.Process(target=_update_slot_forever, args=(slots, updated), daemon=True)
+        writer.start()
+        logger.info("waiting up to 10 s for writer %d to write to the slots", kill)
+        start = time.monotonic()
+        if not updated.wait(10.0):
+            writer.kill()
+            writer.join(5.0)
+            raise AssertionError(f"writer {kill} had not written to the slots after {time.monotonic() - start:.1f}s")
+        # Lets the writer into its update loop, so the kill can land in the middle of an update.
+        time.sleep(0.05)
+        assert writer.pid is not None
+        os.kill(writer.pid, signal.SIGKILL)
+        logger.info("waiting up to 5 s for writer %d to exit after SIGKILL", kill)
+        start = time.monotonic()
+        writer.join(5.0)
+        assert writer.exitcode == -signal.SIGKILL, (
+            f"writer {kill} had not exited {time.monotonic() - start:.1f}s after SIGKILL"
+        )
+        value = _in_flight_within_2s(slots)
+        assert value is not None, f"reading the slots blocked after kill {kill}"
+        assert value in (1, 2), f"writer {kill} left in flight at {value}, without the marker it writes first"
+        slots.clear(0)
