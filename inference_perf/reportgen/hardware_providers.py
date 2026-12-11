@@ -181,8 +181,17 @@ def _default_http_post(
         return int(err.code), body
 
 
+_PROMQL_REGEX_META = re.compile(r"([.^$*+?()\[\]{}|\\])")
+
+
 def _promql_regex_union(values: Sequence[str]) -> str:
-    escaped = sorted({re.escape(v) for v in values if v})
+    """Build a PromQL double-quoted regex union without escaping '-' (invalid in PromQL strings)."""
+
+    def _escape_one(val: str) -> str:
+        re2_escaped = _PROMQL_REGEX_META.sub(r"\\\1", val)
+        return re2_escaped.replace("\\", "\\\\").replace('"', '\\"')
+
+    escaped = sorted({_escape_one(v) for v in values if v})
     return "|".join(escaped)
 
 
@@ -280,13 +289,12 @@ class GkeGmpHardwareProvider:
             node_re = _promql_regex_union(node_names)
 
             if accel_kind in ("gpu", "mixed", "unknown"):
+                # Query by Hostname only and filter pod/namespace attribution in Python so
+                # both GKE managed DCGM (`pod`/`namespace`) and OSS Prometheus
+                # (`exported_pod`/`exported_namespace`) match cleanly.
                 dcgm_selectors: list[str] = []
                 if node_re:
                     dcgm_selectors.append(f'Hostname=~"{node_re}"')
-                if ns_re:
-                    dcgm_selectors.append(f'exported_namespace=~"{ns_re}"')
-                if pod_re:
-                    dcgm_selectors.append(f'exported_pod=~"{pod_re}"')
                 dcgm_filter = ",".join(dcgm_selectors)
                 for mname, mtype in _GKE_DCGM_GPU_METRICS:
                     queries.append((mname, mtype, f"{mname}{{{dcgm_filter}}}", dcgm_step))
@@ -386,6 +394,8 @@ class GkeGmpHardwareProvider:
                     default_metric_name=metric_name,
                     metric_type=metric_type,
                     node_target_by_name=node_target_by_name,
+                    allowed_pods=frozenset(pod_names),
+                    allowed_namespaces=frozenset(pod_namespaces),
                     default_target=default_target,
                     default_node_name=default_node_name,
                     window_start=window_start,
@@ -406,6 +416,8 @@ class GkeGmpHardwareProvider:
         default_metric_name: str,
         metric_type: str,
         node_target_by_name: Mapping[str, _ResolvedNodeTarget],
+        allowed_pods: frozenset[str],
+        allowed_namespaces: frozenset[str],
         default_target: _ResolvedNodeTarget,
         default_node_name: str,
         window_start: datetime.datetime,
@@ -422,6 +434,19 @@ class GkeGmpHardwareProvider:
                 for k, v in raw_metric.items():
                     if k != "__name__" and v is not None:
                         metric_labels[str(k)] = str(v)
+            # If the series carries pod/namespace attribution (either GKE managed DCGM's
+            # `pod`/`namespace` or OSS Prometheus's `exported_pod`/`exported_namespace`),
+            # restrict to discovered serving pods so uninvolved GPUs on shared nodes are excluded.
+            series_pod = metric_labels.get("pod") or metric_labels.get("exported_pod") or metric_labels.get("pod_name")
+            if allowed_pods and series_pod and series_pod not in allowed_pods:
+                continue
+            series_ns = (
+                metric_labels.get("namespace")
+                or metric_labels.get("exported_namespace")
+                or metric_labels.get("namespace_name")
+            )
+            if allowed_namespaces and series_ns and series_ns not in allowed_namespaces:
+                continue
             mname = (
                 str(raw_metric.get("__name__"))
                 if isinstance(raw_metric, Mapping) and raw_metric.get("__name__")
