@@ -21,7 +21,7 @@ import signal
 import threading
 import time
 from multiprocessing.synchronize import Event as SyncEvent
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Union
 from unittest.mock import patch
 
 import inference_perf.loadgen.load_generator as lg_module
@@ -257,48 +257,54 @@ async def test_run_counts_a_held_request_as_in_flight_and_streaming(tmp_path: ob
     assert (loadgen.in_flight_requests(), loadgen.requests_by_phase()["streaming"]) == (0, 0)
 
 
-# Sweep preprocessing with the probe stage stubbed out and a fake clock.
-# The sampler reads in flight at 8, 6, 4, 2 and 0, 0.5 s apart: each of its sleeps moves the clock and the next count
-# into the worker's slot.
-# Expects a saturation of 4 requests/s, from the drop of 2 per 0.5 s, and linear stages at rates 1, 2, 3 and 4.
-async def test_sweep_derives_its_stages_from_the_in_flight_samples(tmp_path: object) -> None:
+# A sweep over num_workers workers, with a linear plan of 4 stages from a probe of 8 requests and a 60 s timeout.
+# Its saturation is the given percentile of the sampled rates.
+def _sweep_loadgen(num_workers: int, saturation_percentile: float = 95) -> LoadGenerator:
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
-    load_config = LoadConfig(
-        type=LoadType.CONSTANT,
-        stages=[],
-        sweep=SweepConfig(type=StageGenType.LINEAR, num_requests=8, timeout=60.0, num_stages=4, stage_duration=1),
-        num_workers=1,
+    sweep = SweepConfig(
+        type=StageGenType.LINEAR,
+        num_requests=8,
+        timeout=60.0,
+        num_stages=4,
+        stage_duration=1,
+        saturation_percentile=saturation_percentile,
     )
-    loadgen = LoadGenerator(datagen, load_config)
-    slots = lg_module.RequestSlots(1)
-    loadgen._request_slots = slots
-    slots.add_in_flight(0, 8)
-    next_counts = [6, 4, 2, 0]
+    load_config = LoadConfig(type=LoadType.CONSTANT, stages=[], sweep=sweep, num_workers=num_workers)
+    return LoadGenerator(datagen, load_config)
+
+
+# Runs loadgen.preprocess with the probe stage stubbed out and a fake clock, and returns the rates of the stages it plans.
+# Each of the sampler's sleeps moves the clock by 0.5 s and runs the next of steps, so the next sample reads what it left.
+# The probe returns once the sampler has slept once more than there are steps, so it has read every count.
+# It logs once after 1 s of real time how far the sampler got, and fails after 10 s naming that progress.
+async def _sweep_stage_rates(
+    loadgen: LoadGenerator, steps: List[Callable[[], None]], tmp_path: object
+) -> List[Union[float, str]]:
+    pending = list(steps)
     clock = [100.0]
     sleeps = [0]
 
-    # Moves the fake clock by the sampler's interval and puts the next count in worker 0's slot.
+    # Moves the fake clock by the sampler's interval and runs the next step.
     async def sampler_sleep(seconds: float) -> None:
         sleeps[0] += 1
         clock[0] += seconds
-        if next_counts:
-            slots.clear(0)
-            slots.add_in_flight(0, next_counts.pop(0))
+        if pending:
+            pending.pop(0)()
         await asyncio.sleep(0)
 
-    # Stands in for the probe stage and returns once the sampler has slept 5 times, so it has read all 5 counts.
-    # Logs once after 1 s of real time how far the sampler got.
-    # Fails after 10 s naming that progress, so a sampler that died does not hang the test.
+    # Stands in for the probe stage and returns once the sampler has read the count left by the last step.
     async def probe_stage(*args: object, **kwargs: object) -> None:
         start = time.monotonic()
         logged = False
-        while sleeps[0] < 5:
+        while sleeps[0] <= len(steps):
             elapsed = time.monotonic() - start
             if elapsed > 10.0:
-                raise AssertionError(f"the sampler slept {sleeps[0]} of 5 times in {elapsed:.1f}s, so it stalled or died")
+                raise AssertionError(f"the sampler slept {sleeps[0]} of {len(steps) + 1} times in {elapsed:.1f}s")
             if not logged and elapsed > 1.0:
-                logger.warning("still waiting for the sampler: %d of 5 sleeps after %.1fs", sleeps[0], elapsed)
+                logger.warning(
+                    "still waiting for the sampler: %d of %d sleeps after %.1fs", sleeps[0], len(steps) + 1, elapsed
+                )
                 logged = True
             await asyncio.sleep(0.01)
 
@@ -315,9 +321,66 @@ async def test_sweep_derives_its_stages_from_the_in_flight_samples(tmp_path: obj
             MP_CONTEXT.Event(),
             MP_CONTEXT.Event(),
         )
+    return [stage.rate for stage in loadgen.stages if isinstance(stage, StandardLoadStage)]
 
-    rates = [stage.rate for stage in loadgen.stages if isinstance(stage, StandardLoadStage)]
-    assert rates == [1.0, 2.0, 3.0, 4.0]
+
+# Sweep preprocessing on one worker, whose slot the sampler reads at 8, 6, 4, 2 and 0, 0.5 s apart.
+# Expects a saturation of 4 requests/s, from the drop of 2 per 0.5 s, and linear stages at rates 1, 2, 3 and 4.
+async def test_sweep_derives_its_stages_from_the_in_flight_samples(tmp_path: object) -> None:
+    loadgen = _sweep_loadgen(1)
+    slots = lg_module.RequestSlots(1)
+    loadgen._request_slots = slots
+    slots.add_in_flight(0, 8)
+    steps: List[Callable[[], None]] = [lambda: slots.add_in_flight(0, -2)] * 4
+    assert await _sweep_stage_rates(loadgen, steps, tmp_path) == [1.0, 2.0, 3.0, 4.0]
+
+
+# Sweep preprocessing on two workers, taking the fastest sampled rate as saturation.
+# Worker 1 finishes 2 requests in each of the first three 0.5 s intervals and 4 in the last.
+# Worker 0 dies holding 4, and the respawn clears its slot in the third interval.
+# The sampler reads in flight at 14, 12, 10, then 4 and 0.
+# Expects the drop of 6 across the respawn to be left out, and the later drop of 4 kept.
+# Saturation is then 8 requests/s, and the stages are linear at rates 1, 3.33, 5.67 and 8.
+# Counting the drop across the respawn as finished requests would make it 12 requests/s instead.
+async def test_sweep_leaves_out_the_drop_from_clearing_a_dead_workers_slot(tmp_path: object) -> None:
+    loadgen = _sweep_loadgen(2, saturation_percentile=100)
+    slots = lg_module.RequestSlots(2)
+    loadgen._request_slots = slots
+    slots.add_in_flight(0, 4)
+    slots.add_in_flight(1, 10)
+    dead = Worker(
+        0,
+        _ScriptedClient(os.path.join(str(tmp_path), "release")),
+        RequestQueue[RequestQueueData](1).get_channel(0),
+        loadgen.datagen,
+        4,
+        MP_CONTEXT.Event(),
+        MP_CONTEXT.Event(),
+        MP_CONTEXT.Event(),
+        MP_CONTEXT.Value("i", 0),
+        slots,
+        MP_CONTEXT.Value("i", 0),
+        None,
+        base_seed=42,
+        ready_event=MP_CONTEXT.Event(),
+    )
+
+    # Clears worker 0's slot the way the stage teardown does, through the real respawn, and lets worker 1 finish 2.
+    def respawn_dead_worker() -> None:
+        loadgen._respawn_worker(dead)
+        slots.add_in_flight(1, -2)
+
+    # Lets worker 1 finish 2 requests.
+    def finish_two() -> None:
+        slots.add_in_flight(1, -2)
+
+    # Lets worker 1 finish its last 4 requests.
+    def finish_four() -> None:
+        slots.add_in_flight(1, -4)
+
+    steps = [finish_two, finish_two, respawn_dead_worker, finish_four]
+    assert await _sweep_stage_rates(loadgen, steps, tmp_path) == [1.0, 3.33, 5.67, 8.0]
+    assert slots.in_flight() == 0
 
 
 # Puts one request in worker 0's slot as a marker and sets updated, then raises and lowers the slot forever.

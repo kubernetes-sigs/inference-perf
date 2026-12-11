@@ -197,6 +197,9 @@ class RequestSlots:
     def __init__(self, num_workers: int) -> None:
         self.num_workers = num_workers
         self._counts = MP_CONTEXT.RawArray(ctypes.c_int, num_workers * _SLOT_STRIDE)
+        # Calls to clear(), which only the parent makes and reads, so a plain int is enough.
+        # The sweep sampler uses it to tell a cleared slot from requests finishing.
+        self.clears = 0
 
     def add_in_flight(self, worker_id: int, delta: int) -> None:
         self._counts[worker_id * _SLOT_STRIDE] += delta
@@ -217,6 +220,7 @@ class RequestSlots:
         """
         self._counts[worker_id * _SLOT_STRIDE] = 0
         self._counts[worker_id * _SLOT_STRIDE + 1] = 0
+        self.clears += 1
 
 
 async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> bool:
@@ -2115,15 +2119,19 @@ class LoadGenerator:
         sampled burn down rates.
         """
         logger.info("Running preprocessing stage")
-        results: List[Tuple[float, int]] = []
+        results: List[Tuple[float, int, int]] = []
 
         if self.sweep_config is None:
             raise Exception("sweep_config cannot be none")
 
         # Aggregator collects timestamped value of active_requests throughout the preprocessing
+        # Each sample also records how many times a dead worker's slot has been cleared.
+        # A clear lowers the count with no request finishing, so the interval spanning one is left out of the rates.
+        # clear() runs on this event loop, so it cannot fall between the two reads.
         async def aggregator() -> None:
             while True:
-                results.append((time.perf_counter(), self.in_flight_requests()))
+                slot_clears = self._request_slots.clears if self._request_slots is not None else 0
+                results.append((time.perf_counter(), self.in_flight_requests(), slot_clears))
                 await sleep(0.5)
 
         aggregator_task = create_task(aggregator())
@@ -2153,14 +2161,18 @@ class LoadGenerator:
             pass
 
         # Ensure that we don't calculate saturation based on the post-timeout drain
-        results = [(timestamp, requests) for timestamp, requests in results if timestamp < start_time + timeout]
+        results = [
+            (timestamp, requests, clears) for timestamp, requests, clears in results if timestamp < start_time + timeout
+        ]
         # Calculate the sampled QPS by interval between the samples
         rates = [
             abs((current_requests - previous_requests) / (current_timestamp - previous_timestamp))
-            for (current_timestamp, current_requests), (previous_timestamp, previous_requests) in zip(
-                results[1:], results[:-1], strict=True
-            )
-            if current_requests - previous_requests < 0
+            for (current_timestamp, current_requests, current_clears), (
+                previous_timestamp,
+                previous_requests,
+                previous_clears,
+            ) in zip(results[1:], results[:-1], strict=True)
+            if current_requests - previous_requests < 0 and current_clears == previous_clears
         ]
 
         if len(rates) <= 1:
