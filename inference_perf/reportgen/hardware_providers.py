@@ -1,0 +1,487 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Pluggable provider-specific hardware telemetry collectors for MetricTimeSeries.
+
+The core interface is provider-agnostic so additional backends (generic Prometheus
+on EKS/AKS/on-prem, direct DCGM scraping, or local Docker) can be registered without
+changing the scraper loop or Parquet writer. Today this module ships the GKE Google
+Managed Prometheus (GMP) provider for GPU and TPU nodes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+import datetime
+import importlib
+import json
+import logging
+import re
+from typing import Optional, Protocol
+import urllib.error
+import urllib.parse
+import urllib.request
+
+logger = logging.getLogger(__name__)
+
+_UTC = datetime.timezone.utc
+
+# GKE GPU metrics exposed through GMP-scraped dcgm-exporter.
+_GKE_DCGM_GPU_METRICS: tuple[tuple[str, str], ...] = (
+    ("DCGM_FI_DEV_GPU_UTIL", "gauge"),
+    ("DCGM_FI_DEV_FB_USED", "gauge"),
+    ("DCGM_FI_DEV_FB_FREE", "gauge"),
+    ("DCGM_FI_DEV_POWER_USAGE", "gauge"),
+    ("DCGM_FI_PROF_DRAM_ACTIVE", "gauge"),
+)
+
+# GKE Cloud Monitoring container accelerator metrics (shared across GPU and TPU).
+_GKE_CONTAINER_ACCEL_BASE_METRICS: tuple[tuple[str, str], ...] = (
+    ("kubernetes_io:container_accelerator_duty_cycle", "gauge"),
+    ("kubernetes_io:container_accelerator_memory_used", "gauge"),
+    ("kubernetes_io:container_accelerator_memory_total", "gauge"),
+)
+
+# Additional GKE Cloud Monitoring TPU-specific container accelerator metrics.
+_GKE_CONTAINER_TPU_EXTRA_METRICS: tuple[tuple[str, str], ...] = (
+    ("kubernetes_io:container_accelerator_memory_bandwidth_utilization", "gauge"),
+    ("kubernetes_io:container_accelerator_tensorcore_utilization", "gauge"),
+)
+
+
+class _ResolvedNodeTarget(Protocol):
+    @property
+    def target_id(self) -> str: ...
+
+    @property
+    def object_ref(self) -> dict[str, object]: ...
+
+    def to_scrape_target(
+        self,
+        *,
+        active_from: Optional[datetime.datetime] = None,
+        default_interval_seconds: Optional[float] = None,
+    ) -> object: ...
+
+
+class _HardwareHint(Protocol):
+    @property
+    def provider(self) -> str: ...
+
+    @property
+    def accelerator_kind(self) -> str: ...
+
+    @property
+    def project_id(self) -> Optional[str]: ...
+
+    @property
+    def nodes(self) -> Sequence[Mapping[str, object]]: ...
+
+    @property
+    def pods(self) -> Sequence[Mapping[str, object]]: ...
+
+    @property
+    def node_targets(self) -> Sequence[_ResolvedNodeTarget]: ...
+
+
+class _MTSWriter(Protocol):
+    def register_target(self, target: object) -> None: ...
+
+    def add_backend(self, backend: object) -> None: ...
+
+    def add_skipped_plane(self, skipped: object) -> None: ...
+
+    def record_scrape_result(
+        self,
+        target_id: str,
+        *,
+        succeeded: bool,
+        error: object = None,
+    ) -> None: ...
+
+    def record_samples(
+        self,
+        *,
+        timestamp: datetime.datetime,
+        samples: Sequence[object],
+        target_id: Optional[str] = None,
+    ) -> object: ...
+
+
+class _MTSModule(Protocol):
+    BackendInfo: Callable[..., object]
+    MetricSample: Callable[..., object]
+    ScrapeError: Callable[..., object]
+    SkippedPlane: Callable[..., object]
+
+
+TokenProvider = Callable[[], tuple[str, Optional[str]]]
+HttpPostFn = Callable[[str, Mapping[str, str], Mapping[str, str], float], tuple[int, str]]
+
+
+class HardwareMetricsProvider(Protocol):
+    """Extensible post-run hardware telemetry source backed by StackRecord hints."""
+
+    name: str
+
+    def matches(self, hints: Sequence[_HardwareHint]) -> bool: ...
+
+    def collect_post_run(
+        self,
+        *,
+        hints: Sequence[_HardwareHint],
+        window_start: datetime.datetime,
+        window_end: datetime.datetime,
+        interval_seconds: float,
+        writer: _MTSWriter,
+        mts_mod: _MTSModule,
+    ) -> None: ...
+
+
+def _default_gcp_token_provider() -> tuple[str, Optional[str]]:
+    """Obtain an OAuth2 bearer token and default project_id via GCP ADC."""
+    google_auth = importlib.import_module("google.auth")
+    google_req = importlib.import_module("google.auth.transport.requests")
+    creds, project_id = google_auth.default(scopes=["https://www.googleapis.com/auth/monitoring.read"])
+    creds.refresh(google_req.Request())
+    token = getattr(creds, "token", None)
+    if not isinstance(token, str) or not token:
+        raise RuntimeError("GCP ADC returned an empty access token")
+    resolved_project = str(project_id) if isinstance(project_id, str) and project_id else None
+    return token, resolved_project
+
+
+def _default_http_post(
+    url: str,
+    form_data: Mapping[str, str],
+    headers: Mapping[str, str],
+    timeout_sec: float,
+) -> tuple[int, str]:
+    encoded = urllib.parse.urlencode(form_data).encode("utf-8")
+    req_headers = {"Content-Type": "application/x-www-form-urlencoded", **dict(headers)}
+    req = urllib.request.Request(url, data=encoded, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            body = resp.read().decode("utf-8", errors="replace")
+            return status_code, body
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace") if err.fp is not None else ""
+        return int(err.code), body
+
+
+def _promql_regex_union(values: Sequence[str]) -> str:
+    escaped = sorted({re.escape(v) for v in values if v})
+    return "|".join(escaped)
+
+
+class GkeGmpHardwareProvider:
+    """Collect GKE GPU and TPU hardware time series via Google Managed Prometheus.
+
+    Uses StackRecord's discovered GKE Nodes (including `providerID` project extraction)
+    and serving Pod names/namespaces to query GMP `/api/v1/query_range` via HTTP POST,
+    degrading cleanly to `SkippedPlane(plane="node-hardware", ...)` on missing IAM or ADC.
+    """
+
+    name = "gke-gmp"
+
+    def __init__(
+        self,
+        *,
+        token_provider: Optional[TokenProvider] = None,
+        http_post: Optional[HttpPostFn] = None,
+        timeout_sec: float = 30.0,
+        dcgm_min_step_sec: float = 15.0,
+        cloud_monitoring_min_step_sec: float = 60.0,
+    ) -> None:
+        self._token_provider = token_provider or _default_gcp_token_provider
+        self._http_post = http_post or _default_http_post
+        self._timeout_sec = timeout_sec
+        self._dcgm_min_step_sec = dcgm_min_step_sec
+        self._cloud_monitoring_min_step_sec = cloud_monitoring_min_step_sec
+
+    def matches(self, hints: Sequence[_HardwareHint]) -> bool:
+        return any(h.provider == "gke-gmp" and bool(h.node_targets) for h in hints)
+
+    def collect_post_run(
+        self,
+        *,
+        hints: Sequence[_HardwareHint],
+        window_start: datetime.datetime,
+        window_end: datetime.datetime,
+        interval_seconds: float,
+        writer: _MTSWriter,
+        mts_mod: _MTSModule,
+    ) -> None:
+        gke_hints = [h for h in hints if h.provider == "gke-gmp" and h.node_targets]
+        if not gke_hints:
+            return
+
+        try:
+            token, adc_project = self._token_provider()
+        except Exception as exc:
+            logger.warning("Skipping GKE GMP hardware metrics (credentials unavailable): %s", exc)
+            writer.add_skipped_plane(
+                mts_mod.SkippedPlane(
+                    plane="node-hardware",
+                    reason="NoCredentials",
+                    fallback="skipped",
+                )
+            )
+            return
+
+        for hint in gke_hints:
+            project_id = hint.project_id or adc_project
+            if not project_id:
+                writer.add_skipped_plane(
+                    mts_mod.SkippedPlane(
+                        plane="node-hardware",
+                        reason="NoProjectId",
+                        fallback="skipped",
+                    )
+                )
+                continue
+
+            base_endpoint = f"https://monitoring.googleapis.com/v1/projects/{project_id}/location/global/prometheus"
+            query_url = f"{base_endpoint}/api/v1/query_range"
+
+            node_target_by_name: dict[str, _ResolvedNodeTarget] = {}
+            for nt in hint.node_targets:
+                node_name = str(nt.object_ref.get("name") or "")
+                if node_name:
+                    node_target_by_name[node_name] = nt
+
+            pod_names = [str(p.get("name") or "") for p in hint.pods if p.get("name")]
+            pod_namespaces = [str(p.get("namespace") or "") for p in hint.pods if p.get("namespace")]
+            node_names = sorted(node_target_by_name.keys())
+            if not node_names:
+                continue
+
+            accel_kind = hint.accelerator_kind
+            cm_step = max(interval_seconds, self._cloud_monitoring_min_step_sec)
+            dcgm_step = max(interval_seconds, self._dcgm_min_step_sec)
+            effective_step = cm_step if accel_kind == "tpu" else dcgm_step
+
+            # Build per-query specs: (metric_name, metric_type, promql, step_seconds).
+            queries: list[tuple[str, str, str, float]] = []
+            ns_re = _promql_regex_union(pod_namespaces)
+            pod_re = _promql_regex_union(pod_names)
+            node_re = _promql_regex_union(node_names)
+
+            if accel_kind in ("gpu", "mixed", "unknown"):
+                dcgm_selectors: list[str] = []
+                if node_re:
+                    dcgm_selectors.append(f'Hostname=~"{node_re}"')
+                if ns_re:
+                    dcgm_selectors.append(f'exported_namespace=~"{ns_re}"')
+                if pod_re:
+                    dcgm_selectors.append(f'exported_pod=~"{pod_re}"')
+                dcgm_filter = ",".join(dcgm_selectors)
+                for mname, mtype in _GKE_DCGM_GPU_METRICS:
+                    queries.append((mname, mtype, f"{mname}{{{dcgm_filter}}}", dcgm_step))
+
+            cm_selectors: list[str] = []
+            if ns_re:
+                cm_selectors.append(f'namespace_name=~"{ns_re}"')
+            if pod_re:
+                cm_selectors.append(f'pod_name=~"{pod_re}"')
+            cm_filter = ",".join(cm_selectors)
+            cm_metrics = list(_GKE_CONTAINER_ACCEL_BASE_METRICS)
+            if accel_kind in ("tpu", "mixed"):
+                cm_metrics.extend(_GKE_CONTAINER_TPU_EXTRA_METRICS)
+            for mname, mtype in cm_metrics:
+                queries.append((mname, mtype, f"{mname}{{{cm_filter}}}", cm_step))
+
+            headers = {"Authorization": f"Bearer {token}"}
+            default_node_name = node_names[0]
+            default_target = node_target_by_name[default_node_name]
+            registered_targets = False
+            access_denied = False
+
+            start_ts = f"{window_start.astimezone(_UTC).timestamp():.3f}"
+            end_ts = f"{window_end.astimezone(_UTC).timestamp():.3f}"
+
+            for metric_name, metric_type, promql, step_sec in queries:
+                form = {
+                    "query": promql,
+                    "start": start_ts,
+                    "end": end_ts,
+                    "step": f"{step_sec:g}s",
+                }
+                try:
+                    status_code, raw_body = self._http_post(query_url, form, headers, self._timeout_sec)
+                except Exception as exc:
+                    logger.warning("GKE GMP query failed for %s: %s", metric_name, exc)
+                    writer.add_skipped_plane(
+                        mts_mod.SkippedPlane(
+                            plane="node-hardware",
+                            reason="Unreachable",
+                            fallback="skipped",
+                        )
+                    )
+                    return
+
+                if status_code in (401, 403):
+                    logger.warning("GKE GMP returned HTTP %d; skipping node-hardware plane", status_code)
+                    writer.add_skipped_plane(
+                        mts_mod.SkippedPlane(
+                            plane="node-hardware",
+                            reason="Forbidden",
+                            fallback="skipped",
+                        )
+                    )
+                    access_denied = True
+                    break
+
+                if not registered_targets:
+                    writer.add_backend(
+                        mts_mod.BackendInfo(
+                            collector="google-managed-prometheus",
+                            dialect="gmp",
+                            interval_seconds=effective_step,
+                            endpoint=base_endpoint,
+                        )
+                    )
+                    for nt in hint.node_targets:
+                        writer.register_target(
+                            nt.to_scrape_target(
+                                active_from=window_start,
+                                default_interval_seconds=effective_step,
+                            )
+                        )
+                    registered_targets = True
+
+                if status_code != 200:
+                    err = mts_mod.ScrapeError(
+                        ts=datetime.datetime.now(_UTC),
+                        code=status_code,
+                        reason=f"HTTP{status_code}",
+                    )
+                    writer.record_scrape_result(default_target.target_id, succeeded=False, error=err)
+                    continue
+
+                parsed = _parse_prom_query_range(raw_body)
+                if parsed is None:
+                    err = mts_mod.ScrapeError(
+                        ts=datetime.datetime.now(_UTC),
+                        code=status_code,
+                        reason="InvalidJson",
+                    )
+                    writer.record_scrape_result(default_target.target_id, succeeded=False, error=err)
+                    continue
+
+                self._write_series_to_writer(
+                    series_list=parsed,
+                    default_metric_name=metric_name,
+                    metric_type=metric_type,
+                    node_target_by_name=node_target_by_name,
+                    default_target=default_target,
+                    default_node_name=default_node_name,
+                    window_start=window_start,
+                    window_end=window_end,
+                    writer=writer,
+                    mts_mod=mts_mod,
+                )
+                for nt in hint.node_targets:
+                    writer.record_scrape_result(nt.target_id, succeeded=True)
+
+            if access_denied:
+                return
+
+    def _write_series_to_writer(
+        self,
+        *,
+        series_list: Sequence[Mapping[str, object]],
+        default_metric_name: str,
+        metric_type: str,
+        node_target_by_name: Mapping[str, _ResolvedNodeTarget],
+        default_target: _ResolvedNodeTarget,
+        default_node_name: str,
+        window_start: datetime.datetime,
+        window_end: datetime.datetime,
+        writer: _MTSWriter,
+        mts_mod: _MTSModule,
+    ) -> None:
+        # Group rows by (target_id, timestamp) to keep write calls compact.
+        grouped: dict[tuple[str, datetime.datetime], list[object]] = {}
+        for series in series_list:
+            raw_metric = series.get("metric")
+            metric_labels: dict[str, str] = {}
+            if isinstance(raw_metric, Mapping):
+                for k, v in raw_metric.items():
+                    if k != "__name__" and v is not None:
+                        metric_labels[str(k)] = str(v)
+            mname = (
+                str(raw_metric.get("__name__"))
+                if isinstance(raw_metric, Mapping) and raw_metric.get("__name__")
+                else default_metric_name
+            )
+
+            # Resolve the owning Node target from Prometheus labels (or fall back to default node).
+            matched_node: Optional[str] = None
+            for nkey in ("Hostname", "node", "node_name", "hostname"):
+                candidate = metric_labels.get(nkey)
+                if candidate and candidate in node_target_by_name:
+                    matched_node = candidate
+                    break
+            target = node_target_by_name[matched_node] if matched_node else default_target
+            if matched_node is None and not any(k in metric_labels for k in ("Hostname", "node", "node_name", "hostname")):
+                metric_labels["node"] = default_node_name
+
+            raw_values = series.get("values")
+            if not isinstance(raw_values, list):
+                continue
+            for pair in raw_values:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    continue
+                try:
+                    ts_epoch = float(pair[0])
+                    val = float(pair[1])
+                except (TypeError, ValueError):
+                    continue
+                ts = datetime.datetime.fromtimestamp(ts_epoch, tz=_UTC)
+                if ts < window_start or ts > window_end:
+                    continue
+                grouped.setdefault((target.target_id, ts), []).append(
+                    mts_mod.MetricSample(
+                        metric_name=mname,
+                        value=val,
+                        labels=dict(metric_labels),
+                        metric_type=metric_type,
+                    )
+                )
+
+        for (tid, ts), samples in sorted(grouped.items(), key=lambda item: (item[0][1], item[0][0])):
+            writer.record_samples(target_id=tid, timestamp=ts, samples=samples)
+
+
+def _parse_prom_query_range(raw_body: str) -> Optional[list[Mapping[str, object]]]:
+    try:
+        decoded = json.loads(raw_body)
+    except ValueError:
+        return None
+    if not isinstance(decoded, dict) or decoded.get("status") != "success":
+        return None
+    data = decoded.get("data")
+    if not isinstance(data, dict):
+        return None
+    result = data.get("result")
+    if not isinstance(result, list):
+        return None
+    return [item for item in result if isinstance(item, Mapping)]
+
+
+def default_hardware_providers() -> list[HardwareMetricsProvider]:
+    """Return the default ordered list of hardware telemetry providers."""
+    return [GkeGmpHardwareProvider()]
