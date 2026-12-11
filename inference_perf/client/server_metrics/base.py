@@ -16,6 +16,7 @@ from enum import Enum, auto
 from typing import Optional
 from pydantic import BaseModel, Field
 
+from inference_perf.client.batch.job import BatchJobRecord
 from inference_perf.client.modelserver.metrics import (
     BaseMetrics,
     HistogramResult,
@@ -65,6 +66,8 @@ class StageRuntimeInfo(BaseModel):
     # session count. Compare against end_time - start_time to see whether the stage ran
     # the full window or stopped early because the corpus ran out.
     duration: Optional[float] = None
+    # Batch stages only: the stage's batch jobs, in the order the stage lists them.
+    batches: list[BatchJobRecord] = []
 
 
 class PerfRuntimeParameters:

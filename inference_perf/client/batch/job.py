@@ -14,14 +14,16 @@
 """Runs one batch job: upload its input file, create the batch, wait for it to end, then download its output
 and error files and count how each input line was answered."""
 
+import json
 import logging
 from typing import Callable, Mapping, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from inference_perf.apis import ErrorResponseInfo
 from inference_perf.client.batch.client import BatchClient, parse_batch_output
 from inference_perf.client.batch.jsonl import BatchInput
-from inference_perf.client.batch.models import Batch, BatchOutputLine
+from inference_perf.client.batch.models import Batch, BatchLineError, BatchLineResponse, BatchLineUsage, BatchOutputLine
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,56 @@ class BatchJobResult(BaseModel):
     succeeded: int
     failed: int
     unanswered: int
+    # The tokens the lines that succeeded used, as the `usage` of their answers reports them, and how many of those
+    # answers reported none.
+    input_tokens: int = 0
+    output_tokens: int = 0
+    succeeded_without_usage: int = 0
+    # Why each failed line failed, in the input's order.
+    failures: list[ErrorResponseInfo] = []
+
+
+class BatchJobRecord(BaseModel):
+    """One batch job of a stage, as the batch reports read it."""
+
+    # The completion window the batch was asked to meet, such as "24h".
+    completion_window: str
+    lines: int
+    # How the job went, or None when it raised, and then what it raised.
+    result: Optional[BatchJobResult] = None
+    error: Optional[ErrorResponseInfo] = None
+
+
+def batch_job_status(record: BatchJobRecord) -> str:
+    """The status the job's batch was last seen in, "not_created" if the job created none, or "error" if it raised."""
+    if record.result is None:
+        return "error"
+    if record.result.batch is None:
+        return "not_created"
+    return record.result.batch.status
+
+
+def _line_usage(response: BatchLineResponse) -> Optional[BatchLineUsage]:
+    """The token counts the response's body reports, or None when it reports none."""
+    reported = response.body.get("usage") if response.body is not None else None
+    try:
+        usage = BatchLineUsage.model_validate(reported)
+    except ValidationError:
+        return None
+    if usage.prompt_tokens is None and usage.completion_tokens is None:
+        return None
+    return usage
+
+
+def _line_failure(answer: BatchOutputLine) -> ErrorResponseInfo:
+    """Why a line whose answer is not a 200 failed: its HTTP status and body, or the code and message of its error."""
+    if answer.response is not None:
+        body = answer.response.body
+        return ErrorResponseInfo(
+            error_type=f"HTTP Error {answer.response.status_code}", error_msg=json.dumps(body) if body is not None else ""
+        )
+    error = answer.error if answer.error is not None else BatchLineError()
+    return ErrorResponseInfo(error_type=error.code or "unknown", error_msg=error.message or "")
 
 
 async def run_batch_job(
@@ -86,15 +138,23 @@ async def run_batch_job(
             answers.update((line.custom_id, line) for line in parse_batch_output(await client.download_file(file_id)))
 
     # Counted by the input's custom_ids, so a line the input does not hold counts for nothing.
-    succeeded = failed = unanswered = 0
+    succeeded = unanswered = 0
+    input_tokens = output_tokens = succeeded_without_usage = 0
+    failures: list[ErrorResponseInfo] = []
     for custom_id in batch_input.custom_ids:
         answer = answers.get(custom_id)
         if answer is None:
             unanswered += 1
         elif answer.response is not None and answer.response.status_code == 200:
             succeeded += 1
+            usage = _line_usage(answer.response)
+            if usage is None:
+                succeeded_without_usage += 1
+            else:
+                input_tokens += usage.prompt_tokens or 0
+                output_tokens += usage.completion_tokens or 0
         else:
-            failed += 1
+            failures.append(_line_failure(answer))
 
     return BatchJobResult(
         batch=poll.batch,
@@ -103,6 +163,10 @@ async def run_batch_job(
         finished_at=client.clock(),
         lines=lines,
         succeeded=succeeded,
-        failed=failed,
+        failed=len(failures),
         unanswered=unanswered,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        succeeded_without_usage=succeeded_without_usage,
+        failures=failures,
     )

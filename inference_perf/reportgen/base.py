@@ -1609,6 +1609,14 @@ class ReportGenerator:
             )
             lifecycle_reports.extend(session_reports)
 
+        # Batch reports (load.type batch only). Imported here rather than at module top: that module imports
+        # summarize from this one.
+        from inference_perf.reportgen.batch.lifecycle import batch_lifecycle_reports
+
+        lifecycle_reports.extend(
+            batch_lifecycle_reports(runtime_parameters.stages, report_config.batch_lifecycle, percentiles, max_error_messages)
+        )
+
         lifecycle_reports.append(self.generate_config_report())
 
         # Validate the assembled report set and emit the findings as their own

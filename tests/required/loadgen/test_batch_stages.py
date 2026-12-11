@@ -26,7 +26,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
 from pydantic import ValidationError
+from yarl import URL
 
 from inference_perf.apis import CompletionAPIData, InferenceAPIData
 from inference_perf.client.batch.client import BatchAPIError
@@ -590,7 +592,7 @@ async def _outcome_level(failed: int, unanswered: int, caplog: pytest.LogCapture
 
 
 # A completed batch of 2 lines with 1 failed line, or with 1 line the output never answered, is reported at
-# WARNING: until a batch report exists that line is the run's only record of the lines that did not succeed.
+# WARNING, so the lines that did not succeed show in the log too.
 @pytest.mark.parametrize("failed, unanswered", [(1, 0), (0, 1)])
 async def test_a_batch_with_lines_that_did_not_succeed_is_a_warning(
     failed: int, unanswered: int, caplog: pytest.LogCaptureFixture
@@ -601,3 +603,74 @@ async def test_a_batch_with_lines_that_did_not_succeed_is_a_warning(
 # A completed batch of 2 lines that both succeeded is reported at INFO.
 async def test_a_batch_whose_lines_all_succeeded_is_info(caplog: pytest.LogCaptureFixture) -> None:
     assert await _outcome_level(0, 0, caplog) == logging.INFO
+
+
+# Stage 0 holds a 30m job of 2 records whose batch completes and a 24h job of 1 record whose create call is refused.
+# The stage's runtime info records both, the first with its result and the second with its error's type and message.
+# Stage 1's only job is recorded with stage 1.
+async def test_each_stage_records_its_jobs() -> None:
+    recorder = _JobRecorder()
+
+    async def refuse(job: _Job) -> BatchJobResult:
+        raise BatchAPIError("POST /v1/batches returned 500")
+
+    recorder.answer = {"s0-b1.jsonl": refuse}
+    loadgen = _load_generator(
+        [
+            BatchLoadStage(batches=[BatchJobConfig(batch_size=2, completion_window="30m"), BatchJobConfig(batch_size=1)]),
+            BatchLoadStage(batches=[BatchJobConfig(batch_size=1)]),
+        ]
+    )
+
+    await _run(loadgen, recorder)
+
+    first, second = loadgen.stage_runtime_info[0].batches
+    assert (first.completion_window, first.lines, first.error) == ("30m", 2, None)
+    assert first.result is not None and first.result.batch is not None and first.result.batch.id == "batch-s0-b0-0"
+    assert (second.completion_window, second.lines, second.result) == ("24h", 1, None)
+    assert second.error is not None
+    assert (second.error.error_type, second.error.error_msg) == ("BatchAPIError", "POST /v1/batches returned 500")
+    (third,) = loadgen.stage_runtime_info[1].batches
+    assert third.result is not None and third.result.batch is not None and third.result.batch.id == "batch-s1-b0-0"
+
+
+# A job stopped before it created its batch is recorded with its result, which has no batch, and no error.
+async def test_a_job_stopped_before_its_batch_is_created_is_recorded() -> None:
+    loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
+    stopped = BatchJobResult(
+        batch=None, status_first_seen={}, submitted_at=0, finished_at=1, lines=1, succeeded=0, failed=0, unanswered=1
+    )
+
+    async def stopped_while_uploading(job: _Job) -> BatchJobResult:
+        loadgen.interrupt_sig = True
+        return stopped
+
+    recorder = _JobRecorder()
+    recorder.answer = {"s0-b0.jsonl": stopped_while_uploading}
+
+    await _run(loadgen, recorder)
+
+    (record,) = loadgen.stage_runtime_info[0].batches
+    assert (record.result, record.error) == (stopped, None)
+
+
+# A call fails with an error that holds the request it answers, API key header included. The error is logged and
+# recorded by type and message, without the key.
+async def test_the_api_key_of_a_failed_call_is_not_kept(caplog: pytest.LogCaptureFixture) -> None:
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer sk-secret"}))
+    url = URL("http://gateway/v1/files")
+
+    async def redirect_loop(job: _Job) -> BatchJobResult:
+        raise aiohttp.TooManyRedirects(aiohttp.RequestInfo(url, "POST", headers, url), (), status=302, message="Found")
+
+    recorder = _JobRecorder()
+    recorder.answer = {"s0-b0.jsonl": redirect_loop}
+    loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
+
+    with caplog.at_level(logging.ERROR, logger="inference_perf.loadgen.load_generator"):
+        await _run(loadgen, recorder)
+
+    (record,) = loadgen.stage_runtime_info[0].batches
+    assert record.error is not None and record.error.error_type == "TooManyRedirects"
+    assert "TooManyRedirects" in caplog.text and "http://gateway/v1/files" in caplog.text
+    assert "sk-secret" not in caplog.text + record.error.error_msg

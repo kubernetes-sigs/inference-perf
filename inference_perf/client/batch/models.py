@@ -78,6 +78,13 @@ class BatchLineResponse(BaseModel):
     body: Optional[dict[str, object]] = None
 
 
+class BatchLineUsage(BaseModel):
+    """The token counts of the `usage` in a line's response body."""
+
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+
+
 class BatchLineError(BaseModel):
     """Why one input line got no response, such as batch_expired."""
 

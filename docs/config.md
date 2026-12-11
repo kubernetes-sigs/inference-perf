@@ -536,8 +536,8 @@ For each job, the run writes one input line per record, uploads the file, create
 until it is completed, failed, expired or cancelled. It then downloads the output and error files and logs
 how many lines got status 200, how many failed, and how many got no answer, along with any errors the batch
 reports. The line is a warning when any line failed or got no answer. A stage whose batches do not all
-complete is marked failed. The run writes no request lifecycle reports, because a batch gives its lines no
-timings of their own.
+complete is marked failed. The run writes [batch reports](reports.md#batch-reports) instead of request lifecycle
+reports, because a batch gives its lines no timings of their own.
 
 - `api.type` must be `completion`, `chat` or `embeddings`, and `api.streaming` must be `false`.
 - A line's body is the one the HTTP path would send for the record, `api.response_format` and

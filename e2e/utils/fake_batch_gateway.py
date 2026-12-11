@@ -15,8 +15,8 @@
 
 It serves /health, /v1/files and /v1/batches over real HTTP, for any number of batches. A batch is in_progress
 at its first poll and completed at its second, and its output file then answers every input line with status
-200, except lines whose custom_id ends in "-1", which get 400. Every upload is kept, so a test can check the
-lines the CLI wrote.
+200 and a usage of 4 prompt and 1 completion tokens, except lines whose custom_id ends in "-1", which get 400.
+Every upload is kept, so a test can check the lines the CLI wrote.
 """
 
 import json
@@ -98,7 +98,7 @@ class FakeBatchGateway:
         return web.json_response(self.batches[batch_id])
 
     # GET /v1/batches/{id}: in_progress at the first poll; at the second, completed with an output file that
-    # answers each input line 200, or 400 when its custom_id ends in "-1".
+    # answers each input line 200 and its usage, or 400 and an error when its custom_id ends in "-1".
     async def _retrieve(self, request: web.Request) -> web.Response:
         batch = self.batches[request.match_info["batch_id"]]
         batch_id = str(batch["id"])
@@ -109,8 +109,13 @@ class FakeBatchGateway:
             answers = []
             for line in self.files[str(batch["input_file_id"])].splitlines():
                 custom_id = json.loads(line)["custom_id"]
-                status = 400 if custom_id.endswith("-1") else 200
-                answers.append(json.dumps({"custom_id": custom_id, "response": {"status_code": status, "body": {}}}))
+                response: dict[str, object] = {
+                    "status_code": 200,
+                    "body": {"usage": {"prompt_tokens": 4, "completion_tokens": 1}},
+                }
+                if custom_id.endswith("-1"):
+                    response = {"status_code": 400, "body": {"error": {"message": "refused"}}}
+                answers.append(json.dumps({"custom_id": custom_id, "response": response}))
             self.files[f"output-{batch_id}"] = ("\n".join(answers) + "\n").encode()
             batch.update(status="completed", completed_at=int(time.time()), output_file_id=f"output-{batch_id}")
         return web.json_response(batch)
