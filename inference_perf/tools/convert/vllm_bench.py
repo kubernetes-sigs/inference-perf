@@ -664,9 +664,12 @@ def _convert_data(
             )
             return None
     else:
-        for flag, length in (("--random-input-len", input_len), ("--random-output-len", output_len)):
+        for flag, length, ratio in (
+            ("--random-input-len", input_len, input_ratio),
+            ("--random-output-len", output_len, output_ratio),
+        ):
             # vllm passes int(len * (1 - ratio)) straight to randint, so it can send a zero length
-            low = int(length * (1 - input_ratio))
+            low = int(length * (1 - ratio))
             if low < 1:
                 conversion.refuse(flag, f"vllm draws lengths down to {low} here, and an inference-perf length is at least 1")
                 return None

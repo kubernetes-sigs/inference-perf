@@ -35,7 +35,7 @@ def pregenerate_lengths(
     requests that carry several inputs each (an embeddings batch).
     """
     if run_count is None:
-        raise ValueError("IODistribution requires total_count to be set")
+        raise ValueError("pregenerate_lengths requires a stage-derived run_count")
     return sample_lengths(distribution, run_count * per_request, rng)
 
 
