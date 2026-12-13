@@ -611,6 +611,52 @@ def test_duration_assignment_after_construction_rebuilds_predicate() -> None:
     assert stage.effective_duration == 90.0
 
 
+# stop_rules is cached on the stage and keyed by duration and the entries. Input: duration 60 with one entry
+# 'errors >= 5' named error_limit, read once, then read again unchanged. Expected: the same cached list both times.
+def test_stop_rules_reread_without_change_reuses_the_cache() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    assert stage.stop_rules is stage.stop_rules
+
+
+# The same stage with duration assigned 90 after stop_rules was read (pydantic does not re-run validators on
+# assignment). Expected: the rules are rebuilt, so the entry's deadline moves from 60 to 90.
+def test_stop_rules_duration_assignment_rebuilds_the_rules() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    first = stage.stop_rules
+    assert first[0].predicate.boundary == 60.0
+    stage.duration = 90
+    rules = stage.stop_rules
+    assert rules is not first
+    assert rules[0].predicate.boundary == 90.0
+
+
+# The same stage with stop_conditions replaced by one entry 'errors >= 1' named any_error after stop_rules was
+# read. Expected: the rules are rebuilt and name the new entry.
+def test_stop_rules_stop_conditions_assignment_rebuilds_the_rules() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    assert [rule.name for rule in stage.stop_rules] == ["error_limit"]
+    stage.stop_conditions = [NamedStopCondition(name="any_error", condition="errors >= 1")]
+    assert [rule.name for rule in stage.stop_rules] == ["any_error"]
+
+
+# The same stage with its entry's hold changed in place from 1 to 3 after stop_rules was read. Expected: the
+# rules are rebuilt with hold 3, since the cache key holds each entry's hold, not the list object.
+def test_stop_rules_hold_change_in_place_rebuilds_the_rules() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    assert [rule.hold for rule in stage.stop_rules] == [1]
+    assert stage.stop_conditions is not None
+    stage.stop_conditions[0].hold = 3
+    assert [rule.hold for rule in stage.stop_rules] == [3]
+
+
 # 't >= 60.5' is allowed even though duration must be an int; effective_duration is 60.5.
 def test_standard_load_stage_stop_condition_fractional_boundary() -> None:
     assert StandardLoadStage(rate=10, stop_condition="t >= 60.5").effective_duration == 60.5

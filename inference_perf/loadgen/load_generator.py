@@ -49,7 +49,7 @@ from inference_perf.config import (
     TraceSessionReplayLoadStage,
     TrafficClass,
 )
-from inference_perf.config.loadgen.config import DURATION_STOP_REASON
+from inference_perf.config.loadgen.config import DURATION_STOP_REASON, SINGLE_STOP_REASON
 from asyncio import (
     CancelledError,
     Event,
@@ -1083,8 +1083,9 @@ class LoadGenerator:
         logger.info(
             "Stage %d: stop condition %r held at t=%.2fs with %s; ending the stage",
             stage_id,
-            # a stop_conditions entry by its name; its compiled form also carries the deadline
-            stop_monitor.predicate.raw if rule is None or len(stop_monitor.rules) == 1 else rule.name,
+            # a stop_conditions entry by its name, since its compiled form also carries the deadline; a single
+            # stop_condition (the only rule named SINGLE_STOP_REASON, which entries cannot use) as written
+            stop_monitor.predicate.raw if rule is None or rule.name == SINGLE_STOP_REASON else rule.name,
             stop_monitor.met_at,
             stop_monitor.values_when_met,
         )
@@ -2020,8 +2021,11 @@ class LoadGenerator:
             requests_finished=lambda: int(finished_requests_counter.value),
             requests_skipped=lambda: int(skipped_requests_counter.value),
             workers_lost=lambda: tuple(f.cause_label() for f in self.worker_failures[failures_before_stage:]),
-            # a standard stage runs a time window; a concurrent stage (the only caller with a level) a request count
-            stop_reason=lambda: _stage_stop_reason(self.stage_runtime_info.get(stage_id), concurrency_level is None),
+            # a standard stage runs a time window; a concurrent stage (the only caller with a level) a request count,
+            # and a trace_replay stage the trace's requests whatever its duration
+            stop_reason=lambda: _stage_stop_reason(
+                self.stage_runtime_info.get(stage_id), concurrency_level is None and not is_trace_replay
+            ),
         )
         if report_stage:
             self._stage_started(stage_context)
@@ -2579,7 +2583,10 @@ class LoadGenerator:
                 stage_id=stage_id,
                 planned_requests=stage.expected_requests,
                 requests_finished=lambda: self._local_finished,
-                stop_reason=lambda: _stage_stop_reason(self.stage_runtime_info.get(stage_id), True),
+                # a trace_replay stage sends the trace's requests rather than running its duration
+                stop_reason=lambda: _stage_stop_reason(
+                    self.stage_runtime_info.get(stage_id), self.load_type != LoadType.TRACE_REPLAY
+                ),
             )
         )
         stage_task = progress.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
@@ -2657,6 +2664,10 @@ class LoadGenerator:
                             stage_status = early_status
                         if stopped:
                             stopped_early = True
+                    # Dispatch is over. Detached before the TaskGroup drains the requests still in flight, so a
+                    # result that lands during the drain cannot make the condition hold after the stage ended
+                    # for another reason, such as a signal or an open circuit breaker.
+                    self._stop_monitor = None
                     if stopped_early:
                         dispatch_end_perf = time.perf_counter()
         finally:
@@ -2665,10 +2676,14 @@ class LoadGenerator:
             self._stop_monitor = None
             self._local_stop_event = None
 
+        # Only a stage still RUNNING here can have ended on its stop condition; an interrupted or failed one keeps
+        # that status as its stop reason.
+        ended_on_condition = stage_status == StageStatus.RUNNING
+        met_at = stop_monitor.met_at if stop_monitor is not None and ended_on_condition else None
+        met_by = stop_monitor.met_by if stop_monitor is not None and ended_on_condition else None
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
-        met_at = stop_monitor.met_at if stop_monitor is not None else None
         elapsed = (dispatch_end_perf if dispatch_end_perf is not None else time.perf_counter()) - start_time
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id,
@@ -2678,7 +2693,7 @@ class LoadGenerator:
             status=stage_status,
             concurrency_level=None,
             stop_condition_met_at=met_at,
-            stop_condition_met_by=stop_monitor.met_by if stop_monitor is not None else None,
+            stop_condition_met_by=met_by,
         )
 
     async def run_batch_stages(self, client: ModelServerClient) -> None:
@@ -2735,7 +2750,12 @@ class LoadGenerator:
             )
 
         logger.info("Stage %d - run started", stage_id)
-        self._stage_started(StageContext(stage_id=stage_id))
+        # A batch stage has no time window, so only a failed or interrupted one has a stop reason.
+        self._stage_started(
+            StageContext(
+                stage_id=stage_id, stop_reason=lambda: _stage_stop_reason(self.stage_runtime_info.get(stage_id), False)
+            )
+        )
         start_time = time.time()
         job_records: List[BatchJobRecord] = (
             []

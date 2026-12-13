@@ -19,6 +19,8 @@ the stage flows through: the timer schedule, the in-process run loop, and the
 multiprocess run loop.
 """
 
+import asyncio
+import logging
 import time
 import unittest.mock
 from typing import Optional
@@ -270,6 +272,81 @@ async def test_in_process_run_to_deadline_reports_duration() -> None:
     observer = _StopReasons()
     await _run_in_process_with_errors(stage, timeout=None, stage_observer=observer)
     assert observer.reasons == ["duration"]
+
+
+# A stop_conditions list with a single entry, 'errors >= 5' named error_limit under duration 10, is logged by that
+# name when it ends the stage, not by its compiled form with the deadline attached.
+async def test_in_process_run_logs_a_single_entry_by_its_name(caplog: pytest.LogCaptureFixture) -> None:
+    stage = StandardLoadStage(
+        rate=50, duration=10, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    with caplog.at_level(logging.INFO, logger="inference_perf.loadgen.load_generator"):
+        await _run_in_process_with_errors(stage)
+    assert "stop condition 'error_limit' held" in caplog.text
+
+
+# A single stop_condition '(t >= 10) | (errors >= 5)' is logged as written when it ends the stage.
+async def test_in_process_run_logs_a_single_stop_condition_as_written(caplog: pytest.LogCaptureFixture) -> None:
+    stage = StandardLoadStage(rate=50, stop_condition="(t >= 10) | (errors >= 5)")
+    with caplog.at_level(logging.INFO, logger="inference_perf.loadgen.load_generator"):
+        await _run_in_process_with_errors(stage)
+    assert "stop condition '(t >= 10) | (errors >= 5)' held" in caplog.text
+
+
+# Runs the stage in process against a mock server whose requests all fail after timeout seconds, raising the
+# interrupt signal interrupt_after seconds in when given; returns the stage's runtime info and stop reasons.
+async def _run_in_process_with_late_errors(
+    stage: StandardLoadStage, timeout: float, interrupt_after: Optional[float] = None
+) -> tuple[StageRuntimeInfo, list[Optional[str]]]:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    load_config = LoadConfig(type=LoadType.CONSTANT, stages=[stage], num_workers=0, worker_max_concurrency=16)
+    observer = _StopReasons()
+    loadgen = LoadGenerator(datagen, load_config, stage_observer=observer)
+    collector = LocalRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    client = MockModelServerClient(collector, api_config, timeout=timeout, mock_latency=timeout * 2)
+
+    async def interrupt() -> None:
+        assert interrupt_after is not None
+        await asyncio.sleep(interrupt_after)
+        loadgen.interrupt_sig = True
+
+    task = asyncio.create_task(interrupt()) if interrupt_after is not None else None
+    try:
+        await loadgen.run(client)
+    finally:
+        if task is not None:
+            await task
+    return loadgen.stage_runtime_info[0], observer.reasons
+
+
+# Rate 50 under duration 10 with 'errors >= 1' named error_limit, every request failing 0.3s after it is sent and
+# the signal raised at 0.1s: the stage stops dispatching INTERRUPTED with requests in flight, and their failures
+# land while those drain. The stage still reports 'interrupted', with no rule recorded as met.
+@pytest.mark.timeout(30)
+async def test_in_process_interrupt_is_not_overridden_by_failures_in_the_drain() -> None:
+    stage = StandardLoadStage(
+        rate=50, duration=10, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 1")]
+    )
+    info, reasons = await _run_in_process_with_late_errors(stage, timeout=0.3, interrupt_after=0.1)
+    assert info.status == StageStatus.INTERRUPTED
+    assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
+    assert reasons == ["interrupted"]
+
+
+# Rate 2 for 1s with 'errors >= 1' named error_limit, every request failing 1.2s after it is sent: no failure lands
+# before the deadline, so the stage runs to it, and the failures that land while its requests drain do not count.
+# The stage reports 'duration', with no rule recorded as met.
+@pytest.mark.timeout(30)
+async def test_in_process_deadline_is_not_overridden_by_failures_in_the_drain() -> None:
+    stage = StandardLoadStage(
+        rate=2, duration=1, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 1")]
+    )
+    info, reasons = await _run_in_process_with_late_errors(stage, timeout=1.2)
+    assert info.status == StageStatus.COMPLETED
+    assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
+    assert reasons == ["duration"]
 
 
 # Builds the runtime info of a stage that ended with status, optionally met by a named rule.
