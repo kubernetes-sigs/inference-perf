@@ -22,9 +22,12 @@ interface over it.
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 from unittest.mock import Mock
 
+from inference_perf.analysis.analyze import _current_run_stage_files
 from inference_perf.client.server_metrics import PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.apis.base import RequestLifecycleMetric, SessionLifecycleMetric, stage_teardown_cancelled_error
@@ -399,3 +402,21 @@ def test_partial_counts_the_sessions_a_truncated_stage_never_finished() -> None:
     assert stage_3["failed"] == 0
     assert stage_3["total"] == reports["stage_3_session_lifecycle_metrics"]["num_sessions"]
     assert "request_performance" not in reports["inference-perf.partial.stage_3"]["results"]
+
+
+# The analyzer reads back what the writer wrote: a directory holding the real generate_reports
+# output plus a leftover stage file from an earlier run selects exactly the stage reports the
+# emitted validation.json lists. A change to the writer's report names fails here, where the
+# analyzer's fallback to reading every stage file cannot hide it.
+def test_analyze_selects_only_the_stage_reports_the_written_manifest_lists(tmp_path: Path) -> None:
+    written = {report.get_filename(): report.get_contents() for report in _generate_reports()}
+    for name, contents in written.items():
+        (tmp_path / name).write_text(json.dumps(contents), encoding="utf-8")
+    listed = sorted(name for name in written["validation.json"]["reports"] if name.startswith("stage_"))
+    assert listed, "the writer lists no stage report in validation.json"
+    leftover = tmp_path / "stage_9_lifecycle_metrics.json"
+    leftover.write_text((tmp_path / listed[0]).read_text(encoding="utf-8"), encoding="utf-8")
+
+    selected = _current_run_stage_files(tmp_path)
+
+    assert [path.name for path in selected] == listed

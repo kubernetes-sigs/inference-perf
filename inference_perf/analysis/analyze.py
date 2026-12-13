@@ -189,12 +189,19 @@ def _generate_plot(charts_to_generate: List[Dict[str, Any]], suptitle: str, outp
 
 
 def _current_run_stage_files(report_path: Path) -> List[Path]:
-    """Return the stage report files that belong to the latest run written to ``report_path``.
+    """Return the stage report files that the latest run in ``report_path`` listed in ``validation.json``.
 
-    A run lists the reports it wrote in ``validation.json``. A fixed report path that is reused by a
-    run with fewer stages keeps the older stage files, which are not in that list, so they are left out
-    with a warning. A directory without a usable ``validation.json`` (an older run, or validation off)
+    A run writes the reports it emitted into ``validation.json``, and the run that wrote a directory
+    last also wrote that file. A fixed report path that is reused by a run with fewer stages keeps the
+    older stage files, which are not in that list, so they are left out with a warning. A directory
+    without a usable ``validation.json`` (a run from before v0.7.0, or a run that did not write one)
     falls back to every stage file in the directory.
+
+    A usable manifest that lists none of the stage files in the directory returns nothing, so the
+    caller reports that it found no stage reports instead of analyzing stages the latest run did not
+    write. File times are never compared against the manifest: a run writes its stage files before
+    ``validation.json``, so an interrupted save leaves stage files newer than the manifest, and those
+    are skipped here as well.
     """
     stage_files = sorted(
         path for path in report_path.glob("stage_*_lifecycle_metrics.json") if _STAGE_REPORT.fullmatch(path.name)
@@ -204,18 +211,26 @@ def _current_run_stage_files(report_path: Path) -> List[Path]:
         return stage_files
     try:
         with open(validation_file, "r") as f:
-            listed = set(json.load(f).get("reports", {}))
-    except (OSError, ValueError, AttributeError):
+            document = json.load(f)
+    except (OSError, ValueError):
         return stage_files
-    current = [path for path in stage_files if path.name in listed]
+    # A manifest that parses but is not a mapping of report names is unusable, not empty: read every
+    # stage file, the same as for a directory without a manifest.
+    if not isinstance(document, dict):
+        return stage_files
+    reports = document.get("reports")
+    if not isinstance(reports, dict):
+        return stage_files
+    current = [path for path in stage_files if path.name in reports]
     if not current:
-        return stage_files
-    stale = [path.name for path in stage_files if path.name not in listed]
-    if stale:
         logger.warning(
-            f"Skipping {', '.join(stale)} in {report_path}: not in validation.json, so they are "
-            "left over from an earlier run that used the same report path."
+            f"Ignoring every stage report in {report_path}: validation.json does not list any of "
+            f"{', '.join(path.name for path in stage_files)}, so the latest run did not write them."
         )
+        return []
+    stale = [path.name for path in stage_files if path.name not in reports]
+    if stale:
+        logger.warning(f"Skipping {', '.join(stale)} in {report_path}: validation.json does not list them.")
     return current
 
 
