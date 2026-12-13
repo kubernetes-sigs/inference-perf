@@ -58,7 +58,6 @@ class TestRunStageDispatch(unittest.IsolatedAsyncioTestCase):
         # being swapped out on respawn.
         self.request_queue.num_channels = 1
         self.finished_counter = mp.Value("i", 0)
-        self.active_counter = mp.Value("i", 0)
         self.skipped_counter = mp.Value("i", 0)
         self.request_phase = MagicMock()
         self.cancel_signal = MagicMock()
@@ -87,7 +86,6 @@ class TestRunStageDispatch(unittest.IsolatedAsyncioTestCase):
                 rate=rate,
                 duration=duration,
                 request_queue=self.request_queue,
-                active_requests_counter=self.active_counter,
                 finished_requests_counter=self.finished_counter,
                 skipped_requests_counter=self.skipped_counter,
                 request_phase=self.request_phase,
@@ -174,7 +172,6 @@ class TestRunStageDispatch(unittest.IsolatedAsyncioTestCase):
                 rate=5,
                 duration=1,
                 request_queue=self.request_queue,
-                active_requests_counter=self.active_counter,
                 finished_requests_counter=self.finished_counter,
                 skipped_requests_counter=self.skipped_counter,
                 request_phase=self.request_phase,

@@ -72,13 +72,18 @@ from utils.load_shape import (
     assert_delivered_concurrency,
     assert_session_events_run_in_order,
     assert_session_starts_follow_rate,
+    assert_stage_gap,
+    assert_stage_order,
+    assert_stage_rates,
     fraction_at_level,
     inflight_segments,
     max_inflight,
     mean_inflight,
     observed_send_rate,
+    parse_generated_stage_rates,
     plateau_window,
     rate_tolerance,
+    requests_by_stage,
     session_intervals,
     spread_tolerance,
 )
@@ -102,6 +107,25 @@ SIM_TTFT_MS = 150
 SIM_ITL_MS = 15
 OUTPUT_TOKENS = 16
 ROUNDS = 12
+
+# Multi-stage rate run: three stages at different rates. 5s per stage keeps the
+# #735 constant tolerance at 12% for the slowest stage (12/n with n = 100),
+# tight enough that a stage which inherits a neighbour's tail reads as a
+# failure, while the whole run stays under a minute with the 3s intervals.
+STAGE_RATES = (20, 40, 60)
+STAGE_DURATION = 5
+# Well above the one-second head start loadgen gives a stage to fill its queue,
+# so a skipped interval cannot pass as a real gap.
+STAGE_INTERVAL = 3
+
+# Sweep probe: 200 requests scheduled over the probe's fixed 5s window (40 qps)
+# with the pinned latency below, which holds about 15 requests in flight, so the
+# probe's 0.5s sampling of in-flight requests has completions to measure. The
+# generated stages are what the test checks, not the saturation value.
+SWEEP_PROBE_REQUESTS = 200
+SWEEP_NUM_STAGES = 3
+SWEEP_STAGE_DURATION = 4
+SWEEP_INTERVAL = 2
 
 
 # Sim flags every test here passes, plus any extras the caller adds.
@@ -249,6 +273,160 @@ async def test_achieved_rate_matches_configured_rate(arrival: str):
     # (3) the rate held throughout, not just on average between the first
     # and last send.
     assert_arrivals_spread(entries)
+
+
+# Three stages at 20, 40 and 60 qps for 5s each, with a 3s interval. Pins each
+# stage to its own count and rate by stage_id, the stages to non-overlapping
+# windows, and at least 3s of dead time between them.
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+async def test_each_stage_delivers_its_own_rate_across_boundaries():
+    """A multi-stage run must deliver each stage's own load, in order, with the configured gap.
+
+    #735 checks a single stage in isolation. A real run is a sequence, and the
+    claim that matters there is per stage: stage N delivers stage N's
+    configuration, not a blend with stage N-1's tail. The three assertions are
+    kept separate on purpose, because a stage can keep the right request count
+    at the wrong rate, the stages can interleave, and the interval can be
+    skipped, and each failure shows up in exactly one of them.
+    """
+    model_name = TEST_MODEL_NAME
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+
+    async with LLMDInferenceSimRunner(model_name, *_sim_args(), port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(
+            {
+                "data": {"type": "mock"},
+                "load": {
+                    "type": "constant",
+                    "stages": [{"rate": rate, "duration": STAGE_DURATION} for rate in STAGE_RATES],
+                    "interval": STAGE_INTERVAL,
+                    "num_workers": 2,
+                },
+                "api": {"type": "completion", "streaming": True},
+                "server": _server_block(sim, model_name),
+                "tokenizer": {"pretrained_model_name_or_path": str(model_path)},
+                "report": {
+                    "request_lifecycle": {
+                        "summary": True,
+                        "per_stage": True,
+                        "per_request": True,
+                    },
+                },
+            },
+            timeout_sec=240,
+        )
+
+    planned = [int(rate * STAGE_DURATION) for rate in STAGE_RATES]
+    entries = assert_successful_run(result, sum(planned))
+
+    assert_stage_rates(entries, dict(enumerate(STAGE_RATES)), duration=STAGE_DURATION, arrival="constant")
+    assert_stage_order(entries)
+    assert_stage_gap(entries, STAGE_INTERVAL)
+
+    # reportgen must echo each stage's own configuration, not the run's first
+    # rate or a blended one: the per-stage report is what a reader compares the
+    # delivered rate against.
+    for stage_id, (rate, count) in enumerate(zip(STAGE_RATES, planned, strict=True)):
+        load_summary = result.reports[f"stage_{stage_id}_lifecycle_metrics.json"]["load_summary"]
+        assert load_summary["requested_rate"] == rate, (
+            f"stage {stage_id} reported requested_rate {load_summary['requested_rate']}, configured {rate}"
+        )
+        assert load_summary["count"] == count, (
+            f"stage {stage_id} reported {load_summary['count']} requests, its {rate}/s for {STAGE_DURATION}s plans {count}"
+        )
+
+
+# A sweep with a 200-request probe and three 4s stages generated from it. Pins
+# every generated stage to the rate the run logged generating it, with the
+# generated rates read from the CLI's own "Generated load stages" line.
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+async def test_sweep_stages_deliver_the_rates_it_reports_generating():
+    """Each stage a sweep generates must deliver the rate the sweep logged generating.
+
+    A sweep's stages do not exist until it has measured a saturation point, so
+    nothing in the config says what they should be. The run logs ``Generated
+    load stages: [...]``; this reads that line and holds every stage to it,
+    which is the only per-stage reference a sweep has.
+
+    The saturation value itself is not asserted: it is a property of the server
+    under test, and what #825 asks is that the generated stages are what the
+    run then delivers.
+    """
+    model_name = TEST_MODEL_NAME
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+
+    async with LLMDInferenceSimRunner(model_name, *_pinned_latency_sim_args(), port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(
+            {
+                "data": {
+                    "type": "synthetic",
+                    "input_distribution": {"type": "fixed", "min": 32, "max": 32, "mean": 32},
+                    "output_distribution": {
+                        "type": "fixed",
+                        "min": OUTPUT_TOKENS,
+                        "max": OUTPUT_TOKENS,
+                        "mean": OUTPUT_TOKENS,
+                    },
+                },
+                "load": {
+                    "type": "constant",
+                    "interval": SWEEP_INTERVAL,
+                    "sweep": {
+                        "type": "linear",
+                        "num_requests": SWEEP_PROBE_REQUESTS,
+                        "timeout": 60,
+                        "num_stages": SWEEP_NUM_STAGES,
+                        "stage_duration": SWEEP_STAGE_DURATION,
+                        # The median of the observed rates, not the 95th
+                        # percentile: the generated stages then sit at or below
+                        # the probe's own rate, so the client cannot become the
+                        # bottleneck the test is measuring.
+                        "saturation_percentile": 50,
+                    },
+                    "num_workers": 2,
+                },
+                "api": {"type": "completion", "streaming": True},
+                "server": _server_block(sim, model_name),
+                "tokenizer": {"pretrained_model_name_or_path": str(model_path)},
+                "report": {
+                    "request_lifecycle": {
+                        "summary": True,
+                        "per_stage": True,
+                        "per_request": True,
+                    },
+                },
+            },
+            timeout_sec=300,
+        )
+
+    # A failed probe leaves no generated-stage line, so fail on the run itself
+    # first rather than on the missing log line it causes.
+    assert result.success, (
+        f"the sweep run failed (rc={result.return_code}, timed_out={result.timed_out}):\n{result.stdout[-2000:]}"
+    )
+    generated = parse_generated_stage_rates(result.stdout)
+    assert len(generated) == SWEEP_NUM_STAGES, (
+        f"sweep generated {len(generated)} stages, configured {SWEEP_NUM_STAGES}: {generated}"
+    )
+
+    planned = [int(rate * SWEEP_STAGE_DURATION) for rate in generated]
+    entries = assert_successful_run(result, sum(planned))
+
+    assert_stage_rates(entries, dict(enumerate(generated)), duration=SWEEP_STAGE_DURATION, arrival="constant")
+    assert_stage_order(entries)
+    assert_stage_gap(entries, SWEEP_INTERVAL)
+
+    for stage_id, rate in enumerate(generated):
+        load_summary = result.reports[f"stage_{stage_id}_lifecycle_metrics.json"]["load_summary"]
+        assert load_summary["requested_rate"] == pytest.approx(rate), (
+            f"stage {stage_id} reported requested_rate {load_summary['requested_rate']}, the sweep logged generating {rate}"
+        )
+        assert load_summary["count"] == planned[stage_id], (
+            f"stage {stage_id} reported {load_summary['count']} requests, its {rate}/s for "
+            f"{SWEEP_STAGE_DURATION}s plans {planned[stage_id]}"
+        )
 
 
 # concurrency_level 8 and 5 across 2 workers, 12 rounds each. Pins the
@@ -1085,6 +1263,143 @@ def test_delivered_concurrency_rejects_under_delivery():
 def test_delivered_concurrency_rejects_over_delivery():
     with pytest.raises(AssertionError, match="peaked at"):
         assert_delivered_concurrency(_closed_loop_entries(delivered=9, rounds=6), 8)
+
+
+# --- Helper self-tests for the stage-boundary assertions. --------------------
+# Same rule as above: an assertion that cannot go red reads as coverage without
+# being any, and none of these need the sim.
+
+
+# `int(rate * duration)` requests of one stage starting at `start`, one every
+# 1/rate seconds, each ending `latency` later. The starts are evenly spaced, so
+# the stage's delivered rate is exactly `rate`.
+def _rate_stage_entries(stage_id: int, rate: float, start: float, duration: float, *, latency: float = 0.1) -> list[dict]:
+    return [
+        {"stage_id": stage_id, "start_time": start + i / rate, "end_time": start + i / rate + latency}
+        for i in range(int(rate * duration))
+    ]
+
+
+# Three requests, two in stage 1 and one in stage 0, listed out of order. Pins
+# stage keys in ascending order and each stage's starts sorted.
+def test_requests_by_stage_groups_and_orders():
+    by_stage = requests_by_stage(
+        [
+            {"stage_id": 1, "start_time": 5.0, "end_time": 5.5},
+            {"stage_id": 0, "start_time": 2.0, "end_time": 2.5},
+            {"stage_id": 1, "start_time": 4.0, "end_time": 4.5},
+        ]
+    )
+    assert list(by_stage) == [0, 1]
+    assert [entry["start_time"] for entry in by_stage[0]] == [2.0]
+    assert [entry["start_time"] for entry in by_stage[1]] == [4.0, 5.0]
+
+
+# An entry with no stage_id, and a run with no entries at all. Both are refused:
+# the first cannot be attributed, the second would let every per-stage check
+# pass vacuously.
+def test_requests_by_stage_refuses_unattributed_and_empty_runs():
+    with pytest.raises(ValueError, match="no stage_id"):
+        requests_by_stage([{"start_time": 0.0, "end_time": 1.0}])
+    with pytest.raises(ValueError, match="no request entries"):
+        requests_by_stage([])
+
+
+# Three stages at 20, 40 and 60 qps for 5s each, one after another. Pins that
+# per-stage counts (100/200/300) and per-stage rates both pass.
+def test_stage_rates_accept_each_stage_at_its_own_rate():
+    entries = _rate_stage_entries(0, 20, 0.0, 5) + _rate_stage_entries(1, 40, 10.0, 5) + _rate_stage_entries(2, 60, 20.0, 5)
+    assert_stage_rates(entries, {0: 20, 1: 40, 2: 60}, duration=5, arrival="constant")
+
+
+# Stage 1 keeps its planned 200 requests, but the first 100 arrive at stage 0's
+# 20 qps before the rest arrive at 40 qps: the count matches while the span
+# stretches, which is what a stage boundary blend looks like. The rate check
+# must fail it (199 gaps over 7.475s is 26.6/s, 34% under 40).
+def test_stage_rates_reject_a_stage_that_keeps_its_neighbours_tail():
+    entries = _rate_stage_entries(0, 20, 0.0, 5)
+    entries += _rate_stage_entries(1, 20, 5.0, 5)
+    entries += _rate_stage_entries(1, 40, 10.0, 2.5)
+    with pytest.raises(AssertionError, match="stage 1 delivered"):
+        assert_stage_rates(entries, {0: 20, 1: 40}, duration=5, arrival="constant")
+
+
+# Stage 1 loses 10 of its planned 200 requests. The count check must fail
+# before the rate check can pass on the 190 it kept.
+def test_stage_rates_reject_a_stage_that_lost_requests():
+    entries = _rate_stage_entries(0, 20, 0.0, 5) + _rate_stage_entries(1, 40, 10.0, 5)[10:]
+    with pytest.raises(AssertionError, match="sent 190 requests"):
+        assert_stage_rates(entries, {0: 20, 1: 40}, duration=5, arrival="constant")
+
+
+# A configured stage that produced no requests at all, e.g. a run that stopped
+# after stage 0. Refused before any per-stage comparison, so a missing stage is
+# never read as a passing one.
+def test_stage_rates_reject_a_missing_stage():
+    entries = _rate_stage_entries(0, 20, 0.0, 5)
+    with pytest.raises(AssertionError, match=r"covers stages \[0\], configured stages are \[0, 1\]"):
+        assert_stage_rates(entries, {0: 20, 1: 40}, duration=5, arrival="constant")
+
+
+# Two stages back to back: stage 0 sends 0-5s, stage 1 sends 8-13s. Pins that
+# non-overlapping stages pass.
+def test_stage_order_accepts_sequential_stages():
+    assert_stage_order(_rate_stage_entries(0, 10, 0.0, 5) + _rate_stage_entries(1, 10, 8.0, 5))
+
+
+# Stage 0's last request is moved from 4.9s to 7.5s, still before stage 1's
+# first at 8.0s. Pins that a late start is allowed as long as it precedes the
+# next stage.
+def test_stage_order_accepts_a_late_start_that_still_precedes_the_next_stage():
+    entries = _rate_stage_entries(0, 10, 0.0, 5) + _rate_stage_entries(1, 10, 8.0, 5)
+    entries[49]["start_time"] = 7.5
+    assert_stage_order(entries)
+
+
+# Stage 0's last request starts after stage 1's first. The stages overlap, so
+# the check must fail even though both stages kept their counts.
+def test_stage_order_rejects_a_request_that_starts_inside_the_next_stage():
+    entries = _rate_stage_entries(0, 10, 0.0, 5) + _rate_stage_entries(1, 10, 6.0, 5)
+    entries[49]["start_time"] = 6.5
+    with pytest.raises(AssertionError, match="stage 0 sent a request at 6.5"):
+        assert_stage_order(entries)
+
+
+# Stage 0 ends at 5.0s and stage 1 starts at 8.0s: a 3s gap, over the
+# configured 2s. Pins that a real interval passes.
+def test_stage_gap_accepts_the_configured_interval():
+    assert_stage_gap(_rate_stage_entries(0, 10, 0.0, 5) + _rate_stage_entries(1, 10, 8.0, 5), 2.0)
+
+
+# The same run with stage 1 pulled forward to 5.5s: 0.5s of dead time, under
+# the configured 2s. This is the skipped-sleep failure the check exists for.
+def test_stage_gap_rejects_a_gap_shorter_than_the_interval():
+    entries = _rate_stage_entries(0, 10, 0.0, 5) + _rate_stage_entries(1, 10, 5.5, 5)
+    with pytest.raises(AssertionError, match="less than the configured 2s interval"):
+        assert_stage_gap(entries, 2.0)
+
+
+# A zero interval would make the check vacuous, so it is refused rather than
+# silently passed.
+def test_stage_gap_refuses_a_non_positive_interval():
+    entries = _rate_stage_entries(0, 10, 0.0, 5) + _rate_stage_entries(1, 10, 8.0, 5)
+    with pytest.raises(ValueError, match="meaningless"):
+        assert_stage_gap(entries, 0.0)
+
+
+# A DEBUG log line with the usual prefix. Pins the rates in stage order.
+def test_parse_generated_stage_rates_reads_the_logged_list():
+    stdout = "2026-12-08 10:00:00,000 INFO loadgen: Generated load stages: [1.0, 4.62, 20.0]\n"
+    assert parse_generated_stage_rates(stdout) == [1.0, 4.62, 20.0]
+
+
+# A run that never reached the sweep's stage generation, and a sweep that logged
+# an empty list. Both are refused rather than read as "no stages".
+def test_parse_generated_stage_rates_refuses_a_missing_or_empty_list():
+    with pytest.raises(ValueError, match="did not log"):
+        parse_generated_stage_rates("Stage 0 - run completed\n")
+    with pytest.raises(ValueError, match="empty stage list"):
+        parse_generated_stage_rates("Generated load stages: []\n")
 
 
 # --- Helper self-tests for the multi-stage conversation assertions. ----------

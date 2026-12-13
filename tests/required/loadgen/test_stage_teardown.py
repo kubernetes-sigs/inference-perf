@@ -56,7 +56,7 @@ from inference_perf.config import (
     TraceSessionReplayLoadStage,
 )
 from inference_perf.datagen import MockDataGenerator, SessionGenerator
-from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, TeardownResult, Worker
+from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, RequestSlots, TeardownResult, Worker
 from inference_perf.loadgen.load_timer import LoadTimer
 from inference_perf.utils.mp_context import MP_CONTEXT
 from inference_perf.utils.request_queue import Drained, RequestQueue
@@ -406,7 +406,7 @@ class _Harness:
         self.loadgen = LoadGenerator(self.datagen, load_config)
         self.request_queue: RequestQueue[RequestQueueData] = RequestQueue(1)
         self.finished_counter = MP_CONTEXT.Value("i", 0)
-        self.active_counter = MP_CONTEXT.Value("i", 0)
+        self.request_slots = RequestSlots(1)
         self.skipped_counter = MP_CONTEXT.Value("i", 0)
         self.request_phase = MP_CONTEXT.Event()
         self.stop_signal = MP_CONTEXT.Event()
@@ -428,7 +428,7 @@ class _Harness:
             self.cancel_signal,
             self.request_phase,
             self.finished_counter,
-            self.active_counter,
+            self.request_slots,
             self.skipped_counter,
             None,
             base_seed=42,
@@ -464,7 +464,6 @@ class _Harness:
             rate=rate,
             duration=1,
             request_queue=self.request_queue,
-            active_requests_counter=self.active_counter,
             finished_requests_counter=self.finished_counter,
             skipped_requests_counter=self.skipped_counter,
             request_phase=self.request_phase,
@@ -510,7 +509,7 @@ async def test_dependency_wait_does_not_consume_request_concurrency(tmp_path: ob
     try:
         await _wait_for_line(dispatch_log, "session-a-root")
         await _wait_for_line(dispatch_log, "session-b-root", timeout=0.5)
-        assert harness.active_counter.value == 2
+        assert harness.request_slots.in_flight() == 2
     finally:
         with open(predecessor_done, "w") as f:
             f.write("done\n")
@@ -648,7 +647,7 @@ async def test_session_failure_while_waiting_for_permit_skips_request(tmp_path: 
         while harness.finished_counter.value < 2 and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
         assert harness.finished_counter.value == 2
-        assert harness.active_counter.value == 0
+        assert harness.request_slots.in_flight() == 0
         assert harness.skipped_counter.value == 1
         with open(dispatch_log) as f:
             assert f.read().splitlines() == ["session-root"]
@@ -845,6 +844,7 @@ async def test_wedged_worker_terminated_and_respawned(monkeypatch: pytest.Monkey
         assert harness.loadgen.stage_runtime_info[0].status.name == "TIMED_OUT"
         assert harness.worker_pids() != pids_before, "wedged worker should be respawned"
         assert harness.loadgen.workers[0].is_alive(), "replacement worker should be running"
+        assert harness.request_slots.in_flight() == 0, "the terminated worker's request should no longer count"
 
         # Multi-stage: the respawned worker serves the next stage, which wedges
         # and is bounded again.

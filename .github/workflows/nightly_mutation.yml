@@ -12,9 +12,14 @@
 # REQUIRED_WORKFLOWS, no PR waits for it, and a red night blocks nobody. It
 # fails visibly rather than silently when the package outgrows the budget,
 # because a nightly that reports nothing would be indistinguishable from a
-# healthy one; if it overruns routinely, the run needs sharding (#1003 names
-# the 360 minute job maximum as the ceiling after the #796 replay in #881 ran
-# 5.5 hours on a hosted runner without finishing).
+# healthy one. #1003 names the 360 minute job maximum as the ceiling after the
+# #796 replay in #881 ran 5.5 hours on a hosted runner without finishing, and
+# one runner stopped reaching the end of the package (#1172), so the run is
+# sharded: each mutation-shard job mutates a size-balanced quarter of the
+# source files (--shard N/4) against the full unit suite, and mutation-all
+# merges the shards' results into the one table, delta and mutation.json a
+# single run used to write. To change the shard count, change the matrix and
+# both 4s in the commands below together.
 #
 # The previous night's results come from this workflow's most recent
 # successful run artifact, not a committed file, so the job needs only
@@ -44,15 +49,19 @@ defaults:
     shell: bash
 
 jobs:
-  mutation-all:
-    # Never on forks: a fork's schedule would burn six runner-hours a night
+  mutation-shard:
+    # Never on forks: a fork's schedule would burn runner-hours every night
     # for a trend nobody reads there.
     if: github.repository == 'kubernetes-sigs/inference-perf'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
+      # A shard that runs out of budget must not cancel the others: the merge
+      # reports what each one reached.
+      fail-fast: false
       matrix:
         python-version: ['3.13']
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout Code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -74,6 +83,40 @@ jobs:
           key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-dev-analysis-otel-${{ hashFiles('pdm.lock') }}
       - name: Install dependencies
         run: pdm sync -d -G analysis -G otel
+      # The budget sits under the step timeout, which sits under the job's
+      # timeout-minutes, the same ladder as the PR mutation job: a slow shard
+      # fails with a partial report instead of being cancelled without one.
+      - name: Mutation-test one shard of the package
+        timeout-minutes: 350
+        run: pdm run test:mutation --shard ${{ matrix.shard }}/4 --budget-minutes 345 2>&1 | tee mutation-all.log
+      - name: Upload the shard's results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-mutation-shard-${{ matrix.shard }}
+          path: |
+            mutation.json
+            mutation-all.log
+          if-no-files-found: warn
+          # "Re-run failed jobs" uploads the shard again under the same name
+          overwrite: true
+
+  mutation-all:
+    needs: mutation-shard
+    # !cancelled(): a failed or partial shard still gets a merged, partial report,
+    # while a run someone cancelled skips the merge instead of reporting on it.
+    if: ${{ !cancelled() && github.repository == 'kubernetes-sigs/inference-perf' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      # The merge needs only the script, which imports nothing outside the
+      # standard library, so this job skips the pdm install.
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
       # The most recent successful run of this workflow on main holds the
       # previous night's mutation.json. Missing on the first run and after
       # artifact expiry, which the script's report says outright instead of
@@ -89,14 +132,24 @@ jobs:
           if [ -n "${run_id}" ]; then
             gh run download "${run_id}" --name nightly-mutation-results --dir previous-results || true
           fi
-      # The budget sits under the step timeout, which sits under the job's
-      # timeout-minutes, the same ladder as the PR mutation job: a slow run
-      # fails with a partial report instead of being cancelled without one.
+      # Each shard's artifact lands in shards/<artifact name>/, the latest
+      # upload of each name, so a re-run shard replaces its first attempt. A
+      # shard that uploaded nothing leaves no directory, which --expect-shards
+      # reports; no match at all downloads nothing without failing, and a real
+      # download error fails the step.
+      - name: Fetch this run's shard results
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: nightly-mutation-shard-*
+          path: shards
       # The script writes the per-module table, the totals and the delta
-      # against previous-results/mutation.json to the step summary itself.
-      - name: Mutation-test the whole package
-        timeout-minutes: 350
-        run: pdm run test:mutation --budget-minutes 345 --previous-results previous-results/mutation.json 2>&1 | tee mutation-all.log
+      # against previous-results/mutation.json to the step summary itself,
+      # and fails the job when the night is partial.
+      - name: Merge the shards
+        run: |
+          shopt -s nullglob
+          results=(shards/*/mutation.json)
+          python scripts/check_mutation_regression.py --all --merge "${results[@]}" --expect-shards 4 --previous-results previous-results/mutation.json
       - name: Upload mutation results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -104,5 +157,6 @@ jobs:
           name: nightly-mutation-results
           path: |
             mutation.json
-            mutation-all.log
+            shards/*/mutation-all.log
           if-no-files-found: warn
+          overwrite: true

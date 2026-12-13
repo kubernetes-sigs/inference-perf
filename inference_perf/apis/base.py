@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from abc import abstractmethod
+from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional
 from aiohttp import ClientResponse
 from pydantic import BaseModel, Field, SerializeAsAny, SerializerFunctionWrapHandler, computed_field, model_serializer
@@ -131,6 +133,24 @@ class InferenceInfo(BaseModel):
 class ErrorResponseInfo(BaseModel):
     error_type: str
     error_msg: str
+
+
+def parse_error_message(raw: str) -> str:
+    """Extract the human-readable message from a raw error_msg string.
+
+    error_msg is typically a JSON body like:
+      {"error": {"message": "...", "type": "...", ...}}
+    Returns the inner message string when present, otherwise raw as-is.
+    """
+    try:
+        body = json.loads(raw)
+        if isinstance(body, dict):
+            error = body.get("error") or body
+            if isinstance(error, dict) and "message" in error:
+                return str(error["message"])
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return raw
 
 
 # Error type of a request the load generator cancelled while it was in flight.
@@ -258,6 +278,20 @@ class SessionLifecycleMetric(BaseModel):
         return dumped
 
 
+@dataclass(frozen=True)
+class MultipartFile:
+    """One file part of a multipart/form-data request, independent of HTTP transport.
+
+    Used by endpoints that upload binary files (#960); #909 replaces this hook
+    with ``Request.files``.
+    """
+
+    field: str
+    filename: str
+    content: bytes
+    content_type: str
+
+
 class InferenceAPIData(BaseModel):
     # loadgen should assign this request to preferred worker if possible
     preferred_worker_id: int = -1  # no preferred worker by default
@@ -294,6 +328,14 @@ class InferenceAPIData(BaseModel):
         """Whether a request body built by this API asked to ignore EOS, or None if absent."""
         value = payload.get("ignore_eos")
         return value if isinstance(value, bool) else None
+
+    def to_multipart_files(self) -> Optional[List[MultipartFile]]:
+        """Return file parts for multipart/form-data endpoints, or None for JSON endpoints.
+
+        Kept free of ``aiohttp`` types so the transport can rebuild ``FormData`` per
+        retry attempt and #909 can move this directly onto ``Request.files``.
+        """
+        return None
 
     @abstractmethod
     async def process_response(
@@ -343,6 +385,9 @@ class LazyLoadInferenceAPIData(InferenceAPIData):
     async def to_request_body(
         self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
     ) -> RequestBody:
+        raise NotImplementedError("LazyLoadInferenceAPIData doesn't support this operation")
+
+    def to_multipart_files(self) -> Optional[List[MultipartFile]]:
         raise NotImplementedError("LazyLoadInferenceAPIData doesn't support this operation")
 
     async def process_response(

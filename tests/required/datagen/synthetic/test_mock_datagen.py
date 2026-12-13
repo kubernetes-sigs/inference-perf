@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from inference_perf.apis import (
+    AudioTranscriptionAPIData,
+    AudioTranslationAPIData,
     EmbeddingsAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
@@ -20,6 +22,7 @@ from inference_perf.apis import (
 )
 from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, EmbeddingsConfig, RerankConfig
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
+from inference_perf.payloads import SyntheticAudioSpec
 
 
 def test_mock_datagen_embeddings_single_input() -> None:
@@ -93,3 +96,25 @@ def test_mock_datagen_ollama_chat() -> None:
 
     assert isinstance(data, OllamaChatAPIData)
     assert [(m.role, m.content) for m in data.messages] == [("user", "mock prompt 1")]
+
+
+# api.type audio_transcription -> yields AudioTranscriptionAPIData with a 1.0s SyntheticAudioSpec.
+def test_mock_datagen_audio_transcription() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.AudioTranscription), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, AudioTranscriptionAPIData)
+    assert isinstance(data.audio, SyntheticAudioSpec)
+    assert data.audio.duration == 1.0
+
+
+# api.type audio_translation -> yields AudioTranslationAPIData with a 1.0s SyntheticAudioSpec.
+def test_mock_datagen_audio_translation() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.AudioTranslation), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, AudioTranslationAPIData)
+    assert isinstance(data.audio, SyntheticAudioSpec)
+    assert data.audio.duration == 1.0

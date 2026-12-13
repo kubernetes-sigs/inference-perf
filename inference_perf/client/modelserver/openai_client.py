@@ -25,6 +25,7 @@ from inference_perf.config import (
 from inference_perf.apis import (
     InferenceAPIData,
     InferenceInfo,
+    MultipartFile,
     RequestLifecycleMetric,
     ErrorResponseInfo,
     StreamedResponseMetrics,
@@ -35,12 +36,12 @@ from inference_perf.apis.base import is_stage_teardown_cancelled, stage_teardown
 from inference_perf.apis.streaming_parser import StreamInterruptedError
 from inference_perf.apis.request_body import build_request_body
 from inference_perf.client.batch.client import BatchClient
-from inference_perf.payloads import RequestMetrics, Text
+from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils import CustomTokenizer
 from .base import ModelServerClient, ModelServerClientSession
 from .metrics import Metric, BaseMetrics
 from .otel_instrumentation import get_otel_instrumentation, summarize_media
-from typing import Iterator, List, Mapping, Optional, Any, Dict, Tuple
+from typing import Iterator, List, Mapping, Optional, Any, Dict, Sequence, Tuple, Union
 import aiohttp
 import asyncio
 import random
@@ -419,8 +420,12 @@ def _update_headers_case_insensitive(target: dict[str, str], source: dict[str, s
         target[k] = v
 
 
-def _build_request_headers(api_config: APIConfig, api_key: Optional[str]) -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
+def _build_request_headers(
+    api_config: APIConfig, api_key: Optional[str], *, default_content_type: Optional[str] = "application/json"
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if default_content_type is not None:
+        headers["Content-Type"] = default_content_type
     if api_key:
         if api_config.type == APIType.AnthropicMessages:
             headers["x-api-key"] = api_key
@@ -430,6 +435,26 @@ def _build_request_headers(api_config: APIConfig, api_key: Optional[str]) -> dic
     if api_config.headers:
         _update_headers_case_insensitive(headers, api_config.headers)
     return headers
+
+
+def _build_multipart_form(payload: RequestBody, files: Sequence[MultipartFile]) -> aiohttp.FormData:
+    """Build a fresh aiohttp FormData from form fields and file descriptors (#960).
+
+    Rebuilt per retry attempt because aiohttp consumes the writer on send.
+    Replaced by ``Request.files`` when #909 and #879 land.
+    """
+    form = aiohttp.FormData()
+    for key, value in payload.items():
+        if value is not None:
+            form.add_field(key, str(value))
+    for part in files:
+        form.add_field(
+            part.field,
+            part.content,
+            filename=part.filename,
+            content_type=part.content_type,
+        )
+    return form
 
 
 def _strip_embeddings_vectors(response_content: str) -> str:
@@ -672,6 +697,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
                         elif "text" in choices[0]:
                             output_text = choices[0].get("text", "")
                             otel_response_info["output_text"] = output_text
+                    elif isinstance(response_json, dict) and isinstance(response_json.get("text"), str):
+                        otel_response_info["output_text"] = response_json["text"]
             except Exception as e:
                 logger.warning(f"Failed to extract messages for OTEL: {e}")
 
@@ -708,11 +735,23 @@ class openAIModelServerClientSession(ModelServerClientSession):
             streaming=self.client.api_config.streaming,
         )
 
+        # Multipart file parts (e.g. /v1/audio/*). Kept on the data class hook
+        # until #909 and #879 replace it with Request.files.
+        multipart_files: Optional[List[MultipartFile]] = (
+            data.to_multipart_files() if isinstance(data, InferenceAPIData) else None
+        )
+
         # Opt-in: per-chunk token ids give an exact token timeline (#917).
         if self.client.api_config.return_token_ids:
             payload["return_token_ids"] = True
 
-        headers = _build_request_headers(self.client.api_config, self.client.api_key)
+        # Omit the default JSON Content-Type for multipart uploads so aiohttp
+        # sets multipart/form-data with the generated boundary.
+        headers = _build_request_headers(
+            self.client.api_config,
+            self.client.api_key,
+            default_content_type=None if multipart_files is not None else "application/json",
+        )
 
         if data.headers:
             _update_headers_case_insensitive(headers, data.headers)
@@ -749,6 +788,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
             operation_name = "embeddings"
         elif self.client.api_config.type == APIType.Rerank:
             operation_name = "rerank"
+        elif self.client.api_config.type == APIType.AudioTranscription:
+            operation_name = "audio.transcriptions"
+        elif self.client.api_config.type == APIType.AudioTranslation:
+            operation_name = "audio.translations"
         else:
             operation_name = "completions"
 
@@ -803,9 +846,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
                 caught_exception = None
                 log_message = ""
                 try:
-                    async with self.session.post(
-                        self.client.uri + data.get_route(), headers=headers, data=request_data
-                    ) as resp:
+                    post_data: Union[str, aiohttp.FormData] = (
+                        _build_multipart_form(payload, multipart_files) if multipart_files is not None else request_data
+                    )
+                    async with self.session.post(self.client.uri + data.get_route(), headers=headers, data=post_data) as resp:
                         response = resp
                         if session_id and session_token_header:
                             received_token = resp.headers.get(session_token_header)

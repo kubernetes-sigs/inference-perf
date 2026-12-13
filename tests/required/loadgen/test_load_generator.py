@@ -235,8 +235,6 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
 
         request_queue = MagicMock(spec=RequestQueue)
         request_queue.drain = MagicMock(return_value=Drained(0, True))
-        active_counter = MagicMock()
-        active_counter.value = 0
         finished_counter = MagicMock()
         finished_counter.value = 0
         skipped_counter = MagicMock()
@@ -256,7 +254,6 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
                 rate=10,
                 duration=1,
                 request_queue=request_queue,
-                active_requests_counter=active_counter,
                 finished_requests_counter=finished_counter,
                 skipped_requests_counter=skipped_counter,
                 request_phase=request_phase,
@@ -292,8 +289,6 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
 
         request_queue = MagicMock(spec=RequestQueue)
         request_queue.drain = MagicMock(return_value=Drained(0, True))
-        active_counter = MagicMock()
-        active_counter.value = 0
         finished_counter = MagicMock()
         finished_counter.value = 0
         skipped_counter = MagicMock()
@@ -308,7 +303,6 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
             rate=10,
             duration=1,
             request_queue=request_queue,
-            active_requests_counter=active_counter,
             finished_requests_counter=finished_counter,
             skipped_requests_counter=skipped_counter,
             request_phase=request_phase,
@@ -525,7 +519,6 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
             rate=1.0,
             duration=1,
             request_queue=MagicMock(put=MagicMock(), join=MagicMock()),
-            active_requests_counter=mp.Value("i", 0),
             finished_requests_counter=mp.Value("i", 0),
             skipped_requests_counter=mp.Value("i", 0),
             request_phase=mp.Event(),
@@ -551,7 +544,6 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
             rate=1.0,
             duration=1,
             request_queue=MagicMock(put=MagicMock(), join=MagicMock()),
-            active_requests_counter=mp.Value("i", 0),
             finished_requests_counter=finished_counter,
             skipped_requests_counter=mp.Value("i", 0),
             request_phase=mp.Event(),

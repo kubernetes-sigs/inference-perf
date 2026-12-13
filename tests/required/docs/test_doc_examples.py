@@ -38,7 +38,7 @@ import pytest
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from inference_perf.config import DataConfig, LoadConfig
+from inference_perf.config import DataConfig, LoadConfig, StandardLoadStage
 from inference_perf.config.common import validate_length_expression
 from inference_perf.config.datagen.multimodal import ImageDatagenConfig
 from inference_perf.observability.metrics.registry import exposition_name
@@ -188,6 +188,22 @@ def _check_window(row: Row) -> None:
     assert WINDOWS[_code(row[0]).removeprefix("_over_")] == row[1], row
 
 
+# A rate over a window of the given seconds must send exactly the claimed requests at the claimed mean (2 dp).
+def _check_rate(row: Row) -> None:
+    rate, window, requests, mean = _code(row[0]), int(row[1]), int(row[2]), float(row[3])
+    stage = StandardLoadStage(rate=rate, duration=window)
+    assert (stage.expected_requests, round(stage.mean_rate, 2)) == (requests, mean), f"{rate} over {window}s"
+
+
+# A rate expression over a window of the given seconds must send its first three requests and its last at
+# the claimed stage seconds (3 dp), with no randomness to seed.
+def _check_send_times(row: Row) -> None:
+    rate, window, first, last = _code(row[0]), int(row[1]), [float(v) for v in row[2].split(",")], float(row[3])
+    times = StandardLoadStage(rate=rate, duration=window).rate_schedule.send_times()
+    assert [round(float(v), 3) for v in times[:3]] == first, f"{rate} over {window}s"
+    assert round(float(times[-1]), 3) == last, f"{rate} over {window}s"
+
+
 # Each example in a rejected table must raise when built the way its table says.
 def _rejects(build: Callable[[str], object]) -> Callable[[Row], None]:
     def check(row: Row) -> None:
@@ -214,6 +230,9 @@ CHECKS: Dict[Tuple[str, ...], Callable[[Row], None]] = {
     ("Rejected insertion_point", "Why"): _rejects(lambda raw: ImageDatagenConfig(insertion_point=raw)),
     ("Whole-number expression", "Lower", "Upper"): _check_whole_number,
     ("Rejected whole-number expression", "Why"): _rejects(validate_length_expression),
+    ("Rate", "Window (s)", "Requests", "Mean req/s"): _check_rate,
+    ("Rate expression", "Window (s)", "First three sends (s)", "Last send (s)"): _check_send_times,
+    ("Rejected rate", "Why"): _rejects(lambda raw: StandardLoadStage(rate=raw, duration=60)),
 }
 
 MODELS: Dict[str, Type[BaseModel]] = {"load": LoadConfig, "data": DataConfig}

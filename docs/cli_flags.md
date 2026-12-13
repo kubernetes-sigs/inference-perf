@@ -12,7 +12,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
 | `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank, SGLang's native /generate, or Ollama's native /api/generate or /api/chat. |
+| `--api.type` | Enum (completion, chat, anthropic_messages, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation. |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
@@ -547,6 +547,9 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.session_lifecycle.summary` | boolean | Generate a summary report across the whole run. |
 | `--report.session_lifecycle.per_stage` | boolean | Generate a report for each load stage. |
 | `--report.session_lifecycle.per_session` | boolean | Generate a report with per-session details. |
+| `--report.batch_lifecycle.summary` | boolean | Generate a summary report across the whole run. |
+| `--report.batch_lifecycle.per_stage` | boolean | Generate a report for each load stage. |
+| `--report.batch_lifecycle.per_batch` | boolean | Generate a report with per-batch details. |
 | `--report.goodput.constraints` | JSON | SLO thresholds in seconds that a request must meet to count as good. Keys: 'ttft', 'tpot', 'itl', 'ntpot', 'request_latency'. |
 | `--storage.local_storage.path` | str | Directory or object key prefix where report files are written. '{timestamp}' is replaced with the run's start time. |
 | `--storage.local_storage.report_file_prefix` | str | Prefix added to every report file name. |

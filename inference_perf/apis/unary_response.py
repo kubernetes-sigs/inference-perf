@@ -53,3 +53,9 @@ class CompletionChoice(_Body):
 class CompletionResponse(_Body):
     choices: List[CompletionChoice] = []
     usage: Optional[Dict[str, object]] = None
+
+
+class AudioTranscriptionResponse(_Body):
+    # Empty string is valid for silent or VAD-filtered audio; missing or null fails validation.
+    text: str
+    usage: Optional[Dict[str, object]] = None

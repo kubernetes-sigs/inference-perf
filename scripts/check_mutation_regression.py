@@ -32,6 +32,8 @@ cannot shadow an installed one, no source or test may name the harness, and
 mutmut must be the pinned release.
 
 `--all` mutates the whole package instead and reports survivors per module.
+`--all --shard N/M` mutates one of M size-balanced groups of its files, and
+`--all --merge` combines the shards' results into the whole-package report.
 """
 
 import argparse
@@ -2125,6 +2127,17 @@ def surviving_count(results: dict[str, str]) -> int:
     return sum(1 for status in results.values() if status in SURVIVED)
 
 
+def read_results(path: str) -> dict[str, str] | None:
+    """The results map in a run's `--output` file, or None when the file does not hold one."""
+    try:
+        loaded = json.loads(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict) or not all(isinstance(status, str) for status in loaded.values()):
+        return None
+    return loaded
+
+
 def previous_surviving(path: str | None) -> int | None:
     """Survivor count in a previous run's `--output` file, or None with nothing to compare against.
 
@@ -2134,21 +2147,17 @@ def previous_surviving(path: str | None) -> int | None:
     """
     if path is None:
         return None
-    try:
-        loaded = json.loads(Path(path).read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(loaded, dict) or not loaded or not all(isinstance(status, str) for status in loaded.values()):
-        return None
-    return surviving_count(loaded)
+    loaded = read_results(path)
+    return surviving_count(loaded) if loaded else None
 
 
-def whole_package_report(results: dict[str, str], budget_note: str, previous: int | None) -> str:
+def whole_package_report(results: dict[str, str], budget_note: str, previous: int | None, shard: str = "") -> str:
     """The per-module survivor table with the totals and the delta against the previous run's results.
 
     `budget_note` marks a run the budget stopped: its counts are a floor, mutants the run never
     reached stay `not checked`, and comparing a floor against a full night would read as a drop,
-    so the partial report carries the note instead of a delta.
+    so the partial report carries the note instead of a delta. `shard` names the part of the
+    package a `--shard` run mutated, whose counts are compared only once `--merge` adds them up.
     """
     totals: dict[str, Counter[str]] = {}
     for mutant, status in results.items():
@@ -2163,6 +2172,8 @@ def whole_package_report(results: dict[str, str], budget_note: str, previous: in
         not_reached = sum(1 for status in results.values() if status == "not checked")
         floor = "The counts are a floor, so there is no delta against the previous run."
         lines += ["", f"{len(results)} mutants, {surviving} surviving, {not_reached} not reached. {floor}"]
+    elif shard:
+        lines += ["", f"{len(results)} mutants, {surviving} surviving in {shard}. The merge job compares the whole night."]
     elif previous is None:
         lines += ["", f"{len(results)} mutants, {surviving} surviving. No previous run to compare against."]
     else:
@@ -2171,23 +2182,96 @@ def whole_package_report(results: dict[str, str], budget_note: str, previous: in
     return "\n".join(lines) + "\n"
 
 
+def parse_shard(value: str) -> tuple[int, int]:
+    """`--shard N/M`: the 1-based shard N of M. argparse reports the ArgumentTypeError as a usage error."""
+    index, sep, count = value.partition("/")
+    if not (sep and index.isdigit() and count.isdigit() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError(f"expected N/M with 1 <= N <= M, got {value!r}")
+    return int(index), int(count)
+
+
+def shard_files(sizes: dict[str, int], index: int, count: int) -> list[str]:
+    """The files shard `index` of `count` mutates, from each file's size in bytes.
+
+    Every file lands in exactly one shard: largest first, each to the shard with the fewest bytes so
+    far. Size stands in for the mutant count, which is unknown until mutmut runs. Ties break on the
+    path and the shard number, so every shard of one commit computes the same split.
+    """
+    loads = [0] * count
+    groups: list[list[str]] = [[] for _ in range(count)]
+    for path in sorted(sizes, key=lambda f: (-sizes[f], f)):
+        lightest = min(range(count), key=lambda i: (loads[i], i))
+        groups[lightest].append(path)
+        loads[lightest] += sizes[path]
+    return sorted(groups[index - 1])
+
+
+def merge_shards(args: argparse.Namespace) -> None:
+    """Combine the `--shard` runs' `--output` files into one whole-package report and `--output`.
+
+    The merged map is what one unsharded night would have written, so the delta against the previous
+    night and the next night's baseline work as before. A night with a shard missing, unreadable or
+    stopped by its budget (mutants left `not checked`) is partial: the report says which, carries no
+    delta, and the merge exits 1 so the run is not taken as the next baseline.
+    """
+    results: dict[str, str] = {}
+    problems: list[str] = []
+    for path in args.merge:
+        shard = read_results(path)
+        # a shard that ran writes at least one mutant (an empty shard refuses to run), so `{}` is a
+        # shard that never got as far as its results
+        if not shard:
+            problems.append(f"`{path}` holds no shard results")
+            continue
+        if any(status == "not checked" for status in shard.values()):
+            problems.append(f"`{path}` stopped before checking every mutant")
+        results.update(shard)
+    if len(args.merge) < args.expect_shards:
+        problems.append(f"{args.expect_shards - len(args.merge)} of {args.expect_shards} shards wrote no results")
+    budget_note = f"Partial night: {'; '.join(problems)}." if problems else ""
+    summary = whole_package_report(results, budget_note, previous_surviving(args.previous_results))
+    print(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary)
+    Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
+    if budget_note:
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title=Nightly mutation::{budget_note}")
+        sys.exit(1)
+
+
 def whole_package(args: argparse.Namespace) -> None:
     """Mutate every source file against the full unit suite and report survivors per module. Takes hours.
 
     A run the budget stops still reads what settled, reports it as a partial table, writes `--output`
-    and exits 1, so the workflow's step summary and artifact carry what the night reached.
+    and exits 1, so the workflow's step summary and artifact carry what the night reached. A `--shard`
+    run whose partial read failed leaves `--output` unwritten, so `--merge` reports the shard missing.
     """
     config: dict[str, Any] = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["mutmut"]
     workdir = Path(tempfile.mkdtemp(prefix="mutation-all-"))
     global HARNESS_DIR, BUDGET
     HARNESS_DIR = workdir.parent / (workdir.name + "-harness")
     budget_note = ""
+    shard = ""
     results: dict[str, str] = {}
+    unreadable = False
     try:
         export_working_tree(workdir)
         side = Side(tree=workdir, tests=unit_suite(workdir), pragmas_stripped=strip_no_mutate_pragmas(workdir))
         files = sorted(str(p.relative_to(workdir)) for p in (workdir / SOURCE_PREFIX).rglob("*.py"))
-        write_config(workdir, config, [f for f in files if mutable(f, config.get("do_not_mutate", []))], side.tests)
+        files = [f for f in files if mutable(f, config.get("do_not_mutate", []))]
+        if args.shard:
+            index, count = args.shard
+            sizes = {f: (workdir / f).stat().st_size for f in files}
+            mine = shard_files(sizes, index, count)
+            shard = f"shard {index} of {count} ({len(mine)} of {len(files)} source files)"
+            if not mine:
+                # mutmut reads an empty only_mutate as every file, so an empty shard would redo the whole package
+                raise MutationRunError(f"{shard.capitalize()} has nothing to mutate. Use fewer shards.")
+            print(f"Mutating {shard}.")
+            files = mine
+        write_config(workdir, config, files, side.tests)
         PROGRESS.stage = "mutating the whole package"
         try:
             run_mutmut(side, [], args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
@@ -2205,6 +2289,7 @@ def whole_package(args: argparse.Namespace) -> None:
                 # what broke instead of passing a short table off as everything the night settled
                 print(f"mutmut results failed after the budget stop (exit {read.returncode}):\n{read.stderr[-3000:]}")
                 budget_note += " Reading the partial results failed, so the table may be missing mutants."
+                unreadable = True
         for line in read.stdout.splitlines():
             mutant, sep, status = line.strip().rpartition(": ")
             if sep and "__mutmut_" in mutant:
@@ -2219,12 +2304,19 @@ def whole_package(args: argparse.Namespace) -> None:
         else:
             shutil.rmtree(workdir, ignore_errors=True)
             shutil.rmtree(harness_dir(), ignore_errors=True)
-    summary = whole_package_report(results, budget_note, previous_surviving(args.previous_results))
+    # a shard's counts cover part of the package, so only the merge compares them with a whole night
+    previous = None if shard else previous_surviving(args.previous_results)
+    summary = whole_package_report(results, budget_note, previous, shard)
     print(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(summary)
-    Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
+    if shard and unreadable:
+        # a truncated table can hold no `not checked` entry, so the merge would take it as a complete
+        # shard; leaving --output unwritten makes the merge count this shard as missing instead
+        print(f"Not writing {args.output}: the shard's partial results could not be read in full.")
+    else:
+        Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
     if budget_note:
         if os.environ.get("GITHUB_ACTIONS"):
             print(f"::error title=Nightly mutation::{budget_note}")
@@ -2255,11 +2347,41 @@ def main() -> None:
         type=float,
         help="Stop and fail with a partial report after this long, inside the CI job's own timeout",
     )
+    parser.add_argument(
+        "--shard",
+        type=parse_shard,
+        metavar="N/M",
+        help="With --all: mutate only shard N of M size-balanced groups of the source files",
+    )
+    parser.add_argument(
+        "--merge",
+        nargs="*",
+        metavar="RESULTS",
+        help="With --all: combine the --output files of the --shard runs instead of mutating (none found is a partial night)",
+    )
+    parser.add_argument(
+        "--expect-shards",
+        type=int,
+        metavar="M",
+        help="With --merge (required): the number of shards, so a shard that wrote no file makes the night partial",
+    )
     args = parser.parse_args()
+    merging = args.merge is not None
+    if (args.shard or merging) and not args.all:
+        parser.error("--shard and --merge need --all")
+    if args.shard and merging:
+        parser.error("--shard and --merge are separate runs")
+    if args.expect_shards is not None and not merging:
+        parser.error("--expect-shards needs --merge")
+    if merging and (args.expect_shards is None or args.expect_shards < 1):
+        parser.error("--merge needs --expect-shards M with M of at least 1")
     global BUDGET
     BUDGET = Budget(args.budget_minutes)
     if args.all:
-        whole_package(args)
+        if merging:
+            merge_shards(args)
+        else:
+            whole_package(args)
         return
 
     merge_base = git("merge-base", args.base, "HEAD").strip()

@@ -67,8 +67,11 @@ class SimpleStorageServiceClient(StorageClient):
                     logger.info(f"Skipping upload: s3://{self.output_bucket}/{blob_path} already exists")
                     continue
                 except self.client.exceptions.ClientError as e:
-                    if e.response["Error"]["Code"] == "404":
-                        pass
+                    if e.response["Error"]["Code"] != "404":
+                        logger.error(
+                            f"Skipping upload: could not check whether s3://{self.output_bucket}/{blob_path} exists: {e}"
+                        )
+                        continue
 
                 # Upload the files
                 self.client.put_object(

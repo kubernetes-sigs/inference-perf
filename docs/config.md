@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat)
+  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -76,6 +76,8 @@ api:
 With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
 
 With `type: ollama_generate` or `type: ollama_chat`, requests go to Ollama's native `/api/generate` or `/api/chat` route, with the output length as `options.num_predict`. `/api/generate` sends the prompt with `raw: true`, so the model's prompt template is not applied, as for a completion. Ollama has no `ignore_eos`, so a response can end before the requested length. Streamed responses are newline-delimited JSON, not SSE; each line's new text is timed for TTFT, TPOT and ITL, and `message.thinking`/`thinking` text counts as reasoning. Prompt and completion token counts come from the last line's `prompt_eval_count` and `eval_count`. `response_format` is not supported. These types work with the `ollama` and `mock` server types and the `synthetic` and `mock` data generators.
+
+With `type: audio_transcription` or `type: audio_translation`, requests upload a WAV clip as `multipart/form-data` (`file` and `model` fields) to `/v1/audio/transcriptions` or `/v1/audio/translations` and parse the JSON `{"text": ...}` reply. `streaming` and `response_format` are not supported in v1. It works with the `vllm`, `sglang` and `mock` server types and with `data.type: synthetic` (using `data.multimodal.audio.durations`, no `input_distribution` or `output_distribution` required) or `data.type: mock`. Synthetic audio clips are silent 16 kHz mono PCM WAVs, so benchmarking real ASR decoding requires a future speech-file input loader. See `examples/audio/`.
 
 For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
 
@@ -280,7 +282,7 @@ load:
   type: constant|poisson|concurrent|trace_session_replay|batch # Load pattern type
   interval: 1.0                     # Seconds between request batches
   stages:                           # Load progression stages
-    - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS)
+    - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS); a number, or an expression over stage seconds t such as "10 + 5*sin(2*pi*t/60)" (the stage sends the rate integrated over its window, and reports carry the mean), with load.type left out for an expression
       duration: 30                  # Seconds to maintain this rate (CONSTANT or POISSON LOADS)
       stop_condition: "t >= 30"     # Alternative to duration (duration: N means "t >= N"): stop admitting requests once this holds, t = stage seconds; may read measured terms, see Stop Conditions (CONSTANT or POISSON LOADS)
       concurrency_level: 3          # Level of concurrency/number of worker threads (CONCURRENT LOADS, defaults to num_conversations for conversation_replay)
@@ -313,6 +315,57 @@ load:
 ```
 
 **Note:** `trace_session_replay` load type has different stage parameters. See [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) for configuration details. So does `batch`; see [Batch Load](#batch-load).
+
+#### Rate Expressions
+
+A stage's `rate` is a number, spaced as `load.type` says (constant or poisson), or an [expression](./expressions.md), used with `load.type: constant` (the default) or with `load.type` omitted. An expression may vary with stage time `t` and need not mention it: `"2 + 3"` is a rate of 5. The stage sends the rate integrated over its window, and reports carry the mean rate (averaged over the elapsed prefix if a stop condition, timeout, circuit breaker, or signal ends the stage early). Time-varying rates are integrated numerically on a 0.01 s grid (capped at 1,000,000 points, logging a warning if a stage past 10,000 s widens the step), with one-sided samples around `Piecewise` and `Heaviside` breakpoints so step edges stay sharp. The request count is the area under the rate over the stage, rounded down, with a small tolerance so that an expression whose area works out to 50 sends 50 and not 49. A number schedules exactly as it always has.
+
+<!-- checked-example -->
+```yaml
+load:
+  stages:
+  - rate: "Min(5 + t/2, 40)"         # ramp to 40 req/s, then hold
+    stop_condition: "t >= 120"
+  - rate: "10 + 5*sin(2*pi*t/60)"    # one full cycle around 10 req/s
+    duration: 60
+```
+
+| Rate | Window (s) | Requests | Mean req/s |
+| --- | --- | --- | --- |
+| `10` | 60 | 600 | 10.00 |
+| `2 + 3` | 60 | 300 | 5.00 |
+| `5 + t/2` | 60 | 1200 | 20.00 |
+| `Min(5 + t/2, 40)` | 120 | 3575 | 29.79 |
+| `10 + 5*sin(2*pi*t/60)` | 60 | 600 | 10.00 |
+| `2 + 18*Heaviside(t - 30)` | 60 | 660 | 11.00 |
+| `Piecewise((2, t < 30), (20, True))` | 60 | 660 | 11.00 |
+| `40*exp(-t/30)` | 90 | 1140 | 12.67 |
+| `Max(0, 20 - t/3)` | 90 | 600 | 6.67 |
+| `0` | 60 | 0 | 0.00 |
+| `Max(0, -t)` | 60 | 0 | 0.00 |
+| `2**(t/10)` | 60 | 908 | 15.15 |
+
+A rate expression is sent at exact times, with no randomness: request 1 goes out when the area under the rate reaches 1, request 2 when it reaches 2, and so on, so the same config gives the same send times on every run. This holds for a constant expression too: `rate: "10"` over 60 s sends at 0.1 s, 0.2 s and on to 60.0 s. A numeric rate under `load.type: constant` is different: `rate: 10` sends the same exact count, with its requests spread at random inside the window.
+
+| Rate expression | Window (s) | First three sends (s) | Last send (s) |
+| --- | --- | --- | --- |
+| `10` | 60 | 0.100, 0.200, 0.300 | 60.000 |
+| `2 + 3` | 60 | 0.200, 0.400, 0.600 | 60.000 |
+| `t` | 10 | 1.414, 2.000, 2.449 | 10.000 |
+| `5 + t/2` | 60 | 0.198, 0.392, 0.583 | 60.000 |
+
+`load.type: constant` (the default) and omitting `load.type` are both accepted alongside a rate expression. `load.type: poisson` and `load.type: trace_replay` are rejected when any stage uses a rate expression.
+
+A rate of zero is legal, as a number or as an expression. A stage whose rate is zero for the whole stage sends zero requests, lasts its `duration` or `stop_condition` and reports a count of 0, so it works as a pause between two stages. A warning says the stage sends nothing, and why, when the config loads and when the stage runs. A rate expression that decays to zero before the end of the stage, such as `Max(0, 20 - t/3)`, sends nothing during its quiet tail and still holds the stage open until its `duration` or `stop_condition`. A rate above zero that adds up to less than one request, such as `0.1` for 5 s, is treated the same way: the stage sends nothing, lasts its window, reports a count of 0 and logs a warning. A rate that is negative anywhere in the stage is rejected.
+
+| Rejected rate | Why |
+| --- | --- |
+| `10 - t` | Goes negative during a 60s stage. |
+| `Normal(10, 1)` | Random. A rate is never random. |
+| `requests/10` | `requests` is not a known symbol. |
+| `-1` | Negative. |
+
+Under `load.type: trace_replay` the trace sets when each request is sent, so a rate expression is rejected there too.
 
 #### Stop Conditions
 
@@ -502,8 +555,8 @@ For each job, the run writes one input line per record, uploads the file, create
 until it is completed, failed, expired or cancelled. It then downloads the output and error files and logs
 how many lines got status 200, how many failed, and how many got no answer, along with any errors the batch
 reports. The line is a warning when any line failed or got no answer. A stage whose batches do not all
-complete is marked failed. The run writes no request lifecycle reports, because a batch gives its lines no
-timings of their own.
+complete is marked failed. The run writes [batch reports](reports.md#batch-reports) instead of request lifecycle
+reports, because a batch gives its lines no timings of their own.
 
 - `api.type` must be `completion`, `chat` or `embeddings`, and `api.streaming` must be `false`.
 - A line's body is the one the HTTP path would send for the record, `api.response_format` and
@@ -745,6 +798,10 @@ storage:
     region_name: null                 # Optional AWS region name
     addressing_style: null            # Optional: "auto" (default), "virtual", or "path".
 ```
+
+S3 report storage checks each key with `HeadObject` before uploading. It skips existing objects
+and uploads when the check returns `404 Not Found`. For other errors, such as `403 Forbidden`,
+it logs the failed check and skips that report without stopping the remaining uploads.
 
 ### Tokenizer
 

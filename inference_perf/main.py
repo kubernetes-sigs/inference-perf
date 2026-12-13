@@ -84,7 +84,7 @@ from inference_perf.observability.metrics import PrometheusMetricsServer, RunCon
 from inference_perf.observability.metrics.prometheus import linger_until
 from inference_perf.reportgen import ReportGenerator
 from inference_perf.utils import CustomTokenizer, ReportFile, add_global_args, add_pydantic_args, unflatten_dict
-from inference_perf.utils.cli_summary import print_summary_table
+from inference_perf.utils.cli_summary import extract_stage_id, print_summary_table
 from inference_perf.observability.logging import setup_logging
 import asyncio
 import time
@@ -112,7 +112,7 @@ def max_stage_requests(stages: Sequence[LoadStage]) -> int:
     max_requests = 0
     for stage in stages:
         if isinstance(stage, StandardLoadStage):
-            max_requests = max(max_requests, int(stage.rate * stage.effective_duration))
+            max_requests = max(max_requests, stage.expected_requests)
         elif isinstance(stage, ConcurrentLoadStage):
             max_requests = max(max_requests, stage.num_requests)
         elif isinstance(stage, BatchLoadStage):
@@ -457,12 +457,19 @@ def main_cli() -> None:
         sample_count: Optional[int] = None
         if config.data.type in [DataGenType.Synthetic, DataGenType.Random]:
             if config.data.trace is None:
-                if config.data.input_distribution is None:
+                is_audio_api = config.api.type in (APIType.AudioTranscription, APIType.AudioTranslation)
+                if config.data.input_distribution is None and not is_audio_api:
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'input_distribution' to be configured if no trace config is provided"
                     )
-                # Embeddings and rerank requests generate no output, so they need no output lengths.
-                if config.data.output_distribution is None and config.api.type not in (APIType.Embeddings, APIType.Rerank):
+                # Embeddings and rerank requests generate no output, and audio endpoints
+                # take clip durations from data.multimodal.audio instead of token distributions.
+                if config.data.output_distribution is None and config.api.type not in (
+                    APIType.Embeddings,
+                    APIType.Rerank,
+                    APIType.AudioTranscription,
+                    APIType.AudioTranslation,
+                ):
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"
                     )
@@ -621,7 +628,8 @@ def main_cli() -> None:
             print("=== START_SUMMARY ===")
             print(json.dumps(report.contents, indent=2))
             print("=== END_SUMMARY ===")
-        elif report.name.startswith("stage_") and report.name.endswith("_lifecycle_metrics"):
+        # Only a stage's request report: its session and batch reports have other fields.
+        elif extract_stage_id(report.name) is not None:
             try:
                 stage_id = report.name.split("_")[1]
                 print(f"=== START_STAGE_{stage_id} ===")

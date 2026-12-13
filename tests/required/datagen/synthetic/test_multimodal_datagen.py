@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from inference_perf.apis.audio import AudioTranscriptionAPIData, AudioTranslationAPIData
 from inference_perf.apis.base import LazyLoadInferenceAPIData
 from inference_perf.apis.chat import ChatCompletionAPIData
 from inference_perf.config import (
@@ -29,8 +30,10 @@ from inference_perf.config import (
     ImageDatagenConfig,
     SyntheticMultimodalDatagenConfig,
     VideoDatagenConfig,
+    WeightedDuration,
 )
 from inference_perf.datagen.synthetic.multimodal_datagen import MultimodalDataGenerator
+from inference_perf.payloads import SyntheticAudioSpec
 
 
 def _make_mock_tokenizer() -> MagicMock:
@@ -376,6 +379,84 @@ def test_multimodal_datagen_samples_expression_fields() -> None:
         assert 1 <= n_vid <= 2
         assert 1 <= n_aud <= 3
         assert all(0.0 <= p <= 1.0 for p in img_pts + vid_pts + aud_pts)
+
+
+# audio_transcription with durations=3.5 emits AudioTranscriptionAPIData with a 3.5s spec and needs no tokenizer.
+def test_multimodal_datagen_audio_transcription_endpoint() -> None:
+    api_config = APIConfig(type=APIType.AudioTranscription)
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        multimodal=SyntheticMultimodalDatagenConfig(audio=AudioDatagenConfig(durations=3.5)),
+    )
+    gen = MultimodalDataGenerator(api_config, data_config, None, seed=42)
+    lazy_item = next(gen.get_data())
+    assert isinstance(lazy_item, LazyLoadInferenceAPIData)
+    item = gen.load_lazy_data(lazy_item)
+
+    assert isinstance(item, AudioTranscriptionAPIData)
+    assert isinstance(item.audio, SyntheticAudioSpec)
+    assert item.audio.duration == 3.5
+    assert item.realized_audio is None
+
+
+# audio_translation with weighted durations emits AudioTranslationAPIData sampling from the configured weights.
+def test_multimodal_datagen_audio_translation_endpoint_weighted_durations() -> None:
+    api_config = APIConfig(type=APIType.AudioTranslation)
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        multimodal=SyntheticMultimodalDatagenConfig(
+            audio=AudioDatagenConfig(
+                durations=[
+                    WeightedDuration(duration=2.0, weight=1.0),
+                    WeightedDuration(duration=6.0, weight=1.0),
+                ]
+            )
+        ),
+    )
+    gen = MultimodalDataGenerator(api_config, data_config, None, seed=7)
+    sampled = set()
+    for _ in range(10):
+        lazy_item = next(gen.get_data())
+        assert isinstance(lazy_item, LazyLoadInferenceAPIData)
+        item = gen.load_lazy_data(lazy_item)
+        assert isinstance(item, AudioTranslationAPIData)
+        assert isinstance(item.audio, SyntheticAudioSpec)
+        sampled.add(item.audio.duration)
+    assert sampled == {2.0, 6.0}
+
+
+# Audio endpoints require multimodal.audio to be configured on MultimodalDataGenerator.
+@pytest.mark.parametrize("api_type", [APIType.AudioTranscription, APIType.AudioTranslation])
+def test_multimodal_datagen_audio_endpoint_requires_audio_config(api_type: APIType) -> None:
+    data_config = DataConfig(type=DataGenType.Synthetic, multimodal=SyntheticMultimodalDatagenConfig())
+    with pytest.raises(ValueError, match="multimodal.audio config is required"):
+        MultimodalDataGenerator(APIConfig(type=api_type), data_config, None)
+
+
+# Audio endpoints reject multimodal.image so unsupported modalities are not silently ignored.
+def test_multimodal_datagen_audio_endpoint_rejects_image_config() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        multimodal=SyntheticMultimodalDatagenConfig(
+            audio=AudioDatagenConfig(durations=1.0),
+            image=ImageDatagenConfig(),
+        ),
+    )
+    with pytest.raises(ValueError, match="multimodal.image and multimodal.video are not supported"):
+        MultimodalDataGenerator(APIConfig(type=APIType.AudioTranscription), data_config, None)
+
+
+# Audio endpoints reject multimodal.video so unsupported modalities are not silently ignored.
+def test_multimodal_datagen_audio_endpoint_rejects_video_config() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        multimodal=SyntheticMultimodalDatagenConfig(
+            audio=AudioDatagenConfig(durations=1.0),
+            video=VideoDatagenConfig(),
+        ),
+    )
+    with pytest.raises(ValueError, match="multimodal.image and multimodal.video are not supported"):
+        MultimodalDataGenerator(APIConfig(type=APIType.AudioTranslation), data_config, None)
 
 
 # Silence unused import warning when running this file standalone.

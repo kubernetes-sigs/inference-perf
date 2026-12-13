@@ -16,6 +16,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`data.synthetic_agentic` knobs and `context_compaction`](./synthetic_agentic.md) | no | yes | Counts are whole numbers; latencies take fractions. |
 | [`data.multimodal.*.count`, `data.shared_prefix.multimodal.*.count`](./config.md#multimodal-data-generation) | no | yes | Whole items, see [Whole numbers](#whole-numbers). |
 | [`data.multimodal.*.insertion_point`, `data.shared_prefix.multimodal.*.insertion_point`, `data.visionarena.insertion_point`](./config.md#multimodal-data-generation) | no | yes | Provably within [0, 1]. |
+| [`load.stages[].rate`](./config.md#rate-expressions) | yes | no | Nonnegative over the stage. Zero for the whole stage sends nothing. Works with `load.type: constant` (or omitted); rejected under `poisson` and `trace_replay`. |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (trace_session_replay) | yes | no | A [condition](#conditions) without `_over_sent` windows. |
 
@@ -23,7 +24,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 
 | Element | Examples | Notes |
 | --- | --- | --- |
-| Numbers | `512`, `0.25`, `1/300` | A bare YAML number and the same number as a string mean the same thing. |
+| Numbers | `512`, `0.25`, `1/300` | A bare YAML number and the same number as a string mean the same thing everywhere except `load.stages[].rate`, where a bare number keeps the jittered timer and a string sends at exact times. |
 | Stage time | `t` | Seconds since the current stage started. Restarts at 0 in every stage. Only fields that vary over a stage allow it. |
 | Arithmetic | `+ - * / **` | `2**(t/10)` is exponential growth. |
 | Constants | `pi`, `E` | |

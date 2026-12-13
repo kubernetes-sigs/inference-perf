@@ -131,6 +131,50 @@ def test_save_report_uploads_on_404_and_strips_leading_slash(
     assert "Uploaded s3://my-bucket/stage_0.json" in caplog.text
 
 
+# Forbidden and server-error HEAD responses are logged and must not trigger a write.
+@pytest.mark.parametrize(
+    ("code", "status", "message"),
+    [("403", 403, "Forbidden"), ("AccessDenied", 403, "Access Denied"), ("500", 500, "Internal Server Error")],
+)
+def test_save_report_skips_and_logs_failed_head(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, code: str, status: int, message: str
+) -> None:
+    mock_boto_client = _make_boto_client()
+    mock_boto_client.head_object.side_effect = ClientError(
+        {"Error": {"Code": code, "Message": message}, "ResponseMetadata": {"HTTPStatusCode": status}}, "HeadObject"
+    )
+    monkeypatch.setattr(_BOTO3_CLIENT, MagicMock(return_value=mock_boto_client))
+    storage = SimpleStorageServiceClient(SimpleStorageServiceConfig(bucket_name="my-bucket", path="reports"))
+
+    storage.save_report([ReportFile("summary", {"ok": True})])
+
+    mock_boto_client.head_object.assert_called_once_with(Bucket="my-bucket", Key="reports/summary.json")
+    mock_boto_client.put_object.assert_not_called()
+    assert any(
+        record.levelname == "ERROR"
+        and "s3://my-bucket/reports/summary.json" in record.getMessage()
+        and f"({code}) when calling the HeadObject operation" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+# A forbidden first key does not prevent uploading a second key that returns 404.
+def test_save_report_continues_after_failed_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_boto_client = _make_boto_client()
+    mock_boto_client.head_object.side_effect = [
+        ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "HeadObject"),
+        ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject"),
+    ]
+    monkeypatch.setattr(_BOTO3_CLIENT, MagicMock(return_value=mock_boto_client))
+    storage = SimpleStorageServiceClient(SimpleStorageServiceConfig(bucket_name="my-bucket", path="reports"))
+
+    storage.save_report([ReportFile("first", {"n": 1}), ReportFile("second", {"n": 2})])
+
+    mock_boto_client.put_object.assert_called_once_with(
+        Bucket="my-bucket", Key="reports/second.json", Body=json.dumps({"n": 2}), ContentType="application/json"
+    )
+
+
 # A put_object failure is logged and does not abort uploading remaining reports in the batch.
 def test_save_report_logs_upload_failure_and_continues(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
