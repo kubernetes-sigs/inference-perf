@@ -53,7 +53,7 @@ def _request(input_tokens: int, stage_id: int = 1) -> RequestLifecycleMetric:
 
 
 # Stage `stage_id` at `rate` requests per second, with a concurrency level of 8.
-def _stage(stage_id: int = 1, rate: float = 4.0) -> StageRuntimeInfo:
+def _stage(stage_id: int = 1, rate: Optional[float] = 4.0) -> StageRuntimeInfo:
     return StageRuntimeInfo(
         stage_id=stage_id, rate=rate, start_time=0.0, end_time=10.0, status=StageStatus.COMPLETED, concurrency_level=8
     )
@@ -143,6 +143,21 @@ def test_the_rate_or_concurrency_follows_the_load_type(load_type: str, expected:
 @pytest.mark.parametrize("load_type", ["constant", "poisson"])
 def test_a_zero_rate_stage_reports_no_rate(load_type: str) -> None:
     standardized = _standardized({"data": _RANDOM, "load": {"type": load_type}}, stage_info=_stage(rate=0.0))
+
+    assert "rate_qps" not in standardized
+    assert standardized["input_seq_len"] == {
+        "distribution": "gaussian",
+        "value": 512.0,
+        "std_dev": 64.0,
+        "min": 128,
+        "max": 1024,
+    }
+
+
+# A request_interval stage has no numeric rate (`stage_info.rate` is None): `scenario.load` omits `rate_qps`
+# and keeps the configured input sequence length rather than raising a TypeError.
+def test_a_request_interval_stage_without_rate_reports_no_rate() -> None:
+    standardized = _standardized({"data": _RANDOM, "load": {"type": "constant"}}, stage_info=_stage(rate=None))
 
     assert "rate_qps" not in standardized
     assert standardized["input_seq_len"] == {
