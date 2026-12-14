@@ -60,12 +60,31 @@ For a patch cut (`vX.Y.Z`, `Z > 0`), cherry-pick fixes onto `release-vX.Y` first
 branch instead of `main`. Push tags from git rather than publishing in the GitHub UI so
 `verify-tag` runs before the release becomes public.
 
+### Release candidates
+
+A release candidate is a prerelease tag `vX.Y.Z-rc.N`, for example `v1.0.0-rc.1`. It runs the same
+workflow as a stable tag, with these differences:
+
+- The version bump PR sets `version` in `pyproject.toml` to the PEP 440 form `X.Y.ZrcN`, and
+  `version` and `appVersion` in `Chart.yaml` to `X.Y.Z-rc.N` and `vX.Y.Z-rc.N`. A second bump PR
+  sets all three back to `X.Y.Z` before the stable tag.
+- `verify-tag` checks that those files match the tag, that `X.Y.Z` is newer than the previous
+  stable release, and that `X.Y.Z` is not already released. The bump level, the release branch
+  and the `kind/*` labels are checked on the stable tag only.
+- The GitHub Release is marked as a prerelease. The image and the Helm chart are published under
+  the candidate's own version, and `latest` does not move.
+- PyPI receives `X.Y.ZrcN`. `pip install inference-perf` skips it unless `--pre` or the exact
+  version is given.
+- The release notes of each candidate, and of the stable release that follows, list the PRs merged
+  since the previous stable tag.
+
 ## 3. What the automation does
 
 - `verify-tag` checks that `pyproject.toml` and `Chart.yaml` match the tag, patch tags come from
   `release-vX.Y`, and the bump level matches the merged `kind/*` labels and `pyproject.toml` diffs.
-- `build-and-publish` builds the changelog from labelled PRs since the previous tag and creates
-  the GitHub Release.
+- `build-and-publish` builds the changelog from the PRs merged since the previous stable tag,
+  grouped by `kind/*` label with unlabelled PRs under "Other Changes", and creates the GitHub
+  Release.
 - `python-package` verifies `pyproject.toml` matches the tag, builds the package, and uploads it to PyPI.
 - `docker` builds `linux/amd64` and `linux/arm64` images natively on their
   respective runners and pushes each architecture by digest.

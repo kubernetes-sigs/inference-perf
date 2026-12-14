@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import urllib.error
 from email.message import Message
@@ -236,6 +237,82 @@ def test_verify_tag_prerelease_rules() -> None:
     assert any("must target a version newer" in e for e in errors)
 
 
+# v0.6.0-rc.2 while v0.6.0 is already tagged: the previous stable tag resolves to v0.5.0, since the search leaves out
+# v0.6.0 itself, so only base_version_released=True makes verify_tag fail. With it False the same tag passes.
+def test_verify_tag_rejects_a_prerelease_of_a_released_version() -> None:
+    ev = rv.evaluate_release(rv.Version(0, 5, 0), [], rv.PackagingDiff())
+    rc = rv.Version(0, 6, 0, "rc.2")
+    errors = rv.verify_tag(
+        tag=rc, evaluation=ev, artifacts=_matching_artifacts(rc), on_release_branch=False, base_version_released=True
+    )
+    assert errors == ["Prerelease tag v0.6.0-rc.2 targets v0.6.0, which is already released."]
+    assert rv.verify_tag(tag=rc, evaluation=ev, artifacts=_matching_artifacts(rc), on_release_branch=False) == []
+
+
+# With tags v0.5.0, v0.6.0, v0.6.1-rc.1 and a non-version tag in git: v0.6.0-rc.2 targets a released version,
+# v0.6.1-rc.2 does not (only a prerelease of v0.6.1 exists), and neither does v0.7.0-rc.1.
+def test_is_base_version_released_reads_stable_tags_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(rv, "_git", lambda _repo, *_args: "v0.5.0\nv0.6.0\nv0.6.1-rc.1\nnot-a-version\n")
+    assert rv.is_base_version_released(tmp_path, rv.Version(0, 6, 0, "rc.2")) is True
+    assert rv.is_base_version_released(tmp_path, rv.Version(0, 6, 1, "rc.2")) is False
+    assert rv.is_base_version_released(tmp_path, rv.Version(0, 7, 0, "rc.1")) is False
+
+
+# Runs git in repo with a fixed identity and signing off, so commits and tags work on any machine.
+def _run_git(repo: Path, *args: str) -> None:
+    identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    signing = ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+    subprocess.run(["git", *identity, *signing, *args], cwd=repo, check=True, capture_output=True)
+
+
+# Commits pyproject.toml and Chart.yaml at the versions tag expects, e.g. 0.6.0rc2, 0.6.0-rc.2 and v0.6.0-rc.2.
+def _commit_release_files(repo: Path, tag: rv.Version) -> None:
+    (repo / "pyproject.toml").write_text(f'[project]\nname = "probe"\nversion = "{tag.pep440}"\n', encoding="utf-8")
+    chart = repo / "deploy/inference-perf/Chart.yaml"
+    chart.parent.mkdir(parents=True, exist_ok=True)
+    chart.write_text(f'version: {tag.semver}\nappVersion: "{tag.tag}"\n', encoding="utf-8")
+    _run_git(repo, "add", "-A")
+    _run_git(repo, "commit", "-q", "-m", f"Set versions for {tag.tag}")
+
+
+# The verify command on a real git repo that has tagged v0.5.0 and v0.6.0, with no GitHub access. At a commit
+# whose files say 0.6.0-rc.2, `verify --tag v0.6.0-rc.2` exits 1 and says v0.6.0 is already released. At a later
+# commit whose files say 0.7.0-rc.1, `verify --tag v0.7.0-rc.1` exits 0.
+def test_verify_command_rejects_a_prerelease_of_a_released_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _run_git(tmp_path, "init", "-q", "-b", "main")
+    for released in (rv.Version(0, 5, 0), rv.Version(0, 6, 0)):
+        _commit_release_files(tmp_path, released)
+        _run_git(tmp_path, "tag", released.tag)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "unused")
+    # no commit here names a PR, so the only lookups are the PRs of each commit, and there are none
+    monkeypatch.setattr(rv, "_github_get", lambda _url, _token: [])
+
+    _commit_release_files(tmp_path, rv.Version(0, 6, 0, "rc.2"))
+    assert rv.main(["verify", "--tag", "v0.6.0-rc.2"]) == 1
+    assert "Prerelease tag v0.6.0-rc.2 targets v0.6.0, which is already released." in capsys.readouterr().err
+
+    _commit_release_files(tmp_path, rv.Version(0, 7, 0, "rc.1"))
+    assert rv.main(["verify", "--tag", "v0.7.0-rc.1"]) == 0
+    assert "Verified v0.7.0-rc.1 against v0.6.0" in capsys.readouterr().out
+
+
+# Before 1.0 a kind/api-change PR requires a minor bump. Patch tag v0.7.2 after v0.7.1 with such a PR fails, and
+# the error names the PR instead of ending in an empty list of triggering changes.
+def test_verify_tag_names_the_api_change_behind_a_pre_1_0_under_bump() -> None:
+    ev = rv.evaluate_release(
+        rv.Version(0, 7, 1), [_pr(3, rv.KIND_API_CHANGE, title="Remove a config field")], rv.PackagingDiff()
+    )
+    tag = rv.Version(0, 7, 2)
+    errors = rv.verify_tag(tag=tag, evaluation=ev, artifacts=_matching_artifacts(tag), on_release_branch=True)
+    assert errors == [
+        "Tag v0.7.2 (patch) under-bumps required minor version v0.8.0. "
+        "Triggering changes: #3 (kind/api-change): Remove a config field."
+    ]
+
+
 # fetch_prs_for_range uses --first-parent, records deleted PR 404/410s as non-PR commits, and resolves plain issues via SHA.
 def test_fetch_prs_for_range_handles_deleted_pr_404_410_and_plain_issues(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -305,12 +382,75 @@ def test_fetch_prs_for_commit_propagates_api_errors(monkeypatch: pytest.MonkeyPa
         rv._fetch_prs_for_commit("kubernetes-sigs/inference-perf", "deadbeef", None, set())
 
 
+# The keys mikepenz/release-changelog-builder-action reads from its configuration file at v3.7.3, the version
+# publish-on-release.yml pins (mergeConfiguration in its src/utils.ts). It ignores any other key without a warning.
+CHANGELOG_ACTION_CONFIG_KEYS = frozenset(
+    {
+        "max_tags_to_fetch",
+        "max_pull_requests",
+        "max_back_track_time_days",
+        "exclude_merge_branches",
+        "sort",
+        "template",
+        "pr_template",
+        "empty_template",
+        "categories",
+        "ignore_labels",
+        "label_extractor",
+        "duplicate_filter",
+        "transformers",
+        "tag_resolver",
+        "base_branches",
+        "custom_placeholders",
+        "trim_values",
+    }
+)
+
+
+# The contents of .github/changelog-config.json.
+def _changelog_config() -> dict[str, object]:
+    cfg: dict[str, object] = json.loads((REPO_ROOT / ".github/changelog-config.json").read_text(encoding="utf-8"))
+    return cfg
+
+
+# Every key in .github/changelog-config.json is one the changelog action reads. A misspelled key such as
+# "pr-template", or one the action never had such as "uncategorized_label", would be ignored and fails here.
+def test_changelog_config_has_only_keys_the_changelog_action_reads() -> None:
+    assert set(_changelog_config()) - CHANGELOG_ACTION_CONFIG_KEYS == set()
+
+
+# A PR with no canonical kind/* label matches no category, and the action lists it only under ${{UNCATEGORIZED}}.
+# The release notes template has that placeholder after ${{CHANGELOG}}, and each PR line credits its author.
+def test_changelog_config_lists_unlabeled_prs_and_credits_authors() -> None:
+    cfg = _changelog_config()
+    template = cfg["template"]
+    assert isinstance(template, str)
+    assert template.index("${{CHANGELOG}}") < template.index("${{UNCATEGORIZED}}")
+    assert cfg["pr_template"] == "- ${{TITLE}} (#${{NUMBER}}) (@${{AUTHOR}})"
+
+
+# The changelog step of publish-on-release.yml sets ignorePreReleases, so the notes of a stable tag start at the
+# previous stable tag and not at its own release candidate.
+def test_release_changelog_starts_at_the_previous_stable_tag() -> None:
+    rel_wf = yaml.safe_load((REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8"))
+    steps = rel_wf["jobs"]["build-and-publish"]["steps"]
+    changelog_steps = [step for step in steps if step.get("id") == "github_release"]
+    assert len(changelog_steps) == 1
+    assert changelog_steps[0]["with"]["ignorePreReleases"] is True
+
+
+# publish-on-change.yml never tags an image :latest, on a push to main or on a manual run with a chart_version.
+def test_publish_on_change_never_tags_latest() -> None:
+    change_wf = (REPO_ROOT / ".github/workflows/publish-on-change.yml").read_text(encoding="utf-8")
+    assert "inference-perf:latest" not in change_wf
+
+
 # .github/changelog-config.json covers every canonical kind/* label and publish workflows gate publishing and :latest.
 def test_changelog_config_and_release_workflows_are_wired() -> None:
     cfg = json.loads((REPO_ROOT / ".github/changelog-config.json").read_text(encoding="utf-8"))
     configured_labels = {label for cat in cfg["categories"] for label in cat["labels"]}
     assert configured_labels == rv.ALLOWED_KIND_LABELS
-    assert cfg.get("uncategorized_label")
+    assert "${{UNCATEGORIZED}}" in cfg["template"]
 
     rel_wf_text = (REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8")
     rel_wf = yaml.safe_load(rel_wf_text)

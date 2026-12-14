@@ -319,8 +319,12 @@ def verify_tag(
     artifacts: ArtifactVersions,
     on_release_branch: bool,
     strict_labels: bool = False,
+    base_version_released: bool = False,
 ) -> list[str]:
-    """Validate a candidate release tag against artifact versions, SemVer progression, and PR metadata."""
+    """Validate a candidate release tag against artifact versions, SemVer progression, and PR metadata.
+
+    base_version_released says whether a stable tag for a prerelease tag's X.Y.Z already exists.
+    """
     errors: list[str] = []
 
     if artifacts.pyproject_version != tag.pep440:
@@ -333,6 +337,10 @@ def verify_tag(
         errors.append(f"{CHART_PATH} appVersion is {artifacts.chart_app_version!r}, expected {tag.tag!r} for tag {tag.tag}.")
 
     if tag.is_prerelease:
+        # find_previous_stable_tag leaves out the stable tag of the same X.Y.Z, so the comparison below cannot see it.
+        if base_version_released:
+            released = Version(tag.major, tag.minor, tag.patch).tag
+            errors.append(f"Prerelease tag {tag.tag} targets {released}, which is already released.")
         if (tag.major, tag.minor, tag.patch) <= (
             evaluation.previous.major,
             evaluation.previous.minor,
@@ -376,9 +384,8 @@ def verify_tag(
 
     bump_rank = {BumpLevel.NONE: 0, BumpLevel.PATCH: 1, BumpLevel.MINOR: 2, BumpLevel.MAJOR: 3}
     if bump_rank[actual_bump] < bump_rank[evaluation.required_bump]:
-        reasons = list(evaluation.major_reasons if evaluation.required_bump == BumpLevel.MAJOR else ())
-        if evaluation.required_bump in (BumpLevel.MINOR, BumpLevel.MAJOR):
-            reasons.extend(evaluation.minor_reasons)
+        # Before 1.0 a kind/api-change PR requires a minor bump, so its reason is in major_reasons.
+        reasons = [*evaluation.major_reasons, *evaluation.minor_reasons]
         sample = "; ".join(reasons[:8])
         more = f" (+{len(reasons) - 8} more)" if len(reasons) > 8 else ""
         expected_tag = evaluation.previous.bump(evaluation.required_bump).tag
@@ -430,6 +437,19 @@ def is_latest_stable_tag(repo_root: Path, tag: Version) -> bool:
         if not ver.is_prerelease and (ver.major, ver.minor, ver.patch) > (tag.major, tag.minor, tag.patch):
             return False
     return True
+
+
+def is_base_version_released(repo_root: Path, tag: Version) -> bool:
+    """Return True when a stable v* tag with the same X.Y.Z as tag exists in git."""
+    base = Version(tag.major, tag.minor, tag.patch)
+    for raw in _git(repo_root, "tag", "--list", "v*").splitlines():
+        try:
+            ver = parse_version(raw)
+        except ValueError:
+            continue
+        if ver == base:
+            return True
+    return False
 
 
 def is_commit_on_release_branch(repo_root: Path, head: str, release_branch: str) -> bool:
@@ -613,6 +633,7 @@ def _cmd_verify(args: argparse.Namespace, repo_root: Path) -> int:
         artifacts=artifacts,
         on_release_branch=on_release_branch,
         strict_labels=args.strict_labels,
+        base_version_released=is_base_version_released(repo_root, tag) if tag.is_prerelease else False,
     )
     if ev.unlabeled_prs and not errors:
         print(f"WARNING: unlabeled PRs included in {tag.tag}: {', '.join(f'#{n}' for n in ev.unlabeled_prs)}", file=sys.stderr)
