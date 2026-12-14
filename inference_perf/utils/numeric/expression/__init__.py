@@ -12,13 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from .distributions import DISTRIBUTIONS, Distribution, DistributionUse
-from .expression import Expression, ParameterConditionError, Predicate, parse_distribution_use, prove_parameter_conditions
+from .expression import (
+    DistributionSummary,
+    Expression,
+    ParameterConditionError,
+    Predicate,
+    parse_distribution_use,
+    prove_parameter_conditions,
+)
 from .measured import SERIES, SIGNALS, MeasuredState, Observation, Series, Term
 from .piecewise_linear import PiecewiseLinear, Segment
 
 __all__ = [
     "DISTRIBUTIONS",
     "Distribution",
+    "DistributionSummary",
     "DistributionUse",
     "Expression",
     "ParameterConditionError",

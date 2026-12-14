@@ -110,7 +110,7 @@ def test_a_constant_stage_describes_its_configured_load() -> None:
         ({"type": "fixed", "mean": 64.9}, {"distribution": "fixed", "value": 64}),
         (
             {"type": "lognormal", "mean": 300, "std_dev": 50, "min": 50, "max": 900},
-            {"distribution": "other", "value": 300.0, "min": 50, "max": 900},
+            {"distribution": "other", "value": pytest.approx(300.0), "min": 50, "max": 900},
         ),
     ],
 )
@@ -247,9 +247,10 @@ def test_an_output_length_is_reported_for_each_api_that_sends_ignore_eos(api: st
 
 # Random data with both lengths written as one expression string. "256" is a fixed 256. A sum
 # of a constant and a Poisson draw reports its exact mean 256 and its proven lower bound 128,
-# as "other". Max(floor(Normal(128, 16)), 1) has no derivable mean: the input falls back to the
-# mean of the 100 and 300 tokens sent, and no output length is reported. 100 - Binomial(99, 0.5)
-# reports its mean 50.5 with both proven bounds, 1 and 100.
+# as "other". Max(floor(Normal(128, 16)), 1) unwraps rounding and clamping to report gaussian
+# 128 +/- 16 with min 1. 1 + Poisson(16) * Poisson(4) is a product of draws with no summary:
+# the input falls back to the mean of the 100 and 300 tokens sent, and no output length is
+# reported. 100 - Binomial(99, 0.5) reports its mean 50.5 with both proven bounds, 1 and 100.
 @pytest.mark.parametrize(
     ("expression", "expected_input", "expected_output"),
     [
@@ -259,7 +260,12 @@ def test_an_output_length_is_reported_for_each_api_that_sends_ignore_eos(api: st
             {"distribution": "other", "value": 256.0, "min": 128},
             {"distribution": "other", "value": 256.0, "min": 128},
         ),
-        ("Max(floor(Normal(128, 16)), 1)", {"distribution": "other", "value": 200.0}, None),
+        (
+            "Max(floor(Normal(128, 16)), 1)",
+            {"distribution": "gaussian", "value": 128.0, "std_dev": 16.0, "min": 1},
+            {"distribution": "gaussian", "value": 128.0, "std_dev": 16.0, "min": 1},
+        ),
+        ("1 + Poisson(16) * Poisson(4)", {"distribution": "other", "value": 200.0}, None),
         (
             "100 - Binomial(99, 0.5)",
             {"distribution": "other", "value": 50.5, "min": 1, "max": 100},
@@ -284,12 +290,12 @@ def test_an_expression_with_an_infinite_mean_gives_no_length() -> None:
     assert _expression_length("Pareto(1, 1)") is None
 
 
-# A system prompt that is always empty, as a uniform from 0 to 0 or as Binomial(0, 0.5): the schema's max must be at
-# least 1, so the prefix length is 0 with min 0 and no max.
+# A system prompt that is always empty: a legacy uniform 0..0 block compiles to fixed 0, and
+# Binomial(0, 0.5) has proven bounds [0, 0] so the schema's max >= 1 rule keeps min 0 with no max.
 @pytest.mark.parametrize(
     ("system_prompt_len", "expected"),
     [
-        ({"type": "uniform", "min": 0, "max": 0}, {"distribution": "uniform", "value": 0.0, "min": 0}),
+        ({"type": "uniform", "min": 0, "max": 0}, {"distribution": "fixed", "value": 0}),
         ("Binomial(0, 0.5)", {"distribution": "other", "value": 0.0, "min": 0}),
     ],
     ids=["uniform 0..0", "Binomial(0, 0.5)"],
@@ -302,9 +308,9 @@ def test_an_always_empty_prefix_has_no_max(system_prompt_len: object, expected: 
     assert standardized["prefix"] == {"prefix_len": expected, "num_groups": 4, "num_users_per_group": 3, "num_prefixes": 1}
 
 
-# shared_prefix whose system prompt length is Max(floor(Normal(100, 10)), 0), with no derivable
-# mean: the schema cannot describe a prefix without its length, so the prefix block is left out
-# and the rest of the load stays.
+# shared_prefix whose system prompt length is Poisson(10) * Poisson(10), a product of draws with
+# no summarizable distribution: the schema cannot describe a prefix without its length, so the
+# prefix block is left out and the rest of the load stays.
 def test_shared_prefix_without_a_derivable_prefix_length_reports_no_prefix() -> None:
     standardized = _standardized(
         {
@@ -313,7 +319,7 @@ def test_shared_prefix_without_a_derivable_prefix_length_reports_no_prefix() -> 
                 "shared_prefix": {
                     "num_groups": 4,
                     "num_prompts_per_group": 3,
-                    "system_prompt_len": "Max(floor(Normal(100, 10)), 0)",
+                    "system_prompt_len": "Poisson(10) * Poisson(10)",
                 },
             }
         }
