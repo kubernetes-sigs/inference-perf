@@ -1416,13 +1416,14 @@ class ReportGenerator:
         trace-replay and session stages are excluded, as is stage -1 (the
         sweep's probe).
         """
-        if self.config.load.type not in (LoadType.CONSTANT, LoadType.POISSON):
-            return []
         return [
-            stage_id
-            for stage_id, info in sorted(runtime_parameters.stages.items())
-            if stage_id >= 0 and info.concurrency_level is None
+            stage_id for stage_id, info in sorted(runtime_parameters.stages.items()) if self._is_rate_stage(stage_id, info)
         ]
+
+    def _is_rate_stage(self, stage_id: int, info: StageRuntimeInfo) -> bool:
+        return (
+            self.config.load.type in (LoadType.CONSTANT, LoadType.POISSON) and stage_id >= 0 and info.concurrency_level is None
+        )
 
     def generate_config_report(self) -> ReportFile:
         """
@@ -1693,19 +1694,21 @@ class ReportGenerator:
             if _corrected_before_br_partial(m, lifecycle_config):
                 correct_streamed_response_metrics(m, tokenizer)
 
+        # A rate stage that sent nothing still gets its stage report and BR
+        # partial, as in the end-of-run pass.
+        rate_stage = self._is_rate_stage(stage_id, stage_info)
         reports: List[ReportFile] = []
-        if request_metrics:
-            if lifecycle_config.per_stage:
-                reports.append(self._stage_lifecycle_report(stage_id, request_metrics, stage_info, report_config, tokenizer))
-            if lifecycle_config.per_adapter_stage:
-                adapter_buckets: dict[Optional[str], List[RequestLifecycleMetric]] = defaultdict(list)
-                for m in request_metrics:
-                    if m.info.lora_adapter is not None:
-                        adapter_buckets[m.info.lora_adapter].append(m)
-                for adapter, metrics in adapter_buckets.items():
-                    reports.append(
-                        self._adapter_stage_lifecycle_report(adapter, stage_id, metrics, stage_info, report_config, tokenizer)
-                    )
+        if lifecycle_config.per_stage and (request_metrics or rate_stage):
+            reports.append(self._stage_lifecycle_report(stage_id, request_metrics, stage_info, report_config, tokenizer))
+        if lifecycle_config.per_adapter_stage:
+            adapter_buckets: dict[Optional[str], List[RequestLifecycleMetric]] = defaultdict(list)
+            for m in request_metrics:
+                if m.info.lora_adapter is not None:
+                    adapter_buckets[m.info.lora_adapter].append(m)
+            for adapter, metrics in adapter_buckets.items():
+                reports.append(
+                    self._adapter_stage_lifecycle_report(adapter, stage_id, metrics, stage_info, report_config, tokenizer)
+                )
 
         # Sessions are enriched before the BR partial, as in the end-of-run pass:
         # the partial carries the same per-session totals as the session reports.
@@ -1718,11 +1721,13 @@ class ReportGenerator:
         else:
             session_metrics = []
 
-        # With per-stage Prometheus reports on, the end-of-run partial carries the
-        # stage's server metrics, which are only queried then. Object storage keeps
-        # the first copy of a file, so the partial is left to the end of the run.
-        partial_needs_prometheus = bool(report_config.prometheus and report_config.prometheus.per_stage)
-        if (request_metrics or session_stage) and not partial_needs_prometheus:
+        # With per-stage Prometheus reports or the time-series export on, the
+        # end-of-run partial carries the stage's server metrics, which are only
+        # queried then. Object storage keeps the first copy of a file, so the
+        # partial is left to the end of the run.
+        prometheus = report_config.prometheus
+        partial_needs_prometheus = bool(prometheus and (prometheus.per_stage or prometheus.raw_time_series))
+        if (request_metrics or session_stage or rate_stage) and not partial_needs_prometheus:
             reports.append(
                 self._br_partial_report(
                     stage_id,

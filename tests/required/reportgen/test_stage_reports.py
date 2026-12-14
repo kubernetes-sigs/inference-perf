@@ -49,7 +49,8 @@ from inference_perf.apis import (
 from inference_perf.client.modelserver.metrics import BaseMetrics
 from inference_perf.client.server_metrics.base import PerfRuntimeParameters, StageRuntimeInfo, StageStatus
 from inference_perf.client.server_metrics.prometheus_client import PrometheusMetricsClient
-from inference_perf.config import Config
+from inference_perf.config import Config, DataConfig
+from inference_perf.config.loadgen.config import LoadConfig, LoadType
 from inference_perf.config.reportgen.config import (
     PerRequestFieldsConfig,
     PrometheusMetricsReportConfig,
@@ -292,9 +293,18 @@ def _runtime(stage_infos: Dict[int, StageRuntimeInfo]) -> PerfRuntimeParameters:
     )
 
 
-def _generator(collector: Optional[LocalRequestMetricCollector] = None, *, with_sessions: bool = False) -> ReportGenerator:
+def _generator(
+    collector: Optional[LocalRequestMetricCollector] = None,
+    *,
+    with_sessions: bool = False,
+    load_type: LoadType = LoadType.TRACE_SESSION_REPLAY,
+) -> ReportGenerator:
     config = Mock(spec=Config)
     config.tokenizer = None
+    # Real pydantic models: the BR partial's scenario.load reads them. Session
+    # replay has no rate stages, so a stage that sent nothing gets no request report.
+    config.load = LoadConfig(type=load_type)
+    config.data = DataConfig()
     config.model_dump = Mock(return_value={})
     generator = ReportGenerator(None, collector or LocalRequestMetricCollector(), config=config)
     generator._tokenizer = _WordTokenizer()
@@ -580,11 +590,42 @@ async def test_stage_end_without_per_stage_still_writes_the_br_partial() -> None
 
 
 @pytest.mark.parametrize(
+    ("load_type", "expected"),
+    [
+        pytest.param(LoadType.CONSTANT, ["inference-perf.partial.stage_0", "stage_0_lifecycle_metrics"], id="constant"),
+        pytest.param(LoadType.POISSON, ["inference-perf.partial.stage_0", "stage_0_lifecycle_metrics"], id="poisson"),
+        pytest.param(LoadType.CONCURRENT, [], id="concurrent"),
+    ],
+)
+async def test_rate_stage_that_sent_nothing_is_written_at_stage_end(load_type: LoadType, expected: List[str]) -> None:
+    """A constant or poisson stage at rate 0 sends no request, yet the end-of-run pass
+    writes its stage_N_lifecycle_metrics (count 0) and BR partial. Stage end writes
+    the same two files with the same bytes, or a run killed later loses them. Other
+    load types write neither, at stage end or at the end of the run."""
+    stage_info = StageRuntimeInfo(
+        stage_id=0, rate=0.0, start_time=_EPOCH, end_time=_EPOCH + 10.0, status=StageStatus.COMPLETED
+    )
+    generator = _generator(load_type=load_type)
+
+    stage_reports, end_of_run = await _run_stages(generator, ReportConfig(), [0], {}, {}, {0: stage_info})
+
+    assert sorted(r.name for r in stage_reports[0]) == expected
+    assert sorted(r.name for r in end_of_run if _is_per_stage_file(r.name, 0)) == expected
+    if expected:
+        _assert_stage_files_match_end_of_run(stage_reports, end_of_run)
+
+
+@pytest.mark.parametrize(
     ("prometheus", "writes_partial"),
     [
         pytest.param(None, True, id="no_prometheus"),
         pytest.param(PrometheusMetricsReportConfig(summary=True, per_stage=False), True, id="prometheus_summary_only"),
         pytest.param(PrometheusMetricsReportConfig(summary=True, per_stage=True), False, id="prometheus_per_stage"),
+        pytest.param(
+            PrometheusMetricsReportConfig(summary=True, per_stage=False, raw_time_series=True),
+            False,
+            id="prometheus_raw_time_series",
+        ),
     ],
 )
 async def test_br_partial_waits_for_the_end_of_the_run_with_per_stage_prometheus(

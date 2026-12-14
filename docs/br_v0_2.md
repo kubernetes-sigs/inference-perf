@@ -33,8 +33,9 @@ retains them.
 Each partial is written as soon as its stage ends, so the partials of the
 stages a run completed survive if it dies later (see
 [When reports are written](reports.md#when-reports-are-written)). With
-`report.prometheus.per_stage` on, the partials carry server metrics that are
-only queried at the end of the run, so they are written then instead.
+`report.prometheus.per_stage` or `report.prometheus.raw_time_series` on, the
+partials carry server metrics that are only queried at the end of the run, so
+they are written then instead.
 
 ## What inference-perf fills
 
