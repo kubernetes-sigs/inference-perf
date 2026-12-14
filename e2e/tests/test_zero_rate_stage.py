@@ -77,7 +77,7 @@ def _config(sim: LLMDInferenceSimRunner, model_path: str, zero_rate: object) -> 
         (0, 0, "is zero for the whole stage"),
         ("Max(0, -t)", 0, "is zero for the whole stage"),
         (0.1, 0.1, "adds up to 0.3 requests over 3s, which is less than one request"),
-        ({"request_interval": 100}, None, "no gap of its request_interval 100.0 fits in the stage"),
+        ({"request_interval": 100}, 0.01, "no gap of its request_interval 100.0 fits in the stage"),
     ],
 )
 async def test_zero_request_stage_between_two_normal_stages(
@@ -94,10 +94,9 @@ async def test_zero_request_stage_between_two_normal_stages(
     assert counts == [EXPECTED_REQUESTS, 0, EXPECTED_REQUESTS]
 
     idle = result.reports["stage_1_lifecycle_metrics.json"]
-    if requested_rate is None:
-        assert idle["load_summary"]["request_interval"] == "100.0"
-    else:
-        assert idle["load_summary"]["requested_rate"] == pytest.approx(requested_rate)
+    assert idle["load_summary"]["requested_rate"] == pytest.approx(requested_rate)
+    if isinstance(zero_rate, dict) and "request_interval" in zero_rate:
+        assert idle["load_summary"]["request_interval"] == 100.0
     assert idle["load_summary"]["achieved_rate"] == 0
     assert idle["successes"]["count"] == 0
     assert idle["failures"]["count"] == 0

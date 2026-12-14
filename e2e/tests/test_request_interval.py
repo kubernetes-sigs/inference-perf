@@ -107,7 +107,7 @@ async def test_a_request_interval_over_time_sends_along_its_rate() -> None:
 
 
 # request_interval: "Exponential(10 + 10*t)" for 6 seconds, random arrivals whose rate climbs from
-# 10 to 70 per second (area 240). The draw is not seeded from the config, so the bounds are wide:
+# 10 to 70 per second (area 240). base_seed is not pinned here, so the bounds are wide:
 # 150 to 330 requests arrive, and more than 1.2 times as many land in the second half of the
 # time between the first and last arrival as in the first half (2.2 times on average).
 async def test_a_random_request_interval_over_time_speeds_up() -> None:

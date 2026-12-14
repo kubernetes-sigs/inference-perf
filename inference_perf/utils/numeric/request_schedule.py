@@ -173,6 +173,61 @@ def _check_vanishing_mean(request_interval: Expression, duration: float) -> None
         )
 
 
+def expected_random_request_count(request_interval: Expression, duration: float) -> Optional[float]:
+    """Deterministic expected request count for a random gap over ``[0, duration]``, or None if unknown."""
+    if not request_interval.is_random:
+        return None
+    window = float(duration)
+    if not request_interval.varies_with_time:
+        mean_gap = request_interval.mean()
+        if mean_gap is None or mean_gap <= 0:
+            return None
+        return window / mean_gap
+    times = integration_grid(window, request_interval)
+    means = request_interval.evaluate_mean(times)
+    if means is None or bool(np.any(means <= 0)):
+        return None
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        inv = 1.0 / means
+        steps = np.diff(times) * (inv[1:] + inv[:-1]) / 2.0
+    return float(np.sum(steps))
+
+
+def max_possible_random_requests(request_interval: Expression, duration: float) -> Optional[int]:
+    """Provable upper bound on requests a random gap can fit in ``duration``, or None if unbounded above."""
+    bounds = request_interval.bounds
+    if bounds is None or bounds[0] <= 0:
+        return None
+    ratio = float(duration) / bounds[0]
+    if not math.isfinite(ratio):
+        return None
+    return math.floor(ratio + 1e-9)
+
+
+def validate_random_request_interval(request_interval: Expression, duration: float) -> None:
+    """Validate a random ``request_interval`` deterministically without sampling a schedule."""
+    _check_vanishing_mean(request_interval, duration)
+    bounds = request_interval.bounds
+    if bounds is not None and bounds[1] <= 0:
+        raise ValueError(
+            f"request_interval {request_interval.raw!r} keeps drawing a zero gap at t=0, "
+            "so the stage would never move on. A gap must be positive."
+        )
+    expected = expected_random_request_count(request_interval, duration)
+    if expected is not None and (not math.isfinite(expected) or expected > _MAX_ARRIVALS):
+        raise ValueError(
+            f"request_interval {request_interval.raw!r} schedules more than {_MAX_ARRIVALS} requests "
+            f"in {duration:g}s; the gaps are too small."
+        )
+    if bounds is not None and bounds[1] > 0 and math.isfinite(bounds[1]):
+        min_possible = float(duration) / bounds[1]
+        if not math.isfinite(min_possible) or min_possible > _MAX_ARRIVALS:
+            raise ValueError(
+                f"request_interval {request_interval.raw!r} schedules more than {_MAX_ARRIVALS} requests "
+                f"in {duration:g}s; the gaps are too small."
+            )
+
+
 def arrivals_along_the_curve(request_interval: Expression, duration: float, rng: np.random.Generator) -> NDArray[np.float64]:
     """Arrival offsets for a gap that is random and varies with stage time ``t``.
 
@@ -253,7 +308,14 @@ class RequestSchedule:
         self.duration = float(duration)
         # set when the gap is infinite for the whole window, which is a zero rate
         self._never_sends = False
+        self._rate_schedule: Optional[RateSchedule] = None
+        self._nominal_rate: Optional[float] = None
         if request_interval.is_random:
+            validate_random_request_interval(request_interval, self.duration)
+            if not request_interval.varies_with_time:
+                mean_gap = request_interval.mean()
+                if mean_gap is not None and mean_gap > 0:
+                    self._nominal_rate = 1.0 / mean_gap
             generator = rng if rng is not None else np.random.default_rng()
             self._offsets = (
                 self._draw_along_the_curve(generator) if request_interval.varies_with_time else self._draw(generator)
@@ -263,6 +325,7 @@ class RequestSchedule:
             if math.isnan(gap) or gap <= 0:
                 raise ValueError(f"request_interval {request_interval.raw!r} must be positive.")
             self._never_sends = math.isinf(gap)
+            self._nominal_rate = 1.0 / gap
             # The same float tolerance as RateSchedule.expected_requests: 1 / 0.1
             # must count 10 gaps, not 9.
             ratio = self.duration / gap
@@ -308,6 +371,8 @@ class RequestSchedule:
                         f"request_interval {raw!r} is {what} at t={at:g}. A gap must be positive: a zero gap is an infinite rate."
                     )
             schedule = RateSchedule(rate, self.duration)
+        self._rate_schedule = schedule
+        self._nominal_rate = schedule.mean_rate
         self._never_sends = schedule.total <= 0
         self._check_count(schedule.expected_requests)
         # the same placement a rate expression gets, so "1/t" sends when the rate "t" does
@@ -381,3 +446,19 @@ class RequestSchedule:
     def mean_rate(self) -> float:
         """Requests per second this draw works out to over the window."""
         return len(self._offsets) / self.duration
+
+    @property
+    def nominal_rate(self) -> Optional[float]:
+        """Configured nominal rate (req/s), or None when no exact nominal rate is defined.
+
+        Defined as ``1 / gap`` for a constant gap (``0.0`` for ``oo``), the mean of
+        ``1 / gap`` over the window for a deterministic gap over ``t``, and ``1 / mean``
+        for a time-free random gap whose mean is known.
+        """
+        return self._nominal_rate
+
+    def nominal_rate_until(self, elapsed: float) -> Optional[float]:
+        """Nominal rate over ``[0, min(elapsed, duration)]`` for early stage exit."""
+        if self._rate_schedule is not None:
+            return self._rate_schedule.mean_rate_until(elapsed)
+        return self._nominal_rate

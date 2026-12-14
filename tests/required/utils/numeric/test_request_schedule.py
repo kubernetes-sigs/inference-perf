@@ -19,7 +19,11 @@ import numpy as np
 from numpy.typing import NDArray
 import pytest
 
-from inference_perf.utils.numeric.request_schedule import RequestSchedule
+from inference_perf.utils.numeric.request_schedule import (
+    RequestSchedule,
+    expected_random_request_count,
+    max_possible_random_requests,
+)
 from inference_perf.utils.numeric.expression import Expression
 
 
@@ -240,3 +244,36 @@ def test_time_free_random_draw_guards_negative_and_repeated_zeros() -> None:
             10,
             rng=np.random.default_rng(0),
         )
+
+
+# nominal_rate is defined for constant gaps (1/gap, 0.0 for oo), deterministic time-varying gaps
+# (mean of 1/gap over the window, with nominal_rate_until for early exit), and time-free random gaps
+# with finite known mean (1/mean); nonlinear or time-varying random gaps return None.
+def test_nominal_rate_for_request_interval_forms() -> None:
+    const = RequestSchedule(Expression(0.1), 10)
+    assert const.nominal_rate == pytest.approx(10.0)
+    assert const.nominal_rate_until(4.0) == pytest.approx(10.0)
+
+    infinite = _schedule("oo", 10)
+    assert infinite.nominal_rate == 0.0
+    assert infinite.nominal_rate_until(4.0) == 0.0
+
+    varying = _schedule("1/t", 10)
+    assert varying.nominal_rate == pytest.approx(5.0)
+    assert varying.nominal_rate_until(4.0) == pytest.approx(2.0)
+
+    for raw in ("Exponential(10)", "Gamma(0.25, 0.4)", "Uniform(0.05, 0.15)"):
+        sched = _schedule(raw, 10)
+        assert sched.nominal_rate == pytest.approx(10.0)
+        assert sched.nominal_rate_until(4.0) == pytest.approx(10.0)
+
+    nonlinear = _schedule("Max(0.05, Normal(0.1, 0.05))", 10)
+    assert nonlinear.nominal_rate is None
+    assert nonlinear.nominal_rate_until(4.0) is None
+
+    time_varying_random = _schedule("Exponential(5 + t/10)", 10)
+    assert time_varying_random.nominal_rate is None
+    assert time_varying_random.nominal_rate_until(4.0) is None
+
+    assert expected_random_request_count(Expression(0.1), 10) is None
+    assert max_possible_random_requests(Expression("1e-320 + Exponential(1)", minimum=0), 10) is None

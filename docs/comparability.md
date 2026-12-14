@@ -127,8 +127,11 @@ These are the rows that cannot be translated by substituting a value, and they a
 a converted config still needs reading:
 
 - **Arrival spacing defaults disagree.** AIPerf defaults to Poisson at a given rate
-  (`--arrival-pattern poisson`), an unanchored process whose total time drifts, which is
-  `request_interval: "Exponential(40)"` at rate 40. vLLM v0.34.0 draws random gaps and rescales
+  (`--arrival-pattern poisson`), an unanchored Poisson process: with `--request-count` its total
+  time drifts (matching deprecated `load.type: poisson` with workers), and with
+  `--benchmark-duration` its window is fixed and request count varies (matching
+  `request_interval: "Exponential(40)"` at rate 40 over a fixed `duration`). vLLM v0.34.0 draws
+  random gaps and rescales
   them so the last request lands at exactly `--num-prompts / --request-rate` (`get_request` in
   `vllm/benchmarks/serve.py`), which is the construction of `load.type: constant`. Neither is the
   evenly spaced stimulus `request_interval: 0.025` produces, so "rate 40" means a different

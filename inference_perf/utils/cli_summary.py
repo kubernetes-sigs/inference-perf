@@ -190,9 +190,12 @@ def print_summary_table(reports: List[ReportFile]) -> None:
         successes = contents.get("successes", {})
         failures = contents.get("failures", {})
 
-        # A stage configured by request_interval has no requested rate; show the gap instead.
-        req_rate = load_summary.get("requested_rate", 0.0)
-        req_rate_text = f"{req_rate:0.1f}" if "request_interval" not in load_summary else str(load_summary["request_interval"])
+        # Show requested_rate when present (including nominal rates for request_interval
+        # stages); fall back to request_interval when no nominal rate exists.
+        if "requested_rate" not in load_summary and "request_interval" in load_summary:
+            req_rate_text = str(load_summary["request_interval"])
+        else:
+            req_rate_text = f"{load_summary.get('requested_rate', 0.0):0.1f}"
         ach_rate = load_summary.get("achieved_rate", 0.0)
 
         # Error Rate calculation

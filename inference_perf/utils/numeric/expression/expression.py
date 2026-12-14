@@ -278,6 +278,59 @@ def _interval(expr: SympyNode, duration: Optional[float]) -> Optional[tuple[Symp
     return None
 
 
+def _can_hit_exact_zero(expr: SympyNode, duration: Optional[float]) -> bool:
+    """True when ``expr`` can hit exact 0 with non-zero probability or at a point in ``[0, duration]``.
+
+    Continuous distributions (such as ``Exponential(5)``) hit 0 with probability 0, so
+    ``Exponential(5)/t`` reads as an infinite gap at ``t = 0`` rather than ``0/0``.
+    Discrete distributions whose support includes 0 (e.g. ``Poisson(0.5)``), clamped
+    forms like ``Max(0, ...)``, and deterministic expressions reaching 0 can produce
+    ``0/0 = NaN`` when divided by another factor that can also hit 0.
+    """
+    found = _interval(expr, duration)
+    if found is not None:
+        lo, hi = found
+        if lo.is_number and hi.is_number and lo.is_extended_real is True and hi.is_extended_real is True:
+            if float(lo) > 0.0 or float(hi) < 0.0:
+                return False
+    if expr == _T:
+        return True
+    if _is_random_symbol(expr):
+        use = _use_of(expr)
+        return use.row.integer or use.row.takes_list
+    if isinstance(expr, (sympy.Max, sympy.Min)):
+        return any(_can_hit_exact_zero(arg, duration) for arg in expr.args)
+    return all(
+        not _is_random_symbol(atom) or _use_of(atom).row.integer or _use_of(atom).row.takes_list
+        for atom in sympy.preorder_traversal(expr)
+    )
+
+
+def _has_indeterminate_zero_division(expr: SympyNode, duration: Optional[float]) -> bool:
+    """True when any ``Mul`` in ``expr`` can divide exact 0 by exact 0 (producing ``NaN``)."""
+    for node in sympy.preorder_traversal(expr):
+        if not isinstance(node, sympy.Mul):
+            continue
+        numerators: list[SympyNode] = []
+        denominators: list[SympyNode] = []
+        for factor in node.args:
+            if (
+                isinstance(factor, sympy.Pow)
+                and _is_expr(factor.args[1])
+                and factor.args[1].is_number
+                and factor.args[1].is_extended_real is True
+                and float(factor.args[1]) < 0.0
+            ):
+                denominators.append(factor.args[0])
+            else:
+                numerators.append(factor)
+        if any(_can_hit_exact_zero(d, duration) for d in denominators) and any(
+            _can_hit_exact_zero(n, duration) for n in numerators
+        ):
+            return True
+    return False
+
+
 def _support(use: DistributionUse) -> SympySet:
     """The values a draw can take: the whole numbers or the reals from the row's lowest to its highest."""
     if use.row.takes_list:
@@ -694,6 +747,10 @@ class Expression:
             raise ValueError(
                 f"Expression {self.raw!r} cannot be shown to stay inside the permitted range "
                 f"[{self.minimum}, {self.maximum}]{window}. Keep it in range with Min(...) or Max(...)."
+            )
+        if _has_indeterminate_zero_division(self._expr, self._duration):
+            raise ValueError(
+                f"Expression {self.raw!r} can evaluate to 0/0 (NaN){window}. Ensure the denominator stays positive."
             )
 
     def _compile_coupled(self) -> None:
