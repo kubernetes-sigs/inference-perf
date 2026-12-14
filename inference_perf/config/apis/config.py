@@ -29,6 +29,7 @@ class APIType(Enum):
     OllamaChat = "ollama_chat"
     AudioTranscription = "audio_transcription"
     AudioTranslation = "audio_translation"
+    VLLMGenerate = "vllm_generate"
 
 
 class EmbeddingsEncodingFormat(Enum):
@@ -152,7 +153,7 @@ class APIConfig(StrictBaseModel):
         description=(
             "API endpoint to benchmark: text completion, chat completion, Anthropic messages, "
             "embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
-            "audio transcription or audio translation."
+            "audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs."
         ),
     )
     streaming: bool = Field(
@@ -214,9 +215,10 @@ class APIConfig(StrictBaseModel):
                 raise ValueError(f"streaming is not supported for the {self.type.value} API")
             if self.response_format is not None:
                 raise ValueError(f"response_format is not supported for the {self.type.value} API")
-        # /generate takes structured output inside sampling_params, not as response_format.
-        if self.type == APIType.SGLangGenerate and self.response_format is not None:
-            raise ValueError("response_format is not supported for the sglang_generate API")
+        # SGLang's /generate and vLLM's /inference/v1/generate take structured output inside sampling_params,
+        # not as response_format, which vLLM's route would ignore.
+        if self.type in (APIType.SGLangGenerate, APIType.VLLMGenerate) and self.response_format is not None:
+            raise ValueError(f"response_format is not supported for the {self.type.value} API")
         # Ollama's /api routes take structured output as a top-level format field, not as response_format.
         if self.type in (APIType.OllamaGenerate, APIType.OllamaChat) and self.response_format is not None:
             raise ValueError(f"response_format is not supported for the {self.type.value} API")
