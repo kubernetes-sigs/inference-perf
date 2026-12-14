@@ -71,24 +71,16 @@ def _around_run_stage(
 
 
 @pytest.fixture
-def fork_workers() -> Generator[None, None, None]:
-    # Workers must fork (matching production: Linux default, forced on macOS in
-    # main_cli) so unpicklable test state is inherited rather than pickled.
-    old = mp.get_start_method(allow_none=True)
-    if old != "fork":
-        if "fork" not in mp.get_all_start_methods():
-            pytest.skip("fork start method unavailable on this platform")
-        mp.set_start_method("fork", force=True)
+def reap_workers() -> Generator[None, None, None]:
+    # Workers start from MP_CONTEXT (forkserver), whatever the global start
+    # method is. A test that fails before loadgen.stop() must not leave its
+    # workers running into the rest of the session.
     children_before = set(mp.active_children())
     yield
-    # A test that fails before loadgen.stop() must not leave its workers
-    # running into the rest of the session.
     for child in mp.active_children():
         if child not in children_before:
             child.terminate()
             child.join(timeout=5.0)
-    if old is not None and old != "fork":
-        mp.set_start_method(old, force=True)
 
 
 def _make_loadgen(num_workers: int, num_stages: int, interval: float, rate: float) -> LoadGenerator:
@@ -175,7 +167,7 @@ async def test_failing_hook_is_logged_and_the_run_continues(caplog: pytest.LogCa
 
 
 @pytest.mark.timeout(60)
-async def test_interrupted_stage_still_runs_its_hook(fork_workers: None, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_interrupted_stage_still_runs_its_hook(reap_workers: None, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ctrl-C ends the run after the stage in progress. That stage's data is
     still worth keeping, so its hook must run, and be awaited, before mp_run
     breaks out of the stage loop; no later stage may start."""
@@ -210,7 +202,7 @@ async def test_interrupted_stage_still_runs_its_hook(fork_workers: None, monkeyp
 
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("num_workers", [0, 1], ids=["run", "mp_run"])
-async def test_hook_overlaps_the_stage_interval(num_workers: int, fork_workers: None) -> None:
+async def test_hook_overlaps_the_stage_interval(num_workers: int, reap_workers: None) -> None:
     """Writing a stage's reports must not lengthen the configured pause
     between stages. No load is in flight during the interval, so the hook runs
     alongside it, and only a hook slower than the interval delays the next
@@ -245,7 +237,7 @@ async def test_hook_overlaps_the_stage_interval(num_workers: int, fork_workers: 
         await loadgen.stop()
 
 
-async def test_run_after_stage_calls_nothing_without_a_hook_or_runtime_info() -> None:
+async def test_run_after_stage_calls_nothing_without_a_hook_or_runtime_info(caplog: pytest.LogCaptureFixture) -> None:
     """Two cases must be no-ops. A LoadGenerator used without
     InferencePerfRunner has no hook. A session stage that finds no sessions
     left returns before recording runtime info; that stage never ran, so there
@@ -256,7 +248,11 @@ async def test_run_after_stage_calls_nothing_without_a_hook_or_runtime_info() ->
     )
 
     assert loadgen.after_stage is None
-    await loadgen._run_after_stage(0)  # No hook: returns without raising.
+    with caplog.at_level(logging.WARNING):
+        await loadgen._run_after_stage(0)  # No hook: returns without raising.
+    # Calling the missing hook would raise TypeError, which _run_after_stage
+    # catches and logs, so only the empty log shows the call was skipped.
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
     # Records the argument itself: a hook that read info.stage_id would raise
     # on None, and _run_after_stage would swallow that, hiding a bad call.

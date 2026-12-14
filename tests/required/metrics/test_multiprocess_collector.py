@@ -130,9 +130,11 @@ def _reap_children() -> None:
 
 @pytest.fixture
 def fork_start_method() -> Generator[None, None, None]:
-    # Producers must fork (matching production: Linux default, forced on macOS
-    # in main_cli). The collector's queue and counter take the start method
-    # current when it is built, so this runs before the test constructs one.
+    # The producers here are plain mp.Process children, forked so they inherit
+    # the collector instead of receiving it pickled; spawn_start_method below
+    # covers the pickled path. Production workers do not fork: they start from
+    # MP_CONTEXT (forkserver), and so do the collector's queue and counter,
+    # whatever the global start method is.
     old = mp.get_start_method(allow_none=True)
     if old != "fork":
         if "fork" not in mp.get_all_start_methods():

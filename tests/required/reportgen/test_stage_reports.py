@@ -346,12 +346,20 @@ REPORT_CONFIGS = [
     pytest.param(
         _lifecycle(summary=False, per_stage=False, per_request=True, computed_metrics=True), id="per_request_computed"
     ),
+    pytest.param(
+        _lifecycle(summary=False, per_stage=False, per_adapter=False, per_request=False, computed_metrics=True),
+        id="computed_metrics_without_per_request",
+    ),
     pytest.param(_lifecycle(summary=False, per_stage=False, per_adapter_stage=True), id="lora_per_adapter_stage"),
     pytest.param(
         _lifecycle(summary=False, per_stage=False, per_adapter=False, per_adapter_stage=True, per_request=True),
         id="lora_per_adapter_stage_only_with_per_request_raw",
     ),
     pytest.param(_lifecycle(summary=False, per_stage=False, per_adapter=False), id="nothing_corrects"),
+    pytest.param(
+        ReportConfig(session_lifecycle=SessionLifecycleReportConfig(summary=True, per_stage=False, per_session=True)),
+        id="sessions_without_per_stage",
+    ),
     pytest.param(
         ReportConfig(
             request_lifecycle=RequestLifecycleMetricsReportConfig(

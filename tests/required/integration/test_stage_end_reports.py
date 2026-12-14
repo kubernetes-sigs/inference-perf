@@ -21,7 +21,7 @@ config.yaml through every storage client before the next stage starts.
 
 These tests drive that real wiring (InferencePerfRunner -> LoadGenerator ->
 ReportGenerator -> storage clients) against MockModelServerClient, both with no
-workers (in-process collector) and with two forked workers (multiprocess
+workers (in-process collector) and with two worker processes (multiprocess
 collector, whose metrics reach the main process asynchronously).
 """
 
@@ -81,22 +81,6 @@ def _stage_files(stage_id: int) -> Set[str]:
 
 
 @contextmanager
-def _fork_start_method() -> Iterator[None]:
-    # Workers must fork (matching production: Linux default, forced on macOS in
-    # main_cli) so unpicklable test state is inherited rather than pickled.
-    old = mp.get_start_method(allow_none=True)
-    if old != "fork":
-        if "fork" not in mp.get_all_start_methods():
-            pytest.skip("fork start method unavailable on this platform")
-        mp.set_start_method("fork", force=True)
-    try:
-        yield
-    finally:
-        if old is not None and old != "fork":
-            mp.set_start_method(old, force=True)
-
-
-@contextmanager
 def _reaping_new_children() -> Iterator[None]:
     """Terminate any worker a failed run leaves behind, so it can't outlive the test."""
     before = set(mp.active_children())
@@ -111,7 +95,7 @@ def _reaping_new_children() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _isolated_workers() -> Generator[None, None, None]:
-    with _fork_start_method(), _reaping_new_children():
+    with _reaping_new_children():
         yield
 
 
@@ -279,7 +263,7 @@ def completed_run(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempP
     unavailable = _UnavailableStorageClient()
     store = _FirstWriteWinsStorageClient()
     local = LocalStorageClient(StorageConfigBase(path=str(out_dir)))
-    with _fork_start_method(), _reaping_new_children(), pytest.MonkeyPatch.context() as monkeypatch:
+    with _reaping_new_children(), pytest.MonkeyPatch.context() as monkeypatch:
         run = _make_run(num_workers, [unavailable, store, local])
         stage_start_states = _record_state_at_each_stage_start(monkeypatch, run.loadgen, out_dir, store)
         start_time = time.time()
