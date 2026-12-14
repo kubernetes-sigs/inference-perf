@@ -55,6 +55,7 @@ report:
     max_error_messages: open
   prometheus: open
   session_lifecycle: open
+  batch_lifecycle: open
   goodput: open
 storage: open
 server:
