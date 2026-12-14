@@ -61,7 +61,8 @@ jobs:
       uses: mikepenz/release-changelog-builder-action@162edb95b1a57c11bf799b62984a91983395c738 # v3
       with:
         configuration: ".github/changelog-config.json"
-        ignorePreReleases: false
+        # Diff against the previous stable tag, so the notes for vX.Y.Z still list the PRs already in vX.Y.Z-rc.N.
+        ignorePreReleases: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

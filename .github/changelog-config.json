@@ -25,8 +25,7 @@
       "labels": ["kind/cleanup"]
     }
   ],
-  "uncategorized_label": "### Other Changes",
   "sort": "ASC",
-  "template": "${{CHANGELOG}}",
-  "pr-template": "- ${{TITLE}} (#${{NUMBER}}) (@${{AUTHOR}})"
+  "template": "${{CHANGELOG}}\n### Other Changes\n\n${{UNCATEGORIZED}}",
+  "pr_template": "- ${{TITLE}} (#${{NUMBER}}) (@${{AUTHOR}})"
 }

@@ -43,7 +43,8 @@ jobs:
             VERSION="${{ inputs.chart_version }}"
             echo "Workflow manually triggered for version: $VERSION"
 
-            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${VERSION},quay.io/inference-perf/inference-perf:latest"
+            # No :latest here either: only verify-tag in publish-on-release.yml decides which release is latest.
+            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${VERSION}"
             CHART_VERSION="${VERSION}"
             APP_VERSION="${VERSION}"
 
