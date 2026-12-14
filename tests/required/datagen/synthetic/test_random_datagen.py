@@ -320,6 +320,27 @@ async def test_random_datagen_vllm_generate_yields_token_ids() -> None:
         }
 
 
+# api.type vllm_generate with an input length of 0 drawn -> construction fails: the route rejects an empty
+# token_ids list, so that request could only fail. A length of 1 is accepted.
+def test_random_datagen_vllm_generate_rejects_a_zero_input_length() -> None:
+    api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
+    output_distribution = Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5)
+    zero = DataConfig(
+        type=DataGenType.Random,
+        input_distribution=Distribution(min=0, max=0, mean=0, std_dev=0, total_count=5),
+        output_distribution=output_distribution,
+    )
+    with pytest.raises(ValueError, match=r"Minimum input length \(0\) must be at least 1 with api.type: vllm_generate"):
+        RandomDataGenerator(api_config, zero, DummyCustomTokenizer())
+
+    one = DataConfig(
+        type=DataGenType.Random,
+        input_distribution=Distribution(min=1, max=1, mean=1, std_dev=0, total_count=5),
+        output_distribution=output_distribution,
+    )
+    assert RandomDataGenerator(api_config, one, DummyCustomTokenizer()).input_lengths.tolist() == [1] * 5
+
+
 # api.type vllm_generate plus data.use_chat_template=true -> construction fails: the prompt is token ids, and
 # the option would otherwise be ignored without a word.
 def test_random_datagen_use_chat_template_rejects_vllm_generate_api() -> None:

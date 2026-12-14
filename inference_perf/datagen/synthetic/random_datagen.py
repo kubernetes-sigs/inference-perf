@@ -88,6 +88,12 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.vocab_size, self.special_token_ids, self.valid_token_ids = init_vocab_sampling(self.tokenizer)
 
+        if api_config.type == APIType.VLLMGenerate and (min_input := int(self.input_lengths.min())) < 1:
+            raise ValueError(
+                f"Minimum input length ({min_input}) must be at least 1 with api.type: vllm_generate: "
+                "the route rejects an empty token_ids list."
+            )
+
         self.wrap_fn: Optional[Callable[[str], str]] = None
         if config.use_chat_template:
             if api_config.type == APIType.Chat:
