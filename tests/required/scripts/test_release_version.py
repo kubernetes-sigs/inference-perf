@@ -199,7 +199,7 @@ def test_verify_tag_progression_and_post_1_0_major_gate() -> None:
     assert any("under-bumps required major version v2.0.0" in e for e in errors)
 
 
-# Artifact mismatches, unlabeled patch PRs, multi-labeled PRs, non-PR patch commits, and --strict-labels all fail verify_tag.
+# Artifact mismatches, unlabeled patch PRs, non-PR patch commits, and --strict-labels all fail verify_tag.
 def test_verify_tag_rejects_mismatched_artifacts_and_bad_labels() -> None:
     ev = rv.evaluate_release(
         rv.Version(0, 7, 0),
@@ -215,7 +215,6 @@ def test_verify_tag_rejects_mismatched_artifacts_and_bad_labels() -> None:
     assert any("Chart.yaml appVersion" in e for e in errors)
     assert any("cannot include unlabeled PRs" in e for e in errors)
     assert any("commits with no linked PR" in e for e in errors)
-    assert any("multiple kind/* labels" in e for e in errors)
 
     ev_minor = rv.evaluate_release(rv.Version(0, 7, 0), [_pr(10), _pr(12, rv.KIND_FEATURE)], rv.PackagingDiff())
     v08 = rv.Version(0, 8, 0)
@@ -224,6 +223,25 @@ def test_verify_tag_rejects_mismatched_artifacts_and_bad_labels() -> None:
         tag=v08, evaluation=ev_minor, artifacts=_matching_artifacts(v08), on_release_branch=False, strict_labels=True
     )
     assert any("--strict-labels" in e for e in strict_errors)
+
+
+# A PR labelled kind/bug and kind/feature is legal, since require_kind.yml asks for at least one canonical kind.
+# Its highest kind decides the bump: v0.8.0 after v0.7.0 passes, and patch tag v0.7.1 fails naming the feature.
+def test_verify_tag_takes_the_highest_kind_of_a_pr_with_several() -> None:
+    ev = rv.evaluate_release(
+        rv.Version(0, 7, 0), [_pr(11, rv.KIND_BUG, rv.KIND_FEATURE, title="Add and fix")], rv.PackagingDiff()
+    )
+    assert ev.multi_labeled_prs == (11,)
+    assert ev.required_bump == rv.BumpLevel.MINOR
+
+    minor = rv.Version(0, 8, 0)
+    assert rv.verify_tag(tag=minor, evaluation=ev, artifacts=_matching_artifacts(minor), on_release_branch=False) == []
+
+    patch = rv.Version(0, 7, 1)
+    errors = rv.verify_tag(tag=patch, evaluation=ev, artifacts=_matching_artifacts(patch), on_release_branch=True)
+    assert errors == [
+        "Tag v0.7.1 (patch) under-bumps required minor version v0.8.0. Triggering changes: #11 (kind/feature): Add and fix."
+    ]
 
 
 # Prerelease tag v1.0.0-rc.1 after v0.9.0 passes with matching PEP 440 artifacts; older prerelease v0.9.0-rc.1 fails.
