@@ -280,8 +280,8 @@ async def test_random_datagen_vllm_generate_yields_token_ids() -> None:
     api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
-        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
+        input_distribution="floor(Min(Max(Normal(15, 2), 10), 20) + 1/2)",
+        output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
     )
     generator = RandomDataGenerator(api_config, data_config, DummyCustomTokenizer(), total_count=5)
 
@@ -323,7 +323,7 @@ def test_random_datagen_vllm_generate_rejects_a_zero_input_length(tmp_path: Path
     one = DataConfig(
         type=DataGenType.Random,
         input_distribution=1,
-        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
+        output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
     )
     assert RandomDataGenerator(api_config, one, DummyCustomTokenizer(), total_count=5).input_lengths.tolist() == [1] * 5
 
@@ -335,8 +335,8 @@ def test_random_datagen_use_chat_template_rejects_vllm_generate_api() -> None:
     data_config = DataConfig(
         type=DataGenType.Random,
         use_chat_template=True,
-        input_distribution="Min(Max(Normal(15, 2), 10), 20)",
-        output_distribution="Min(Max(Normal(7, 1), 5), 10)",
+        input_distribution="floor(Min(Max(Normal(15, 2), 10), 20) + 1/2)",
+        output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
     )
 
     with pytest.raises(ValueError, match="not supported with api.type: vllm_generate"):
