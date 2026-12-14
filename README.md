@@ -17,36 +17,41 @@ It was founded as a part of the inference benchmarking and metrics standardizati
 
 ## 🏗️ Architecture
 
-![Architecture Diagram](docs/images/architecture.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/architecture-light.svg">
+  <img alt="inference-perf Architecture Diagram" src="docs/images/architecture-light.svg">
+</picture>
+
+See [docs/design.md](./docs/design.md) for a detailed walkthrough of each component and data flow.
 
 ---
 
 ## 🌟 Key Capabilities
 
-### 📊 Rich Metrics & Analysis
-- **Comprehensive Latency Metrics**: TTFT, TPOT, ITL, and Normalized TPOT.
-- **Throughput Tracking**: Input, Output, and Total tokens per second.
-- **Goodput Measurement**: Measure rate of requests meeting your SLO constraints. See [goodput.md](./docs/goodput.md).
-- **Automatic Visualization**: Generate charts for QPS vs Latency/Throughput/Goodput. See [analysis.md](./docs/analysis.md).
+### 📊 Rich Metrics, Reports & Analysis
+- **Comprehensive Latency & Token Metrics**: TTFT, TTFO (reasoning vs answer separation), TPOT, ITL, Normalized TPOT, finish reasons, output shortfalls, and optional server-provided token timelines (`return_token_ids`).
+- **Throughput & Goodput**: Input, output, total token, and multimodal media throughput, plus SLO-based goodput (config-wide or per-request headers). See [metrics.md](./docs/metrics.md) and [goodput.md](./docs/goodput.md).
+- **Standardized Reports & Validation**: Native JSON lifecycle, session, and batch reports, automated cross-report validation (`validation.json`), and always-emitted BR0.2 YAML partials ([br_v0_2.md](./docs/br_v0_2.md)), saved to Local FS, GCS, or S3.
+- **Observability & Visualization**: Built-in Prometheus runtime `/metrics` exposition, OpenTelemetry (OTLP) GenAI tracing, multi-run comparison charts, and request label slicing (`--analyze-group-by-labels`). See [analysis.md](./docs/analysis.md).
 
 ### 🧠 Smart Data Generation
 - **Real-world Datasets**: Support for ShareGPT, CNN DailyMail, Infinity Instruct, Billsum, and the VisionArena image dataset.
-- **Synthetic & Random**: Configure exact input/output distributions.
-- **Advanced Scenarios**: Shared prefix and multi-turn chat conversations.
+- **Synthetic & Random**: Configure exact input/output distributions or SymPy expressions, chat templates, and shared-prefix / multi-turn chat workloads.
 - **Multimodal**: Synthetic image, video, and audio payloads with per-modality reporting. Resolutions/profiles/durations are passed through as-is; pick values within your model's accepted range. See [docs/config.md](docs/config.md#multimodal-data-generation).
+- **Agentic & Trace Replay**: Replay causal DAG sessions with live output substitution from OTel, Weka, and TraceLab traces (Local, HF Hub, S3, zstd), procedural `synthetic_agentic` workflows, and multi-turn `conversation_replay`.
 
 ### ⏱️ Flexible Load Generation
-- **Load Patterns**: Constant rate, Poisson arrival, and concurrent user simulation.
-- **Multi-Stage Runs**: Define stages with varying rates and durations to find saturation points.
-- **Trace Replay**: Replay real-world traces (e.g., Azure dataset) or OpenTelemetry traces with agentic tree-of-thought simulation and visualization.
+- **Load Patterns**: Constant rate (including time-varying rate expressions), Poisson arrival, fixed concurrency, Azure trace replay, causal `trace_session_replay`, and OpenAI Batch API (`batch`).
+- **Adaptive Control & Traffic Shaping**: Multi-stage runs, automatic saturation sweeps, expression-based `stop_condition` predicates, circuit breakers, weighted `traffic_classes`, and Multi-LoRA traffic splits.
 
 ### 🚀 High Scalability
-- **10k+ QPS**: Scalable to very high load due to optimized multi-process architecture.
-- **Automatic Saturation Detection**: Find the limits of your system via sweeps.
+- **10k+ QPS**: Scales via a cgroup-aware multi-process worker pool (`forkserver`/`spawn`) with per-worker `asyncio` + `uvloop` event loops and bounded stage teardown. See [loadgen.md](./docs/loadgen.md).
+- **Automatic Saturation Detection**: Find the limits of your system via linear or geometric sweeps.
 
-### 🔌 Engine Agnostic
-- Verified support for **vLLM**, **SGLang**, and **TGI** with server side aggregate metrics and time series metrics.
-- Easily extensible to any OpenAI-compatible endpoint.
+### 🔌 Engine & Protocol Agnostic
+- Verified support for **vLLM**, **SGLang**, **TGI**, and **Ollama** (plus Mock), with Prometheus / Google Managed Prometheus server-side metrics for vLLM, SGLang, and TGI.
+- Supports OpenAI Completion, Chat, Embeddings, Rerank, Audio Transcription/Translation, and Batch APIs, Anthropic Messages, vLLM native `/inference/v1/generate` (token IDs), SGLang native `/generate`, Ollama native `/api/generate` & `/api/chat`, structured outputs, async HTTP 202 polling, and any OpenAI-compatible serving stack (e.g., llm-d, Dynamo, Gateway API Inference Extension).
 
 ---
 
@@ -94,8 +99,10 @@ Explore detailed documentation for specific topics:
 
 | Topic | Description | Link |
 | :--- | :--- | :--- |
+| **Architecture & Design** | High-level component architecture, data flow, and collected metrics. | [design.md](./docs/design.md) |
 | **Configuration** | Full YAML configuration schema and options. | [config.md](./docs/config.md) |
 | **CLI Flags** | All command line flags: global options and configuration overrides. | [cli_flags.md](./docs/cli_flags.md) |
+| **Expressions** | Mathematical expressions for distributions, rate schedules, and stop conditions. | [expressions.md](./docs/expressions.md) |
 | **Load Generation** | Detailed explanation of load patterns and multi-worker setup. | [loadgen.md](./docs/loadgen.md) |
 | **Collected Metrics** | Definitions of TTFT, TPOT, ITL, etc. | [metrics.md](./docs/metrics.md) |
 | **Emitted Metrics** | Prometheus metrics inference-perf exports about its own runtime. | [runtime_metrics.md](./docs/runtime_metrics.md) |
@@ -106,12 +113,14 @@ Explore detailed documentation for specific topics:
 | **OTel Trace Replay** | Data/load type for replaying production traces with complex dependency graphs. | [otel_trace_replay.md](./docs/otel_trace_replay.md) |
 | **Synthetic Agentic** | Data/load type for generating agentic workloads (tool loops, sub-agent fan-out, context growth) procedurally, without a recorded trace. | [synthetic_agentic.md](./docs/synthetic_agentic.md) |
 | **Weka Trace Replay** | Data/load type for replaying raw Weka agent traces via graph-based session execution. | [weka_trace_replay.md](./docs/weka_trace_replay.md) |
+| **TraceLab Trace Replay** | Data/load type for replaying TraceLab agentic traces via graph-based session execution. | [tracelab_trace_replay.md](./docs/tracelab_trace_replay.md) |
 | **Conversation Replay** | Data/load type for benchmarking concurrent multi-turn agentic conversations with configurable distributions. | [conversation_replay.md](./docs/conversation_replay.md) |
 | **BR0.2 Reports** | Always-emitted llm-d-benchmark BR0.2 partial per stage; designed for clean yq-merge with other producers. | [br_v0_2.md](./docs/br_v0_2.md) |
 | **Analysis** | Visualizations and plots for performance metrics. | [analysis.md](./docs/analysis.md) |
 | **Troubleshooting** | Diagnosing anomalous results: measurement bugs vs workload mistakes vs real system behavior. | [troubleshooting.md](./docs/troubleshooting.md) |
 | **E2E Tests** | Contributor guide to the end-to-end test tier: running and extending it. | [e2e_tests.md](./docs/e2e_tests.md) |
 | **Mutation Testing** | Contributor guide to the advisory mutation ratchet: what it checks and what each failure means. | [mutation_testing.md](./docs/mutation_testing.md) |
+| **Versioning & Stability** | Release cadence, SemVer rules, and 1.x stability contract. | [versioning.md](./docs/versioning.md) |
 
 ---
 

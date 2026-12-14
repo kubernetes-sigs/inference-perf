@@ -1,64 +1,14 @@
 # Load Generation Guide
 
-Inference Perf generates load at the specified request rate based on a multi-process architecture where it uses the CPUs available to the process to spin off as many processes as denoted by [`num_workers`](CONFIG.md#load-configuration) and within each process, it spins off as many threads as denoted by [`worker_max_concurrency`](CONFIG.md#load-configuration) to achieve the specified request rate. By default `num_workers` is `min(CPU affinity, cgroup CPU quota when present, host CPUs)`, so container CPU limits and cpuset/taskset pinning are honored. This multi-process architecture allows inference-perf to scale to 10k+ QPS which is not possible otherwise. Windows uses a `spawn` context because forkserver is unavailable; POSIX uses `forkserver`.
+Inference Perf generates load at the specified request rate based on a multi-process architecture where it uses the CPUs available to the process to spin off as many worker processes as denoted by [`num_workers`](config.md#load-configuration), and within each worker process runs an `asyncio` (`uvloop` on POSIX) event loop bounded by a semaphore of size [`worker_max_concurrency`](config.md#load-configuration) to achieve the specified request rate. By default `num_workers` is `min(CPU affinity, cgroup CPU quota when present, host CPUs)`, so container CPU limits and cpuset/taskset pinning are honored. This multi-process architecture allows inference-perf to scale to 10k+ QPS which is not possible otherwise. Windows uses a `spawn` context because forkserver is unavailable; POSIX uses `forkserver`.
 
 ## Architecture
 
-```mermaid
-graph TD
-    subgraph TOP [" "]
-        direction LR
-        
-        Input(QPS) -- "Input" --> LG[Load Generator]
-        
-        LG -- "Adds Requests at Constant / Poisson distribution for desired QPS" --> Q([Request Queue])
-        
-        Q -- "Pulls Request" --> WP1(Worker Process 1)
-        Q -- "Pulls Request" --> WP2(Worker Process 2)
-        Q -- "Pulls Request" --> WPn(Worker Process n)
-
-        subgraph WP1 [Worker Process 1]
-            direction TB
-            T1_1(Thread 1.1)
-            T1_2(Thread 1.2)
-            T1_n(Thread 1.n)
-        end
-
-        subgraph WP2 [Worker Process 2]
-            direction TB
-            T2_1(Thread 2.1)
-            T2_2(Thread 2.2)
-            T2_n(Thread 2.n)
-        end
-        
-        subgraph WPn [Worker Process n]
-            direction TB
-            Tn_1(Thread n.1)
-            Tn_2(Thread n.2)
-            Tn_n(Thread n.n)
-        end
-
-        T1_1 <-- "Request / Response" --> Server
-        T1_2 <-- "Request / Response" --> Server
-        T1_n <-- "Request / Response" --> Server
-        
-        T2_1 <-- "Request / Response" --> Server
-        T2_2 <-- "Request / Response" --> Server
-        T2_n <-- "Request / Response" --> Server
-        
-        Tn_1 <-- "Request / Response" --> Server
-        Tn_2 <-- "Request / Response" --> Server
-        Tn_n <-- "Request / Response" --> Server
-
-    end
-
-    %% Styling
-    style LG fill:#f9f,stroke:#333,stroke-width:2px
-    style Q fill:#f0f0f0,stroke:#333,stroke-width:2px
-    style Server fill:#9f9,stroke:#333,stroke-width:2px
-    style Input fill:#ff9,stroke:#333,stroke-width:2px
-    style TOP fill:#fff,stroke:#333,stroke-width:0px
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./images/loadgen-architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./images/loadgen-architecture-light.svg">
+  <img alt="Load Generator Multi-Process Architecture" src="./images/loadgen-architecture-light.svg">
+</picture>
 
 ## Recommended Configuration
 
