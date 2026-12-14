@@ -273,7 +273,7 @@ def _build_session_requests(
     agree on session counts, rates and per-session distributions.
 
     The metrics are expected to be enriched (see
-    ``SessionMetricsCollector.enrich_metrics``) by the time they reach here:
+    ``ReportGenerator._enrich_sessions``) by the time they reach here:
     per-session token totals come from that step, not from the session metrics
     themselves.
 

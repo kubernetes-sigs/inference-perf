@@ -164,18 +164,6 @@ class SessionGenerator(BaseGenerator):
         raise NotImplementedError
 
     @abstractmethod
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        """Get event indices for a specific session.
-
-        Args:
-            session_index: Index of the session (0-based)
-
-        Returns:
-            List of event indices that belong to this session
-        """
-        raise NotImplementedError
-
-    @abstractmethod
     def get_session_events(self, session_index: int) -> List[LazyLoadInferenceAPIData]:
         """Get all events for a session as lazy-loadable data.
 
