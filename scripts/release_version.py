@@ -256,6 +256,8 @@ def evaluate_release(
             unlabeled.append(pr.number)
             continue
         if len(kinds) > 1:
+            # Legal: require_kind.yml asks for at least one canonical kind. Every kind counts below, so the highest
+            # one decides the bump. plan lists these PRs, since the release notes show each under every kind.
             multi_labeled.append(pr.number)
         if KIND_API_CHANGE in kinds:
             major_reasons.append(f"#{pr.number} ({KIND_API_CHANGE}): {pr.title}")
@@ -373,10 +375,6 @@ def verify_tag(
         if evaluation.non_pr_commits:
             shas = ", ".join(evaluation.non_pr_commits[:5])
             errors.append(f"Patch tag {tag.tag} includes commits with no linked PR: {shas}.")
-
-    if evaluation.multi_labeled_prs:
-        nums = ", ".join(f"#{n}" for n in evaluation.multi_labeled_prs)
-        errors.append(f"PRs with multiple kind/* labels must be resolved to one kind/* label: {nums}.")
 
     if strict_labels and evaluation.unlabeled_prs and actual_bump != BumpLevel.PATCH:
         nums = ", ".join(f"#{n}" for n in evaluation.unlabeled_prs)
