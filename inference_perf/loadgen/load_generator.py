@@ -95,6 +95,7 @@ from typing import (
 from types import FrameType
 import ctypes
 from itertools import accumulate, islice
+import threading
 import time
 from bisect import bisect_right
 import traceback
@@ -371,6 +372,24 @@ class _ConcurrencyLimit:
             if not waiter.done():
                 waiter.set_result(None)
                 available -= 1
+
+
+def _write_worker_concurrency(
+    worker_limits: Sequence[Tuple[int, "Synchronized[int]"]],
+    concurrency_level: int,
+    active_workers: int,
+) -> None:
+    """Split ``concurrency_level`` across the first ``active_workers`` workers, parking the rest at 0."""
+    new_concurrency = concurrency_level // active_workers
+    remainder = concurrency_level % active_workers
+    for worker_id, shared_limit in worker_limits:
+        if worker_id >= active_workers:
+            # Never routed to, so it must not hold any of the budget.
+            worker_concurrency = 0
+        else:
+            worker_concurrency = new_concurrency + 1 if worker_id < remainder else new_concurrency
+        with shared_limit.get_lock():
+            shared_limit.value = worker_concurrency
 
 
 class TeardownResult(NamedTuple):
@@ -1307,20 +1326,10 @@ class LoadGenerator:
         active_workers = self._active_worker_count(concurrency_level)
         if max_workers is not None:
             active_workers = min(active_workers, max_workers)
-        # Calculate new concurrency for worker (concurrency_level will always be > 0)
-        new_concurrency = concurrency_level // active_workers
-        # Calculate index cutoff for workers with +1 concurrency
-        remainder = concurrency_level % active_workers
-        for worker in self.workers:
-            if worker.id >= active_workers:
-                # Never routed to, so it must not hold any of the budget.
-                worker_concurrency = 0
-            else:
-                worker_concurrency = new_concurrency + 1 if worker.id < remainder else new_concurrency
-            # Update the shared concurrency value to signal the worker to update its semaphore (needs to be synchronized with main process)
-            if worker.shared_max_concurrency:
-                with worker.shared_max_concurrency.get_lock():
-                    worker.shared_max_concurrency.value = worker_concurrency
+        worker_limits = [
+            (worker.id, worker.shared_max_concurrency) for worker in self.workers if worker.shared_max_concurrency is not None
+        ]
+        _write_worker_concurrency(worker_limits, concurrency_level, active_workers)
 
     def _get_lora_adapter(self) -> Optional[str]:
         """Returns a randomly selected LoRA adapter based on configured probability weights, or None if not configured."""
@@ -2215,7 +2224,7 @@ class LoadGenerator:
             raise TypeError("run_stage requires DataGenerator, use run_session_stage for SessionGenerator")
         active_workers = self._routable_workers(concurrency)
         follower = (
-            create_task(self._follow_concurrency_schedule(concurrency, start_time))
+            self._start_concurrency_follower(concurrency, start_time)
             if concurrency is not None and not concurrency.is_constant
             else None
         )
@@ -2298,9 +2307,9 @@ class LoadGenerator:
             self._stage_schedule = None
             self._stop_monitor = None
             if follower is not None:
-                follower.cancel()
-                with suppress(CancelledError):
-                    await follower
+                follower_stop, follower_thread = follower
+                follower_stop.set()
+                follower_thread.join()
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
@@ -2349,27 +2358,60 @@ class LoadGenerator:
         """
         return self._active_worker_count(concurrency.min_level if concurrency is not None else None)
 
-    async def _follow_concurrency_schedule(self, concurrency: ConcurrencySchedule, start_time: float) -> None:
+    def _start_concurrency_follower(
+        self, concurrency: ConcurrencySchedule, start_time: float
+    ) -> Tuple[threading.Event, threading.Thread]:
+        """Start a daemon thread that updates workers' shared limits along ``concurrency``."""
+        stop_event = threading.Event()
+        worker_cap = (
+            self._routable_workers(concurrency)
+            if self.datagen.is_preferred_worker_requested()
+            else self._active_worker_count(None)
+        )
+        worker_limits = tuple(
+            (worker.id, worker.shared_max_concurrency) for worker in self.workers if worker.shared_max_concurrency is not None
+        )
+        thread = threading.Thread(
+            target=self._follow_concurrency_schedule,
+            args=(concurrency, start_time, worker_cap, worker_limits, stop_event),
+            name="concurrency-schedule-follower",
+            daemon=True,
+        )
+        thread.start()
+        return stop_event, thread
+
+    @staticmethod
+    def _follow_concurrency_schedule(
+        concurrency: ConcurrencySchedule,
+        start_time: float,
+        worker_cap: int,
+        worker_limits: Sequence[Tuple[int, "Synchronized[int]"]],
+        stop_event: threading.Event,
+    ) -> None:
         """Move the workers' limits at each time the stage's concurrency level changes.
 
-        ``start_time`` is the stage's ``t = 0`` on the ``perf_counter`` clock.
-        The level only changes at exact times, so this sleeps until the next one
-        instead of polling. After a late wake-up it applies the level in effect
-        now, skipping any it overslept.
+        Runs on its own thread so a long synchronous enqueue loop in
+        ``run_stage`` cannot delay scheduled changes. ``start_time`` is the
+        stage's ``t = 0`` on the ``perf_counter`` clock. Sleeps on
+        ``stop_event`` until the next exact change time (waking immediately on
+        stage exit); after a late wake-up it applies the level in effect now,
+        skipping any it overslept.
         """
-        pinned_workers = self._routable_workers(concurrency) if self.datagen.is_preferred_worker_requested() else None
         t = 0.0
-        while True:
+        while not stop_event.is_set():
             change = concurrency.next_change_after(t)
             if change is None:
                 return
             delay = start_time + change - time.perf_counter()
-            if delay > 0:
-                await sleep(delay)
+            if delay > 0 and stop_event.wait(delay):
+                return
+            if stop_event.is_set():
+                return
             t = max(change, time.perf_counter() - start_time)
             level = concurrency.level_at(t)
             logger.debug(f"Stage concurrency -> {level} at t={t:.3f}s")
-            self._set_worker_concurrency(level, max_workers=pinned_workers)
+            active_workers = max(1, min(worker_cap, level))
+            _write_worker_concurrency(worker_limits, level, active_workers)
 
     async def preprocess(
         self,
@@ -2651,6 +2693,18 @@ class LoadGenerator:
                     pinned_workers = (
                         self._routable_workers(concurrency) if self.datagen.is_preferred_worker_requested() else None
                     )
+                    if pinned_workers is not None:
+                        peak_workers = self._active_worker_count(concurrency.peak)
+                        if pinned_workers < peak_workers:
+                            logger.info(
+                                "Stage %d: preferred-worker routing caps active workers at %d (min concurrency %d) "
+                                "instead of %d at peak concurrency %d so pinned requests never strand on a parked worker.",
+                                stage_id,
+                                pinned_workers,
+                                concurrency.min_level,
+                                peak_workers,
+                                concurrency.peak,
+                            )
                     logger.debug(f"Setting worker concurrency to {concurrency.initial} for stage {stage_id}")
                     self._set_worker_concurrency(concurrency.initial, max_workers=pinned_workers)
 

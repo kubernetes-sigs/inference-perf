@@ -527,7 +527,7 @@ How the level is applied:
 
 - `t = 0` is when the stage's first request is scheduled. A stage can finish before the expression reaches its peak.
 - Raising the level takes effect at once. Lowering it never cancels a request: new requests wait until enough in-flight ones finish, so how fast delivered concurrency follows a fall depends on request latency.
-- The level is split across workers as an integer level is. While the level is below `num_workers`, some workers sit idle.
+- The level is split across workers as an integer level is. While the level is below `num_workers`, some workers sit idle. For data generators that pin requests to workers (`conversation_replay`, and `shared_prefix` with `enable_multi_turn_chat: true`), routing and permit distribution are capped at the schedule's minimum level for the whole stage so a mid-stage drop never strands pinned requests on a worker at limit 0; start the schedule at or above `num_workers` to spread a ramp across all workers.
 - In the stage report, a constant concurrency stage records `load_summary.concurrency`, while a varying concurrency stage records `load_summary.peak_concurrency` and `load_summary.concurrency_expression` (and omits `load_summary.concurrency`).
 
 #### Retrying Transport Faults

@@ -508,18 +508,35 @@ def test_conversation_replay_rejects_concurrency_above_conversation_count() -> N
         )
 
 
-# 4 conversations and concurrency_level 'floor(Min(1 + t, 6))', which starts at 1 and peaks at 6.
-# Rejected: the peak is what has to fit in the conversation count.
-def test_conversation_replay_rejects_an_expression_whose_peak_exceeds_conversation_count() -> None:
-    with pytest.raises(
-        ValueError, match=r"concurrency_level \(floor\(Min\(1 \+ t, 6\)\)\) cannot exceed.*num_conversations \(4\)"
-    ):
+# Expressions whose peak exceeds num_conversations are rejected with both the expression and its peak named.
+# Inputs: 'floor(Min(1 + t, 6))' vs 4 conversations (peak 6) and 'floor(Max(1, Min(t/2, 120 - t/2)))' vs 50 (peak 59).
+@pytest.mark.parametrize(
+    ("expr", "num_conversations", "expected_pattern"),
+    [
+        (
+            "floor(Min(1 + t, 6))",
+            4,
+            r"concurrency_level \(floor\(Min\(1 \+ t, 6\)\), peak 6\) cannot exceed.*num_conversations \(4\)",
+        ),
+        (
+            "floor(Max(1, Min(t/2, 120 - t/2)))",
+            50,
+            r"concurrency_level \(floor\(Max\(1, Min\(t/2, 120 - t/2\)\)\), peak 59\) cannot exceed.*num_conversations \(50\)",
+        ),
+    ],
+)
+def test_conversation_replay_rejects_an_expression_whose_peak_exceeds_conversation_count(
+    expr: str,
+    num_conversations: int,
+    expected_pattern: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_pattern):
         Config.model_validate(
             {
-                "data": {"type": "conversation_replay", "conversation_replay": {"num_conversations": 4}},
+                "data": {"type": "conversation_replay", "conversation_replay": {"num_conversations": num_conversations}},
                 "load": {
                     "type": "concurrent",
-                    "stages": [{"num_requests": 10, "concurrency_level": "floor(Min(1 + t, 6))"}],
+                    "stages": [{"num_requests": 10, "concurrency_level": expr}],
                 },
             }
         )
