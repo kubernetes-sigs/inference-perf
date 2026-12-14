@@ -362,3 +362,71 @@ def test_stage_without_requested_rate_is_skipped(
     _, _, xs, ys = _subplots(figures[str(report / "latency_vs_qps.png")])[0]
     assert xs == [2.0]
     assert ys == pytest.approx([500.0])
+
+
+# Writes tmp_path/<name> as a run with api.streaming false: the same two stages as _write_report,
+# but time_to_first_token and inter_token_latency are null, as reportgen writes them when no
+# response was streamed. NTPOT is 0.125 s in stage 0 and 0.25 s in stage 1.
+def _write_unary_report(tmp_path: Path, name: str) -> Path:
+    report_dir = _write_report(tmp_path, name)
+    for stage, ntpot in enumerate([0.125, 0.25]):
+        stage_file = report_dir / f"stage_{stage}_lifecycle_metrics.json"
+        contents = json.loads(stage_file.read_text())
+        contents["successes"]["latency"] = {
+            "time_to_first_token": None,
+            "normalized_time_per_output_token": _latency_stats(ntpot),
+            "inter_token_latency": None,
+        }
+        stage_file.write_text(json.dumps(contents))
+    return report_dir
+
+
+# The lines of each subplot of a unified chart, left to right:
+# (title, y label, [(legend name, y values) for each line]).
+def _unified_lines(figure: Figure) -> List[Tuple[str, str, List[Tuple[str, List[float]]]]]:
+    result: List[Tuple[str, str, List[Tuple[str, List[float]]]]] = []
+    for ax in figure.axes:
+        legend = ax.get_legend()
+        assert legend is not None
+        names = [text.get_text() for text in legend.get_texts()]
+        values = [np.asarray(line.get_ydata()).tolist() for line in ax.get_lines()]
+        assert len(names) == len(values)
+        result.append((ax.get_title(), ax.get_ylabel(), list(zip(names, values, strict=True))))
+    return result
+
+
+# A streaming run (TTFT 250/500 ms, NTPOT 25/50 ms, ITL 2.5/5 ms) and a non-streaming run
+# (NTPOT 125/250 ms only) on the unified latency chart, in both orders. Expects three subplots:
+# TTFT and ITL with the streaming line only, NTPOT with one line for each run under its own name.
+# On the unified throughput-vs-latency chart, the TTFT subplot's one line is named "streaming".
+@pytest.mark.parametrize("unary_first", [False, True])
+def test_unified_latency_chart_keeps_each_metric_on_its_own_subplot(
+    tmp_path: Path, figures: Dict[str, Figure], unary_first: bool
+) -> None:
+    runs = [("streaming", _write_report(tmp_path, "streaming")), ("unary", _write_unary_report(tmp_path, "unary"))]
+    if unary_first:
+        runs.reverse()
+    out = tmp_path / "out"
+    out.mkdir()
+
+    analyze_reports([str(path) for _, path in runs], str(out), labels=[name for name, _ in runs])
+
+    ntpot_lines = {"streaming": [25.0, 50.0], "unary": [125.0, 250.0]}
+    subplots = _unified_lines(figures[str(out / "latency_vs_qps.png")])
+    assert [(title, ylabel) for title, ylabel, _ in subplots] == [
+        ("Time to First Token vs. QPS", "Mean TTFT (ms)"),
+        ("Norm. Time per Output Token vs. QPS", "Mean Norm. Time (ms/token)"),
+        ("Inter-Token Latency vs. QPS", "Mean ITL (ms)"),
+    ]
+    expected = [
+        [("streaming", [250.0, 500.0])],
+        [(name, ntpot_lines[name]) for name, _ in runs],
+        [("streaming", [2.5, 5.0])],
+    ]
+    for (_, _, lines), expected_lines in zip(subplots, expected, strict=True):
+        assert [name for name, _ in lines] == [name for name, _ in expected_lines]
+        for (_, ys), (_, expected_ys) in zip(lines, expected_lines, strict=True):
+            assert ys == pytest.approx(expected_ys)
+
+    throughput = {title: lines for title, _, lines in _unified_lines(figures[str(out / "throughput_vs_latency.png")])}
+    assert [name for name, _ in throughput["Throughput vs. Time to First Token"]] == ["streaming"]

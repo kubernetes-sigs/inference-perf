@@ -22,6 +22,8 @@ inference-perf --analyze runs/vllm runs/sglang -u comparison/
 
 The unified charts go into `comparison/`, together with `analyzed_reports_legend.json`, which maps each legend name to its report directory.
 
+Each subplot of a unified chart is one metric. A run that has no value for a metric is left out of that subplot only: a run with `api.streaming: false` has no TTFT and no ITL, so it has a line on the normalized time per output token subplot and none on the other two.
+
 ## Chart Options
 
 | Flag | Default | What it does |
