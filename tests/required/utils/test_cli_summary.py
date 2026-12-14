@@ -64,13 +64,12 @@ class TestCliSummary(unittest.TestCase):
 
         self.assertEqual(mock_console_print.call_count, 5)
 
-    # A stage configured by request_interval carries "request_interval" in load_summary and no
-    # requested_rate: the Req Rate cell shows the gap string ("Exponential(10)") and the
-    # table still prints (same 5 console writes as a rate stage).
+    # A stage configured by request_interval with no nominal requested_rate falls back to
+    # showing the gap string ("Exponential(5 + t/10)") in the Req Rate cell.
     @patch("inference_perf.utils.cli_summary.Console.print")
     def test_print_summary_table_shows_request_interval(self, mock_console_print: MagicMock) -> None:
         contents = {
-            "load_summary": {"request_interval": "Exponential(10)", "achieved_rate": 9.5},
+            "load_summary": {"request_interval": "Exponential(5 + t/10)", "achieved_rate": 9.5},
             "successes": {"count": 95, "throughput": {"requests_per_sec": 9.5}},
             "failures": {"count": 5},
         }
@@ -78,7 +77,22 @@ class TestCliSummary(unittest.TestCase):
         self.assertEqual(mock_console_print.call_count, 5)
         tables = [call.args[0] for call in mock_console_print.call_args_list]
         cells = [str(cell) for table in tables for column in table.columns for cell in column._cells]
-        self.assertIn("Exponential(10)", cells)
+        self.assertIn("Exponential(5 + t/10)", cells)
+
+    # When a request_interval stage also carries a nominal requested_rate (e.g. 0.1s gap -> 10.0 req/s),
+    # the Req Rate cell displays "10.0" instead of the gap value "0.1".
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_print_summary_table_prefers_requested_rate_over_request_interval(self, mock_console_print: MagicMock) -> None:
+        contents = {
+            "load_summary": {"requested_rate": 10.0, "request_interval": 0.1, "achieved_rate": 9.5},
+            "successes": {"count": 95, "throughput": {"requests_per_sec": 9.5}},
+            "failures": {"count": 5},
+        }
+        print_summary_table([ReportFile(name="stage_0_lifecycle_metrics", contents=contents)])
+        self.assertEqual(mock_console_print.call_count, 5)
+        summary_table = mock_console_print.call_args_list[0].args[0]
+        req_rate_cells = [str(cell) for cell in summary_table.columns[1]._cells]
+        self.assertEqual(req_rate_cells, ["10.0"])
 
     def test_extract_session_stage_id(self) -> None:
         self.assertEqual(extract_session_stage_id("stage_0_session_lifecycle_metrics"), 0)

@@ -625,3 +625,18 @@ def test_require_valid_draws_without_duration_and_nonreal_or_nan_sample() -> Non
         Expression("sqrt(-1)").sample()
     with pytest.raises(ValueError, match="outside the permitted range"):
         Expression("sin(t)/t", minimum=0).sample(t=0.0)
+
+
+# require_valid_draws rejects expressions that can divide exact 0 by exact 0 (such as
+# Poisson(0.5)/Poisson(0.5), Poisson(0.5)/t, or Max(0, Normal(0, 1))/DiscreteUniform([0, 1])) while
+# allowing continuous numerators over t (Exponential(5)/t) and strictly positive denominators.
+def test_require_valid_draws_rejects_indeterminate_zero_division() -> None:
+    with pytest.raises(ValueError, match="0/0"):
+        Expression("Poisson(0.5)/Poisson(0.5)", minimum=0, duration=10).require_valid_draws()
+    with pytest.raises(ValueError, match="0/0"):
+        Expression("Poisson(0.5)/t", minimum=0, duration=10).require_valid_draws()
+    with pytest.raises(ValueError, match="0/0"):
+        Expression("Max(0, Normal(0, 1))/DiscreteUniform([0, 1])", minimum=0, duration=10).require_valid_draws()
+    Expression("Exponential(5)/t", minimum=0, duration=10, time_in_parameters=True).require_valid_draws()
+    Expression("Poisson(3)/(10 + t)", minimum=0, duration=10, time_in_parameters=True).require_valid_draws()
+    Expression("Geometric(0.5)/t", minimum=0, duration=10, time_in_parameters=True).require_valid_draws()

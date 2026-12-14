@@ -19,6 +19,7 @@ itself, so ``load.type`` is not set alongside it, and the stage sends however
 many requests fit in its window.
 """
 
+import json
 import logging
 import pathlib
 import pickle
@@ -28,21 +29,30 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from inference_perf.analysis.analyze import analyze_reports
 from inference_perf.client.modelserver import MockModelServerClient
+from inference_perf.client.modelserver.metrics import BaseMetrics
+from inference_perf.client.server_metrics.base import PerfRuntimeParameters, StageStatus
 from inference_perf.config import (
     APIConfig,
     APIType,
+    Config,
     DataConfig,
     DataGenType,
     LoadConfig,
     LoadType,
+    ReportConfig,
     StandardLoadStage,
     read_config,
 )
 from inference_perf.config.loadgen.config import StageGenType, SweepConfig
 from inference_perf.datagen import DataGenerator
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
-from inference_perf.loadgen.load_generator import LoadGenerator
+from inference_perf.loadgen.load_generator import (
+    LoadGenerator,
+    _reported_request_interval,
+    _reported_request_interval_rate,
+)
 from inference_perf.loadgen.load_timer import ConstantLoadTimer, RequestIntervalLoadTimer
 from inference_perf.metrics.request_collector.local import LocalRequestMetricCollector
 from inference_perf.reportgen.base import ReportGenerator
@@ -96,15 +106,17 @@ def test_load_type_compatibility_with_request_interval() -> None:
 
 
 # load.type: poisson logs a deprecation warning naming the replacement (request_interval
-# Exponential) when the config loads; the config still works. load.type: constant does not warn.
+# Exponential) and noting the fixed-window vs fixed-count difference when the config loads;
+# the config still works, and load.type: constant does not warn.
 def test_poisson_load_type_warns_deprecated(caplog: pytest.LogCaptureFixture) -> None:
     stage = StandardLoadStage(rate=10, duration=60)
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.loadgen.config"):
         LoadConfig(type=LoadType.POISSON, stages=[stage])
-    assert [r.message for r in caplog.records if "deprecated" in r.message] == [
-        'load.type: poisson is deprecated. Set request_interval: "Exponential(<rate>)" on each stage instead of rate, '
-        "and remove load.type."
-    ]
+    messages = [r.message for r in caplog.records if "deprecated" in r.message]
+    assert len(messages) == 1
+    assert 'Set request_interval: "Exponential(<rate>)" on each stage instead of rate, and remove load.type' in messages[0]
+    assert "fixes the stage window" in messages[0]
+    assert "fixed rate * duration count" in messages[0]
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="inference_perf.config.loadgen.config"):
         LoadConfig(type=LoadType.CONSTANT, stages=[stage])
@@ -144,7 +156,7 @@ def test_timer_follows_the_drawn_arrivals() -> None:
 
 # In-process run of a 0.25s fixed gap over 1s (4 requests, at 0.25, 0.5, 0.75 and 1.0)
 # against the mock server: the stage completes, sends all 4 requests, and its runtime info
-# carries the request_interval "0.25" and no rate.
+# carries both the nominal rate 4.0 and the numeric request_interval 0.25.
 async def test_in_process_run_sends_the_scheduled_requests() -> None:
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
@@ -154,14 +166,14 @@ async def test_in_process_run_sends_the_scheduled_requests() -> None:
     await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
     info = loadgen.stage_runtime_info[0]
     assert info.status.name == "COMPLETED"
-    assert (info.rate, info.request_interval) == (None, "0.25")
+    assert (info.rate, info.request_interval) == (4.0, 0.25)
     assert len(collector.get_metrics()) == 4
 
 
 # Multiprocess run with two workers: a random-gap stage (Exponential(8) over 1s) followed
 # by a rate stage. Both complete with nothing dropped, so a stage whose request count is
 # only known from the draw survives the real worker lifecycle. The first stage's runtime
-# info carries the request_interval string and no rate; the second carries rate 4 as before.
+# info carries both its nominal rate 8.0 and its request_interval string; the second carries rate 4 as before.
 async def test_mp_run_completes_an_request_interval_stage() -> None:
     api_config = APIConfig(type=APIType.Chat)
     datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
@@ -179,7 +191,7 @@ async def test_mp_run_completes_an_request_interval_stage() -> None:
         for stage_id in (0, 1):
             assert loadgen.stage_runtime_info[stage_id].status.name == "COMPLETED"
             assert loadgen.stage_runtime_info[stage_id].dropped_requests == 0
-        assert (loadgen.stage_runtime_info[0].rate, loadgen.stage_runtime_info[0].request_interval) == (None, "Exponential(8)")
+        assert (loadgen.stage_runtime_info[0].rate, loadgen.stage_runtime_info[0].request_interval) == (8.0, "Exponential(8)")
         assert (loadgen.stage_runtime_info[1].rate, loadgen.stage_runtime_info[1].request_interval) == (4.0, None)
     finally:
         await loadgen.stop()
@@ -275,7 +287,7 @@ async def test_in_process_infinite_request_interval_stage_lasts_its_duration(cap
         await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
     info = loadgen.stage_runtime_info[0]
     assert info.status.name == "COMPLETED"
-    assert (info.rate, info.request_interval) == (None, "oo")
+    assert (info.rate, info.request_interval) == (0.0, "oo")
     assert collector.get_metrics() == []
     assert 1.0 <= info.end_time - info.start_time < 5.0
     assert "Stage 0 sends zero requests: its request_interval 'oo' is infinite for the whole stage." in caplog.text
@@ -406,3 +418,160 @@ def test_mismatched_schedule_property_and_nonreal_request_interval() -> None:
         _ = StandardLoadStage(rate=10, duration=10).request_schedule
     with pytest.raises(ValidationError, match="not real"):
         StandardLoadStage(request_interval="sqrt(-1)", duration=10)
+
+
+# Random request_interval schedules derive their RNG from LoadConfig.base_seed and stage index:
+# repeated loads and model_dump/model_validate round-trips with base_seed=7 produce identical offsets,
+# a different base_seed (8) or a second stage at index 1 produces different offsets, and negative
+# base_seed (-42) is also deterministic.
+def test_random_request_interval_uses_load_base_seed() -> None:
+    configs = [
+        LoadConfig(base_seed=7, stages=[StandardLoadStage(request_interval="Exponential(10)", duration=60)]) for _ in range(5)
+    ]
+    first_stage = configs[0].stages[0]
+    assert isinstance(first_stage, StandardLoadStage)
+    first_offsets = first_stage.request_schedule.offsets
+    for cfg in configs[1:]:
+        stage = cfg.stages[0]
+        assert isinstance(stage, StandardLoadStage)
+        assert np.array_equal(stage.request_schedule.offsets, first_offsets)
+
+    reloaded = LoadConfig.model_validate(configs[0].model_dump())
+    reloaded_stage = reloaded.stages[0]
+    assert isinstance(reloaded_stage, StandardLoadStage)
+    assert np.array_equal(reloaded_stage.request_schedule.offsets, first_offsets)
+
+    other_seed = LoadConfig(base_seed=8, stages=[StandardLoadStage(request_interval="Exponential(10)", duration=60)])
+    other_stage = other_seed.stages[0]
+    assert isinstance(other_stage, StandardLoadStage)
+    assert not np.array_equal(other_stage.request_schedule.offsets, first_offsets)
+
+    two_stages = LoadConfig(
+        base_seed=7,
+        stages=[
+            StandardLoadStage(request_interval="Exponential(10)", duration=60),
+            StandardLoadStage(request_interval="Exponential(10)", duration=60),
+        ],
+    )
+    stage0, stage1 = two_stages.stages[0], two_stages.stages[1]
+    assert isinstance(stage0, StandardLoadStage) and isinstance(stage1, StandardLoadStage)
+    assert np.array_equal(stage0.request_schedule.offsets, first_offsets)
+    assert not np.array_equal(stage1.request_schedule.offsets, first_offsets)
+
+    neg_a = LoadConfig(base_seed=-42, stages=[StandardLoadStage(request_interval="Exponential(10)", duration=60)])
+    neg_b = LoadConfig(base_seed=-42, stages=[StandardLoadStage(request_interval="Exponential(10)", duration=60)])
+    neg_stage_a, neg_stage_b = neg_a.stages[0], neg_b.stages[0]
+    assert isinstance(neg_stage_a, StandardLoadStage) and isinstance(neg_stage_b, StandardLoadStage)
+    assert np.array_equal(neg_stage_a.request_schedule.offsets, neg_stage_b.request_schedule.offsets)
+
+
+# Pickling a random request_interval stage preserves its exact drawn schedule (both when seeded by
+# LoadConfig.base_seed and for a standalone StandardLoadStage).
+def test_random_request_interval_stage_pickle_preserves_schedule() -> None:
+    cfg = LoadConfig(base_seed=7, stages=[StandardLoadStage(request_interval="Exponential(10)", duration=60)])
+    seeded_stage = cfg.stages[0]
+    assert isinstance(seeded_stage, StandardLoadStage)
+    seeded_offsets = seeded_stage.request_schedule.offsets
+    restored_seeded = pickle.loads(pickle.dumps(seeded_stage))
+    assert np.array_equal(restored_seeded.request_schedule.offsets, seeded_offsets)
+
+    standalone = StandardLoadStage(request_interval="Exponential(10)", duration=60)
+    standalone_offsets = standalone.request_schedule.offsets
+    restored_standalone = pickle.loads(pickle.dumps(standalone))
+    assert np.array_equal(restored_standalone.request_schedule.offsets, standalone_offsets)
+
+
+# A random request_interval without a nominal rate (time-varying Exponential(5 + t/10)) records
+# StageRuntimeInfo.rate=None alongside its request_interval string.
+async def test_request_interval_without_nominal_rate_omits_stage_rate() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(request_interval="Exponential(5 + t/10)", duration=1)
+    loadgen = LoadGenerator(datagen, LoadConfig(base_seed=7, stages=[stage], num_workers=0, worker_max_concurrency=4))
+    collector = LocalRequestMetricCollector()
+    await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert (info.rate, info.request_interval) == (None, "Exponential(5 + t/10)")
+
+
+# Early stop on a deterministic time-varying request_interval ("1/(5*t + 2)" over 10s, stopped after 3
+# completions) records the prefix nominal rate averaged over [0, stop_condition_met_at] rather than the full 10s.
+@pytest.mark.timeout(30)
+async def test_deterministic_time_varying_request_interval_early_exit_reports_prefix_rate() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    stage = StandardLoadStage(request_interval="1/(5*t + 2)", stop_condition="(t >= 10) | (completed >= 3)")
+    loadgen = LoadGenerator(datagen, LoadConfig(stages=[stage], num_workers=0, worker_max_concurrency=4))
+    collector = LocalRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+    info = loadgen.stage_runtime_info[0]
+    assert info.status.name == "COMPLETED"
+    assert info.stop_condition_met_at is not None
+    expected_prefix = stage.request_schedule.nominal_rate_until(info.stop_condition_met_at)
+    assert expected_prefix is not None
+    assert info.rate is not None
+    assert info.rate == pytest.approx(expected_prefix)
+    full_nominal = stage.request_schedule.nominal_rate
+    assert full_nominal is not None
+    assert info.rate < full_nominal
+
+    # Interrupted/non-completed status uses elapsed prefix rate; infinite float normalizes to "oo".
+    assert _reported_request_interval_rate(stage.request_schedule, StageStatus.INTERRUPTED, 4.0, None) == pytest.approx(
+        stage.request_schedule.nominal_rate_until(4.0)
+    )
+    assert _reported_request_interval(float("inf")) == "oo"
+
+
+# A mixed run (stage 0 rate=10, stage 1 request_interval="Exponential(5)" with nominal rate 5.0 < 10.0)
+# keeps requested_rate in both stage reports, so cross_report.stage_rates still flags the decreasing
+# rate and analyze_reports(..., rate="requested") plots both stages instead of skipping stage 1.
+async def test_mixed_rate_and_request_interval_stages_preserve_validation_and_analyze(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    load_config = LoadConfig(
+        base_seed=7,
+        interval=0,
+        stages=[
+            StandardLoadStage(rate=10, duration=1),
+            StandardLoadStage(request_interval="Exponential(5)", duration=1),
+        ],
+        num_workers=0,
+        worker_max_concurrency=8,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    collector = LocalRequestMetricCollector()
+    await loadgen.run(MockModelServerClient(collector, api_config, mock_latency=0.01))
+
+    config = Config(api=api_config, data=DataConfig(type=DataGenType.Mock), load=load_config)
+    generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=config)
+    runtime_parameters = PerfRuntimeParameters(
+        start_time=0.0,
+        duration=2.0,
+        model_server_metrics=BaseMetrics(),
+        stages=loadgen.stage_runtime_info,
+    )
+    reports = {r.name: r for r in await generator.generate_reports(ReportConfig(), runtime_parameters)}
+
+    stage1_load = reports["stage_1_lifecycle_metrics"].get_contents()["load_summary"]
+    assert stage1_load["requested_rate"] == pytest.approx(5.0)
+    assert stage1_load["request_interval"] == "Exponential(5)"
+
+    validation = reports["validation"].get_contents()
+    stage_rate_warnings = [
+        w for w in validation["global"]["warnings"] if isinstance(w, dict) and w.get("check") == "cross_report.stage_rates"
+    ]
+    assert len(stage_rate_warnings) == 1
+
+    report_dir = tmp_path / "run"
+    report_dir.mkdir()
+    for name, report in reports.items():
+        if name.endswith("_lifecycle_metrics"):
+            (report_dir / report.get_filename()).write_text(json.dumps(report.get_contents()))
+
+    with caplog.at_level(logging.WARNING, logger="inference_perf.analysis.analyze"):
+        analyze_reports([str(report_dir)], rate="requested")
+    assert not [r for r in caplog.records if "Could not find requested_rate" in r.getMessage()]

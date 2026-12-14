@@ -997,7 +997,7 @@ def summarize_requests(
     stage_rate: Optional[float] = None,
     stage_concurrency: Optional[int] = None,
     goodput_config: Optional[GoodputConfig] = None,
-    stage_request_interval: Optional[str] = None,
+    stage_request_interval: Optional[Union[float, str]] = None,
     tokenizer: Optional[CustomTokenizer] = None,
     use_server_output_tokens: bool = False,
     max_error_messages: int = 100,
@@ -1036,11 +1036,12 @@ def summarize_requests(
             "schedule_delay": summarize(schedule_deltas, percentiles),
             "send_duration": send_duration,
         }
-        # A stage is configured by one or the other, and the report carries the
-        # one it was configured by. achieved_rate is measured, so it is always there.
+        # Carry requested_rate whenever the stage has a configured or nominal rate,
+        # and request_interval alongside it when configured by gap. achieved_rate is
+        # measured, so it is always there.
         if stage_rate is not None:
             load_summary["requested_rate"] = stage_rate
-        else:
+        if stage_request_interval is not None:
             load_summary["request_interval"] = stage_request_interval
         load_summary["achieved_rate"] = achieved_rate
         if stage_concurrency_expression is not None:

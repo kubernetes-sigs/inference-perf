@@ -166,6 +166,28 @@ def _reported_stage_rate(
     return rate.mean_rate
 
 
+def _reported_request_interval_rate(
+    schedule: RequestSchedule,
+    stage_status: StageStatus,
+    elapsed: float,
+    stop_condition_met_at: Optional[float],
+) -> Optional[float]:
+    """Nominal offered rate for a request_interval stage, averaged over the actual window on early exit."""
+    if stop_condition_met_at is not None:
+        return schedule.nominal_rate_until(stop_condition_met_at)
+    if stage_status != StageStatus.COMPLETED:
+        return schedule.nominal_rate_until(elapsed)
+    return schedule.nominal_rate
+
+
+def _reported_request_interval(raw: Union[str, int, float]) -> Union[float, str]:
+    """Preserve numeric request_interval values as JSON floats and expressions as strings."""
+    if isinstance(raw, str):
+        return raw
+    value = float(raw)
+    return value if math.isfinite(value) else "oo"
+
+
 # Upper bound on how long the parent waits for workers to finish starting up
 # before giving up and starting load anyway. Generous on purpose: a forkserver
 # worker has to rebuild a payload that can include a large tokenizer.
@@ -2338,8 +2360,10 @@ class LoadGenerator:
         end_time_epoch = time.time()
         met_at = stop_monitor.met_at if stop_monitor is not None else None
         if isinstance(rate, RequestSchedule):
-            report_rate: Optional[float] = None
-            report_request_interval: Optional[str] = str(rate.request_interval.raw)
+            report_rate: Optional[float] = _reported_request_interval_rate(
+                rate, stage_status, time.perf_counter() - start_time, met_at
+            )
+            report_request_interval: Optional[Union[float, str]] = _reported_request_interval(rate.request_interval.raw)
         else:
             report_rate = _reported_stage_rate(rate, stage_status, time.perf_counter() - start_time, met_at)
             report_request_interval = None
@@ -3068,9 +3092,9 @@ class LoadGenerator:
             rate=(
                 _reported_stage_rate(stage.rate_schedule, stage_status, elapsed, met_at)
                 if stage.request_interval is None
-                else None
+                else _reported_request_interval_rate(stage.request_schedule, stage_status, elapsed, met_at)
             ),
-            request_interval=None if stage.request_interval is None else str(stage.request_interval),
+            request_interval=(None if stage.request_interval is None else _reported_request_interval(stage.request_interval)),
             start_time=start_time_epoch,
             end_time=time.time(),
             status=stage_status,

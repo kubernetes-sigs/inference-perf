@@ -388,7 +388,7 @@ Under `load.type: trace_replay` the trace sets when each request is sent, so a r
 
 #### Request interval
 
-A stage may set `request_interval` instead of `rate`: the gap, in seconds, between one request and the next, as a number or an [expression](./expressions.md) that may draw from a distribution and may vary with stage time `t`. The gap distribution is the arrival process, so `load.type: constant` (the default) and omitting `load.type` are both accepted, while `load.type: poisson` and `load.type: trace_replay` are rejected. `load.type: poisson` is deprecated: `request_interval: "Exponential(r)"` is a Poisson process at `r` requests per second, and a number is the evenly spaced stimulus the constant type only approximates.
+A stage may set `request_interval` instead of `rate`: the gap, in seconds, between one request and the next, as a number or an [expression](./expressions.md) that may draw from a distribution and may vary with stage time `t`. The gap distribution is the arrival process, so `load.type: constant` (the default) and omitting `load.type` are both accepted, while `load.type: poisson` and `load.type: trace_replay` are rejected. `load.type: poisson` is deprecated: `request_interval: "Exponential(r)"` is a Poisson process at `r` requests per second, and a number is the evenly spaced stimulus the constant type only approximates. Note when migrating from `load.type: poisson`: with workers enabled (`num_workers > 0`), `load.type: poisson` sends a fixed `int(rate * duration)` requests and lets the final send time drift, whereas `request_interval: "Exponential(r)"` fixes the stage window to `duration` and lets the request count vary.
 
 <!-- checked-example -->
 ```yaml
@@ -416,7 +416,7 @@ load:
 | `0.05 + Exponential(20)` | 0.10 | 0.50 | Poisson with a 50 ms floor: never two requests closer than that. |
 | `LogNormal(-2.55, 0.7)` | 0.10 | 0.79 | 10 per second with a long tail: most gaps short, a few long. |
 
-The stage sends however many requests fit in its window, so the count is not known from the config when the gap is random. The arrivals are drawn once when the config loads and reports carry the configured `request_interval` in place of `requested_rate`, next to the measured `achieved_rate`. A number is exact: `0.1` over 60 s is 600 requests.
+The stage sends however many requests fit in its window, so the count is not known from the config when the gap is random. Random arrival schedules are seeded deterministically from `load.base_seed` and the stage index, and are kept across the run so the count read at startup matches what the stage dispatches. Reports carry `request_interval` alongside the nominal `requested_rate` whenever a nominal rate is defined (`1 / gap` for a constant gap, the mean of `1 / gap` over the stage window for a deterministic gap over `t`, and `1 / mean` for a time-free random gap whose mean is known), next to the measured `achieved_rate`; `requested_rate` is omitted only when no nominal rate exists (nonlinear or time-varying random gaps). A number is exact: `0.1` over 60 s is 600 requests.
 
 | Rejected request_interval | Why |
 | --- | --- |

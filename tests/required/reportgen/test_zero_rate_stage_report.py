@@ -47,7 +47,7 @@ def _request_metric(stage_id: int, start: float) -> RequestLifecycleMetric:
 # What a run recorded about one stage: its rate or its request_interval, a 3s window, and for
 # a concurrent or session stage its concurrency level.
 def _stage_info(
-    stage_id: int, rate: float | None, concurrency_level: int | None = None, request_interval: str | None = None
+    stage_id: int, rate: float | None, concurrency_level: int | None = None, request_interval: float | str | None = None
 ) -> StageRuntimeInfo:
     return StageRuntimeInfo(
         stage_id=stage_id,
@@ -213,30 +213,34 @@ async def test_non_rate_load_types_do_not_synthesize_empty_stage_reports(load_ty
     assert not any(name.startswith("inference-perf.partial") for name in reports)
 
 
-# A request_interval stage that sent nothing reports too. Stages at rate 4, request_interval "oo", rate 4
-# with two requests in each of stages 0 and 2: stage 1 reports count 0 and carries its request_interval
-# in place of a requested rate.
+# A request_interval stage that sent nothing reports too. Stages at rate 4, request_interval "oo"
+# (nominal rate 0.0), rate 4 with two requests in each of stages 0 and 2: stage 1 reports count 0,
+# requested_rate 0.0, and request_interval "oo".
 async def test_request_interval_stage_that_sent_nothing_reports_a_count_of_zero() -> None:
-    stages = {0: _stage_info(0, 4.0), 1: _stage_info(1, None, request_interval="oo"), 2: _stage_info(2, 4.0)}
+    stages = {0: _stage_info(0, 4.0), 1: _stage_info(1, 0.0, request_interval="oo"), 2: _stage_info(2, 4.0)}
     reports = await _reports(stages, [0, 2])
     idle = reports["stage_1_lifecycle_metrics"].get_contents()["load_summary"]
-    assert (idle["count"], idle["request_interval"], idle["achieved_rate"]) == (0, "oo", 0.0)
-    assert "requested_rate" not in idle
+    assert (idle["count"], idle["requested_rate"], idle["request_interval"], idle["achieved_rate"]) == (0, 0.0, "oo", 0.0)
     assert reports["validation"].get_contents()["global"]["errors"] == []
 
 
-# A gap longer than the stage gets the same report treatment, fixed or random: stage 1 with request_interval
-# "100.0" and stage 2 with "Uniform(100, 200)" each report count 0 and get a BR0.2 partial with empty
-# results, and validation has no errors.
+# A gap longer than the stage gets the same report treatment, fixed or random: stage 1 with numeric
+# request_interval 100.0 (nominal rate 0.01) and stage 2 with "Uniform(100, 200)" (nominal rate 1/150)
+# each report count 0 and get a BR0.2 partial with empty results, and validation has no errors.
 async def test_request_interval_longer_than_the_stage_reports_and_gets_a_partial() -> None:
     stages = {
         0: _stage_info(0, 4.0),
-        1: _stage_info(1, None, request_interval="100.0"),
-        2: _stage_info(2, None, request_interval="Uniform(100, 200)"),
+        1: _stage_info(1, 0.01, request_interval=100.0),
+        2: _stage_info(2, 1.0 / 150.0, request_interval="Uniform(100, 200)"),
     }
     reports = await _reports(stages, [0])
+    stage1_load = reports["stage_1_lifecycle_metrics"].get_contents()["load_summary"]
+    assert (stage1_load["count"], stage1_load["request_interval"]) == (0, 100.0)
+    assert stage1_load["requested_rate"] == pytest.approx(0.01)
+    stage2_load = reports["stage_2_lifecycle_metrics"].get_contents()["load_summary"]
+    assert (stage2_load["count"], stage2_load["request_interval"]) == (0, "Uniform(100, 200)")
+    assert stage2_load["requested_rate"] == pytest.approx(1.0 / 150.0)
     for stage_id in (1, 2):
-        assert reports[f"stage_{stage_id}_lifecycle_metrics"].get_contents()["load_summary"]["count"] == 0
         assert reports[f"inference-perf.partial.stage_{stage_id}"].get_contents()["results"] == {}
     validation = reports["validation"].get_contents()
     assert validation["global"]["errors"] == []

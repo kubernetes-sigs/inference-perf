@@ -931,3 +931,54 @@ def test_over_sent_bound_follows_request_interval() -> None:
     StandardLoadStage(request_interval="0.5", stop_condition="(t >= 10) | (avg_over_sent(ttft, 10, 20) > 1)")
     with pytest.raises(ValidationError, match="reads requests up to 21, but the stage sends 20 by its 10s deadline"):
         StandardLoadStage(request_interval="0.5", stop_condition="(t >= 10) | (avg_over_sent(ttft, 10, 21) > 1)")
+
+
+# Random request_interval with _over_sent validates deterministically: Exponential(10) over 60s with
+# sent_stop=600 loads on all 40 attempts (never randomly rejected), sent_stop=650 loads with a warning
+# naming the expected count (~600), and Uniform(0.5, 1.0) over 10s accepts sent_stop=20 while rejecting
+# provably unreachable sent_stop=21.
+def test_over_sent_bound_is_deterministic_for_random_request_interval(caplog: pytest.LogCaptureFixture) -> None:
+    for _ in range(40):
+        StandardLoadStage(
+            request_interval="Exponential(10)",
+            stop_condition="(t >= 60) | (avg_over_sent(ttft, 500, 600) > 1)",
+        )
+    with caplog.at_level("WARNING", logger="inference_perf.config.loadgen.config"):
+        StandardLoadStage(
+            request_interval="Exponential(10)",
+            stop_condition="(t >= 60) | (avg_over_sent(ttft, 500, 650) > 1)",
+        )
+    assert any("avg_over_sent(ttft, 500, 650)" in r.getMessage() and "600" in r.getMessage() for r in caplog.records)
+    StandardLoadStage(
+        request_interval="Uniform(0.5, 1.0)",
+        stop_condition="(t >= 10) | (avg_over_sent(ttft, 10, 20) > 1)",
+    )
+    with pytest.raises(ValidationError, match="reads requests up to 21, but .* at most 20"):
+        StandardLoadStage(
+            request_interval="Uniform(0.5, 1.0)",
+            stop_condition="(t >= 10) | (avg_over_sent(ttft, 10, 21) > 1)",
+        )
+
+
+# Nonlinear random gaps without a closed-form mean still enforce provable lower-bound ceilings
+# deterministically: Max(0.05, Normal(0.1, 0.05)) over 10s sends at most 200 requests, so sent_stop=150
+# loads and sent_stop=201 is rejected; non-_over_sent terms (completed >= 5) pass through; and tiny-gap
+# expressions (Exponential(1e9) and bounded Min(1e-9, Exponential(1))) are rejected immediately at load.
+def test_random_request_interval_bounds_and_max_arrivals_check_deterministically() -> None:
+    StandardLoadStage(
+        request_interval="Max(0.05, Normal(0.1, 0.05))",
+        stop_condition="(t >= 10) | (avg_over_sent(ttft, 50, 150) > 1)",
+    )
+    StandardLoadStage(
+        request_interval="Exponential(10)",
+        stop_condition="(t >= 10) | (avg_over_last(ttft, 5) > 1)",
+    )
+    with pytest.raises(ValidationError, match="reads requests up to 201, but .* at most 200"):
+        StandardLoadStage(
+            request_interval="Max(0.05, Normal(0.1, 0.05))",
+            stop_condition="(t >= 10) | (avg_over_sent(ttft, 50, 201) > 1)",
+        )
+    with pytest.raises(ValidationError, match="schedules more than"):
+        StandardLoadStage(request_interval="Exponential(1e9)", duration=60)
+    with pytest.raises(ValidationError, match="schedules more than"):
+        StandardLoadStage(request_interval="Min(1e-9, Exponential(1))", duration=60)
