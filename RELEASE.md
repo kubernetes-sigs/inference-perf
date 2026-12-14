@@ -81,6 +81,7 @@ fix and re-run any failed job before announcing.
 - Verify each artifact:
   `pip install inference-perf==X.Y.Z`,
   `docker pull quay.io/inference-perf/inference-perf:vX.Y.Z`,
+  `docker buildx imagetools inspect quay.io/inference-perf/inference-perf:vX.Y.Z`,
   `helm show chart oci://quay.io/inference-perf/charts/inference-perf --version X.Y.Z`.
 - Announce in [#inference-perf](https://kubernetes.slack.com/?redir=%2Fmessages%2Finference-perf)
   on Kubernetes Slack and link the release page.
