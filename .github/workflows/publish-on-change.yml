@@ -74,7 +74,9 @@ jobs:
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
-          platforms: linux/amd64
+          # Build a multi-arch image so arm64 hosts (Apple Silicon, Graviton,
+          # Ampere, etc.) can run the published image natively.
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.get_version.outputs.DOCKER_TAGS }}
           labels: |
