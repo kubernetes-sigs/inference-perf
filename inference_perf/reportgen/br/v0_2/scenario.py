@@ -32,8 +32,6 @@ from inference_perf.config import (
     APIType,
     Config,
     DataGenType,
-    Distribution,
-    DistributionType,
     LoadType,
     ModelServerType,
     RerankConfig,
@@ -55,7 +53,7 @@ from .schema import (
     WorkloadGenerator,
 )
 
-_Length = Union[int, Distribution, str]
+_Length = Union[int, str]
 
 # RANDOM: token ids drawn from the tokenizer vocabulary. SAMPLED: text from a dataset, a trace or a corpus.
 _SOURCES = {
@@ -79,9 +77,8 @@ _SOURCES = {
 _IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.SGLangGenerate})
 
 _SHAPES = {
-    DistributionType.NORMAL: Shape.GAUSSIAN,
-    DistributionType.UNIFORM: Shape.UNIFORM,
-    DistributionType.FIXED: Shape.FIXED,
+    "Normal": Shape.GAUSSIAN,
+    "Uniform": Shape.UNIFORM,
 }
 
 
@@ -159,11 +156,7 @@ def _configured_lengths(config: Config) -> Tuple[Optional[_Length], Optional[_Le
     if data.type == DataGenType.Synthetic or (data.type == DataGenType.Random and data.trace is None):
         return data.input_distribution, data.output_distribution
     if data.type == DataGenType.SharedPrefix and data.shared_prefix is not None:
-        output = data.shared_prefix.output_len
-        # As in the generator, a legacy output_distribution replaces a plain output_len.
-        if isinstance(output, int) and data.shared_prefix.output_distribution is not None:
-            output = data.shared_prefix.output_distribution
-        return None, output
+        return None, data.shared_prefix.output_len
     if data.type == DataGenType.ConversationReplay and data.conversation_replay is not None:
         return None, data.conversation_replay.output_tokens_per_turn
     return None, None
@@ -204,39 +197,27 @@ def _multi_turn(config: Config) -> Optional[MultiTurn]:
 def _sequence_length(length: _Length) -> Optional[SequenceLength]:
     if isinstance(length, int):
         return SequenceLength(distribution=Shape.FIXED, value=length)
-    if isinstance(length, str):
-        return _expression_length(length)
-    shape = _SHAPES.get(length.type, Shape.OTHER)
-    if shape == Shape.FIXED:
-        # Fixed sampling sends int(mean) and never clips it to [min, max].
-        return SequenceLength(distribution=shape, value=int(length.mean))
-    return SequenceLength(
-        distribution=shape,
-        # Uniform sampling draws from [min, max] and ignores mean.
-        value=(length.min + length.max) / 2 if shape == Shape.UNIFORM else length.mean,
-        std_dev=length.std_dev if shape == Shape.GAUSSIAN else None,
-        # The schema needs min >= 0 and max >= 1, which a valid length need not meet (uniform from 0 to 0).
-        min=length.min if length.min >= 0 else None,
-        max=length.max if length.max >= 1 else None,
-    )
+    return _expression_length(length)
 
 
 def _expression_length(raw: str) -> Optional[SequenceLength]:
-    """An expression string: its exact mean, with the bounds that can be proven.
+    """An expression string: its distribution shape, mean, and proven bounds.
 
-    ``None`` when the mean cannot be derived (``Min``, ``floor``, a product of
-    draws) or is infinite, since the schema needs a value.
+    ``None`` when the expression cannot be summarized (composite expressions
+    under rounding/clamping, products of draws, ``Piecewise``, or an infinite
+    or negative mean), since the schema needs a non-negative finite value.
     """
-    expression = Expression(raw, allow_time=False)
-    mean = expression.mean()
-    if mean is None or not math.isfinite(mean) or mean < 0:
+    summary = Expression(raw, allow_time=False).describe()
+    if summary is None or summary.mean < 0:
         return None
-    if expression.is_constant:
-        return SequenceLength(distribution=Shape.FIXED, value=int(mean))
-    low, high = expression.bounds or (-math.inf, math.inf)
+    if summary.is_constant:
+        return SequenceLength(distribution=Shape.FIXED, value=int(summary.mean))
+    low, high = summary.bounds or (-math.inf, math.inf)
+    shape = _SHAPES.get(summary.name, Shape.OTHER) if summary.name is not None else Shape.OTHER
     return SequenceLength(
-        distribution=Shape.OTHER,
-        value=mean,
+        distribution=shape,
+        value=summary.mean,
+        std_dev=summary.std_dev if shape == Shape.GAUSSIAN else None,
         min=math.floor(low) if math.isfinite(low) and low >= 0 else None,
         max=math.ceil(high) if math.isfinite(high) and high >= 1 else None,
     )

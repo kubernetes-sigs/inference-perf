@@ -47,6 +47,7 @@ import inspect
 import logging
 import math
 import re
+from dataclasses import dataclass
 from tokenize import TokenError
 from typing import Callable, Iterator, Mapping, NoReturn, Optional, TypeGuard, Union
 
@@ -257,6 +258,91 @@ def _reject_unknown_functions(kind: str, raw: object, expr: SympyNode) -> None:
     undefined = {f.func.__name__ for f in expr.atoms(AppliedUndef)}
     if undefined:
         raise ValueError(f"{kind} {raw!r} uses unknown function(s): {sorted(undefined)}.")
+
+
+def _is_finite_constant(node: SympyNode) -> TypeGuard[SympyExpr]:
+    return _is_expr(node) and node.is_number and node.is_extended_real is True and math.isfinite(float(node))
+
+
+def _unwrap_rounding_and_clamping(node: SympyNode) -> Optional[tuple[SympyExpr, bool, bool]]:
+    """Peel outer rounding (``floor``/``ceiling``) and constant clamping (``Min``/``Max``).
+
+    Returns ``(core, rounded, clamped)`` or ``None`` if a ``Min``/``Max`` node
+    compares multiple non-constant subexpressions (not a constant clamp).
+    """
+    if not _is_expr(node):
+        return None
+
+    if node.func in (sympy.Min, sympy.Max):
+        varying = [arg for arg in node.args if not _is_finite_constant(arg)]
+        if len(varying) != 1:
+            return None
+        inner = _unwrap_rounding_and_clamping(varying[0])
+        if inner is None:
+            return None
+        core, rounded, _clamped = inner
+        return core, rounded, True
+
+    if node.func in (sympy.floor, sympy.ceiling):
+        arg = node.args[0]
+        if node.func is sympy.floor and arg.func is sympy.Add:
+            adjusted: list[SympyNode] = []
+            stripped_half = False
+            for item in arg.args:
+                if not stripped_half and _is_finite_constant(item):
+                    shifted = sympy.Add(item, -sympy.Rational(1, 2))
+                    if _is_expr(shifted) and is_whole_number(shifted):
+                        stripped_half = True
+                        if shifted != sympy.S.Zero:
+                            adjusted.append(shifted)
+                        continue
+                adjusted.append(item)
+            if stripped_half:
+                arg = sympy.Add(*adjusted) if adjusted else sympy.S.Zero
+        inner = _unwrap_rounding_and_clamping(arg)
+        if inner is None:
+            return None
+        core, _rounded, clamped = inner
+        return core, True, clamped
+
+    if node.func in (sympy.Add, sympy.Mul):
+        constants = [arg for arg in node.args if _is_finite_constant(arg)]
+        varying = [arg for arg in node.args if not _is_finite_constant(arg)]
+        if len(varying) == 1:
+            inner = _unwrap_rounding_and_clamping(varying[0])
+            if inner is None:
+                return None
+            core, rounded, clamped = inner
+            if rounded or clamped:
+                combined = node.func(*constants, core)
+                if not _is_expr(combined):
+                    return None
+                return combined, rounded, clamped
+        return node, False, False
+
+    return node, False, False
+
+
+@dataclass(frozen=True)
+class DistributionSummary:
+    """Summary of a time-free expression's distribution for metadata reporting.
+
+    ``name`` is the underlying distribution name (``"Normal"``, ``"Uniform"``,
+    ``"LogNormal"``, ...) when the expression wraps a single random variable
+    (optionally shifted/scaled, clamped with ``Min``/``Max``, and rounded with
+    ``floor``/``ceiling``), or ``None`` for a constant or multi-variable linear
+    expression. ``mean`` is exact for linear expressions; for a clamped or
+    rounded single-RV expression it is the inner distribution's nominal mean
+    (or the midpoint of proven bounds for a rounded ``Uniform``). ``std_dev``
+    is set for ``Normal`` expressions. ``bounds`` comes from
+    :attr:`Expression.bounds`.
+    """
+
+    name: Optional[str]
+    mean: float
+    std_dev: Optional[float]
+    bounds: Optional[tuple[float, float]]
+    is_constant: bool
 
 
 class Expression:
@@ -529,6 +615,89 @@ class Expression:
         means: dict[SympyNode, SympyNode] = {rv: self._uses[rv].mean for rv in present}
         value = float(expr.xreplace(means))
         return None if math.isnan(value) else value
+
+    def describe(self) -> Optional[DistributionSummary]:
+        """Summarize a time-free expression's distribution, or ``None`` if it cannot be summarized.
+
+        Handles constants, exact linear combinations of random variables, and
+        single random variables wrapped in rounding (``floor``/``ceiling``)
+        and/or constant clamping (``Min``/``Max``). Returns ``None`` for
+        time-varying expressions, infinite means, multi-variable expressions
+        under rounding/clamping, products of draws, ``Piecewise``, a heavily
+        censored ``Uniform``, or a clamped distribution whose nominal mean
+        falls outside its proven bounds.
+        """
+        if self._free_symbols:
+            return None
+        bounds = self.bounds
+        if self.is_constant:
+            value = self.mean()
+            if value is None or not math.isfinite(value):
+                return None
+            return DistributionSummary(name=None, mean=value, std_dev=None, bounds=bounds, is_constant=True)
+
+        unwrapped = _unwrap_rounding_and_clamping(self._expr)
+        if unwrapped is None:
+            return None
+        core, rounded, clamped = unwrapped
+        present = [rv for rv in self._random_symbols if core.has(rv)]
+        if not present:
+            return None
+        try:
+            degree = sympy.Poly(core, *present).total_degree()
+        except sympy.PolynomialError:
+            return None
+        if degree > 1:
+            return None
+
+        if rounded or clamped:
+            if len(present) != 1:
+                return None
+        elif len(present) > 1:
+            means: dict[SympyNode, SympyNode] = {rv: self._uses[rv].mean for rv in present}
+            value = float(core.xreplace(means))
+            if not math.isfinite(value):
+                return None
+            return DistributionSummary(name=None, mean=value, std_dev=None, bounds=bounds, is_constant=False)
+
+        rv = present[0]
+        use = self._uses[rv]
+        raw_mean = float(core.xreplace({rv: use.mean}))
+        if not math.isfinite(raw_mean):
+            return None
+
+        intercept = float(core.xreplace({rv: sympy.S.Zero}))
+        slope = float(core.xreplace({rv: sympy.S.One})) - intercept
+
+        if use.row.name == "Uniform":
+            lo_u = float(use.lower)
+            hi_u = float(use.upper)
+            eff_lo = min(slope * lo_u + intercept, slope * hi_u + intercept)
+            eff_hi = max(slope * lo_u + intercept, slope * hi_u + intercept)
+            if clamped:
+                if bounds is None:
+                    return None
+                b_lo, b_hi = bounds
+                if not (math.isfinite(b_lo) and math.isfinite(b_hi)):
+                    return None
+                # Allow clamping only at the integer-endpoint adjustment (e.g.
+                # Min(Uniform(min, max + 1), max)); heavier clamping piles mass
+                # onto a boundary so the distribution is no longer uniform.
+                tolerance = abs(slope)
+                if b_lo - eff_lo > tolerance or eff_hi - b_hi > tolerance:
+                    return None
+                mean_val = (b_lo + b_hi) / 2.0
+            else:
+                mean_val = raw_mean
+            return DistributionSummary(name="Uniform", mean=mean_val, std_dev=None, bounds=bounds, is_constant=False)
+
+        if bounds is not None:
+            b_lo, b_hi = bounds
+            if raw_mean < b_lo or raw_mean > b_hi:
+                return None
+
+        std_dev = abs(slope) * float(use.args[1]) if use.row.name == "Normal" else None
+        return DistributionSummary(name=use.row.name, mean=raw_mean, std_dev=std_dev, bounds=bounds, is_constant=False)
 
     @property
     def is_constant(self) -> bool:
