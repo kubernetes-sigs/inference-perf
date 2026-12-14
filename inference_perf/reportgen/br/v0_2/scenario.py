@@ -104,9 +104,9 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
     if configured_output is not None and _output_enforced(config):
         output_seq_len = _sequence_length(configured_output)
     rate_qps = None
-    # The schema needs a positive rate. A stage at rate 0, or a rate expression whose mean over an early-stopped stage
-    # is 0, sent no paced load to describe.
-    if config.load.type in (LoadType.CONSTANT, LoadType.POISSON) and stage_info.rate > 0:
+    # The schema needs a positive rate. A stage at rate 0, a request_interval stage without a numeric rate, or a rate
+    # expression whose mean over an early-stopped stage is 0 sent no paced rate to describe.
+    if config.load.type in (LoadType.CONSTANT, LoadType.POISSON) and stage_info.rate is not None and stage_info.rate > 0:
         rate_qps = stage_info.rate
     return Load(
         metadata=LoadMetadata(),
