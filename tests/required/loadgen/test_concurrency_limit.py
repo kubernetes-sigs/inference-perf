@@ -22,6 +22,8 @@ process sees too.
 
 import asyncio
 import json
+import logging
+import threading
 import time
 from pathlib import Path
 from typing import Generator, List, Optional
@@ -192,14 +194,37 @@ class _SleepClient(ModelServerClient):
         await asyncio.sleep(REQUEST_SECONDS)
 
 
+# MockDataGenerator whose first request yields immediately and subsequent requests
+# block synchronously on the main thread, simulating a large synchronous enqueue loop.
+class _SlowEnqueueMockDataGenerator(MockDataGenerator):
+    def __init__(
+        self,
+        api_config: APIConfig,
+        config: DataConfig,
+        per_request_delay: float,
+    ) -> None:
+        super().__init__(api_config, config, None)
+        self.per_request_delay = per_request_delay
+        self.last_yielded_at = 0.0
+
+    def get_data(self) -> Generator[InferenceAPIData, None, None]:
+        i = 0
+        while True:
+            if i > 0:
+                time.sleep(self.per_request_delay)
+            self.last_yielded_at = time.perf_counter()
+            yield ChatCompletionAPIData(messages=[ChatMessage(role="user", content=f"slow prompt {i}")])
+            i += 1
+
+
 # One Worker process with a shared concurrency limit, driven like a concurrent
 # stage: every request is queued at once and the limit alone paces them.
-# Input: the worker's starting limit. Expected: a running worker whose limit
-# the test can change with set_limit() and whose in-flight count it can read.
+# Input: the worker's starting limit (and optional datagen). Expected: a running
+# worker whose limit the test can change with set_limit() and whose in-flight count it can read.
 class _WorkerHarness:
-    def __init__(self, initial_limit: int) -> None:
+    def __init__(self, initial_limit: int, datagen: Optional[MockDataGenerator] = None) -> None:
         api_config = APIConfig(type=APIType.Chat)
-        self.datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+        self.datagen = datagen or MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
         load_config = LoadConfig(type=LoadType.CONSTANT, stages=[StandardLoadStage(rate=1, duration=1)], num_workers=1)
         self.loadgen = LoadGenerator(self.datagen, load_config)
         self.request_queue: RequestQueue[RequestQueueData] = RequestQueue(1)
@@ -534,3 +559,87 @@ async def test_varying_concurrency_report_fields_and_analysis(tmp_path: Path) ->
     analyze_reports([str(tmp_path)])
     assert not (tmp_path / "latency_vs_concurrency.png").exists()
     assert not (tmp_path / "latency_vs_qps.png").exists()
+
+
+# Enqueue takes ~2s synchronously while a step from 1 to 6 is due at t=0.3s (1.3s after run_stage starts).
+# Expected: the shared limit updates to 6 near t=0.3s while enqueueing is still in progress, not after it ends.
+@pytest.mark.timeout(30)
+async def test_schedule_changes_apply_during_slow_enqueue() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = _SlowEnqueueMockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), per_request_delay=0.22)
+    schedule = ConcurrencySchedule("Piecewise((1, t < 0.3), (6, True))")
+    harness = _WorkerHarness(initial_limit=schedule.initial, datagen=datagen)
+    applied_at: List[float] = []
+    stop_sampler = threading.Event()
+
+    # Poll the shared limit from a thread so sampling continues while the event loop is blocked.
+    def _sampler() -> None:
+        while not stop_sampler.is_set():
+            if harness.shared_limit.value == 6:
+                applied_at.append(time.perf_counter())
+                return
+            stop_sampler.wait(0.005)
+
+    sampler = threading.Thread(target=_sampler, daemon=True)
+    sampler.start()
+    try:
+        called = time.perf_counter()
+        await harness.run_stage(10, concurrency=schedule)
+        t0 = called + 1.0
+        assert applied_at, "shared concurrency limit never updated to 6"
+        assert applied_at[0] < datagen.last_yielded_at, (
+            f"step applied after enqueue finished (applied={applied_at[0] - t0:.2f}s, "
+            f"enqueue_done={datagen.last_yielded_at - t0:.2f}s)"
+        )
+        assert 0.25 <= applied_at[0] - t0 <= 0.65, f"step due at t=0.30s applied at t={applied_at[0] - t0:.2f}s"
+        assert harness.finished_counter.value == 10
+    finally:
+        stop_sampler.set()
+        sampler.join(timeout=1.0)
+        harness.shutdown()
+
+
+# 2 workers with pinned vs unpinned datagens and schedules whose min_level either caps active workers or does not.
+# Expected: mp_run logs the worker cap only when preferred-worker routing is enabled and min_level < peak worker count.
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("pinned", "level", "expect_log"),
+    [
+        pytest.param(True, "Piecewise((1, t < 0.2), (4, True))", True, id="pinned_capped"),
+        pytest.param(True, "Piecewise((2, t < 0.2), (4, True))", False, id="pinned_uncapped"),
+        pytest.param(False, "Piecewise((1, t < 0.2), (4, True))", False, id="unpinned_ramp"),
+    ],
+)
+async def test_pinned_worker_cap_logs_only_when_min_level_caps_workers(
+    pinned: bool,
+    level: str,
+    expect_log: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    data_config = DataConfig(type=DataGenType.Mock)
+    datagen: MockDataGenerator = (
+        _PinnedMockDataGenerator(api_config, data_config, None) if pinned else MockDataGenerator(api_config, data_config, None)
+    )
+    stage = ConcurrentLoadStage(num_requests=4, concurrency_level=level)
+    stage.rate = 4
+    stage.duration = 1
+    load_config = LoadConfig(
+        type=LoadType.CONCURRENT,
+        stages=[stage],
+        num_workers=2,
+        interval=0,
+        stage_teardown_grace_seconds=5.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    with caplog.at_level(logging.INFO, logger="inference_perf.loadgen.load_generator"):
+        try:
+            await loadgen.mp_run(_SleepClient())
+        finally:
+            await loadgen.stop()
+    if expect_log:
+        assert "caps active workers at 1" in caplog.text
+        assert "min concurrency 1" in caplog.text
+        assert "peak concurrency 4" in caplog.text
+    else:
+        assert "caps active workers" not in caplog.text

@@ -119,6 +119,12 @@ class TestLevels:
         assert (open_end_ceil.initial, open_end_ceil.min_level, open_end_ceil.peak) == (1, 1, 4)
         assert _changes("ceiling(Piecewise((1 - t, t < 1), (4, True)))", 10) == [(0.0, 1), (1.0, 4)]
 
+    # Whitespace between floor/ceiling and '(' is accepted like normal Python/sympy syntax:
+    # 'floor (Min(1 + t/2, 4))' and 'ceiling (Min(0.5 + t/2, 4))' match the unspaced forms.
+    def test_rounding_allows_whitespace_before_paren(self) -> None:
+        assert _changes("floor (Min(1 + t/2, 4))", 100) == [(0.0, 1), (2.0, 2), (4.0, 3), (6.0, 4)]
+        assert _changes("ceiling  (Min(0.5 + t/2, 4))", 100) == [(0.0, 1), (1.0, 2), (3.0, 3), (5.0, 4)]
+
 
 class TestRejected:
     # An uncapped ramp grows forever. Expected: rejected, suggesting a Min cap inside the rounding:
@@ -145,6 +151,29 @@ class TestRejected:
     def test_nested_rounding(self, raw: str) -> None:
         with pytest.raises(ValueError, match="not piecewise linear"):
             ConcurrencySchedule(raw)
+
+    # Misplaced floor/ceiling (nested in arithmetic, summed, or doubled) explains that rounding may only
+    # wrap the entire concurrency_level expression, in addition to saying it is not piecewise linear.
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "1 + floor(Min(t, 10))",
+            "1 + ceiling(Min(t, 10))",
+            "floor(Min(t, 3)) + floor(Min(t, 2))",
+            "floor(1 + floor(Min(t, 10)))",
+        ],
+    )
+    def test_nested_rounding_explains_outer_wrapper_rule(self, raw: str) -> None:
+        with pytest.raises(ValueError, match="not piecewise linear") as exc_info:
+            ConcurrencySchedule(raw)
+        assert "may only wrap the entire expression" in str(exc_info.value)
+
+    # Non-rounding nonlinear nodes ('t**2', 'sin(t)') keep PiecewiseLinear's message without the rounding hint.
+    @pytest.mark.parametrize("raw", ["floor(Min(1 + t**2, 64))", "sin(t)"])
+    def test_non_rounding_nonlinear_error_omits_wrapper_hint(self, raw: str) -> None:
+        with pytest.raises(ValueError, match="not piecewise linear") as exc_info:
+            ConcurrencySchedule(raw)
+        assert "may only wrap the entire expression" not in str(exc_info.value)
 
     # Values below 1 (including expressions unbounded below) are rejected cleanly with ValueError,
     # naming the first t where the level falls below 1.

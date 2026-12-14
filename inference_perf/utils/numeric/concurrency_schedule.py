@@ -47,8 +47,11 @@ def _split_rounding(raw: Union[int, str]) -> tuple[Union[int, str], Optional[str
         return raw, None
     text = raw.strip()
     for rounding in ("floor", "ceiling"):
-        if text.startswith(f"{rounding}(") and text.endswith(")") and _closes_at_end(text, len(rounding)):
-            return text[len(rounding) + 1 : -1].strip(), rounding
+        if text.startswith(rounding) and text.endswith(")"):
+            rest = text[len(rounding) :].lstrip()
+            open_at = len(text) - len(rest)
+            if rest.startswith("(") and _closes_at_end(text, open_at):
+                return rest[1:-1].strip(), rounding
     return raw, None
 
 
@@ -85,7 +88,15 @@ class ConcurrencySchedule:
         self.raw = raw
         line, self._rounding = _split_rounding(raw)
         self._ceiling = self._rounding == "ceiling"
-        self._line = PiecewiseLinear(line)
+        try:
+            self._line = PiecewiseLinear(line)
+        except ValueError as exc:
+            msg = str(exc)
+            if "uses 'floor'" in msg or "uses 'ceiling'" in msg:
+                raise ValueError(
+                    f"{msg} In concurrency_level, floor(...) or ceiling(...) may only wrap the entire expression."
+                ) from exc
+            raise
         if self._rounding is None and not all(s.slope == 0 and float(s.intercept).is_integer() for s in self._line.segments):
             raise ValueError(
                 f"Concurrency {raw!r} takes values that are not whole numbers. Write 'floor({raw})' to round down,"
