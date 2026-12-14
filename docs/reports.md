@@ -205,3 +205,74 @@ from splitting into one bucket per failure.
 Tool turns use a separate `tool_token_count_mismatches` counter with a 25% relative
 tolerance. See [tool-call output accounting](metrics.md#tool-call-output-accounting)
 for the counting, timing, and server-usage contract.
+
+## Batch Reports
+
+A [batch run](config.md#batch-load) (`load.type: batch`) writes these reports instead of the request ones. The
+Batch API says when a batch was done, not when each of its lines was, so they have no request latencies.
+
+- **`summary_batch_lifecycle_metrics.json`**: All the run's batches together.
+- **`stage_N_batch_lifecycle_metrics.json`**: The same for the batches of one stage, after a `stage_metadata` block
+  with the stage's status and wall-clock duration.
+- **`per_batch_lifecycle_metrics.json`**: One entry per batch.
+
+`report.batch_lifecycle.summary`, `.per_stage` and `.per_batch` turn each of them off. Like the batch load type, these
+reports are experimental: their fields may change.
+
+An entry of `per_batch_lifecycle_metrics.json`, with the batch object cut short:
+
+```json
+{
+  "stage_id": 0,
+  "batch_index": 0,
+  "status": "completed",
+  "error": null,
+  "completion_window": "30m",
+  "completion_window_met": true,
+  "makespan_sec": 412.0,
+  "end_to_end_sec": 418.3,
+  "queue_sec": 2.0,
+  "run_sec": 405.0,
+  "finalize_sec": 5.0,
+  "lines": {"total": 1000, "succeeded": 998, "failed": 2, "unanswered": 0},
+  "tokens": {"input": 255488, "output": 127744, "lines_without_usage": 0},
+  "line_failures": {
+    "500 - Internal Server Error": {"count": 2, "messages": [{"message": "worker died"}]}
+  },
+  "batch": {"id": "batch_68f1", "status": "completed", "created_at": 1765400000, "completed_at": 1765400412}
+}
+```
+
+- `status`: The status the batch was last seen in. `not_created` means the run was stopped before it created the
+  batch, and `error` that a Batch API call failed, with its `error_type` and `error_msg` in `error`. A batch can be
+  `completed` with every line failed, so read it, and the times below, next to `lines`.
+- `makespan_sec`: From the batch's creation to its completion, by the server's timestamps, which are whole seconds.
+  `queue_sec` (to `in_progress_at`), `run_sec` (to `finalizing_at`) and `finalize_sec` (to `completed_at`) are its
+  phases.
+- `end_to_end_sec`: From the start of the upload to the end of the last download, on the client's clock. It also
+  holds the wait of up to `poll_interval_sec` until a poll sees the batch completed.
+- `completion_window_met`: Whether the makespan fit in the window. It is `false` for a batch that failed, expired or
+  was cancelled.
+- `lines`: What became of the input lines: answered with status 200, answered with anything else, or not answered.
+- `tokens`: The server's token counts, added up over the lines that succeeded. `lines_without_usage` says how many of
+  those lines came back without any.
+- `line_failures`: How many lines failed for each reason, labelled as the request reports label theirs. A batch that
+  failed as a whole says why in its `error` or in the `errors` of its `batch`.
+- `batch`: The fields of the server's batch object that inference-perf reads, as it last sent them. It is `null` for a
+  batch whose `status` is `error` or `not_created`; the log has the id of a batch that was created.
+
+A value that is not known is `null`. A batch that did not complete has no `makespan_sec`, `finalize_sec` or
+`end_to_end_sec`, and a phase is also `null` when the server left out one of its timestamps.
+
+The summary and the stage reports give the `lines`, `tokens` and `line_failures` of their batches added up, and:
+
+- `benchmark_time_seconds`: The wall-clock time of the stages, added up without the wait between them. It includes the
+  uploads, the downloads, and the wait of up to `poll_interval_sec` until a poll sees a batch done.
+- `num_batches` and `batches_by_status`: How many batches there were, and how many in each `status`.
+- `completion_windows`: How many batches met their window, how many missed it, and for how many that is unknown.
+- `makespan_sec`, `end_to_end_sec`, `queue_sec`, `run_sec` and `finalize_sec`: Their distributions, each over the
+  batches that have that time.
+- `throughput`: The tokens, and the lines that succeeded, per second of `benchmark_time_seconds`.
+
+The distributions have the percentiles of `report.request_lifecycle.percentiles`, and `line_failures` keeps up to
+`report.request_lifecycle.max_error_messages` messages per label, as the request reports do.

@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from inference_perf.apis.request_phase import notify_first_token
 from inference_perf.config import LoadConfig, LoadType, StandardLoadStage
 from inference_perf.datagen import DataGenerator
-from inference_perf.loadgen.load_generator import LoadGenerator
+from inference_perf.loadgen.load_generator import LoadGenerator, RequestSlots
 from inference_perf.utils.request_queue import RequestQueue
 
 
@@ -40,15 +40,16 @@ def _make_load_generator(datagen: Optional[MagicMock] = None) -> LoadGenerator:
         return LoadGenerator(datagen, load_config)
 
 
-# A multiprocess-style LoadGenerator whose shared counters read `in_flight` and `streaming`, with a stage
+# A multiprocess-style LoadGenerator whose request slots read `in_flight` and `streaming`, with a stage
 # schedule of `due` send times in the past and `later` an hour ahead, of which `finished` have finished.
 # With schedule=False there is no running rate stage.
 def _load_generator_with(
     in_flight: int = 0, streaming: int = 0, due: int = 0, later: int = 0, finished: int = 0, schedule: bool = True
 ) -> LoadGenerator:
     loadgen = _make_load_generator()
-    loadgen._active_requests_counter = mp.Value("i", in_flight)
-    loadgen._streaming_requests_counter = mp.Value("i", streaming)
+    loadgen._request_slots = RequestSlots(1)
+    loadgen._request_slots.add_in_flight(0, in_flight)
+    loadgen._request_slots.add_streaming(0, streaming)
     if schedule:
         now = time.perf_counter()
         loadgen._stage_schedule = ([now - 10.0] * due + [now + 3600.0] * later, mp.Value("i", finished))
@@ -144,8 +145,7 @@ class TestRunStageSchedule(unittest.IsolatedAsyncioTestCase):
         self.request_queue = MagicMock(spec=RequestQueue)
         self.request_queue.num_channels = 1
         self.finished_counter = mp.Value("i", 0)
-        self.active_counter = mp.Value("i", 0)
-        self.load_generator._active_requests_counter = self.active_counter
+        self.load_generator._request_slots = RequestSlots(1)
         self.queued_mid_stage: Optional[int] = None
 
     # Runs one run_stage of 4 requests. The patched sleep stands in for one second passing with nothing
@@ -165,7 +165,6 @@ class TestRunStageSchedule(unittest.IsolatedAsyncioTestCase):
                 rate=4,
                 duration=1,
                 request_queue=self.request_queue,
-                active_requests_counter=self.active_counter,
                 finished_requests_counter=self.finished_counter,
                 skipped_requests_counter=mp.Value("i", 0),
                 request_phase=MagicMock(),

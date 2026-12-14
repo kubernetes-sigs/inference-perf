@@ -91,6 +91,7 @@ from inference_perf.config.observability import (
     RuntimeMetricsConfig,
 )
 from inference_perf.config.reportgen import (
+    BatchLifecycleReportConfig,
     GoodputConfig,
     PerRequestFieldsConfig,
     PrometheusMetricsReportConfig,
@@ -107,6 +108,7 @@ __all__ = [
     "AsyncPollingConfig",
     "AudioDatagenConfig",
     "BatchJobConfig",
+    "BatchLifecycleReportConfig",
     "BatchLoadStage",
     "CircuitBreakerConfig",
     "ConcurrentLoadStage",

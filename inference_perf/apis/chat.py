@@ -31,7 +31,6 @@ from inference_perf.payloads import (
     MultimodalSpec,
     PreEncodedFramesVideoSpec,
     PreEncodedImageSpec,
-    SyntheticAudioSpec,
     SyntheticFramesVideoSpec,
     SyntheticImageSpec,
     SyntheticMp4VideoSpec,
@@ -39,8 +38,9 @@ from inference_perf.payloads import (
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.apis.streaming_parser import finish_reason_of, parse_sse_stream
 from inference_perf.config import APIConfig, APIType
+from inference_perf.mediagen.audio import materialize_audio
 from inference_perf.mediagen.pool import get_video_pool
-from inference_perf.mediagen.synthesis import generate_jpeg_bytes, generate_mp4_bytes, generate_png_bytes, generate_wav_bytes
+from inference_perf.mediagen.synthesis import generate_jpeg_bytes, generate_mp4_bytes, generate_png_bytes
 from inference_perf.payloads import (
     Audio,
     Audios,
@@ -308,19 +308,15 @@ class ChatCompletionAPIData(InferenceAPIData):
             video_instances.append(vid.get_metrics(total_bytes))
 
         for aud in spec.audios:
-            # Only synthetic audio variants are wire-wired today; pre-encoded,
-            # remote, and local-file are in ``AudioSpecUnion`` but raise here
-            # until their materializer branches land.
-            if not isinstance(aud, SyntheticAudioSpec):
-                raise TypeError(f"Unwired AudioSpec subclass: {type(aud).__name__}")
-            # WAV generation is deterministic by duration (silent samples), so
-            # no RNG is involved.
-            wav_bytes = generate_wav_bytes(aud.duration)
-            b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+            materialized = materialize_audio(aud)
+            b64_audio = base64.b64encode(materialized.content).decode("ascii")
             media_items.append(
-                ({"type": "input_audio", "input_audio": {"data": b64_audio, "format": "wav"}}, aud.insertion_point)
+                (
+                    {"type": "input_audio", "input_audio": {"data": b64_audio, "format": materialized.audio_format}},
+                    aud.insertion_point,
+                )
             )
-            audio_instances.append(aud.get_metrics(len(wav_bytes)))
+            audio_instances.append(materialized.metrics)
 
         return assemble_content(text_str, media_items), image_instances, video_instances, audio_instances
 
