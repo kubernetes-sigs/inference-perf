@@ -27,6 +27,7 @@ from inference_perf.config.reportgen.config import ReportConfig
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen import ReportGenerator
 from inference_perf.reportgen.br.v0_2 import build_partial_report
+from inference_perf.reportgen.br.v0_2.scenario import _expression_length
 from inference_perf.reportgen.br.v0_2.schema import BenchmarkReportV021
 
 _RANDOM = {
@@ -78,8 +79,8 @@ def _partial(
 
 
 # scenario.load.standardized of the stage 1 partial for `config`, as in _partial.
-def _standardized(config: Dict[str, object]) -> Dict[str, object]:
-    scenario = _partial(config)["scenario"]
+def _standardized(config: Dict[str, object], stage_info: Optional[StageRuntimeInfo] = None) -> Dict[str, object]:
+    scenario = _partial(config, stage_info=stage_info)["scenario"]
     assert isinstance(scenario, dict)
     standardized: Dict[str, object] = scenario["load"]["standardized"]
     return standardized
@@ -137,6 +138,40 @@ def test_the_rate_or_concurrency_follows_the_load_type(load_type: str, expected:
     assert {key: value for key, value in standardized.items() if key in ("rate_qps", "concurrency")} == expected
 
 
+# A constant or poisson stage at rate 0: the schema needs a positive rate, so the block has no rate_qps and keeps
+# the rest of the load, rather than failing the report.
+@pytest.mark.parametrize("load_type", ["constant", "poisson"])
+def test_a_zero_rate_stage_reports_no_rate(load_type: str) -> None:
+    standardized = _standardized({"data": _RANDOM, "load": {"type": load_type}}, stage_info=_stage(rate=0.0))
+
+    assert "rate_qps" not in standardized
+    assert standardized["input_seq_len"] == {
+        "distribution": "gaussian",
+        "value": 512.0,
+        "std_dev": 64.0,
+        "min": 128,
+        "max": 1024,
+    }
+
+
+# Synthetic data draws one length per input. An embeddings batch of 4, or a rerank query with its 10 documents, sends
+# several draws per request, so the input is the mean of the 100 and 300 tokens sent. A batch of 1 keeps the
+# configured fixed 64.
+@pytest.mark.parametrize(
+    ("api", "expected"),
+    [
+        ({"type": "embeddings", "embeddings": {"batch_size": 4}}, {"distribution": "other", "value": 200.0}),
+        ({"type": "rerank"}, {"distribution": "other", "value": 200.0}),
+        ({"type": "embeddings", "embeddings": {"batch_size": 1}}, {"distribution": "fixed", "value": 64}),
+    ],
+    ids=["embeddings batch of 4", "rerank", "embeddings batch of 1"],
+)
+def test_a_request_of_several_inputs_reports_the_sent_input_length(api: Dict[str, object], expected: object) -> None:
+    data = {"type": "synthetic", "input_distribution": {"type": "fixed", "mean": 64}}
+
+    assert _standardized({"data": data, "api": api})["input_seq_len"] == expected
+
+
 # Token ids drawn from the vocabulary are "random", text from a dataset or corpus is
 # "sampled", and the fixed mock prompts are "unknown".
 @pytest.mark.parametrize(
@@ -151,26 +186,57 @@ def test_the_source_follows_the_data_type(data_type: str, source: str) -> None:
 # the mean of the 100 and 300 tokens sent, as "other", and no output length.
 @pytest.mark.parametrize("data", [{"type": "shareGPT"}, {**_RANDOM, "trace": {"file": "trace.csv"}}])
 def test_a_data_type_without_configured_lengths_reports_the_sent_mean(data: Dict[str, object]) -> None:
-    standardized = _standardized({"data": data})
+    standardized = _standardized({"data": data, "server": _SERVER})
 
     assert standardized["input_seq_len"] == {"distribution": "other", "value": 200.0}
     assert "output_seq_len" not in standardized
 
 
-# A configured output length is left out when the server may stop at EOS (ignore_eos false),
-# or when the run has no server to ask.
-@pytest.mark.parametrize("server", [{"server": {**_SERVER, "ignore_eos": False}}, {}])
-def test_an_output_length_is_left_out_unless_it_is_enforced(server: Dict[str, object]) -> None:
-    standardized = _standardized({"data": _RANDOM, **server})
+# A configured output length is left out when the server may stop at EOS (ignore_eos false), when the run has no
+# server to ask, when the server is Ollama, which has no such option, and for the API types whose requests do not
+# send ignore_eos or generate no tokens.
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"server": {**_SERVER, "ignore_eos": False}},
+        {},
+        {"server": {**_SERVER, "type": "ollama"}},
+        *(
+            {"server": _SERVER, "api": {"type": api}}
+            for api in ("anthropic_messages", "ollama_generate", "ollama_chat", "embeddings", "rerank")
+        ),
+    ],
+    ids=[
+        "ignore_eos off",
+        "no server",
+        "ollama server",
+        "anthropic_messages",
+        "ollama_generate",
+        "ollama_chat",
+        "embeddings",
+        "rerank",
+    ],
+)
+def test_an_output_length_is_left_out_unless_it_is_enforced(overrides: Dict[str, object]) -> None:
+    standardized = _standardized({"data": _RANDOM, **overrides})
 
     assert "output_seq_len" not in standardized
     assert "input_seq_len" in standardized
 
 
+# Chat and SGLang's native /generate send ignore_eos as completion does: the fixed 256-token output is reported.
+@pytest.mark.parametrize("api", ["chat", "sglang_generate"])
+def test_an_output_length_is_reported_for_each_api_that_sends_ignore_eos(api: str) -> None:
+    standardized = _standardized({"data": _RANDOM, "server": _SERVER, "api": {"type": api}})
+
+    assert standardized["output_seq_len"] == {"distribution": "fixed", "value": 256}
+
+
 # Random data with both lengths written as one expression string. "256" is a fixed 256. A sum
 # of a constant and a Poisson draw reports its exact mean 256 and its proven lower bound 128,
 # as "other". Max(floor(Normal(128, 16)), 1) has no derivable mean: the input falls back to the
-# mean of the 100 and 300 tokens sent, and no output length is reported.
+# mean of the 100 and 300 tokens sent, and no output length is reported. 100 - Binomial(99, 0.5)
+# reports its mean 50.5 with both proven bounds, 1 and 100.
 @pytest.mark.parametrize(
     ("expression", "expected_input", "expected_output"),
     [
@@ -181,6 +247,11 @@ def test_an_output_length_is_left_out_unless_it_is_enforced(server: Dict[str, ob
             {"distribution": "other", "value": 256.0, "min": 128},
         ),
         ("Max(floor(Normal(128, 16)), 1)", {"distribution": "other", "value": 200.0}, None),
+        (
+            "100 - Binomial(99, 0.5)",
+            {"distribution": "other", "value": 50.5, "min": 1, "max": 100},
+            {"distribution": "other", "value": 50.5, "min": 1, "max": 100},
+        ),
     ],
 )
 def test_expression_lengths_report_their_mean_or_fall_back(
@@ -192,6 +263,30 @@ def test_expression_lengths_report_their_mean_or_fall_back(
 
     assert standardized["input_seq_len"] == expected_input
     assert standardized.get("output_seq_len") == expected_output
+
+
+# Pareto(1, 1) has an infinite mean, which no schema value can hold, so it gives no length. A data length must be a
+# whole number, so no config can carry this expression: the helper is called directly.
+def test_an_expression_with_an_infinite_mean_gives_no_length() -> None:
+    assert _expression_length("Pareto(1, 1)") is None
+
+
+# A system prompt that is always empty, as a uniform from 0 to 0 or as Binomial(0, 0.5): the schema's max must be at
+# least 1, so the prefix length is 0 with min 0 and no max.
+@pytest.mark.parametrize(
+    ("system_prompt_len", "expected"),
+    [
+        ({"type": "uniform", "min": 0, "max": 0}, {"distribution": "uniform", "value": 0.0, "min": 0}),
+        ("Binomial(0, 0.5)", {"distribution": "other", "value": 0.0, "min": 0}),
+    ],
+    ids=["uniform 0..0", "Binomial(0, 0.5)"],
+)
+def test_an_always_empty_prefix_has_no_max(system_prompt_len: object, expected: object) -> None:
+    shared_prefix = {"num_groups": 4, "num_prompts_per_group": 3, "system_prompt_len": system_prompt_len}
+
+    standardized = _standardized({"data": {"type": "shared_prefix", "shared_prefix": shared_prefix}})
+
+    assert standardized["prefix"] == {"prefix_len": expected, "num_groups": 4, "num_users_per_group": 3, "num_prefixes": 1}
 
 
 # shared_prefix whose system prompt length is Max(floor(Normal(100, 10)), 0), with no derivable
@@ -292,6 +387,31 @@ def test_multi_turn_follows_the_conversation_config(data: Dict[str, object], exp
     assert standardized["multi_turn"] == expected
 
 
+# ShareGPT data that also carries shared_prefix and conversation_replay blocks, which only their own data types read,
+# with a server that enforces output lengths: no output length, prefix or multi_turn comes from either block, and the
+# input is the mean of the 100 and 300 tokens sent.
+def test_the_blocks_of_other_data_types_are_not_read() -> None:
+    data = {
+        "type": "shareGPT",
+        "shared_prefix": {
+            "num_groups": 4,
+            "num_prompts_per_group": 3,
+            "system_prompt_len": 100,
+            "output_len": 40,
+            "enable_multi_turn_chat": True,
+        },
+        "conversation_replay": {
+            "output_tokens_per_turn": {"type": "fixed", "mean": 128},
+            "turns_per_conversation": {"type": "uniform", "min": 2, "max": 6},
+        },
+    }
+
+    standardized = _standardized({"data": data, "server": _SERVER, "api": {"type": "chat"}, "load": {"type": "concurrent"}})
+
+    assert standardized["input_seq_len"] == {"distribution": "other", "value": 200.0}
+    assert {"output_seq_len", "prefix", "multi_turn"}.isdisjoint(standardized)
+
+
 # A config with an API key: native.config carries the run's config with the key redacted and
 # no null fields (data.path is unset), so the partial stays merge-safe.
 def test_native_config_is_the_redacted_config_without_nulls() -> None:
@@ -312,17 +432,18 @@ def test_tool_version_is_unknown_when_inference_perf_is_not_installed() -> None:
     assert partial["scenario"]["load"]["standardized"]["tool_version"] == "unknown"
 
 
-# No scenario when no input length is known (ShareGPT, nothing sent) or no stage info is given.
+# No scenario when no input length is known (ShareGPT, nothing sent), or when the stage info or the config is not given.
 @pytest.mark.parametrize(
     ("data", "requests", "stage_info"),
-    [({"type": "shareGPT"}, [], _stage()), (_RANDOM, [_request(100)], None)],
+    [({"type": "shareGPT"}, [], _stage()), (_RANDOM, [_request(100)], None), (None, [_request(100)], _stage())],
+    ids=["no input length", "no stage info", "no config"],
 )
-def test_no_scenario_without_an_input_length_or_a_stage(
-    data: Dict[str, object], requests: List[RequestLifecycleMetric], stage_info: Optional[StageRuntimeInfo]
+def test_no_scenario_without_an_input_length_a_stage_or_a_config(
+    data: Optional[Dict[str, object]], requests: List[RequestLifecycleMetric], stage_info: Optional[StageRuntimeInfo]
 ) -> None:
-    partial = build_partial_report(
-        requests, None, run_uid="uid", config=Config.model_validate({"data": data}), stage_info=stage_info
-    )
+    config = Config.model_validate({"data": data}) if data is not None else None
+
+    partial = build_partial_report(requests, None, run_uid="uid", config=config, stage_info=stage_info)
 
     assert "scenario" not in partial
 

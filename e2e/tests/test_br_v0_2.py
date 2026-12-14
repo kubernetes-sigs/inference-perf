@@ -18,8 +18,8 @@ into a full BR0.2 document.
 
 Inference-perf is always responsible for the inference-perf-owned slice of a
 BR0.2 report (``version``, ``run.uid``, ``run.eid``, ``run.time``,
-``results``); a composer adds stack/scenario/run-metadata. This test pins
-both halves of that contract.
+``scenario.load``, ``results``); a composer adds ``scenario.stack`` and run
+metadata. This test pins both halves of that contract.
 """
 
 import shutil
@@ -40,8 +40,9 @@ TEST_MODEL_TARBALL = "e2e/testdata/models/google_gemma-3-270m.tar.gz"
 
 def _composer_partial(model_name: str) -> Dict[str, Any]:
     """The slice a downstream composer (e.g. llm-d-benchmark CLI) would
-    contribute: stack/scenario/run metadata that inference-perf cannot speak
-    to. Merged on top of inference-perf's partial to produce a full BR0.2.
+    contribute: ``scenario.stack`` and run metadata, which inference-perf
+    cannot speak to. Merged on top of inference-perf's partial to produce a
+    full BR0.2.
     """
     return {
         "run": {
@@ -136,14 +137,31 @@ async def test_br_v0_2_partial_emitted_and_mergeable() -> None:
     composer_partial = _composer_partial(model_name)
 
     for name, partial in partials.items():
+        stage_id = int(name.removeprefix("inference-perf.partial.stage_").removesuffix(".yaml"))
         # Inference-perf-owned fields are present and well-formed.
         assert partial["version"] == "0.2.1", f"{name}: wrong schema version {partial.get('version')!r}"
         assert partial["run"]["uid"].startswith("inference-perf-stage-"), f"{name}: missing/malformed run.uid"
         assert "time" in partial["run"] and partial["run"]["time"]["duration"].startswith("PT"), f"{name}: missing run.time"
         assert partial["results"]["request_performance"]["aggregate"]["requests"]["total"] > 0
 
-        # Partial alone validates as a BR0.2 document (run.uid + results both
-        # populated; scenario is optional).
+        # scenario.load describes the stage at its own rate. Mock data configures
+        # no lengths, so the input is the mean length sent, as "other", and there
+        # is no output length. scenario.stack is the composer's.
+        standardized = partial["scenario"]["load"]["standardized"]
+        assert (standardized["tool"], standardized["stage"], standardized["source"]) == (
+            "inference-perf",
+            stage_id,
+            "unknown",
+        ), f"{name}: {standardized}"
+        assert standardized["rate_qps"] == stages[stage_id]["rate"], f"{name}: {standardized}"
+        assert standardized["input_seq_len"]["distribution"] == "other", f"{name}: {standardized}"
+        assert standardized["input_seq_len"]["value"] > 0, f"{name}: {standardized}"
+        assert "output_seq_len" not in standardized, f"{name}: {standardized}"
+        assert partial["scenario"]["load"]["native"]["config"]["load"]["type"] == "constant"
+        assert "stack" not in partial["scenario"], f"{name}: inference-perf wrote scenario.stack"
+
+        # Partial alone validates as a BR0.2 document (run.uid, scenario.load
+        # and results populated).
         BenchmarkReportV021.model_validate(partial)
 
         # Merging the composer's partial on top produces a complete BR0.2
@@ -154,8 +172,12 @@ async def test_br_v0_2_partial_emitted_and_mergeable() -> None:
         # The composer's own eid wins the merge over the generated one.
         assert parsed.run.eid == "br-v0-2-e2e"
         assert parsed.run.description == "br_v0_2 e2e"
+        # Both halves of scenario survive the merge: inference-perf's load and
+        # the composer's stack.
         assert parsed.scenario is not None and parsed.scenario.stack is not None
         assert parsed.scenario.stack[0].metadata.label == "sim-0"
+        assert parsed.scenario.load is not None and parsed.scenario.load.standardized.stage == stage_id
+        assert merged["scenario"]["load"] == partial["scenario"]["load"]
         assert parsed.results.request_performance is not None
         assert parsed.results.request_performance.aggregate is not None
 

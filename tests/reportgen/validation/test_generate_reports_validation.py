@@ -28,7 +28,7 @@ from unittest.mock import Mock
 from inference_perf.client.server_metrics import PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.apis.base import RequestLifecycleMetric, SessionLifecycleMetric, stage_teardown_cancelled_error
-from inference_perf.config import Config, DataConfig
+from inference_perf.config import Config, DataConfig, DataGenType, Distribution, DistributionType
 from inference_perf.config.loadgen.config import LoadConfig, LoadType
 from inference_perf.config.reportgen.config import ReportConfig, RequestLifecycleMetricsReportConfig
 from inference_perf.metrics.request_collector import RequestMetricCollector
@@ -42,8 +42,11 @@ from .helpers import STAGE_DISPATCH_LEAD, STAGE_TEARDOWN_OVERHANG, make_metric, 
 
 # Drives the real generate_reports over two stages of synthesized requests
 # (by default stage 0: 3 successes + 1 failure, stage 1: 2 successes) and
-# returns the emitted report files, validation.json included.
-def _generate_reports(stage_metrics: Optional[Dict[int, List[RequestLifecycleMetric]]] = None) -> List[ReportFile]:
+# returns the emitted report files, validation.json included. `data` replaces the default DataConfig, in the run
+# config too.
+def _generate_reports(
+    stage_metrics: Optional[Dict[int, List[RequestLifecycleMetric]]] = None, data: Optional[DataConfig] = None
+) -> List[ReportFile]:
     stage_metrics = stage_metrics if stage_metrics is not None else make_stage_metrics()
     all_metrics = [m for metrics in stage_metrics.values() for m in metrics]
 
@@ -54,8 +57,11 @@ def _generate_reports(stage_metrics: Optional[Dict[int, List[RequestLifecycleMet
     config.tokenizer = None
     # a real LoadConfig: Mock(spec=Config) has no pydantic fields, and the report reads load.type
     config.load = LoadConfig(type=LoadType.CONSTANT)
-    config.data = DataConfig()
-    config.model_dump.return_value = {"load": {"stages": [{"rate": 1.0}, {"rate": 1.0}]}}
+    config.data = data or DataConfig()
+    config.model_dump.return_value = {
+        "load": {"stages": [{"rate": 1.0}, {"rate": 1.0}]},
+        **({"data": data.model_dump(mode="json", exclude_none=True)} if data is not None else {}),
+    }
 
     generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=cast(Config, config))
 
@@ -110,6 +116,23 @@ def test_generate_reports_with_a_teardown_cancel_validates_cleanly() -> None:
     assert contents["stage_0_lifecycle_metrics.json"]["cancelled"]["count"] == 1
     br_requests = contents["inference-perf.partial.stage_0.yaml"]["results"]["request_performance"]["aggregate"]["requests"]
     assert (br_requests["failures"], br_requests["incomplete"]) == (1, 1)
+
+
+# Random data whose input length is uniform from 100 to 300 keeps DataConfig's default mean of 512 in the run config
+# that the stage partials echo under scenario.load.native.config. Expects no error in validation.json: the partial's
+# distribution check reads its results, and the echoed mean is not a measurement.
+def test_the_partial_distribution_check_skips_the_echoed_config() -> None:
+    data = DataConfig(
+        type=DataGenType.Random, input_distribution=Distribution(type=DistributionType.UNIFORM, min=100, max=300)
+    )
+
+    contents = {r.get_filename(): r.get_contents() for r in _generate_reports(data=data)}
+
+    echoed = contents["inference-perf.partial.stage_0.yaml"]["scenario"]["load"]["native"]["config"]["data"]
+    assert echoed["input_distribution"]["mean"] == 512.0
+    validation = contents["validation.json"]
+    errors = [e for group in validation["reports"].values() for e in group["errors"]]
+    assert errors == [], errors
 
 
 def test_generate_reports_validation_covers_the_emitted_files() -> None:

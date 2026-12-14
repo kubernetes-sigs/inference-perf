@@ -28,7 +28,16 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Optional, Tuple, Union
 
 from inference_perf.client.server_metrics.base import StageRuntimeInfo
-from inference_perf.config import Config, DataGenType, Distribution, DistributionType, LoadType
+from inference_perf.config import (
+    APIType,
+    Config,
+    DataGenType,
+    Distribution,
+    DistributionType,
+    LoadType,
+    ModelServerType,
+    RerankConfig,
+)
 from inference_perf.config.redaction import redact
 from inference_perf.utils.numeric.expression import Expression
 
@@ -65,6 +74,10 @@ _SOURCES = {
     DataGenType.SyntheticAgentic: LoadSource.SAMPLED,
 }
 
+# The API types whose requests carry ignore_eos (at the top level or in sampling_params). The others generate no
+# tokens or have no such option, so a configured output length is a cap there, not the length generated.
+_IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.SGLangGenerate})
+
 _SHAPES = {
     DistributionType.NORMAL: Shape.GAUSSIAN,
     DistributionType.UNIFORM: Shape.UNIFORM,
@@ -87,8 +100,13 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
         return None
     output_seq_len = None
     # The schema records an output length only where it is enforced.
-    if configured_output is not None and config.server is not None and config.server.ignore_eos:
+    if configured_output is not None and _output_enforced(config):
         output_seq_len = _sequence_length(configured_output)
+    rate_qps = None
+    # The schema needs a positive rate. A stage at rate 0, or a rate expression whose mean over an early-stopped stage
+    # is 0, sent no paced load to describe.
+    if config.load.type in (LoadType.CONSTANT, LoadType.POISSON) and stage_info.rate > 0:
+        rate_qps = stage_info.rate
     return Load(
         metadata=LoadMetadata(),
         standardized=LoadStandardized(
@@ -100,16 +118,44 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
             output_seq_len=output_seq_len,
             prefix=_prefix(config),
             multi_turn=_multi_turn(config),
-            rate_qps=stage_info.rate if config.load.type in (LoadType.CONSTANT, LoadType.POISSON) else None,
+            rate_qps=rate_qps,
             concurrency=stage_info.concurrency_level if config.load.type == LoadType.CONCURRENT else None,
         ),
         native=LoadNative(config=redact(config.model_dump(mode="json", by_alias=True, exclude_none=True), Config)),
     )
 
 
+def _output_enforced(config: Config) -> bool:
+    """Whether each request generates its configured output length in full.
+
+    ``server.ignore_eos`` must be on, the API type must send it, and the server must honor it: Ollama has no such
+    option on any route.
+    """
+    server = config.server
+    return (
+        server is not None
+        and server.ignore_eos
+        and server.type != ModelServerType.OLLAMA
+        and config.api.type in _IGNORE_EOS_APIS
+    )
+
+
+def _inputs_per_request(config: Config) -> int:
+    """How many inputs one request carries: an embeddings batch, or a rerank query and its documents."""
+    api = config.api
+    if api.type == APIType.Embeddings:
+        return api.embeddings.batch_size if api.embeddings else 1
+    if api.type == APIType.Rerank:
+        return (api.rerank or RerankConfig()).document_count + 1
+    return 1
+
+
 def _configured_lengths(config: Config) -> Tuple[Optional[_Length], Optional[_Length]]:
     """The input and output lengths the data config sets, for the data types that read them."""
     data = config.data
+    if data.type == DataGenType.Synthetic and _inputs_per_request(config) > 1:
+        # The generator draws one length per input, so a request's input is a sum of draws: the sent mean describes it.
+        return None, data.output_distribution
     if data.type == DataGenType.Synthetic or (data.type == DataGenType.Random and data.trace is None):
         return data.input_distribution, data.output_distribution
     if data.type == DataGenType.SharedPrefix and data.shared_prefix is not None:
@@ -140,6 +186,11 @@ def _prefix(config: Config) -> Optional[LoadPrefix]:
 
 
 def _multi_turn(config: Config) -> Optional[MultiTurn]:
+    """conversation_replay, and shared_prefix with multi-turn chat.
+
+    The other data types with sessions (synthetic_agentic, billsum_conversations, session trace replay) report no
+    multi_turn yet; docs/br_v0_2.md says so.
+    """
     data = config.data
     if data.type == DataGenType.ConversationReplay and data.conversation_replay is not None:
         turns = data.conversation_replay.turns_per_conversation
@@ -164,8 +215,9 @@ def _sequence_length(length: _Length) -> Optional[SequenceLength]:
         # Uniform sampling draws from [min, max] and ignores mean.
         value=(length.min + length.max) / 2 if shape == Shape.UNIFORM else length.mean,
         std_dev=length.std_dev if shape == Shape.GAUSSIAN else None,
-        min=length.min,
-        max=length.max,
+        # The schema needs min >= 0 and max >= 1, which a valid length need not meet (uniform from 0 to 0).
+        min=length.min if length.min >= 0 else None,
+        max=length.max if length.max >= 1 else None,
     )
 
 
