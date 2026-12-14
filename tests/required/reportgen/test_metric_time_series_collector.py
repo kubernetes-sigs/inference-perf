@@ -316,7 +316,7 @@ def test_end_to_end_gke_gpu_live_scrape_and_co_scrubbed_reconciliation(tmp_path:
             assert headers.get("Authorization") == "Bearer fake-token"
             gmp_queries.append(dict(form))
             ts_mid = (float(form["start"]) + float(form["end"])) / 2.0
-            if form["query"].startswith("DCGM_FI_DEV_GPU_UTIL"):
+            if form["query"].startswith("last_over_time(DCGM_FI_DEV_GPU_UTIL{"):
                 body = json.dumps(
                     {
                         "status": "success",
@@ -388,10 +388,15 @@ def test_end_to_end_gke_gpu_live_scrape_and_co_scrubbed_reconciliation(tmp_path:
     assert final_sr is not None
     assert srv.request_count >= 1
     # Verify DCGM query step was clamped to >=15s and Cloud Monitoring query step clamped to >=60s.
-    dcgm_steps = {q["step"] for q in gmp_queries if q["query"].startswith("DCGM_FI_DEV_")}
-    cm_steps = {q["step"] for q in gmp_queries if q["query"].startswith("kubernetes_io:")}
-    assert dcgm_steps == {"15s"}
-    assert cm_steps == {"60s"}
+    dcgm_queries = [q for q in gmp_queries if q["query"].startswith("last_over_time(DCGM_FI_")]
+    cm_queries = [q for q in gmp_queries if q["query"].startswith("last_over_time(kubernetes_io:")]
+    assert len(dcgm_queries) + len(cm_queries) == len(gmp_queries)
+    assert {q["step"] for q in dcgm_queries} == {"15s"}
+    assert {q["step"] for q in cm_queries} == {"60s"}
+    # Every hardware query bounds its lookback, so a series ends soon after its last sample
+    # instead of repeating the last value for PromQL's default 5 minutes.
+    assert all(q["query"].endswith("}[60s])") for q in dcgm_queries)
+    assert all(q["query"].endswith("}[120s])") for q in cm_queries)
 
     # Validate both artifacts independently and cross-reconcile including Parquet rows + coverage!
     sr_obj = sr_mod.StackRecord.model_validate(final_sr.model_dump(mode="json", exclude_none=True))
@@ -498,7 +503,8 @@ def test_gke_tpu_hardware_collection_and_reconciliation(tmp_path: Path) -> None:
         final_mts, final_sr = collector.finish(raw_stack_record=adapter.raw_record)
 
     assert final_mts is not None and final_sr is not None
-    assert not any(q.startswith("DCGM_") for q in seen_queries)
+    assert not any("DCGM_" in q for q in seen_queries)
+    assert all(q.startswith("last_over_time(kubernetes_io:") and q.endswith("}[120s])") for q in seen_queries)
     assert any("tensorcore_utilization" in q for q in seen_queries)
     assert any("memory_bandwidth_utilization" in q for q in seen_queries)
 
@@ -664,7 +670,7 @@ def test_gke_gmp_promql_regex_and_pod_attribution_filtering(tmp_path: Path) -> N
         seen_queries.append(q)
         assert r"\-" not in q
         ts = (float(form["start"]) + float(form["end"])) / 2.0
-        if q.startswith("DCGM_FI_DEV_GPU_UTIL"):
+        if q.startswith("last_over_time(DCGM_FI_DEV_GPU_UTIL{"):
             return (
                 200,
                 json.dumps(
@@ -745,7 +751,8 @@ def test_gke_gmp_promql_regex_and_pod_attribution_filtering(tmp_path: Path) -> N
 
     assert final_mts is not None and final_sr is not None
     assert any(
-        q.startswith('DCGM_FI_DEV_GPU_UTIL{Hostname="') or q.startswith('DCGM_FI_DEV_GPU_UTIL{Hostname=~"')
+        q.startswith('last_over_time(DCGM_FI_DEV_GPU_UTIL{Hostname="')
+        or q.startswith('last_over_time(DCGM_FI_DEV_GPU_UTIL{Hostname=~"')
         for q in seen_queries
     )
     sr_obj = sr_mod.StackRecord.model_validate(final_sr.model_dump(mode="json", exclude_none=True))
