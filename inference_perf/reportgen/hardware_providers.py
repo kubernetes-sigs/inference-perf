@@ -195,6 +195,17 @@ def _promql_regex_union(values: Sequence[str]) -> str:
     return "|".join(escaped)
 
 
+def _bounded_selector(selector: str, lookback_sec: float) -> str:
+    """Wrap a selector so a series ends within ``lookback_sec`` of its last sample.
+
+    A bare selector in a range query repeats a series' last value for the full PromQL
+    lookback (5 minutes) after the series stops. On a stack that scales, that keeps a
+    deleted Pod's GPU series alive long after the Pod is gone and attributes one GPU to
+    two Pods at once.
+    """
+    return f"last_over_time({selector}[{lookback_sec:g}s])"
+
+
 class GkeGmpHardwareProvider:
     """Collect GKE GPU and TPU hardware time series via Google Managed Prometheus.
 
@@ -213,12 +224,18 @@ class GkeGmpHardwareProvider:
         timeout_sec: float = 30.0,
         dcgm_min_step_sec: float = 15.0,
         cloud_monitoring_min_step_sec: float = 60.0,
+        dcgm_lookback_sec: float = 60.0,
+        cloud_monitoring_lookback_sec: float = 120.0,
     ) -> None:
         self._token_provider = token_provider or _default_gcp_token_provider
         self._http_post = http_post or _default_http_post
         self._timeout_sec = timeout_sec
         self._dcgm_min_step_sec = dcgm_min_step_sec
         self._cloud_monitoring_min_step_sec = cloud_monitoring_min_step_sec
+        # Twice the native sample interval (30 s for GKE managed DCGM, 60 s for Cloud
+        # Monitoring accelerator metrics): tolerates one missed sample without a gap.
+        self._dcgm_lookback_sec = dcgm_lookback_sec
+        self._cloud_monitoring_lookback_sec = cloud_monitoring_lookback_sec
 
     def matches(self, hints: Sequence[_HardwareHint]) -> bool:
         return any(h.provider == "gke-gmp" and bool(h.node_targets) for h in hints)
@@ -296,8 +313,9 @@ class GkeGmpHardwareProvider:
                 if node_re:
                     dcgm_selectors.append(f'Hostname=~"{node_re}"')
                 dcgm_filter = ",".join(dcgm_selectors)
+                dcgm_lookback = max(self._dcgm_lookback_sec, dcgm_step)
                 for mname, mtype in _GKE_DCGM_GPU_METRICS:
-                    queries.append((mname, mtype, f"{mname}{{{dcgm_filter}}}", dcgm_step))
+                    queries.append((mname, mtype, _bounded_selector(f"{mname}{{{dcgm_filter}}}", dcgm_lookback), dcgm_step))
 
             cm_selectors: list[str] = []
             if ns_re:
@@ -308,8 +326,9 @@ class GkeGmpHardwareProvider:
             cm_metrics = list(_GKE_CONTAINER_ACCEL_BASE_METRICS)
             if accel_kind in ("tpu", "mixed"):
                 cm_metrics.extend(_GKE_CONTAINER_TPU_EXTRA_METRICS)
+            cm_lookback = max(self._cloud_monitoring_lookback_sec, cm_step)
             for mname, mtype in cm_metrics:
-                queries.append((mname, mtype, f"{mname}{{{cm_filter}}}", cm_step))
+                queries.append((mname, mtype, _bounded_selector(f"{mname}{{{cm_filter}}}", cm_lookback), cm_step))
 
             headers = {"Authorization": f"Bearer {token}"}
             default_node_name = node_names[0]
