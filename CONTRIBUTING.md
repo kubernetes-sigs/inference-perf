@@ -36,11 +36,12 @@ A PR that fixes a behavioral bug should include the bug's reproduction as a test
 
 ## Reviewer and Approver Roles
 
-This repository follows the [Kubernetes community membership](https://github.com/kubernetes/community/blob/main/community-membership.md) requirements for `Member`, `Reviewer`, and `Approver`.
+This repository follows the [Kubernetes community membership](https://github.com/kubernetes/community/blob/main/community-membership.md) requirements for `Member`, `Reviewer`, and `Approver`. Existing entries in `OWNERS_ALIASES` remain unchanged; the rules below apply only to new nominations.
 
 - **`Member`:** Managed through `kubernetes/org` and cannot be overridden here.
 - **`Approver`:** Follows the upstream requirements as written, including the 3-month `Reviewer` period and in-repo PR counts.
 - **Evidence:** PRs adding a `Reviewer` or `Approver` in `OWNERS_ALIASES` should link the supporting authored and reviewed PRs in the description.
+- **Nominations travel alone:** PRs touching root `OWNERS` or `OWNERS_ALIASES` must not mix in unrelated changes.
 - **Reviewing before nomination:** Any `kubernetes-sigs` member can review and `/lgtm` PRs opened by others before being added to `OWNERS_ALIASES`.
 
 ### Reviewer exceptions
@@ -49,9 +50,9 @@ A `kubernetes-sigs` member who has not yet met the upstream `Reviewer` in-repo c
 
 1. The `OWNERS_ALIASES` PR explains the exception and links concrete substitute evidence, such as sustained review history in related Kubernetes or inference repositories alongside merged PRs here. Staffing need alone is not sufficient.
 2. Two maintainers from different organizations support the nomination (the sponsoring maintainer and a second maintainer commenting on the PR).
-3. All other members of `inference-perf-maintainers` and `inference-perf-approvers` are CC'd, and the PR stays open under `/hold` for at least 7 calendar days with no objections before merging.
+3. All other members of `inference-perf-maintainers` and `inference-perf-approvers` are CC'd, and the PR stays open under `/hold` for at least 7 calendar days (extended when a maintainer is away on holiday or leave).
 
-Inactive reviewers may be removed from `OWNERS_ALIASES`, and inactive approvers moved to `emeritus_approvers`, following the [Kubernetes OWNERS guide](https://github.com/kubernetes/community/blob/main/contributors/guide/owners.md).
+If the hold window expires with no written objection in the PR thread, the nomination passes, and a maintainer other than the sponsoring maintainer may lift `/hold` and merge it. Off-thread feedback does not stop the clock. A written objection posted in the PR thread stops automatic expiry and moves the nomination to the next community or maintainer meeting, with the outcome recorded in the thread. A candidate's employer is not valid grounds for an objection.
 
 ## Mentorship
 
