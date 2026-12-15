@@ -334,20 +334,26 @@ def test_output_channels_absent_without_a_split() -> None:
     assert output_len_by_channel(None) is None
     hub = _streaming_hub()
     hub.observe_request(request)
-    assert _sample(hub, "inference_perf_output_len_total", stage="0", channel="text") is None
+    assert _sample(hub, "inference_perf_output_len_tokens_total", stage="0", channel="text") is None
     assert _sample(hub, "inference_perf_output_len_requests_total", stage="0", channel="tool") is None
 
 
 # One turn that answers in 4 text tokens after 26 reasoning tokens and a 15-token
-# tool call. Expects each channel's count in output_len and one request on each.
+# tool call. Expects each channel's count in output_len and one request on each, and
+# the exposition, HELP lines included, to name the token counter
+# inference_perf_output_len_tokens_total and never inference_perf_output_len_total.
 def test_output_channels_count_one_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     turn = _streamed(client_output_tokens=45)
     _route_splits(monkeypatch, (turn, {"text": 4, "reasoning": 26, "tool": 15}))
     hub = _streaming_hub()
     hub.observe_request(turn)
     for channel, tokens in (("text", 4.0), ("reasoning", 26.0), ("tool", 15.0)):
-        assert _sample(hub, "inference_perf_output_len_total", stage="0", channel=channel) == tokens
+        assert _sample(hub, "inference_perf_output_len_tokens_total", stage="0", channel=channel) == tokens
         assert _sample(hub, "inference_perf_output_len_requests_total", stage="0", channel=channel) == 1.0
+    body = generate_latest(hub.registry).decode()
+    assert "inference_perf_output_len_tokens_total{" in body
+    assert "rate(inference_perf_output_len_tokens_total)" in body
+    assert "inference_perf_output_len_total" not in body
 
 
 # Stage 0: the turn above, a 1-token text-only turn and a failed turn that had split 7/7/7.
@@ -370,16 +376,16 @@ def test_output_channels_sum_successes_and_count_only_used_channels(monkeypatch:
     for request in (full, text_only, failed, tool_only):
         hub.observe_request(request)
 
-    assert _sample(hub, "inference_perf_output_len_total", stage="0", channel="text") == 5.0
+    assert _sample(hub, "inference_perf_output_len_tokens_total", stage="0", channel="text") == 5.0
     assert _sample(hub, "inference_perf_output_len_requests_total", stage="0", channel="text") == 2.0
-    assert _sample(hub, "inference_perf_output_len_total", stage="0", channel="reasoning") == 26.0
+    assert _sample(hub, "inference_perf_output_len_tokens_total", stage="0", channel="reasoning") == 26.0
     assert _sample(hub, "inference_perf_output_len_requests_total", stage="0", channel="reasoning") == 1.0
-    assert _sample(hub, "inference_perf_output_len_total", stage="0", channel="tool") == 15.0
+    assert _sample(hub, "inference_perf_output_len_tokens_total", stage="0", channel="tool") == 15.0
     assert _sample(hub, "inference_perf_output_len_requests_total", stage="0", channel="tool") == 1.0
-    assert _sample(hub, "inference_perf_output_len_total", stage="1", channel="tool") == 9.0
+    assert _sample(hub, "inference_perf_output_len_tokens_total", stage="1", channel="tool") == 9.0
     assert _sample(hub, "inference_perf_output_len_requests_total", stage="1", channel="tool") == 1.0
     for channel in ("text", "reasoning"):
-        assert _sample(hub, "inference_perf_output_len_total", stage="1", channel=channel) == 0.0
+        assert _sample(hub, "inference_perf_output_len_tokens_total", stage="1", channel=channel) == 0.0
         assert _sample(hub, "inference_perf_output_len_requests_total", stage="1", channel=channel) == 0.0
 
 

@@ -274,7 +274,7 @@ CORE_SPECS: tuple[MetricSpec[Any], ...] = (
         on_request=_count_output_tokens,
     ),
     MetricSpec(
-        name="inference_perf_output_len",
+        name="inference_perf_output_len_tokens",
         documentation=(
             "Client-counted output tokens of successful requests by stage and channel (text, reasoning, tool), "
             "the counts behind output_len in the summary. Unlike inference_perf_output_tokens_total these are "
@@ -288,8 +288,8 @@ CORE_SPECS: tuple[MetricSpec[Any], ...] = (
         name="inference_perf_output_len_requests",
         documentation=(
             "Successful requests that produced output on the channel, by stage and channel. "
-            "rate(inference_perf_output_len_total) divided by rate() of this counter is the channel's mean "
-            "length over the requests that used it."
+            "rate(inference_perf_output_len_tokens_total) divided by rate() of this counter is the channel's "
+            "mean length over the requests that used it."
         ),
         metric_type=Counter,
         labelnames=("stage", "channel"),
