@@ -34,6 +34,25 @@ A PR that fixes a behavioral bug should include the bug's reproduction as a test
 - [Kubernetes Contributor Guide](https://k8s.dev/guide) - Main contributor documentation, or you can just jump directly to the [contributing page](https://k8s.dev/docs/guide/contributing/)
 - [Contributor Cheat Sheet](https://k8s.dev/cheatsheet) - Common resources for existing developers
 
+## Reviewer and Approver Roles
+
+This repository follows the [Kubernetes community membership](https://github.com/kubernetes/community/blob/main/community-membership.md) requirements for `Member`, `Reviewer`, and `Approver`.
+
+- **`Member`:** Managed through `kubernetes/org` and cannot be overridden here.
+- **`Approver`:** Follows the upstream requirements as written, including the 3-month `Reviewer` period and in-repo PR counts.
+- **Evidence:** PRs adding a `Reviewer` or `Approver` in `OWNERS_ALIASES` should link the supporting authored and reviewed PRs in the description.
+- **Reviewing before nomination:** Any `kubernetes-sigs` member can review and `/lgtm` PRs opened by others before being added to `OWNERS_ALIASES`.
+
+### Reviewer exceptions
+
+A `kubernetes-sigs` member who has not yet met the upstream `Reviewer` in-repo count or tenure requirements may still be added to `inference-perf-reviewers` when all of the following hold:
+
+1. The `OWNERS_ALIASES` PR explains the exception and links concrete substitute evidence, such as sustained review history in related Kubernetes or inference repositories alongside merged PRs here. Staffing need alone is not sufficient.
+2. Two maintainers from different organizations support the nomination (the sponsoring maintainer and a second maintainer commenting on the PR).
+3. All other members of `inference-perf-maintainers` and `inference-perf-approvers` are CC'd, and the PR stays open under `/hold` for at least 7 calendar days with no objections before merging.
+
+Inactive reviewers may be removed from `OWNERS_ALIASES`, and inactive approvers moved to `emeritus_approvers`, following the [Kubernetes OWNERS guide](https://github.com/kubernetes/community/blob/main/contributors/guide/owners.md).
+
 ## Mentorship
 
 - [Mentoring Initiatives](https://k8s.dev/community/mentoring) - We have a diverse set of mentorship programs available that are always looking for volunteers!
