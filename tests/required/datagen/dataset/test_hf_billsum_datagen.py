@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for BillsumConversationsDataGenerator loading, cycling, filtering, and emission."""
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -83,7 +84,7 @@ def test_init_rejects_non_json_file(tmp_path: Path) -> None:
         )
 
 
-# Passing a directory collects only .json files and forwards them to load_dataset.
+# Passing a directory collects only .json file paths and forwards them to load_dataset.
 def test_initialize_dataset_from_directory_filters_json_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     (tmp_path / "a.json").write_text("[]", encoding="utf-8")
     (tmp_path / "b.json").write_text("[]", encoding="utf-8")
@@ -102,9 +103,32 @@ def test_initialize_dataset_from_directory_filters_json_files(monkeypatch: pytes
         APIConfig(type=APIType.Completion), DataConfig(path=str(tmp_path)), _WhitespaceTokenizer()
     )
 
-    assert captured == {"kind": "json", "data_files": ["a.json", "b.json"], "streaming": True, "split": "train"}
+    assert captured == {
+        "kind": "json",
+        "data_files": [str(tmp_path / "a.json"), str(tmp_path / "b.json")],
+        "streaming": True,
+        "split": "train",
+    }
     assert gen.is_io_distribution_supported() is True
     assert gen.is_shared_prefix_supported() is False
+
+
+# A directory outside the working directory, holding one two-row rows.json, is read with the real load_dataset:
+# the first row primes the iterator, so the first request carries "second prompt".
+def test_initialize_dataset_reads_directory_outside_cwd(tmp_path: Path) -> None:
+    rows = [
+        {"conversations": [{"from": "human", "value": "first prompt"}, {"from": "gpt", "value": "one"}]},
+        {"conversations": [{"from": "human", "value": "second prompt"}, {"from": "gpt", "value": "two"}]},
+    ]
+    (tmp_path / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
+    gen = BillsumConversationsDataGenerator(
+        APIConfig(type=APIType.Completion), DataConfig(path=str(tmp_path)), _WhitespaceTokenizer()
+    )
+
+    item = next(gen.get_data())
+
+    assert isinstance(item, CompletionAPIData)
+    assert item.prompt == "second prompt"
 
 
 # Completion mode skips invalid/short/empty/malformed rows, emits valid requests, and wraps around on StopIteration.
