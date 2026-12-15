@@ -50,9 +50,9 @@ A `kubernetes-sigs` member who has not yet met the upstream `Reviewer` in-repo c
 
 1. The `OWNERS_ALIASES` PR explains the exception and links concrete substitute evidence, such as sustained review history in related Kubernetes or inference repositories alongside merged PRs here. Staffing need alone is not sufficient.
 2. Two maintainers from different organizations support the nomination (the sponsoring maintainer and a second maintainer commenting on the PR).
-3. All other members of `inference-perf-maintainers` and `inference-perf-approvers` are CC'd, and the PR stays open under `/hold` for at least 7 calendar days (extended when a maintainer is away on holiday or leave).
+3. All other members of `inference-perf-maintainers` and `inference-perf-approvers` are CC'd, and the PR stays open under `/hold` for at least 7 calendar days once both maintainers have commented, evidence is listed, CCs are posted, and `/hold` is applied (extended when a maintainer is away on holiday or leave).
 
-If the hold window expires with no written objection in the PR thread, the nomination passes, and a maintainer other than the sponsoring maintainer may lift `/hold` and merge it. Off-thread feedback does not stop the clock. A written objection posted in the PR thread stops automatic expiry and moves the nomination to the next community or maintainer meeting, with the outcome recorded in the thread. A candidate's employer is not valid grounds for an objection.
+If the hold window expires with no written objection in the PR thread from a member of `inference-perf-maintainers` or `inference-perf-approvers`, the nomination passes, and a maintainer other than the sponsoring maintainer may lift `/hold` and merge it. A `/lgtm` from a non-maintainer does not satisfy sponsorship or lift the hold. Off-thread feedback does not stop the clock. A written objection posted in the PR thread by a member of `inference-perf-maintainers` or `inference-perf-approvers` stops automatic expiry and moves the nomination to the next community or maintainer meeting, with the outcome recorded in the thread. A candidate's employer is not valid grounds for an objection.
 
 ## Mentorship
 
