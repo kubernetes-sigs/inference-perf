@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|vllm_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -44,6 +44,8 @@ api:
   clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
   return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
 ```  
+
+`type: responses` sends each request to `/v1/responses` with the whole conversation as `input` and `store: false`, so the server keeps no state between requests (stateless mode). Streamed text comes from `response.output_text.delta` events and reasoning from `response.reasoning_text.delta`; usage and the finish reason come from the terminal `response.completed` or `response.incomplete` event (`max_output_tokens` when the output budget ran out). It works with the `random`, `synthetic`, `shareGPT` and `mock` data generators, on the `vllm` server type. `response_format` is not supported for it.
 
 Tool parameter schemas (from trace replay or agentic datagen) are sent to the server unchanged by default. Some servers reject valid JSON Schema that they do not support. For example, vLLM with the xgrammar backend and llm-d-inference-sim reject `default`, `title`, numeric/array constraints, `anyOf`/`oneOf`, object-valued `additionalProperties` and `type: object` without `properties`. Set `clean_tool_schemas: true` to rewrite each schema into a subset these servers accept. This applies to `chat` (`tools[].function.parameters`) and `anthropic_messages` (`tools[].input_schema`). The rewrite changes the prompt the server tokenizes, so enable it only when the server rejects the recorded schemas. This also means the token count emitted from the server is different from the client-side tokenization.
 

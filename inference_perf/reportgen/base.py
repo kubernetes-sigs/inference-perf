@@ -695,13 +695,17 @@ def summarize_prometheus_metrics(metrics: ModelServerMetrics) -> ResponsesSummar
 def _chunk_content(data: Any) -> Optional[str]:
     """Content text from a parsed stream chunk.
 
-    Chat/completions choices, an Anthropic text delta, a bare text chunk or an Ollama line.
+    Chat/completions choices, a Responses text delta, an Anthropic text delta, a bare text chunk or an Ollama line.
     """
     if choices := data.get("choices"):
         delta = choices[0]
         text = delta.get("text") or delta.get("delta", {}).get("content")
         if text:
             return str(text)
+    elif data.get("type") == "response.output_text.delta":
+        # The Responses event's delta is the new text itself, not an object.
+        if isinstance(text := data.get("delta"), str) and text:
+            return text
     elif delta := data.get("delta"):
         if isinstance(delta, dict) and (text := delta.get("text")):
             return str(text)
@@ -726,11 +730,17 @@ def _extract_chunk_text(chunk_str: str) -> Optional[str]:
 
 
 def _extract_chunk_reasoning(data: dict[str, Any]) -> Optional[str]:
-    """Reasoning text from a parsed stream chunk: OpenAI-style delta fields, an Anthropic thinking event or an Ollama line."""
+    """Reasoning text from a parsed stream chunk.
+
+    OpenAI-style delta fields, a Responses reasoning delta, an Anthropic thinking event or an Ollama line.
+    """
     if choices := data.get("choices"):
         delta = choices[0].get("delta") or {}
         return reasoning_field(delta) if isinstance(delta, dict) else None
     event_type = data.get("type")
+    if event_type == "response.reasoning_text.delta":
+        reasoning = data.get("delta")
+        return reasoning if isinstance(reasoning, str) and reasoning else None
     if event_type == "content_block_delta":
         delta = data.get("delta") or {}
         if isinstance(delta, dict) and delta.get("type") == "thinking_delta" and (thinking := delta.get("thinking")):

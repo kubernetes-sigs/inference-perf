@@ -27,7 +27,7 @@ from unittest.mock import Mock
 import ijson
 import pytest
 
-from inference_perf.apis import AnthropicMessagesAPIData, ChatCompletionAPIData, CompletionAPIData
+from inference_perf.apis import AnthropicMessagesAPIData, ChatCompletionAPIData, CompletionAPIData, ResponsesAPIData
 from inference_perf.config import APIConfig, APIType, DataConfig, Distribution
 from inference_perf.datagen.dataset import hf_sharegpt_datagen as sharegpt
 
@@ -295,3 +295,33 @@ def test_deadline_covers_hub_download_and_read(
     finally:
         release.set()
         assert finished.wait(2)
+
+
+# api.type responses -> the chat conversations, filtered and ordered as for chat, as Responses requests.
+def test_responses_requests_keep_chat_filtering_and_order(tmp_path: Path) -> None:
+    rows = [
+        conversation("prime"),
+        {},
+        {"conversations": []},
+        {"conversations": None},
+        conversation("hello"),
+        conversation("bye"),
+    ]
+    path = tmp_path / "rows.json"
+    path.write_text(json.dumps(rows))
+    tokenizer = Mock()
+    tokenizer.get_tokenizer.return_value.encode.side_effect = lambda text: list(text)
+    tokenizer.count_tokens.side_effect = len
+    config = DataConfig(
+        path=str(path), input_distribution=Distribution(min=4, max=6), output_distribution=Distribution(min=4, max=6)
+    )
+    generator = sharegpt.HFShareGPTDataGenerator(APIConfig(type=APIType.Responses), config, tokenizer)
+    requests = list(itertools.islice(generator.get_data(), 4))
+
+    assert all(isinstance(request, ResponsesAPIData) for request in requests)
+    assert [request.messages[0].content for request in requests if isinstance(request, ResponsesAPIData)] == [
+        "hello",
+        "bye",
+        "prime",
+        "hello",
+    ]
