@@ -34,15 +34,38 @@ A PR that fixes a behavioral bug should include the bug's reproduction as a test
 - [Kubernetes Contributor Guide](https://k8s.dev/guide) - Main contributor documentation, or you can just jump directly to the [contributing page](https://k8s.dev/docs/guide/contributing/)
 - [Contributor Cheat Sheet](https://k8s.dev/cheatsheet) - Common resources for existing developers
 
-## Reviewer and Approver Roles
+## Contributor Ladder
 
-This repository follows the [Kubernetes community membership](https://github.com/kubernetes/community/blob/main/community-membership.md) requirements for `Member`, `Reviewer`, and `Approver`. Existing entries in `OWNERS_ALIASES` remain unchanged; the rules below apply only to new nominations.
+This repository follows the [Kubernetes community membership](https://github.com/kubernetes/community/blob/main/community-membership.md) ladder and the [Kubernetes OWNERS guide](https://github.com/kubernetes/community/blob/main/contributors/guide/owners.md) for generic role definitions, `/lgtm`, `/approve`, and two-phase review. Existing entries in `OWNERS_ALIASES` remain unchanged; the rules below apply only to new nominations.
 
-- **`Member`:** Managed through `kubernetes/org` and cannot be overridden here.
-- **`Approver`:** Follows the upstream requirements as written, including the 3-month `Reviewer` period and in-repo PR counts.
-- **Evidence:** PRs adding a `Reviewer` or `Approver` in `OWNERS_ALIASES` should link the supporting authored and reviewed PRs in the description.
-- **Nominations travel alone:** PRs touching root `OWNERS` or `OWNERS_ALIASES` must not mix in unrelated changes.
-- **Reviewing before nomination:** Any `kubernetes-sigs` member can review and `/lgtm` PRs opened by others before being added to `OWNERS_ALIASES`.
+### Repository roles
+
+See `OWNERS` and `OWNERS_ALIASES` for current handles and path rules, and `config/kubernetes-sigs/sig-scalability/teams.yaml` in `kubernetes/org` for GitHub repository access. A contributor may appear in more than one alias (for example, also in `inference-perf-reviewers` for auto-assignment), and `kubernetes/org` defines teams only for maintainers and admins.
+
+- **`Member`:** Managed through `kubernetes/org` and cannot be overridden here. Any `kubernetes-sigs` member can review and `/lgtm` PRs opened by others.
+- **`Reviewer` (`inference-perf-reviewers`):** Auto-assigned to PR reviews by Prow; starts the 3-month clock toward `Approver`.
+- **`Approver` (`inference-perf-approvers`):** Grants `/approve` on allowlisted code and docs paths in root `OWNERS`. Follows the upstream requirements as written (including the 3-month `Reviewer` period and in-repo PR counts), with no exception path.
+- **`Maintainer` (`inference-perf-maintainers`):** Maps to Kubernetes Subproject Owner. Grants `/approve` on all paths (including releases, `OWNERS`, `OWNERS_ALIASES`, security contacts, CI and repository settings, and root config), plus GitHub `write` access via `kubernetes/org` (alongside `inference-perf-admins` for `admin` access). Adding a `Maintainer` requires both an `OWNERS_ALIASES` PR and a `kubernetes/org` PR for `write` access.
+- **`wg-serving-leads`:** Escalation and fallback approvers on root `OWNERS`, not routine sponsors.
+
+### Nomination process
+
+- **Privilege files and isolation:** Root `OWNERS` and `OWNERS_ALIASES` are privilege grants (subdirectory `OWNERS` files, if added, scope reviews and approvals within a directory). PRs touching root `OWNERS` or `OWNERS_ALIASES` must not mix in unrelated changes.
+- **Opening a nomination:** Candidates must already be `kubernetes-sigs` org members (Prow's `verify-owners` blocks non-members mechanically). Self-nomination is allowed at all three rungs because maintainer sponsorship is the gate. Open a PR against `OWNERS_ALIASES`, link supporting authored and reviewed PRs in the description, and add `/hold`.
+- **Sponsors and windows:** Routine sponsors must be members of `inference-perf-maintainers`. Windows extend when a maintainer is away on holiday or leave.
+  - `Reviewer` (standard): 1 sponsor, 7 calendar days (upstream counts).
+  - `Reviewer` (exception): 2 sponsors from different organizations, 7 calendar days (see [Reviewer exceptions](#reviewer-exceptions)).
+  - `Approver`: 2 sponsors, 14 calendar days (upstream counts). Same-employer sponsors are allowed because the strict upstream 3-month, 10-review, 30-PR bar and 14-day hold still apply, and upstream `Approver` has no employer rule.
+  - `Maintainer`: 2 sponsors from different employers, 21 calendar days. Uses a qualitative bar (demonstrated responsibility and technical judgment, no numeric PR count).
+- **Two clocks and mandatory `/hold`:** Every nomination PR carries `/hold`, because `kubernetes-sigs` enables auto-approval on approver-opened PRs and a drive-by `/lgtm` could otherwise merge it early. A `/lgtm` from a non-maintainer does not satisfy sponsorship or lift the hold.
+  - **Sponsor clock:** Starts when a self-nomination PR opens. If the required sponsors have not commented within the rung's window, the PR expires without prejudice and is added to the next community or maintainer meeting agenda.
+  - **Hold clock:** Starts only once all required sponsors have commented, evidence is listed in the PR description, the eligible objectors below are CC'd, and `/hold` is applied.
+- **Silence, objections, and resolution:**
+  - Eligible blocking objectors are `inference-perf-maintainers` and `inference-perf-approvers` on `Reviewer` PRs, and `inference-perf-maintainers` on `Approver` and `Maintainer` PRs.
+  - If the hold clock expires with no written objection in the PR thread from an eligible objector, the nomination passes. A maintainer other than the sponsor who opened or initiated the nomination may lift `/hold` and merge it (or raise it at the next meeting if still unmerged).
+  - Off-thread feedback does not stop the clock. On standard (at-or-above-bar) nominations, a written objection must name an undemonstrated responsibility with a pointer, or a documented incident.
+  - Affiliation may constrain process and the distribution of authority, never an individual's eligibility. A candidate's employer is not valid grounds for an objection.
+  - A written objection posted in the PR thread by an eligible objector stops automatic expiry and moves the nomination to the next community or maintainer meeting, with the outcome recorded in the thread. Unresolved objections are decided there by a majority of `inference-perf-maintainers` (subject to the vendor-neutrality rule below when triggered).
 
 ### Reviewer exceptions
 
@@ -50,9 +73,13 @@ A `kubernetes-sigs` member who has not yet met the upstream `Reviewer` in-repo c
 
 1. The `OWNERS_ALIASES` PR explains the exception and links concrete substitute evidence, such as sustained review history in related Kubernetes or inference repositories alongside merged PRs here. Staffing need alone is not sufficient.
 2. Two maintainers from different organizations support the nomination (the sponsoring maintainer and a second maintainer commenting on the PR).
-3. All other members of `inference-perf-maintainers` and `inference-perf-approvers` are CC'd, and the PR stays open under `/hold` for at least 7 calendar days once both maintainers have commented, evidence is listed, CCs are posted, and `/hold` is applied (extended when a maintainer is away on holiday or leave).
+3. The PR follows the hold-clock, CC, silence, and objection rules above for a `Reviewer` nomination.
 
-If the hold window expires with no written objection in the PR thread from a member of `inference-perf-maintainers` or `inference-perf-approvers`, the nomination passes, and a maintainer other than the sponsoring maintainer may lift `/hold` and merge it. A `/lgtm` from a non-maintainer does not satisfy sponsorship or lift the hold. Off-thread feedback does not stop the clock. A written objection posted in the PR thread by a member of `inference-perf-maintainers` or `inference-perf-approvers` stops automatic expiry and moves the nomination to the next community or maintainer meeting, with the outcome recorded in the thread. A candidate's employer is not valid grounds for an objection.
+### Vendor neutrality
+
+- `Maintainer` nominations require two sponsors from different employers.
+- If one employer holds more than half of `inference-perf-maintainers` seats, any contested decision (one that draws a written objection from an eligible objector) requires support from maintainers at two or more employers to pass.
+- The project does not impose a hard per-employer seat cap; adopting one would require explicit deferral, job-change, acquisition, and shared-employer rules.
 
 ## Mentorship
 
