@@ -286,7 +286,8 @@ evaluation timestamps in seconds, and Prometheus sample strings, unrounded. Use
 `raw_time_series_interval` to set the range-query step in seconds; it defaults to the
 configured scrape interval. Prometheus applies its usual lookback and point limits, so
 raise the step for a long run if the server rejects the query. Queries are sent with
-HTTP POST, which keeps the combined selector within server and proxy URL limits.
+HTTP POST to avoid server and proxy URL limits. Both sources use the same query
+window, which extends beyond the load window to capture the final scrape.
 
 To also write `runner_prometheus_time_series.json`, start the runner's
 `observability.metrics` endpoint, have Prometheus scrape it, and identify this runner's
@@ -315,7 +316,7 @@ Prometheus' own error text, so a rejected query is never reported as a measured 
 `raw_time_series_interval` and `runtime_metric_filters` are only read when
 `raw_time_series` is on. They stay accepted otherwise, so a config file can keep them
 while a CLI flag such as `--report.prometheus.raw_time_series false` turns the export
-off for one run.
+off for one run. The configuration logs a warning that the settings have no effect.
 
 Each BR v0.2 stage partial includes the server series that map to a
 `results.observability.components[].time_series` field and have samples inside that

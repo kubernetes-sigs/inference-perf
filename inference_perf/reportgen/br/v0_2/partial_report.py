@@ -114,6 +114,10 @@ def build_partial_report(
     ``server_metrics`` maps a component label to the stage's Prometheus
     summary and fills ``results.observability.components``.
 
+    ``server_time_series`` and ``server_raw_paths`` extend that component with
+    the stage's Prometheus samples and the relative path of the raw artifact.
+    A label in any of the three mappings gets a component.
+
     ``dropped_requests`` is the stage's exact count of requests never
     dispatched and fills ``results.observability.drop_rate``.
 
@@ -143,6 +147,37 @@ def build_partial_report(
         "run": run.model_dump(mode="json", by_alias=True, exclude_none=True),
         **scenario,
         "results": results.model_dump(mode="json", by_alias=True, exclude_none=True),
+    }
+
+
+def without_inline_time_series(partial: dict[str, object]) -> dict[str, object]:
+    """Drop component ``time_series`` fields for stdout without changing the saved report.
+
+    Return the original object when there is nothing to drop.
+    """
+    results = partial.get("results")
+    if not isinstance(results, dict):
+        return partial
+    observability = results.get("observability")
+    if not isinstance(observability, dict):
+        return partial
+    components = observability.get("components")
+    if not isinstance(components, list) or not any(isinstance(c, dict) and "time_series" in c for c in components):
+        return partial
+    return {
+        **partial,
+        "results": {
+            **results,
+            "observability": {
+                **observability,
+                "components": [
+                    {key: value for key, value in component.items() if key != "time_series"}
+                    if isinstance(component, dict)
+                    else component
+                    for component in components
+                ],
+            },
+        },
     }
 
 

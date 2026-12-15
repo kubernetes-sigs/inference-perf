@@ -33,6 +33,7 @@ from inference_perf.client.modelserver.metrics import BaseMetrics, GaugeMetric
 from inference_perf.client.server_metrics.base import PerfRuntimeParameters
 from inference_perf.client.server_metrics.prometheus_client.base import PrometheusMetricsClient
 from inference_perf.config import PrometheusClientConfig
+from inference_perf.reportgen.br.v0_2.schema import BenchmarkReportV021
 
 
 logger = logging.getLogger(__name__)
@@ -92,7 +93,9 @@ def test_prometheus_range_collection(prometheus_server) -> None:
                 {},
             )
             server_series = client.collect_server_time_series(runtime, 0.1)
-            runner_series = client.collect_runner_time_series(runtime, 0.1, ['job="llm-d-inference-sim"'])
+            runner_series = client.collect_runner_time_series(
+                runtime, 0.1, ['job="llm-d-inference-sim"'], ["inference_perf_stage_requests_finished"]
+            )
         finally:
             server.shutdown()
             worker.join()
@@ -106,6 +109,73 @@ def test_prometheus_range_collection(prometheus_server) -> None:
     assert [(s.metric["__name__"], s.values[-1][1]) for s in runner_series] == [
         ("inference_perf_stage_requests_finished", "3")
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+@pytest.mark.skipif(not is_prometheus_available(), reason="local environment missing prometheus")
+async def test_prometheus_time_series_export(prometheus_server, tmp_path: pathlib.Path) -> None:
+    """`raw_time_series` exports both targets' series and a BR v0.2 partial that uses them.
+
+    The runner's own endpoint is scraped as `job="inference-perf"` by the
+    fixture, which is what `runtime_metric_filters` selects.
+    """
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+
+    async with LLMDInferenceSimRunner(TEST_MODEL_NAME, port=prometheus_server.sim_port) as sim:
+        result = await run_benchmark_minimal(
+            {
+                "data": {"type": "mock"},
+                "load": {"type": "constant", "stages": [{"rate": 5, "duration": 15}], "num_workers": 1},
+                "api": {"type": "chat", "streaming": True},
+                "server": {
+                    "type": "vllm",
+                    "model_name": TEST_MODEL_NAME,
+                    "base_url": f"http://{sim.host}:{sim.port}",
+                    "ignore_eos": True,
+                },
+                "observability": {"metrics": {"port": prometheus_server.runner_port, "linger_seconds": 0}},
+                "tokenizer": {"pretrained_model_name_or_path": str(model_path)},
+                "metrics": {"type": "prometheus", "prometheus": {"url": prometheus_server.url, "scrape_interval": 5}},
+                "report": {
+                    "request_lifecycle": {"summary": True},
+                    "prometheus": {
+                        "summary": False,
+                        "per_stage": True,
+                        "raw_time_series": True,
+                        "raw_time_series_interval": 5,
+                        "runtime_metric_filters": ['job="inference-perf"'],
+                    },
+                },
+            },
+            work_dir=tmp_path,
+        )
+
+    assert result.success, f"Benchmark failed: {result.stdout}"
+    assert result.reports, "No reports produced"
+
+    server_series = result.reports["server_prometheus_time_series.json"]
+    assert server_series, "The server artifact is empty"
+    assert {s["metric"]["job"] for s in server_series} == {"llm-d-inference-sim"}
+    assert any(s["values"] for s in server_series), "No server sample was collected"
+
+    runner_series = result.reports["runner_prometheus_time_series.json"]
+    assert runner_series, "The runner artifact is empty"
+    assert {s["metric"]["job"] for s in runner_series} == {"inference-perf"}
+    assert any(s["values"] for s in runner_series), "No runner sample was collected"
+
+    partial = result.reports["inference-perf.partial.stage_0.yaml"]
+    [component] = partial["results"]["observability"]["components"]
+    assert component["component_label"] == "vllm"
+    assert component["raw_data_path"] == "server_prometheus_time_series.json"
+    # The simulator exports these as gauges, so a single replica resolves each to one stream.
+    assert component["time_series"]["num_requests_running"]["series"]
+    BenchmarkReportV021.model_validate(partial)
+    logged_partial = result.stdout.split("=== START_PARTIAL_BR_V0_2_STAGE_0 ===", 1)[1].split(
+        "=== END_PARTIAL_BR_V0_2_STAGE_0 ===", 1
+    )[0]
+    assert "raw_data_path: server_prometheus_time_series.json" in logged_partial
+    assert "time_series:" not in logged_partial
 
 
 @pytest.mark.asyncio

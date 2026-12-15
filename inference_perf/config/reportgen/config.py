@@ -11,10 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 from typing import Annotated, Dict, List, Optional
 
 from inference_perf.config.common import StrictBaseModel
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, model_validator
+
+logger = logging.getLogger(__name__)
 
 
 class PerRequestFieldsConfig(StrictBaseModel):
@@ -67,6 +70,21 @@ class PrometheusMetricsReportConfig(StrictBaseModel):
         min_length=1,
         description="PromQL label matchers identifying the runner's scrape target. Omit to export only model-server series.",
     )
+
+    @model_validator(mode="after")
+    def _warn_when_time_series_options_are_ignored(self) -> "PrometheusMetricsReportConfig":
+        """Say so when the two sub-options cannot take effect, instead of dropping them silently.
+
+        They stay valid while ``raw_time_series`` is off so a config file can
+        carry them and a CLI flag such as ``--report.prometheus.raw_time_series
+        false`` can turn the export off for one run.
+        """
+        if not self.raw_time_series and (self.raw_time_series_interval is not None or self.runtime_metric_filters is not None):
+            logger.warning(
+                "report.prometheus.raw_time_series is off, so raw_time_series_interval and runtime_metric_filters "
+                "have no effect; set report.prometheus.raw_time_series to true to use them"
+            )
+        return self
 
 
 class SessionLifecycleReportConfig(StrictBaseModel):

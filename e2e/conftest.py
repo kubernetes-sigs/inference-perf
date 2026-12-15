@@ -29,34 +29,39 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PrometheusEnv:
-    """Handle to an ephemeral Prometheus and the target it is scraping.
+    """Handle to an ephemeral Prometheus and the targets it is scraping.
 
     ``url`` is the Prometheus HTTP base URL. ``sim_port`` is a free port that
-    Prometheus is preconfigured to scrape; the test must bind its simulator (or
-    mock metrics server) to this port so the exposed metrics get collected.
+    Prometheus is preconfigured to scrape as ``job="llm-d-inference-sim"``; the
+    test must bind its simulator (or mock metrics server) to this port so the
+    exposed metrics get collected. ``runner_port`` is the same for a runner's
+    own exposition endpoint, scraped as ``job="inference-perf"``; a test that
+    does not bind it simply leaves that target down.
     """
 
     url: str
     sim_port: int
+    runner_port: int
 
 
 @pytest.fixture
 def prometheus_server():
     """Starts a lightweight ephemeral Prometheus instance.
 
-    Function-scoped with dynamically allocated ports (both Prometheus' own web
-    port and the single scrape target) so multiple copies can run concurrently
-    under pytest-xdist without clashing. The test binds its sim/mock server to
+    Function-scoped with dynamically allocated ports (Prometheus' own web port
+    and the two scrape targets) so multiple copies can run concurrently under
+    pytest-xdist without clashing. The test binds its sim/mock server to
     ``PrometheusEnv.sim_port``.
     """
     web_port = get_free_port()
     sim_port = get_free_port()
+    runner_port = get_free_port()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         config_path = tmp_path / "prometheus.yml"
 
-        # Write minimal config pointing to this test's simulator target.
+        # Write minimal config pointing to this test's simulator and runner targets.
         config_path.write_text(
             f"""
 global:
@@ -65,6 +70,9 @@ scrape_configs:
   - job_name: 'llm-d-inference-sim'
     static_configs:
       - targets: ['127.0.0.1:{sim_port}']
+  - job_name: 'inference-perf'
+    static_configs:
+      - targets: ['127.0.0.1:{runner_port}']
 """,
             encoding="utf-8",
         )
@@ -104,7 +112,7 @@ scrape_configs:
             stdout, _ = proc.communicate()
             raise Exception(f"Prometheus failed to become ready. Output:\n{stdout.decode()}")
 
-        yield PrometheusEnv(url=f"http://127.0.0.1:{web_port}", sim_port=sim_port)
+        yield PrometheusEnv(url=f"http://127.0.0.1:{web_port}", sim_port=sim_port, runner_port=runner_port)
 
         # Teardown
         proc.terminate()

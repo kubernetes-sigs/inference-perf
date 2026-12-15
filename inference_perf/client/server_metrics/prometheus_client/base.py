@@ -15,7 +15,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Literal, Optional
+from typing import Any, Iterable, Literal, Optional
 import requests
 from pydantic import BaseModel, Field, FiniteFloat, ValidationError
 from inference_perf.client.modelserver.metrics import BaseMetrics
@@ -29,16 +29,20 @@ _PROMQL_METRIC_SELECTOR = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]*(?=\{)")
 logger = logging.getLogger(__name__)
 
 
+def _prometheus_error_text(response: requests.Response) -> str:
+    """Prometheus' own error message for a failed query, for an actionable log line."""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text[:500] or "(empty body)"
+    if isinstance(body, dict) and body.get("error"):
+        return str(body["error"])[:500]
+    return str(body)[:500]
+
+
 class PrometheusRangeSeries(BaseModel):
     metric: dict[str, str]
     values: list[tuple[FiniteFloat, str]] = Field(default_factory=list)
-    histograms: list[tuple[FiniteFloat, "_NativeHistogram"]] = Field(default_factory=list)
-
-
-class _NativeHistogram(BaseModel):
-    count: str
-    sum: str
-    buckets: list[tuple[int, str, str, str]] = Field(default_factory=list)
 
 
 class _RangeMatrix(BaseModel):
@@ -266,7 +270,13 @@ class PrometheusMetricsClient(ServerMetricsClient):
     def execute_range_query(
         self, query: str, *, start: float, end: float, step: float
     ) -> Optional[list[PrometheusRangeSeries]]:
-        """Read all matching labeled series, without rounding values or discarding histograms."""
+        """Read all matching labeled series over [start, end] at ``step``, values unrounded.
+
+        Sent as an HTTP POST: a selector covering a whole metric set can exceed
+        common proxy URL limits (414).
+        Classic histograms are returned as their ``_bucket``/``_count``/``_sum``
+        series; native histograms are outside the scope of this export.
+        """
         if not math.isfinite(start) or not math.isfinite(end) or end < start:
             raise ValueError("Prometheus range query requires finite, ordered timestamps")
         if not math.isfinite(step) or step <= 0:
@@ -274,12 +284,22 @@ class PrometheusMetricsClient(ServerMetricsClient):
 
         params: dict[str, str | float] = {"query": query, "start": start, "end": end, "step": step}
         try:
-            response = requests.get(
-                self.range_query_url, headers=self.get_headers(), params=params, verify=self.verify_ssl, timeout=30
+            response = requests.post(
+                self.range_query_url, headers=self.get_headers(), data=params, verify=self.verify_ssl, timeout=30
             )
-            response.raise_for_status()
         except Exception as exc:
-            logger.error("Prometheus range query failed (%s)", type(exc).__name__)
+            logger.error("Prometheus range query failed: %s: %s", type(exc).__name__, exc)
+            return None
+        if not response.ok:
+            # The status separates a rejected size or step (400/422) from auth
+            # (401/403) and a URL that is still too long (414); Prometheus' own
+            # text says which. A larger step is what fixes the first case.
+            logger.error(
+                "Prometheus range query failed: HTTP %d %s: %s",
+                response.status_code,
+                response.reason,
+                _prometheus_error_text(response),
+            )
             return None
         try:
             result = _RangeResponse.model_validate_json(response.content, strict=True)
@@ -300,13 +320,15 @@ class PrometheusMetricsClient(ServerMetricsClient):
         return self._collect_time_series(runtime, step, names, metadata.filters)
 
     def collect_runner_time_series(
-        self, runtime: PerfRuntimeParameters, step: float, filters: list[str]
+        self, runtime: PerfRuntimeParameters, step: float, filters: list[str], metric_names: Iterable[str]
     ) -> Optional[list[PrometheusRangeSeries]]:
-        from inference_perf.observability.metrics.registry import exposition_sample_names
-        from inference_perf.observability.metrics.sets import ALL_SPECS
+        """Collect the runner's own series over the run.
 
-        names = {name for spec in ALL_SPECS for name in exposition_sample_names(spec)}
-        return self._collect_time_series(runtime, step, names, ",".join(filters))
+        ``metric_names`` are supplied by the caller: the runner's metric
+        declarations live in ``observability``, which imports this client's
+        callers, so naming them here would close an import cycle.
+        """
+        return self._collect_time_series(runtime, step, set(metric_names), ",".join(filters))
 
     def _collect_time_series(
         self, runtime: PerfRuntimeParameters, step: float, names: set[str], filters: str
@@ -314,7 +336,10 @@ class PrometheusMetricsClient(ServerMetricsClient):
         # GMP rejects regex label matchers on __name__. The exact names are disjoint,
         # so the union keeps every replica even when all their other labels match.
         query = " or on(__name__) ".join(f"{name}{{{filters}}}" for name in sorted(names))
-        return self.execute_range_query(query, start=runtime.start_time, end=runtime.start_time + runtime.duration, step=step)
+        # The run's last scrape lands after its load window, and wait() sleeps for
+        # it: include it, or a run shorter than one step evaluates only at the start.
+        end = runtime.start_time + runtime.duration + self.scrape_interval + PROMETHEUS_SCRAPE_BUFFER_SEC
+        return self.execute_range_query(query, start=runtime.start_time, end=end, step=step)
 
     def get_headers(self) -> dict[str, Any]:
         headers: dict[str, Any] = dict(self.extra_headers)

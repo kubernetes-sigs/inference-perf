@@ -14,22 +14,30 @@
 """Tests for run-wide Prometheus time-series collection and artifact generation."""
 
 import json
+import logging
 from unittest.mock import Mock, patch
 
 import pytest
 import requests
 from pydantic import SecretStr, ValidationError
 
+from inference_perf.apis import InferenceInfo, RequestLifecycleMetric
 from inference_perf.client.modelserver.metrics import BaseMetrics, CounterMetric, GaugeMetric
-from inference_perf.client.server_metrics.base import PerfRuntimeParameters
+from inference_perf.client.server_metrics.base import (
+    PerfRuntimeParameters,
+    StageRuntimeInfo,
+    StageStatus,
+)
 from inference_perf.client.server_metrics.prometheus_client.base import PrometheusMetricsClient, PrometheusRangeSeries
 from inference_perf.config import Config, PrometheusClientConfig
+from inference_perf.config.client.filestorage.config import GoogleCloudStorageConfig
 from inference_perf.config.reportgen.config import PrometheusMetricsReportConfig, ReportConfig
 from inference_perf.metrics import RequestMetricCollector
+from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import ReportGenerator
 from inference_perf.reportgen.br.v0_2.adapter import build_resource_time_series, build_results
 
-HTTP_GET = "inference_perf.client.server_metrics.prometheus_client.base.requests.get"
+HTTP_POST = "inference_perf.client.server_metrics.prometheus_client.base.requests.post"
 
 
 # Creates an authenticated client with a URL prefix.
@@ -57,23 +65,19 @@ def _runtime() -> PerfRuntimeParameters:
     )
 
 
-# The authenticated range query keeps timestamps, replica labels, zero, full precision and native histogram buckets.
+# The POSTed range query keeps timestamps, replica labels, zero and full precision.
 def test_collect_server_series_preserves_raw_samples() -> None:
     first = {"metric": {"__name__": "server:queue", "pod": "a"}, "values": [[100.25, "0"], [101.25, "0.123456789"]]}
     second = {"metric": {"__name__": "server:queue", "pod": "b"}, "values": [[101.25, "NaN"]]}
-    third = {
-        "metric": {"__name__": "server:latency"},
-        "histograms": [[101.25, {"count": "1", "sum": "0.5", "buckets": [[0, "0", "1", "1"]]}]],
-    }
-    response = _response(first, second, third)
-    with patch(HTTP_GET, return_value=response) as get:
+    response = _response(first, second)
+    with patch(HTTP_POST, return_value=response) as post:
         result = _client().collect_server_time_series(_runtime(), step=1)
     assert result is not None
-    assert [s.model_dump(mode="json", exclude_unset=True) for s in result] == [first, second, third]
-    get.assert_called_once_with(
+    assert [s.model_dump(mode="json", exclude_unset=True) for s in result] == [first, second]
+    post.assert_called_once_with(
         "https://example.test/prometheus/api/v1/query_range",
         headers={"Authorization": "Bearer token"},
-        params={
+        data={
             "query": " or on(__name__) ".join(
                 f'{name}{{job="engine"}}'
                 for name in (
@@ -86,51 +90,95 @@ def test_collect_server_series_preserves_raw_samples() -> None:
                 )
             ),
             "start": 100.25,
-            "end": 105.5,
+            # The run's window plus the scrape that wait() slept for (default interval 15s + 2s buffer).
+            "end": 122.5,
             "step": 1,
         },
         verify=False,
         timeout=30,
     )
-    response.raise_for_status.assert_called_once_with()
 
 
-# A valid empty matrix is not a failed request; a runner selector is applied to every declared metric.
+# A valid empty matrix is not a failed request; the runner selector applies to the caller's names only.
 def test_runner_uses_only_its_target_labels() -> None:
-    with patch(HTTP_GET, return_value=_response()) as get:
-        assert _client().collect_runner_time_series(_runtime(), 2, ['job="runner"', 'instance="a:9464"']) == []
-    selectors = get.call_args.kwargs["params"]["query"].split(" or on(__name__) ")
-    assert 'inference_perf_stage_requests_finished{job="runner",instance="a:9464"}' in selectors
-    assert all(selector.endswith('{job="runner",instance="a:9464"}') for selector in selectors)
+    names = ["inference_perf_stage_requests_finished", "inference_perf_request_latency_seconds_bucket"]
+    with patch(HTTP_POST, return_value=_response()) as post:
+        result = _client().collect_runner_time_series(_runtime(), 2, ['job="runner"', 'instance="a:9464"'], names)
+    assert result == []
+    selectors = post.call_args.kwargs["data"]["query"].split(" or on(__name__) ")
+    assert selectors == [f'{name}{{job="runner",instance="a:9464"}}' for name in sorted(names)]
 
 
 # No declared server metrics means no request; do not run an unscoped selector on shared Prometheus.
 def test_empty_metadata_does_not_query() -> None:
     runtime = PerfRuntimeParameters(100, 5, BaseMetrics(), {})
-    with patch(HTTP_GET) as get:
+    with patch(HTTP_POST) as post:
         assert _client().collect_server_time_series(runtime, 1) == []
-    get.assert_not_called()
+    post.assert_not_called()
 
 
-# A failed HTTP request, API error, invalid body or an instant vector is not an empty matrix.
+# A non-matrix body or an instant vector is not an empty matrix.
 @pytest.mark.parametrize(
-    "response",
+    "body",
     [
         b"not json",
         b'{"status":"error","error":"bad query"}',
         b'{"status":"success","data":{"resultType":"vector","result":[]}}',
         b'{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[100,0]]}]}}',
-        requests.HTTPError("403"),
     ],
 )
-def test_failed_range_query_is_missing(response: bytes | requests.HTTPError) -> None:
-    mock = Mock()
-    if isinstance(response, requests.HTTPError):
-        mock.raise_for_status.side_effect = response
-    else:
-        mock.content = response
-    with patch(HTTP_GET, return_value=mock):
+def test_failed_range_query_is_missing(body: bytes) -> None:
+    mock = Mock(content=body)
+    with patch(HTTP_POST, return_value=mock):
         assert _client().execute_range_query("up", start=100, end=102, step=1) is None
+
+
+# An HTTP failure is reported, not returned as an empty matrix.
+def test_http_failure_is_missing() -> None:
+    mock = Mock(ok=False, status_code=503, reason="Service Unavailable")
+    mock.json.return_value = {"status": "error", "error": "query timed out"}
+    with patch(HTTP_POST, return_value=mock):
+        assert _client().execute_range_query("up", start=100, end=102, step=1) is None
+
+
+# A rejected query logs the HTTP status and Prometheus' own error text so the cause is actionable.
+def test_range_query_logs_status_and_error_text(caplog: pytest.LogCaptureFixture) -> None:
+    mock = Mock(ok=False, status_code=422, reason="Unprocessable Entity")
+    mock.json.return_value = {
+        "status": "error",
+        "errorType": "execution",
+        "error": "exceeded maximum resolution of 11,000 points per timeseries",
+    }
+    with caplog.at_level(logging.ERROR), patch(HTTP_POST, return_value=mock):
+        assert _client().execute_range_query("up", start=100, end=200, step=0.01) is None
+    assert "HTTP 422" in caplog.text
+    assert "exceeded maximum resolution of 11,000 points per timeseries" in caplog.text
+
+
+# A connection error is logged and treated as missing, not raised into the run.
+def test_connection_failure_is_missing(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.ERROR), patch(HTTP_POST, side_effect=requests.ConnectionError("refused")):
+        assert _client().execute_range_query("up", start=100, end=102, step=1) is None
+    assert "ConnectionError" in caplog.text and "refused" in caplog.text
+
+
+# Bounds and step are validated before any HTTP request: unordered, non-finite or non-positive inputs raise.
+@pytest.mark.parametrize(
+    ("start", "end", "step"),
+    [
+        (float("nan"), 102, 1),
+        (100, float("inf"), 1),
+        (102, 100, 1),
+        (100, 102, float("nan")),
+        (100, 102, float("inf")),
+        (100, 102, 0),
+        (100, 102, -1),
+    ],
+)
+def test_range_query_rejects_invalid_bounds(start: float, end: float, step: float) -> None:
+    with patch(HTTP_POST) as post, pytest.raises(ValueError, match="range query"):
+        _client().execute_range_query("up", start=start, end=end, step=step)
+    post.assert_not_called()
 
 
 # Negative and non-finite steps are rejected before a benchmark can use them.
@@ -147,7 +195,33 @@ def test_runner_matchers_cannot_be_empty(filters: list[str]) -> None:
         PrometheusMetricsReportConfig(runtime_metric_filters=filters)
 
 
-# A stage partial contains only its own samples and links to the complete raw artifact.
+# Either optional setting stays valid with export off, but logs a warning.
+@pytest.mark.parametrize(("interval", "filters"), [(15, None), (None, ['job="runner"'])])
+def test_time_series_options_warn_when_export_is_off(
+    caplog: pytest.LogCaptureFixture, interval: float | None, filters: list[str] | None
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        config = PrometheusMetricsReportConfig(
+            raw_time_series=False, raw_time_series_interval=interval, runtime_metric_filters=filters
+        )
+    assert config.raw_time_series is False
+    assert "raw_time_series is off" in caplog.text
+
+
+# With the export on there is nothing to warn about.
+def test_time_series_options_do_not_warn_when_export_is_on(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        PrometheusMetricsReportConfig(raw_time_series=True, raw_time_series_interval=15, runtime_metric_filters=['job="r"'])
+    assert "raw_time_series is off" not in caplog.text
+
+
+# Default settings leave the runner target unset and do not emit an ignored-setting warning.
+def test_default_report_has_no_runner_filters(caplog: pytest.LogCaptureFixture) -> None:
+    assert PrometheusMetricsReportConfig().runtime_metric_filters is None
+    assert "raw_time_series is off" not in caplog.text
+
+
+# A stage partial contains only its own finite samples and links to the complete raw artifact.
 def test_br_resource_series_is_sliced_to_stage() -> None:
     series = [
         PrometheusRangeSeries(
@@ -168,12 +242,55 @@ def test_br_resource_series_is_sliced_to_stage() -> None:
     assert component.time_series == data
 
 
-# Two replicas for the same field cannot be represented as one BR stream; retain their separate raw streams instead.
+# Two replicas at once cannot be represented as one BR stream; retain their separate raw streams instead.
 def test_br_does_not_merge_replicas() -> None:
     series = [
         PrometheusRangeSeries(metric={"__name__": "server:queue", "pod": pod}, values=[(101, "0")]) for pod in ("a", "b")
     ]
     assert build_resource_time_series(series, _runtime().model_server_metrics, 101, 102) is None
+
+
+# Uniqueness is judged inside the stage: a pod replaced between stages leaves one stream per stage, not none.
+def test_br_streams_replaced_between_stages_still_map() -> None:
+    series = [
+        PrometheusRangeSeries(metric={"__name__": "server_queue", "pod": "old"}, values=[(100, "4")]),
+        PrometheusRangeSeries(metric={"__name__": "server_queue", "pod": "new"}, values=[(102, "6")]),
+    ]
+    before = build_resource_time_series(series, _runtime().model_server_metrics, 99, 101)
+    after = build_resource_time_series(series, _runtime().model_server_metrics, 101, 103)
+    assert before is not None and before.num_requests_waiting is not None
+    assert [point.value for point in before.num_requests_waiting.series] == [4.0]
+    assert after is not None and after.num_requests_waiting is not None
+    assert [point.value for point in after.num_requests_waiting.series] == [6.0]
+
+
+# An unrelated stream with a usable point should not fill a BR resource field.
+def test_br_field_without_matching_stream_is_omitted() -> None:
+    stream = PrometheusRangeSeries(metric={"__name__": "unrelated_metric"}, values=[(101, "4")])
+    assert build_resource_time_series([stream], _runtime().model_server_metrics, 101, 102) is None
+
+
+# A matching stream with only an out-of-window point and NaN is omitted.
+def test_br_field_without_usable_samples_is_omitted() -> None:
+    stream = PrometheusRangeSeries(metric={"__name__": "server_queue"}, values=[(100, "4"), (101, "NaN")])
+    assert build_resource_time_series([stream], _runtime().model_server_metrics, 101, 102) is None
+
+
+# Every observability field is enough on its own: aggregate alone, time_series alone, or raw_data_path alone.
+def test_br_component_is_built_from_any_single_observability_field() -> None:
+    series = [PrometheusRangeSeries(metric={"__name__": "server_queue"}, values=[(101, "2")])]
+    data = build_resource_time_series(series, _runtime().model_server_metrics, 101, 102)
+    assert data is not None
+
+    time_series_only = build_results([], server_time_series={"vllm": data})
+    assert time_series_only.observability is not None and time_series_only.observability.components is not None
+    assert time_series_only.observability.components[0].time_series == data
+    assert time_series_only.observability.components[0].raw_data_path is None
+
+    raw_path_only = build_results([], server_raw_paths={"vllm": "server_prometheus_time_series.json"})
+    assert raw_path_only.observability is not None and raw_path_only.observability.components is not None
+    assert raw_path_only.observability.components[0].raw_data_path == "server_prometheus_time_series.json"
+    assert raw_path_only.observability.components[0].time_series is None
 
 
 # A missing server query does not erase the runner artifact; the step can be overridden.
@@ -186,12 +303,54 @@ async def test_failed_server_query_keeps_runner_artifact() -> None:
     gen = ReportGenerator(_client(), Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": []}), Config())
     with (
         patch.object(PrometheusMetricsClient, "wait"),
-        patch(HTTP_GET, side_effect=[requests.Timeout(), _response()]) as get,
+        patch(HTTP_POST, side_effect=[requests.Timeout(), _response()]) as post,
     ):
         reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime())}
     assert "server_prometheus_time_series" not in reports
     assert reports["runner_prometheus_time_series"] == []
-    assert get.call_args.kwargs["params"]["step"] == 2
+    assert post.call_args.kwargs["data"]["step"] == 2
+
+
+# A failed runner HTTP request does not erase a successful server export.
+async def test_failed_runner_query_keeps_server_artifact() -> None:
+    report = ReportConfig(
+        prometheus=PrometheusMetricsReportConfig(summary=False, raw_time_series=True, runtime_metric_filters=['job="r"'])
+    )
+    sample = {"metric": {"__name__": "server_queue"}, "values": [[104, "1"]]}
+    gen = ReportGenerator(_client(), Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": []}), Config())
+    with (
+        patch.object(PrometheusMetricsClient, "wait"),
+        patch(HTTP_POST, side_effect=[_response(sample), requests.Timeout()]),
+    ):
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime())}
+    assert reports["server_prometheus_time_series"] == [sample]
+    assert "runner_prometheus_time_series" not in reports
+
+
+# An unexpected runner exception leaves neither artifact nor a dangling BR link.
+async def test_failed_runner_export_leaves_no_dangling_partial_link() -> None:
+    report = ReportConfig(
+        prometheus=PrometheusMetricsReportConfig(summary=False, raw_time_series=True, runtime_metric_filters=['job="r"'])
+    )
+    server_sample = {"metric": {"__name__": "server_queue"}, "values": [[104, "1"]]}
+    gen = ReportGenerator(
+        _client(),
+        Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": [_request_metric()]}),
+        Config(server={"type": "vllm", "model_name": "m", "base_url": "http://127.0.0.1:1"}),
+    )
+    runtime = _runtime_with_stage()
+    with (
+        patch.object(PrometheusMetricsClient, "wait"),
+        patch.object(
+            PrometheusMetricsClient, "collect_server_time_series", return_value=[PrometheusRangeSeries(**server_sample)]
+        ),
+        patch.object(PrometheusMetricsClient, "collect_runner_time_series", side_effect=RuntimeError("boom")),
+    ):
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, runtime)}
+    assert "server_prometheus_time_series" not in reports
+    assert "runner_prometheus_time_series" not in reports
+    partial = reports["inference-perf.partial.stage_0"]
+    assert "observability" not in partial["results"]
 
 
 # Preserves the existing aggregate report with or without the opt-in; only the opt-in issues range queries.
@@ -205,16 +364,106 @@ async def test_time_series_opt_in_does_not_change_existing_summary(enabled: bool
     with (
         patch.object(PrometheusMetricsClient, "wait") as wait,
         patch.object(PrometheusMetricsClient, "execute_query", return_value=7.0),
-        patch(HTTP_GET, side_effect=[_response(), _response(runner_sample)]) as get,
+        patch(HTTP_POST, side_effect=[_response(), _response(runner_sample)]) as post,
     ):
         reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime())}
     wait.assert_called_once()
     assert reports["summary_prometheus_metrics"]["successes"]["queue_len"] == {"mean": 7.0}
-    assert get.call_count == (2 if enabled else 0)
+    assert post.call_count == (2 if enabled else 0)
     if enabled:
         assert reports["server_prometheus_time_series"] == []
         assert reports["runner_prometheus_time_series"] == [runner_sample]
-        assert get.call_args.kwargs["params"]["step"] == 15
+        assert post.call_args.kwargs["data"]["step"] == 15
+        runner_query = post.call_args_list[1].kwargs["data"]["query"]
+        # Histogram and counter families are queried through every series they expose.
+        assert "inference_perf_request_latency_seconds_bucket" in runner_query
+        assert "inference_perf_stage_requests_finished" in runner_query
     else:
         assert "server_prometheus_time_series" not in reports
         assert "runner_prometheus_time_series" not in reports
+
+
+# Without runner filters no runner artifact is written; the server artifact is still exported.
+async def test_runner_artifact_requires_filters() -> None:
+    report = ReportConfig(prometheus=PrometheusMetricsReportConfig(summary=False, raw_time_series=True))
+    sample = {"metric": {"__name__": "server_queue"}, "values": [[104, "1"]]}
+    gen = ReportGenerator(_client(), Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": []}), Config())
+    with patch.object(PrometheusMetricsClient, "wait"), patch(HTTP_POST, return_value=_response(sample)) as post:
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime())}
+    assert reports["server_prometheus_time_series"] == [sample]
+    assert "runner_prometheus_time_series" not in reports
+    post.assert_called_once()
+
+
+# A stage report with request metrics pairs the in-window server series with the raw artifact link.
+async def test_stage_partial_carries_time_series_and_raw_path() -> None:
+    report = ReportConfig(prometheus=PrometheusMetricsReportConfig(summary=False, raw_time_series=True))
+    sample = {"metric": {"__name__": "server_queue"}, "values": [[100, "1"], [101, "3"], [104, "9"]]}
+    gen = ReportGenerator(
+        _client(),
+        Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": [_request_metric()]}),
+        Config(server={"type": "vllm", "model_name": "m", "base_url": "http://127.0.0.1:1"}),
+    )
+    with patch.object(PrometheusMetricsClient, "wait"), patch(HTTP_POST, return_value=_response(sample)):
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime_with_stage())}
+    partial = reports["inference-perf.partial.stage_0"]
+    [component] = partial["results"]["observability"]["components"]
+    assert component["component_label"] == "vllm"
+    assert component["raw_data_path"] == "server_prometheus_time_series.json"
+    series = component["time_series"]["num_requests_waiting"]["series"]
+    assert [point["value"] for point in series] == [1.0, 3.0]
+
+
+# Differently prefixed backends give the partial no single path to link, so raw_data_path is left out.
+async def test_stage_partial_omits_raw_path_when_backends_disagree() -> None:
+    report = ReportConfig(prometheus=PrometheusMetricsReportConfig(summary=False, raw_time_series=True))
+    sample = {"metric": {"__name__": "server_queue"}, "values": [[100, "1"]]}
+    config = Config(server={"type": "vllm", "model_name": "m", "base_url": "http://127.0.0.1:1"})
+    assert config.storage is not None
+    config.storage.local_storage.report_file_prefix = "local/"
+    config.storage.google_cloud_storage = GoogleCloudStorageConfig(bucket_name="bucket", report_file_prefix="gcs/")
+    gen = ReportGenerator(
+        _client(),
+        Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": [_request_metric()]}),
+        config,
+    )
+    with patch.object(PrometheusMetricsClient, "wait"), patch(HTTP_POST, return_value=_response(sample)):
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime_with_stage())}
+    partial = reports["inference-perf.partial.stage_0"]
+    [component] = partial["results"]["observability"]["components"]
+    assert "raw_data_path" not in component
+    assert component["time_series"]["num_requests_waiting"]["series"]
+
+
+# One successful request in stage 0, enough for the partial-report path to run.
+def _request_metric() -> RequestLifecycleMetric:
+    return RequestLifecycleMetric(
+        stage_id=0,
+        scheduled_time=99.5,
+        start_time=100.0,
+        end_time=101.0,
+        request_data="r",
+        info=InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=4))),
+        error=None,
+    )
+
+
+# Runtime with one stage spanning Unix seconds 100 to 102, declaring the server queue metric.
+def _runtime_with_stage() -> PerfRuntimeParameters:
+    return PerfRuntimeParameters(
+        100.25,
+        5.25,
+        BaseMetrics(
+            filters=['job="engine"'],
+            custom_metrics={"queue_length": GaugeMetric("server:queue")},
+        ),
+        {
+            0: StageRuntimeInfo(
+                stage_id=0,
+                rate=1.0,
+                start_time=100.0,
+                end_time=102.0,
+                status=StageStatus.COMPLETED,
+            )
+        },
+    )

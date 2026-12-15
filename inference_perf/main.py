@@ -83,6 +83,7 @@ from inference_perf.circuit_breaker import feed_breakers, init_circuit_breakers
 from inference_perf.observability.metrics import PrometheusMetricsServer, RunContext, build_metrics
 from inference_perf.observability.metrics.prometheus import linger_until
 from inference_perf.reportgen import ReportGenerator
+from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
 from inference_perf.utils import CustomTokenizer, ReportFile, add_global_args, add_pydantic_args, unflatten_dict
 from inference_perf.utils.cli_summary import extract_stage_id, print_summary_table
 from inference_perf.observability.logging import setup_logging
@@ -641,7 +642,11 @@ def main_cli() -> None:
             try:
                 stage_id = report.name.removeprefix("inference-perf.partial.stage_")
                 print(f"=== START_PARTIAL_BR_V0_2_STAGE_{stage_id} ===")
-                print(yaml.safe_dump(report.contents, sort_keys=False, default_flow_style=False))
+                logged = without_inline_time_series(report.contents)
+                if logged is not report.contents:
+                    # Unbounded, and the file and raw artifact already carry it.
+                    print("# results.observability.components[].time_series omitted from this log")
+                print(yaml.safe_dump(logged, sort_keys=False, default_flow_style=False))
                 print(f"=== END_PARTIAL_BR_V0_2_STAGE_{stage_id} ===")
             except Exception:
                 pass

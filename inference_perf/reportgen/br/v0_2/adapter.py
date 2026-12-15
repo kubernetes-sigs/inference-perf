@@ -154,7 +154,12 @@ def _build_observability(
 def build_resource_time_series(
     series: list[PrometheusRangeSeries], metadata: BaseMetrics, start: float, end: float
 ) -> Optional[TimeSeriesResourceMetrics]:
-    """Project unambiguous server streams into BR fields without aggregating replicas."""
+    """Project a BR field's single matching stream over [start, end], never merging replicas.
+
+    A field is filled only when exactly one stream matches it *and* has samples
+    inside the stage: a pod restart between stages leaves each stage with its
+    own replica, while two replicas at once stay in the raw artifact.
+    """
     fields = {
         "kv_cache_usage": ("kv_cache_usage", Units.FRACTION),
         "num_requests_running": ("num_requests_running", Units.COUNT),
@@ -175,21 +180,31 @@ def build_resource_time_series(
         name, units = fields[field]
         candidates = {key for group in metric.candidate_names() for key in group}
         candidates.update(key.replace(":", "_") for key in tuple(candidates))
-        matches = [stream for key in candidates for stream in by_name.get(key, ()) if stream.values]
+        matches = [
+            points for key in candidates for stream in by_name.get(key, ()) if (points := _window_points(stream, start, end))
+        ]
         if len(matches) != 1:
             continue
-        points = []
-        for ts, raw_value in matches[0].values:
-            if start <= ts <= end:
-                try:
-                    value = float(raw_value)
-                except ValueError:
-                    continue
-                if isfinite(value):
-                    points.append(TimeSeriesPoint(ts=datetime.fromtimestamp(ts, timezone.utc), value=value))
-        if points:
-            resources[name] = TimeSeriesData(units=units, series=points)
+        resources[name] = TimeSeriesData(
+            units=units,
+            series=[TimeSeriesPoint(ts=datetime.fromtimestamp(ts, timezone.utc), value=value) for ts, value in matches[0]],
+        )
     return TimeSeriesResourceMetrics.model_validate(resources) if resources else None
+
+
+def _window_points(stream: PrometheusRangeSeries, start: float, end: float) -> list[tuple[float, float]]:
+    """The stream's finite numeric samples inside [start, end]; NaN and stale markers are dropped."""
+    points = []
+    for ts, raw_value in stream.values:
+        if not start <= ts <= end:
+            continue
+        try:
+            value = float(raw_value)
+        except ValueError:
+            continue
+        if isfinite(value):
+            points.append((ts, value))
+    return points
 
 
 def _build_resource_metrics(metrics: ModelServerMetrics) -> Optional[ResourceMetrics]:

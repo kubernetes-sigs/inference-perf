@@ -27,6 +27,8 @@ alongside the native reports. Each file is a valid BR0.2 document on its
 own (required schema fields are populated; optional sections are absent)
 and can be consumed directly or merged with other partials. The emitted
 `version` is `0.2.1`, the current point release of the BR0.2 schema family.
+The stdout copy omits inline Prometheus time-series points; the saved YAML
+retains them.
 
 ## What inference-perf fills
 
@@ -92,9 +94,10 @@ describe the recorded sessions only.
 The block is omitted entirely for a stage that ran no sessions, so partials from
 non-session workloads are unchanged.
 
-With `report.prometheus.per_stage` on, `results.observability.components` holds
-one entry for the model server, labelled with the server type (`vllm`,
-`sglang`, `tgi`), built from the stage's Prometheus summary:
+`results.observability.components` gets an entry labelled with the model-server
+type (such as `vllm`, `sglang`, or `tgi`) when a stage has a Prometheus aggregate,
+inline time series, or a raw artifact link. With `report.prometheus.per_stage`
+on, the component's `aggregate` is built from the stage's Prometheus summary:
 
 | Field | Units | Statistics | From |
 |---|---|---|---|
@@ -106,6 +109,23 @@ one entry for the model server, labelled with the server type (`vllm`,
 
 A metric the server does not expose, or whose query returned nothing, is left
 out, as is `cache_hit_rate` for a stage with no cache queries.
+
+`report.prometheus.raw_time_series` can add either of the following to that
+component even if `per_stage` is off:
+
+- `time_series` holds, for each field it can fill (`kv_cache_usage`,
+  `num_requests_running`, `num_requests_waiting`, `num_preemptions`,
+  `prefix_cache_queries`, `prefix_cache_hits`,
+  `external_prefix_cache_queries`, `external_prefix_cache_hits`), the samples
+  of exactly one matching stream inside the stage's `run.time` window. A field
+  with no matching stream, with several replicas at once, or with no samples in
+  the stage is left out; those streams stay in the raw artifact.
+- `raw_data_path` points at `server_prometheus_time_series.json` when every
+  configured storage backend writes under the same filename prefix. With
+  different prefixes no one relative path fits, so the link is left out.
+
+See [reports.md](reports.md#prometheus-time-series-export) for the artifacts
+themselves.
 
 `results.observability.drop_rate` is the percent of the stage's requests that
 were generated but never dispatched because the stage ended first: dropped over

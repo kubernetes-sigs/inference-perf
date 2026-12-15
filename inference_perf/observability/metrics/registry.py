@@ -103,7 +103,7 @@ def exposition_name(spec: "MetricSpec[Any]") -> str:
     must go through here rather than using ``spec.name`` directly.
     """
     if spec.metric_type is Counter:
-        return f"{spec.name}_total"
+        return f"{spec.name.removesuffix('_total')}_total"
     return spec.name
 
 

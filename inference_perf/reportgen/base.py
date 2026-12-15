@@ -2070,9 +2070,9 @@ class ReportGenerator:
     ) -> Tuple[List[ReportFile], list[PrometheusRangeSeries]]:
         """Export raw server and runner samples independently of the aggregate reports.
 
-        Returns the files to write and the server series they contain. Both are
-        built before either is used, so a failed runner query leaves neither a
-        file nor a stage partial that points at one.
+        Returns the files to write and their server series. A query failure
+        returned by the client skips only that source; if report construction
+        raises, the caller has neither queued these files nor used their series.
         """
         client = self.metrics_client
         if not isinstance(client, PrometheusMetricsClient):
@@ -2089,7 +2089,12 @@ class ReportGenerator:
                 )
             )
         if config.runtime_metric_filters is not None:
-            runner = client.collect_runner_time_series(runtime, step, config.runtime_metric_filters)
+            # Function-local: observability.metrics.registry imports this module.
+            from inference_perf.observability.metrics.registry import exposition_sample_names
+            from inference_perf.observability.metrics.sets import ALL_SPECS
+
+            runner_names = {name for spec in ALL_SPECS for name in exposition_sample_names(spec)}
+            runner = client.collect_runner_time_series(runtime, step, config.runtime_metric_filters, runner_names)
             if runner is not None:
                 reports.append(
                     ReportFile(
