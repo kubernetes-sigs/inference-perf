@@ -32,6 +32,7 @@ from .rerank import RerankAPIData
 from .sglang_generate import SGLangGenerateAPIData
 from .ollama import OllamaChatAPIData, OllamaGenerateAPIData
 from .vllm_generate import VLLMGenerateAPIData
+from .generative_scoring import GenerativeScoringAPIData
 
 __all__ = [
     "InferenceAPIData",
@@ -54,6 +55,7 @@ __all__ = [
     "OllamaGenerateAPIData",
     "OllamaChatAPIData",
     "VLLMGenerateAPIData",
+    "GenerativeScoringAPIData",
     "UnaryResponseMetrics",
     "StreamedResponseMetrics",
 ]
