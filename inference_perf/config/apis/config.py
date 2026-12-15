@@ -30,6 +30,7 @@ class APIType(Enum):
     AudioTranscription = "audio_transcription"
     AudioTranslation = "audio_translation"
     VLLMGenerate = "vllm_generate"
+    Pooling = "pooling"
 
 
 class EmbeddingsEncodingFormat(Enum):
@@ -141,7 +142,7 @@ class AsyncPollingConfig(StrictBaseModel):
 
 # API types that return a single JSON body with no generated text, and so can
 # neither stream nor constrain output to a schema.
-_NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank)
+_NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank, APIType.Pooling)
 # Audio multipart endpoints: non-streaming in v1, and OpenAI's audio
 # response_format is a format string rather than a JSON-schema object.
 _AUDIO_API_TYPES = (APIType.AudioTranscription, APIType.AudioTranslation)
@@ -152,7 +153,7 @@ class APIConfig(StrictBaseModel):
         default=APIType.Completion,
         description=(
             "API endpoint to benchmark: text completion, chat completion, Anthropic messages, "
-            "embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
+            "embeddings, rerank, vLLM's /pooling, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs."
         ),
     )

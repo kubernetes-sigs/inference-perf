@@ -25,6 +25,7 @@ from inference_perf.apis import (
     LazyLoadInferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
+    PoolingAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
 )
@@ -212,6 +213,22 @@ def test_synthetic_datagen_rerank_batches_without_output_distribution() -> None:
     assert isinstance(data, RerankAPIData)
     assert tokenizer.count_tokens(data.query) == generator.input_lengths[4]
     assert [tokenizer.count_tokens(doc) for doc in data.documents] == list(generator.input_lengths[5:8])
+
+
+# api.type pooling with fixed 15-token inputs and no output_distribution -> accepted, as pooling generates
+# nothing; each /pooling request carries one 15-token input.
+def test_synthetic_datagen_pooling_without_output_distribution() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=10, max=20, mean=15, std_dev=2, total_count=3),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(APIConfig(type=APIType.Pooling), data_config, tokenizer)
+
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=2))
+
+    assert isinstance(data, PoolingAPIData)
+    assert tokenizer.count_tokens(data.input) == 15
 
 
 def test_synthetic_datagen_rerank_default_document_count() -> None:

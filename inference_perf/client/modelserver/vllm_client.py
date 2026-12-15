@@ -77,6 +77,7 @@ class vLLMModelServerClient(openAIModelServerClient):
             APIType.AudioTranscription,
             APIType.AudioTranslation,
             APIType.VLLMGenerate,
+            APIType.Pooling,
         ]
 
     def get_prometheus_metric_metadata(self) -> OpenAIMetrics:

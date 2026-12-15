@@ -37,6 +37,8 @@ from inference_perf.apis import (
     EmbeddingsAPIData,
     ErrorResponseInfo,
     InferenceInfo,
+    PoolingAPIData,
+    PoolingResponseMetrics,
     RerankAPIData,
     SessionLifecycleMetric,
     StreamedResponseMetrics,
@@ -405,6 +407,57 @@ async def test_embeddings_request_round_trip(mock_client: MagicMock) -> None:
     assert json.loads(metric.response_data) == {
         "model": "embed-model",
         "usage": {"prompt_tokens": 4, "total_tokens": 4},
+    }
+
+
+# A /pooling request for "hello world" answered with one token-level output of 3 vectors of 2 values ->
+# POST /pooling with model and input, operation "pooling", 4 prompt tokens from usage, vector count 3 and
+# size 2, and the stored body cut to model and usage.
+@pytest.mark.asyncio
+async def test_pooling_request_round_trip(mock_client: MagicMock) -> None:
+    mock_client.api_config.type = APIType.Pooling
+    mock_client.api_config.streaming = False
+    mock_client.api_config.session_id_header_key = None
+    mock_client.api_key = None
+    mock_client.model_name = "pool-model"
+    mock_client.max_completion_tokens = 128
+    mock_client.ignore_eos = True
+
+    body = {
+        "id": "pool-1",
+        "object": "list",
+        "created": 1765200000,
+        "model": "pool-model",
+        "data": [{"index": 0, "object": "pooling", "data": [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]}],
+        "usage": {"prompt_tokens": 4, "total_tokens": 4, "completion_tokens": 0},
+    }
+    resp = MagicMock()
+    resp.status = 200
+    resp.headers = {}
+    resp.text = AsyncMock(return_value=json.dumps(body))
+    resp.json = AsyncMock(return_value=body)
+
+    session = openAIModelServerClientSession(mock_client)
+    session.session = MagicMock()
+    mock_post_ctx = MagicMock()
+    mock_post_ctx.__aenter__ = AsyncMock(return_value=resp)
+    mock_post_ctx.__aexit__ = AsyncMock(return_value=None)
+    session.session.post.return_value = mock_post_ctx
+
+    await session.process_request(PoolingAPIData(input="hello world"), stage_id=1, scheduled_time=0.0)
+
+    assert session.session.post.call_args.args[0] == "http://test-uri/pooling"
+    assert json.loads(session.session.post.call_args.kwargs["data"]) == {"model": "pool-model", "input": "hello world"}
+    assert mock_client.otel.trace_llm_request.call_args.kwargs["operation_name"] == "pooling"
+
+    metric = mock_client.metrics_collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert metric.info.request_metrics.text.input_tokens == 4
+    assert isinstance(metric.info.response_metrics, PoolingResponseMetrics)
+    assert (metric.info.response_metrics.vector_count, metric.info.response_metrics.vector_size) == (3, 2)
+    assert json.loads(metric.response_data) == {
+        "model": "pool-model",
+        "usage": {"prompt_tokens": 4, "total_tokens": 4, "completion_tokens": 0},
     }
 
 

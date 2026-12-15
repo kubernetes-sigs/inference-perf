@@ -462,13 +462,14 @@ def main_cli() -> None:
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'input_distribution' to be configured if no trace config is provided"
                     )
-                # Embeddings and rerank requests generate no output, and audio endpoints
+                # Embeddings, rerank and pooling requests generate no output, and audio endpoints
                 # take clip durations from data.multimodal.audio instead of token distributions.
                 if config.data.output_distribution is None and config.api.type not in (
                     APIType.Embeddings,
                     APIType.Rerank,
                     APIType.AudioTranscription,
                     APIType.AudioTranslation,
+                    APIType.Pooling,
                 ):
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"

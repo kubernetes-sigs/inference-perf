@@ -25,6 +25,7 @@ from inference_perf.apis import (
     InferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
+    PoolingAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
 )
@@ -48,6 +49,7 @@ class MockDataGenerator(DataGenerator):
             APIType.OllamaChat,
             APIType.AudioTranscription,
             APIType.AudioTranslation,
+            APIType.Pooling,
         ]
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
@@ -95,6 +97,10 @@ class MockDataGenerator(DataGenerator):
         elif self.api_config.type == APIType.AudioTranslation:
             while True:
                 yield AudioTranslationAPIData(audio=SyntheticAudioSpec(duration=1.0, insertion_point=0.0))
+        elif self.api_config.type == APIType.Pooling:
+            while True:
+                i += 1
+                yield PoolingAPIData(input=f"mock prompt {i}")
         else:
             raise Exception("Unsupported API type")
 
