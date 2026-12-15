@@ -115,6 +115,8 @@ def add_pydantic_args(
     for name, field in model_cls.model_fields.items():
         arg_name = f"--{prefix}{name}"
         help_text = field.description or f"Matches {prefix}{name} in config"
+        # argparse %-formats help strings, so a literal "%" in a description must be "%%" there (not in the docs).
+        arg_help = help_text.replace("%", "%%")
 
         annotation, is_optional = unwrap_type(field.annotation)
         origin = typing.get_origin(annotation)
@@ -129,24 +131,24 @@ def add_pydantic_args(
             add_pydantic_args(target_parser, annotation, prefix=f"{prefix}{name}.", docs=docs)
         elif isinstance(annotation, type) and issubclass(annotation, Enum):
             choices = [e.value for e in annotation]
-            parser.add_argument(arg_name, type=str, choices=choices, help=help_text, default=argparse.SUPPRESS)
+            parser.add_argument(arg_name, type=str, choices=choices, help=arg_help, default=argparse.SUPPRESS)
             docs.append(f"| `{arg_name}` | Enum ({', '.join(choices)}) | {help_text} |")
         elif annotation is SecretStr:
             # A credential. Taken on the command line as a plain string, and masked
             # by inference_perf.config.redaction wherever the config is rendered.
-            parser.add_argument(arg_name, type=str, help=help_text, default=argparse.SUPPRESS)
+            parser.add_argument(arg_name, type=str, help=arg_help, default=argparse.SUPPRESS)
             docs.append(f"| `{arg_name}` | str | {help_text} |")
         elif annotation is bool:
             # We accept "true", "1", "yes" as true, anything else as false
             parser.add_argument(
                 arg_name,
                 type=lambda x: str(x).lower() in ["true", "1", "yes"],
-                help=f"{help_text} (true/false)",
+                help=f"{arg_help} (true/false)",
                 default=argparse.SUPPRESS,
             )
             docs.append(f"| `{arg_name}` | boolean | {help_text} |")
         elif annotation in (int, float, str):
-            parser.add_argument(arg_name, type=annotation, help=help_text, default=argparse.SUPPRESS)
+            parser.add_argument(arg_name, type=annotation, help=arg_help, default=argparse.SUPPRESS)
             docs.append(f"| `{arg_name}` | {annotation.__name__} | {help_text} |")
         else:
             is_json = False
@@ -160,10 +162,10 @@ def add_pydantic_args(
                     is_json = True
 
             if is_json:
-                parser.add_argument(arg_name, type=json.loads, help=f"{help_text} (JSON string)", default=argparse.SUPPRESS)
+                parser.add_argument(arg_name, type=json.loads, help=f"{arg_help} (JSON string)", default=argparse.SUPPRESS)
                 docs.append(f"| `{arg_name}` | JSON | {help_text} |")
             else:
-                parser.add_argument(arg_name, type=str, help=f"{help_text} (handled as string)", default=argparse.SUPPRESS)
+                parser.add_argument(arg_name, type=str, help=f"{arg_help} (handled as string)", default=argparse.SUPPRESS)
                 docs.append(f"| `{arg_name}` | string | {help_text} |")
                 # A field that is a model OR a scalar (e.g. a Distribution or an expression
                 # string) keeps the model's nested flags too, so `--x.mean 600` still works.
