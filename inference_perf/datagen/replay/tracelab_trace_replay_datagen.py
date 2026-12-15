@@ -33,7 +33,9 @@ Replay model:
   Gemma/Llama tokenizers), and the expected output is sized to the recorded
   ``output_tokens``.
 - Prompt text is built in token space: each round keeps the token ids it sent,
-  and the next round reuses the leading ``prefix_tokens`` of them verbatim.
+  and the next round reuses a leading run of them verbatim: the whole previous
+  prompt when the input did not shrink, else the recorded ``prefix_tokens``
+  (see ``_reused_prefix_tokens``).
   Encoding/decoding that shared run happens without adding special tokens, so
   a BOS-adding tokenizer cannot shift every later token by one position per
   round and destroy server-side prefix-cache block alignment. The recorded
@@ -140,6 +142,20 @@ class TraceLabRound(BaseModel):
     output_tokens: int
     tools: List[TraceLabToolCall] = Field(default_factory=list)
     timing_events: List[TraceLabTimingEvent] = Field(default_factory=list)
+
+
+def _reused_prefix_tokens(recorded_prefix: int, input_tokens: int, prev_input_tokens: Optional[int]) -> int:
+    """Leading tokens of the previous round's prompt that this round repeats.
+
+    ``prefix_tokens`` is the recording provider's prompt-cache read, so a provider
+    miss (TTL lapse, eviction) records less than the conversation shared, down to 0.
+    A round whose input did not shrink still starts with the whole previous prompt;
+    after a compaction (the input shrank) the recorded value is the only bound.
+    ai-dynamo/aiperf#1791 applies the same rule.
+    """
+    if prev_input_tokens is None or input_tokens < prev_input_tokens:
+        return recorded_prefix
+    return max(recorded_prefix, prev_input_tokens)
 
 
 def _parse_ts(ts: Optional[str]) -> Optional[float]:
@@ -787,6 +803,7 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
         # (compaction). Keeping ids instead of re-encoding text avoids the
         # per-round BOS that used to shift every later token by one position.
         prev_ids: List[int] = []
+        prev_in_tokens: Optional[int] = None
         t_ms = 0
 
         for i, rnd in enumerate(rounds):
@@ -806,7 +823,7 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
                 session_id=session_id,
                 round_index=i,
                 prev_ids=prev_ids,
-                prefix_tokens=int(rnd.prefix_tokens or 0),
+                prefix_tokens=_reused_prefix_tokens(int(rnd.prefix_tokens or 0), in_tokens, prev_in_tokens),
                 target_total=in_tokens,
             )
             if not prompt_text:
@@ -852,6 +869,7 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
             )
 
             prev_ids = prompt_ids
+            prev_in_tokens = in_tokens
 
         return calls
 
