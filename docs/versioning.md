@@ -120,6 +120,42 @@ Raising `requires-python` (currently `>=3.12`) is allowed in a minor release onc
 Python version reaches upstream end-of-life. Dropping a Python version that is still supported
 upstream requires a major release.
 
+### Supported versions
+
+A version is supported when a test covers it. The lists below are that set for `1.x`.
+
+**Python.** Unit tests (`.github/workflows/unit_test.yml`) run on Python 3.12, 3.13, and 3.14.
+Those three are supported. `requires-python` stays `>=3.12` with no upper cap, so 3.15 and newer
+are allowed to install and are untested. Coverage, mutation, formatting, release verification, and
+the PyPI publish job stay on 3.13. When the floor may be raised is the rule in
+[Python version floor](#python-version-floor).
+
+**Kubernetes.** The Helm chart's core objects are a `batch/v1` Job, a `v1` ConfigMap, and a `v1`
+Secret. They are expected to work on Kubernetes versions inside the
+[upstream support window](https://kubernetes.io/docs/setup/release/version-skew-policy/#supported-versions).
+CI does not apply the chart to a cluster. It does render the chart with `helm template` in
+`TestChartMetricsRendering`
+(`tests/required/observability/test_deploy_metrics_port.py`), which checks rendering, the metrics
+port, and monitor wiring. That is not `helm lint` and not a running Job.
+
+`PodMonitor` (`monitoring.coreos.com/v1`) and `PodMonitoring` (`monitoring.googleapis.com/v1`) are
+optional and off by default (`metrics.podMonitor.enabled` and `metrics.podMonitoring.enabled`).
+Turning one on requires the Prometheus Operator CRDs or the Google Cloud Managed Service for
+Prometheus CRDs.
+
+The hand-run live tier (`tests/optional/test_live.py`, marked `@pytest.mark.live`) applies
+`deploy/manifests.yaml`, a `batch/v1` Job. It does not install the Helm chart
+(`deploy/inference-perf`) and it records no cluster version.
+
+**Container images.** On `main`, and for releases after #1202 (`v1.0.0` and later), published
+images are `linux/amd64` and `linux/arm64`. `publish-on-change.yml` and `publish-on-release.yml`
+build and push each platform natively. CI does not run those images after the build. `v0.7.1` is
+`linux/amd64` only. The image is built from `python:3.12.11-alpine3.22`.
+
+Unit tests run on Linux amd64 (`ubuntu-latest`). End-to-end tests run on Linux arm64
+(`ubuntu-24.04-arm`, under Nix, on Python 3.13). Neither job executes the Alpine image, and
+neither covers macOS or Windows.
+
 ## Planned release automation and compatibility checks (#1158)
 
 The enforcement checks below are tracked in #1158 and roll out ahead of `v1.0.0`. Release
