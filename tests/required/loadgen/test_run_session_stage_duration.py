@@ -44,6 +44,7 @@ from inference_perf.apis import (
     SessionLifecycleMetric,
     UnaryResponseMetrics,
 )
+from inference_perf.circuit_breaker.base import CircuitBreaker
 from inference_perf.client.server_metrics.base import StageStatus
 from inference_perf.config import (
     APIConfig,
@@ -58,6 +59,7 @@ from inference_perf.datagen import SessionGenerator
 from inference_perf.loadgen.load_generator import LoadGenerator
 from inference_perf.metrics import SessionMetricsCollector
 from inference_perf.observability.context import StageContext
+from pydantic import BaseModel
 from inference_perf.observability.progress import STAGE_ELAPSED_BAR, STAGE_SESSIONS_BAR
 from inference_perf.payloads import RequestMetrics, Text
 
@@ -943,3 +945,84 @@ async def test_skipped_session_stage_with_measured_stop_condition_does_not_leak_
         stage_id=1,
     )
     assert loadgen._stop_monitor is None
+
+
+# A breaker the test opens once a failed result has already met the stop condition.
+class _FlagBreaker(CircuitBreaker):
+    def __init__(self) -> None:
+        self.name = "errors"
+        self._open = False
+
+    def feed(self, metric: BaseModel) -> None:
+        return None
+
+    def is_open(self) -> bool:
+        return self._open
+
+    def reset(self) -> None:
+        self._open = False
+
+    def trip(self) -> None:
+        self._open = True
+
+
+# Reports the stop reason read when the stage ends.
+class _StopReasons:
+    def __init__(self) -> None:
+        self.reasons: list[Optional[str]] = []
+
+    def on_stage_start(self, context: StageContext) -> None:
+        return None
+
+    def on_stage_end(self, context: StageContext) -> None:
+        self.reasons.append(context.stop_reason())
+
+
+# FailingSessionGenerator that, once s1's failure has met the condition, raises the interrupt or opens the breaker
+# before the loop checks the condition again.
+class _TripOnFailure(FailingSessionGenerator):
+    def __init__(self, trip: str) -> None:
+        super().__init__(num_sessions=5000, fail_on={"s1"})
+        self.trip = trip
+        self.breaker = _FlagBreaker()
+        self.monitor_met = False
+
+    def activate_session(self, session_id: str) -> None:
+        super().activate_session(session_id)
+        if session_id not in self.fail_on or self.loadgen is None or self.loadgen._stop_monitor is None:
+            return
+        self.monitor_met = self.loadgen._stop_monitor.met_at is not None
+        if self.trip == "interrupt":
+            self.loadgen.interrupt_sig = True
+        else:
+            self.breaker.trip()
+
+
+# '(t >= 30) | (errors >= 1)' meets as s1 starts, and that same call raises the interrupt or opens the breaker.
+# The next loop turn checks those before the condition, so the stage ends INTERRUPTED or FAILED with the monitor
+# already met, and the recorded reason stays the abnormal status rather than stop_condition.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trip", "status", "reason"),
+    [("interrupt", StageStatus.INTERRUPTED, "interrupted"), ("breaker", StageStatus.FAILED, "failed")],
+)
+async def test_met_condition_does_not_override_an_abnormal_session_exit(trip: str, status: StageStatus, reason: str) -> None:
+    datagen = _TripOnFailure(trip)
+    observer = _StopReasons()
+    loadgen = LoadGenerator(
+        datagen,
+        LoadConfig(type=LoadType.TRACE_SESSION_REPLAY, stages=[], num_workers=1),
+        SessionMetricsCollector(),
+        observer,
+    )
+    datagen.loadgen = loadgen
+    loadgen.circuit_breakers.append(datagen.breaker)
+    stage = TraceSessionReplayLoadStage(concurrent_sessions=4, stop_condition="(t >= 30) | (errors >= 1)")
+
+    await _run_stage(loadgen, stage)
+
+    info = loadgen.stage_runtime_info[0]
+    assert datagen.monitor_met
+    assert info.status == status
+    assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
+    assert observer.reasons == [reason]

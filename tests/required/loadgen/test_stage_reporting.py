@@ -21,6 +21,7 @@ than by one example per path.
 """
 
 import os
+import pathlib
 import signal
 import time
 from types import SimpleNamespace
@@ -43,6 +44,8 @@ from inference_perf.config import (
     StageGenType,
     StandardLoadStage,
     SweepConfig,
+    TraceConfig,
+    TraceFormat,
 )
 from inference_perf.config.loadgen.config import TraceSessionReplayLoadStage
 from inference_perf.datagen import BaseGenerator, MockDataGenerator, SessionGenerator
@@ -88,6 +91,13 @@ class _InstantSessionGenerator(SessionGenerator):
 
     def get_session_state(self, session_id: str) -> Any:
         return None
+
+
+# The same corpus, but a session never completes once activated, so a stage
+# that starts one waits on it until something else ends the stage.
+class _StuckSessionGenerator(_InstantSessionGenerator):
+    def check_session_completed(self, session_id: str) -> bool:
+        return False
 
 
 # Forwards stage events to the metrics hub and keeps their order, so a test
@@ -148,24 +158,30 @@ _SWEEP = SweepConfig(type=StageGenType.LINEAR, num_requests=4, num_stages=2, sta
 # stages, with start/end alternating per stage id in order. The session case is
 # 3 sessions across two open-ended stages: stage 0 takes all 3, stage 1 finds
 # the corpus exhausted. The sweep case skips the saturation probe and plants
-# the two stages it would generate.
+# the two stages it would generate. Each case also names the stop reason its
+# stages report: standard stages run to their duration, while a concurrent stage
+# finishing its requests and a session stage finishing its sessions report none.
 @pytest.mark.parametrize(
-    "load_config",
+    "load_config, reason",
     [
         pytest.param(
             LoadConfig(type=LoadType.CONSTANT, interval=0, stages=_TWO_STANDARD_STAGES, num_workers=0),
+            "duration",
             id="in-process",
         ),
         pytest.param(
             LoadConfig(type=LoadType.CONSTANT, interval=0, stages=_TWO_STANDARD_STAGES, num_workers=2),
+            "duration",
             id="multiprocess-constant",
         ),
         pytest.param(
             LoadConfig(type=LoadType.CONCURRENT, interval=0, stages=_concurrent_stages(), num_workers=2),
+            None,
             id="multiprocess-concurrent",
         ),
         pytest.param(
             LoadConfig(type=LoadType.CONSTANT, interval=0, stages=[], sweep=_SWEEP, num_workers=2),
+            "duration",
             id="sweep",
         ),
         pytest.param(
@@ -175,11 +191,14 @@ _SWEEP = SweepConfig(type=StageGenType.LINEAR, num_requests=4, num_stages=2, sta
                 stages=[TraceSessionReplayLoadStage(concurrent_sessions=1) for _ in range(2)],
                 num_workers=1,
             ),
+            None,
             id="session-exhausted-corpus",
         ),
     ],
 )
-async def test_every_visited_stage_starts_and_ends_once(load_config: LoadConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_every_visited_stage_starts_and_ends_once(
+    load_config: LoadConfig, reason: Optional[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     api_config = APIConfig(type=APIType.Completion)
     datagen: BaseGenerator
     if load_config.type == LoadType.TRACE_SESSION_REPLAY:
@@ -204,6 +223,81 @@ async def test_every_visited_stage_starts_and_ends_once(load_config: LoadConfig,
     assert recorder.events == [("start", 0), ("end", 0), ("start", 1), ("end", 1)]
     assert _sample(recorder, "inference_perf_stages") == 2
     assert _sample(recorder, "inference_perf_stages_completed") == 2
+    assert [c.stop_reason() for c in recorder.ended] == [reason, reason]
+    for stage_id in ("0", "1"):
+        stops = _sample(recorder, "inference_perf_stage_stops_total", {"stage": stage_id, "reason": "duration"})
+        assert stops == (1.0 if reason == "duration" else None)
+
+
+# Runs load_config against the mock server with datagen and returns the
+# recorder, so a test can read each ended stage's stop reason.
+async def _run_and_record(load_config: LoadConfig, datagen: BaseGenerator) -> _Recorder:
+    loadgen, recorder = _wired_loadgen(load_config, datagen)
+    client = MockModelServerClient(LocalRequestMetricCollector(), APIConfig(type=APIType.Completion), mock_latency=0)
+    try:
+        await loadgen.run(client)
+    finally:
+        await loadgen.stop()
+    return recorder
+
+
+# One session that never completes, in a session stage with duration 1: the
+# stage waits on it until its deadline, so it reports 'duration' and is counted
+# under that reason.
+@pytest.mark.timeout(60)
+async def test_session_stage_run_to_its_duration_reports_duration() -> None:
+    load_config = LoadConfig(
+        type=LoadType.TRACE_SESSION_REPLAY,
+        interval=0,
+        stages=[TraceSessionReplayLoadStage(concurrent_sessions=1, duration=1)],
+        num_workers=1,
+        stage_teardown_grace_seconds=0.1,
+    )
+    recorder = await _run_and_record(load_config, _StuckSessionGenerator(1))
+    assert [c.stop_reason() for c in recorder.ended] == ["duration"]
+    assert _sample(recorder, "inference_perf_stage_stops_total", {"stage": "0", "reason": "duration"}) == 1.0
+
+
+# 3 instant sessions in a session stage with duration 30: the corpus runs out
+# long before the deadline (ran short), so the stage reports no reason and is
+# not counted under 'duration'.
+@pytest.mark.timeout(60)
+async def test_session_stage_that_runs_out_of_corpus_reports_no_reason() -> None:
+    load_config = LoadConfig(
+        type=LoadType.TRACE_SESSION_REPLAY,
+        interval=0,
+        stages=[TraceSessionReplayLoadStage(concurrent_sessions=1, duration=30)],
+        num_workers=1,
+    )
+    recorder = await _run_and_record(load_config, _InstantSessionGenerator(3))
+    assert [c.stop_reason() for c in recorder.ended] == [None]
+    assert _sample(recorder, "inference_perf_stage_stops_total", {"stage": "0", "reason": "duration"}) is None
+
+
+# A trace_replay stage with duration 30 and a two-request trace (0ms and 50ms)
+# ends when the trace does, in process (num_workers 0) and with a worker
+# (num_workers 1). rate 0 as in test_zero_rate_stage.py's trace_replay tests,
+# since the trace, not the rate, sets the sends. Its duration did not bound it,
+# so it reports no reason and is not counted under 'duration'.
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("num_workers", [0, 1], ids=["in-process", "multiprocess"])
+async def test_trace_replay_stage_reports_no_reason(tmp_path: pathlib.Path, num_workers: int) -> None:
+    trace_file = tmp_path / "trace.csv"
+    trace_file.write_text(
+        "TIMESTAMP,ContextTokens,GeneratedTokens\n2024-01-01 00:00:00.000000,10,5\n2024-01-01 00:00:00.050000,10,5\n"
+    )
+    load_config = LoadConfig(
+        type=LoadType.TRACE_REPLAY,
+        interval=0,
+        trace=TraceConfig(file=str(trace_file), format=TraceFormat.AZURE_PUBLIC_DATASET),
+        stages=[StandardLoadStage(rate=0, duration=30)],
+        num_workers=num_workers,
+        stage_teardown_grace_seconds=5.0,
+    )
+    datagen = MockDataGenerator(APIConfig(type=APIType.Completion), DataConfig(type=DataGenType.Mock), None)
+    recorder = await _run_and_record(load_config, datagen)
+    assert [c.stop_reason() for c in recorder.ended] == [None]
+    assert _sample(recorder, "inference_perf_stage_stops_total", {"stage": "0", "reason": "duration"}) is None
 
 
 # 3 sessions across stages asking for 2, the rest, and the rest. Expects the
