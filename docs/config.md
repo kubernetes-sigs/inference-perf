@@ -105,7 +105,7 @@ Configures the test data generation methodology:
 ```yaml
 data:
   type: mock|shareGPT|synthetic|random|shared_prefix|cnn_dailymail|billsum_conversations|infinity_instruct|otel_trace_replay|visionarena # Data generation type
-  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # For shareGPT type, path where dataset to be used is present. Path needs to be set for cnn_dailymail, billsum_conversations and infinity_instruct as well
+  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # Local dataset: a .json file or a directory of .json files. Optional for shareGPT and cnn_dailymail, required for billsum_conversations and infinity_instruct
   load_timeout: 300.0                                  # Dataset loading deadline (seconds); null disables
   input_distribution:                                 # For synthetic/random types
     min: 10                                           # Minimum prompt length (tokens)
@@ -957,7 +957,7 @@ tokenizer:
   pretrained_model_name_or_path: ./models/SmolLM2-135M-Instruct
 data:
   type: shareGPT
-  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # path to the downloaded shareGPT dataset
+  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # path to the downloaded shareGPT dataset (a .json file or a directory of .json files)
 metrics:
   type: prometheus
   prometheus:
