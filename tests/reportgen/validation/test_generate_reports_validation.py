@@ -22,13 +22,16 @@ interface over it.
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 from unittest.mock import Mock
 
+from inference_perf.analysis.analyze import _current_run_stage_files
 from inference_perf.client.server_metrics import PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.apis.base import RequestLifecycleMetric, SessionLifecycleMetric, stage_teardown_cancelled_error
-from inference_perf.config import Config
+from inference_perf.config import Config, DataConfig, DataGenType, Distribution, DistributionType
 from inference_perf.config.loadgen.config import LoadConfig, LoadType
 from inference_perf.config.reportgen.config import ReportConfig, RequestLifecycleMetricsReportConfig
 from inference_perf.metrics.request_collector import RequestMetricCollector
@@ -42,8 +45,11 @@ from .helpers import STAGE_DISPATCH_LEAD, STAGE_TEARDOWN_OVERHANG, make_metric, 
 
 # Drives the real generate_reports over two stages of synthesized requests
 # (by default stage 0: 3 successes + 1 failure, stage 1: 2 successes) and
-# returns the emitted report files, validation.json included.
-def _generate_reports(stage_metrics: Optional[Dict[int, List[RequestLifecycleMetric]]] = None) -> List[ReportFile]:
+# returns the emitted report files, validation.json included. `data` replaces the default DataConfig, in the run
+# config too.
+def _generate_reports(
+    stage_metrics: Optional[Dict[int, List[RequestLifecycleMetric]]] = None, data: Optional[DataConfig] = None
+) -> List[ReportFile]:
     stage_metrics = stage_metrics if stage_metrics is not None else make_stage_metrics()
     all_metrics = [m for metrics in stage_metrics.values() for m in metrics]
 
@@ -54,7 +60,11 @@ def _generate_reports(stage_metrics: Optional[Dict[int, List[RequestLifecycleMet
     config.tokenizer = None
     # a real LoadConfig: Mock(spec=Config) has no pydantic fields, and the report reads load.type
     config.load = LoadConfig(type=LoadType.CONSTANT)
-    config.model_dump.return_value = {"load": {"stages": [{"rate": 1.0}, {"rate": 1.0}]}}
+    config.data = data or DataConfig()
+    config.model_dump.return_value = {
+        "load": {"stages": [{"rate": 1.0}, {"rate": 1.0}]},
+        **({"data": data.model_dump(mode="json", exclude_none=True)} if data is not None else {}),
+    }
 
     generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=cast(Config, config))
 
@@ -109,6 +119,23 @@ def test_generate_reports_with_a_teardown_cancel_validates_cleanly() -> None:
     assert contents["stage_0_lifecycle_metrics.json"]["cancelled"]["count"] == 1
     br_requests = contents["inference-perf.partial.stage_0.yaml"]["results"]["request_performance"]["aggregate"]["requests"]
     assert (br_requests["failures"], br_requests["incomplete"]) == (1, 1)
+
+
+# Random data whose input length is uniform from 100 to 300 keeps DataConfig's default mean of 512 in the run config
+# that the stage partials echo under scenario.load.native.config. Expects no error in validation.json: the partial's
+# distribution check reads its results, and the echoed mean is not a measurement.
+def test_the_partial_distribution_check_skips_the_echoed_config() -> None:
+    data = DataConfig(
+        type=DataGenType.Random, input_distribution=Distribution(type=DistributionType.UNIFORM, min=100, max=300)
+    )
+
+    contents = {r.get_filename(): r.get_contents() for r in _generate_reports(data=data)}
+
+    echoed = contents["inference-perf.partial.stage_0.yaml"]["scenario"]["load"]["native"]["config"]["data"]
+    assert echoed["input_distribution"]["mean"] == 512.0
+    validation = contents["validation.json"]
+    errors = [e for group in validation["reports"].values() for e in group["errors"]]
+    assert errors == [], errors
 
 
 def test_generate_reports_validation_covers_the_emitted_files() -> None:
@@ -273,6 +300,7 @@ def _reports_with_sessions() -> Dict[str, Any]:
     config.tokenizer = None
     # session stages are not rate stages, so a stage that sent nothing gets no request report
     config.load = LoadConfig(type=LoadType.TRACE_SESSION_REPLAY)
+    config.data = DataConfig()
     config.model_dump.return_value = {"load": {"stages": [{"rate": 1.0}] * 4}}
 
     generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=cast(Config, config))
@@ -399,3 +427,21 @@ def test_partial_counts_the_sessions_a_truncated_stage_never_finished() -> None:
     assert stage_3["failed"] == 0
     assert stage_3["total"] == reports["stage_3_session_lifecycle_metrics"]["num_sessions"]
     assert "request_performance" not in reports["inference-perf.partial.stage_3"]["results"]
+
+
+# The analyzer reads back what the writer wrote: a directory holding the real generate_reports
+# output plus a leftover stage file from an earlier run selects exactly the stage reports the
+# emitted validation.json lists. A change to the writer's report names fails here, where the
+# analyzer's fallback to reading every stage file cannot hide it.
+def test_analyze_selects_only_the_stage_reports_the_written_manifest_lists(tmp_path: Path) -> None:
+    written = {report.get_filename(): report.get_contents() for report in _generate_reports()}
+    for name, contents in written.items():
+        (tmp_path / name).write_text(json.dumps(contents), encoding="utf-8")
+    listed = sorted(name for name in written["validation.json"]["reports"] if name.startswith("stage_"))
+    assert listed, "the writer lists no stage report in validation.json"
+    leftover = tmp_path / "stage_9_lifecycle_metrics.json"
+    leftover.write_text((tmp_path / listed[0]).read_text(encoding="utf-8"), encoding="utf-8")
+
+    selected = _current_run_stage_files(tmp_path)
+
+    assert [path.name for path in selected] == listed

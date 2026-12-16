@@ -196,8 +196,13 @@ class BrPartialValidator(ReportSetValidator):
     def _check_distributions(self, reports: ReportSet) -> List[Finding]:
         findings: List[Finding] = []
         for stage_id, contents in sorted(self._schema_valid(reports).items()):
+            # results only: scenario.load.native.config echoes the run config, where a field the run does not use (the
+            # default mean of a uniform length) need not lie within [min, max].
             findings += distribution_findings(
-                _partial_filename(stage_id), contents, f"{self.name}.distributions", negative_ok_substrings=()
+                _partial_filename(stage_id),
+                {"results": contents.get("results")},
+                f"{self.name}.distributions",
+                negative_ok_substrings=(),
             )
         return findings
 

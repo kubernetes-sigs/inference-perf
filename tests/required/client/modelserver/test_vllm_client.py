@@ -14,10 +14,28 @@
 """vLLM client subclass tests: BackendClientSuite run against a transcription
 of vLLM's wire format (stop_reason/prompt_logprobs in every choice)."""
 
-from backend_client_suite import CHAT_TEXT, COMPLETION_TEXT, MODEL, Backend, BackendClientSuite
+import json
+from unittest.mock import MagicMock
 
+import pytest
+from backend_client_suite import (
+    BASE_URI,
+    CHAT_TEXT,
+    COMPLETION_TEXT,
+    MODEL,
+    Backend,
+    BackendClientSuite,
+    FakeStreamingResponse,
+    FakeUnaryResponse,
+    make_client,
+    make_session,
+    recorded_metric,
+    sse_stream,
+)
+
+from inference_perf.apis import StreamedResponseMetrics, VLLMGenerateAPIData
 from inference_perf.client.modelserver.vllm_client import vLLMModelServerClient
-from inference_perf.config import APIType
+from inference_perf.config import APIConfig, APIType
 
 BACKEND = Backend(
     client_cls=vLLMModelServerClient,
@@ -182,11 +200,128 @@ BACKEND = Backend(
         APIType.Rerank,
         APIType.AudioTranscription,
         APIType.AudioTranslation,
+        APIType.VLLMGenerate,
     ],
     expected_metric_filters=[f"model_name='{MODEL}'"],
     queue_metric_name="vllm:num_requests_waiting",
 )
 
 
+# The prompt of the /inference/v1/generate requests below, as 7 token ids.
+GENERATE_PROMPT_IDS = [128000, 791, 6864, 315, 9822, 374, 220]
+# The 8 ids the server generates, streamed in three chunks of 3, 3 and 2.
+GENERATE_PIECES = [[12366, 11, 279], [6864, 315, 9822], [13, 128009]]
+GENERATE_USAGE = {"prompt_tokens": 7, "total_tokens": 15, "completion_tokens": 8}
+
+
+# One choice of a /inference/v1/generate response, written from GenerateTokensChoice and
+# GenerateTokensStreamChoice in vLLM's scale_out/token_in_token_out/protocol.py: token ids and no text.
+def generate_choice(token_ids: list[int], finish_reason: str | None) -> dict[str, object]:
+    return {
+        "index": 0,
+        "finish_reason": finish_reason,
+        "stop_reason": None,
+        "token_ids": token_ids,
+        "routed_experts": None,
+        "sampling_mask": None,
+        "weight_versions": None,
+        "aux_objects": None,
+        "logprobs": None,
+    }
+
+
+# vLLM's unary /inference/v1/generate body for the 8 generated ids, written from GenerateTokensResponse.
+GENERATE_RESPONSE = {
+    "request_id": "generate-tokens-7d4c1f0a9b2e4c6d8e3f5a1b0c9d8e7f",
+    "model": MODEL,
+    "created": 1750000000,
+    "usage": {**GENERATE_USAGE, "completion_tokens_details": None},
+    "prompt_logprobs": None,
+    "prompt_token_id_logprobs": None,
+    "prompt_token_ids": None,
+    "mm_placeholders": None,
+    "mm_hashes": None,
+    "metrics": None,
+    "kv_transfer_params": None,
+    "ec_transfer_params": None,
+    "output_mode": "tokens",
+    "choices": [generate_choice([token_id for piece in GENERATE_PIECES for token_id in piece], "length")],
+}
+
+
+# The /inference/v1/generate stream for GENERATE_PIECES: one chunk per piece with "usage": null and
+# finish_reason on the last, then the usage chunk with no choices that stream_options.include_usage asks for.
+def generate_stream() -> list[dict[str, object]]:
+    request_id = GENERATE_RESPONSE["request_id"]
+    chunks: list[dict[str, object]] = [
+        {
+            "request_id": request_id,
+            "usage": None,
+            "output_mode": "tokens",
+            "choices": [generate_choice(piece, "length" if piece is GENERATE_PIECES[-1] else None)],
+        }
+        for piece in GENERATE_PIECES
+    ]
+    chunks.append({"request_id": request_id, "usage": GENERATE_USAGE, "output_mode": "tokens", "choices": []})
+    return chunks
+
+
 class TestVLLMClient(BackendClientSuite):
     backend = BACKEND
+
+    # 7 prompt ids, unary -> POST /inference/v1/generate with the ids, the model and sampling_params;
+    # 7 prompt tokens from usage and 8 output tokens, one per returned id.
+    @pytest.mark.asyncio
+    async def test_generate_request(self) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.VLLMGenerate, streaming=False))
+        session = await make_session(client, FakeUnaryResponse(json.dumps(GENERATE_RESPONSE)))
+
+        await session.process_request(VLLMGenerateAPIData(token_ids=GENERATE_PROMPT_IDS), stage_id=0, scheduled_time=0.0)
+
+        assert isinstance(session.session, MagicMock)
+        call = session.session.post.call_args
+        assert call.args[0] == f"{BASE_URI}/inference/v1/generate"
+        assert json.loads(call.kwargs["data"]) == {
+            "model": MODEL,
+            "token_ids": GENERATE_PROMPT_IDS,
+            "sampling_params": {
+                "max_tokens": client.max_completion_tokens,
+                "ignore_eos": client.ignore_eos,
+                "detokenize": False,
+            },
+            "stream": False,
+        }
+        metric = recorded_metric(client)
+        assert metric.error is None
+        assert metric.max_tokens == client.max_completion_tokens
+        assert metric.ignore_eos == client.ignore_eos
+        assert metric.info.request_metrics.text.input_tokens == 7
+        assert metric.info.response_metrics.output_tokens == 8
+        assert metric.info.response_metrics.finish_reason == "length"
+
+    # The same 8 ids streamed in 3 chunks -> the request asks for usage on the stream; 8 output tokens with
+    # one token time each over 3 content chunks, 7 prompt and 8 completion tokens from the usage chunk.
+    @pytest.mark.asyncio
+    async def test_generate_streaming_request(self) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.VLLMGenerate, streaming=True))
+        response = FakeStreamingResponse([sse_stream(generate_stream()).encode()])
+        session = await make_session(client, response)
+
+        await session.process_request(VLLMGenerateAPIData(token_ids=GENERATE_PROMPT_IDS), stage_id=0, scheduled_time=0.0)
+
+        assert isinstance(session.session, MagicMock)
+        call = session.session.post.call_args
+        assert call.args[0] == f"{BASE_URI}/inference/v1/generate"
+        body = json.loads(call.kwargs["data"])
+        assert body["stream"] is True
+        assert body["stream_options"] == {"include_usage": True}
+        metric = recorded_metric(client)
+        assert metric.error is None
+        assert isinstance(metric.info.response_metrics, StreamedResponseMetrics)
+        assert metric.info.request_metrics.text.input_tokens == 7
+        assert metric.info.response_metrics.output_tokens == 8
+        assert metric.info.response_metrics.token_ids_returned is True
+        assert len(metric.info.response_metrics.output_token_times) == 8
+        assert len(metric.info.response_metrics.chunk_times) == 3
+        assert metric.info.response_metrics.server_usage == GENERATE_USAGE
+        assert metric.info.response_metrics.finish_reason == "length"

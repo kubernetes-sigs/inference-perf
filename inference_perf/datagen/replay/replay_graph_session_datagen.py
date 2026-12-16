@@ -64,6 +64,7 @@ from inference_perf.apis.image_parts import base64_size, image_bytes, is_image_p
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.payloads import Image, Images, RequestMetrics, Text
 from inference_perf.apis.streaming_parser import finish_reason_of, parse_sse_stream
+from inference_perf.apis.unary_response import ChatCompletionResponse
 from inference_perf.config import APIConfig, APIType, DataConfig, SessionReplayConfig
 from inference_perf.config.datagen.replay import (
     BadToolCallHandling,
@@ -1286,8 +1287,10 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
             # A 200 whose body is an error payload is that error, not a success.
             if (error_payload := in_band_error(data)) is not None:
                 raise InBandError(error_payload)
+            # As in ChatCompletionAPIData: a body without the completion shape fails
+            # here, so the reads below see a list of choices that each carry a message.
+            ChatCompletionResponse.model_validate(data)
             server_usage = data.get("usage")
-            prompt_len = self._resolve_prompt_tokens(server_usage, tokenizer)
             choices = data.get("choices", [])
             output_message: Optional[Dict[str, Any]] = None
             tool_calls = None
@@ -1316,10 +1319,12 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
 
                 if reasoning_content:
                     output_message["reasoning_content"] = reasoning_content
-            # As in ChatCompletionAPIData: no text, no tool call and no usage means the
-            # body is not a completion, so the turn fails instead of replying "".
-            if not text_content and not reasoning_content and not tool_calls and server_usage is None:
+            # As in ChatCompletionAPIData: no text, no valid tool call and no usage means
+            # the body is not a completion, so the turn fails instead of replying "".
+            valid_tool_calls = chat_tool_calls(output_message)
+            if not text_content and not reasoning_content and not valid_tool_calls and server_usage is None:
                 raise EmptyResponseError()
+            prompt_len = self._resolve_prompt_tokens(server_usage, tokenizer)
             output_len = sum(
                 tokenizer.count_tokens(part, add_special_tokens=False) for part in (text_content, reasoning_content) if part
             )
@@ -1334,7 +1339,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
                 output_message=output_message,
                 finish_reason=finish_reason,
             )
-            actual_tool_names = [tc["function"]["name"] for tc in chat_tool_calls(output_message)]
+            actual_tool_names = [tc["function"]["name"] for tc in valid_tool_calls]
 
         if self.expected_output_tool_names is not None:
             # Compare as multisets

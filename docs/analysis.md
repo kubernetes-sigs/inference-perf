@@ -10,7 +10,7 @@ To generate analysis charts, use the `--analyze` flag followed by the path to th
 inference-perf --analyze <path-to-reports-dir>
 ```
 
-This command will read all `stage_N_lifecycle_metrics.json` files in the directory and generate a set of PNG charts.
+This command reads the `stage_N_lifecycle_metrics.json` files that the latest run listed in `validation.json`, the manifest every run writes beside its reports, and generates a set of PNG charts. A fixed report path that is reused by a run with fewer stages keeps the older stage files; they are not in the manifest, so they are skipped with a warning. A directory without a usable `validation.json`, such as one written before v0.7.0, falls back to reading every stage file in it.
 
 ## Comparing Runs
 
@@ -21,6 +21,8 @@ inference-perf --analyze runs/vllm runs/sglang -u comparison/
 ```
 
 The unified charts go into `comparison/`, together with `analyzed_reports_legend.json`, which maps each legend name to its report directory.
+
+Each subplot of a unified chart is one metric. A run that has no value for a metric is left out of that subplot only: a run with `api.streaming: false` has no TTFT and no ITL, so it has a line on the normalized time per output token subplot and none on the other two.
 
 ## Chart Options
 

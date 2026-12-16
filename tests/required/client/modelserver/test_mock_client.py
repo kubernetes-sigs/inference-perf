@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from inference_perf.apis import VLLMGenerateAPIData
 from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.client.modelserver.mock_client import MockModelServerClient
@@ -221,3 +222,17 @@ async def test_session_turn_cancelled_while_waiting_is_not_recorded() -> None:
     (metric,) = (call.args[0] for call in collector.record_metric.call_args_list)
     assert metric.error.error_type == STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
     assert "q0" in metric.request_data
+
+
+# A vllm_generate request of 3 token ids on the mock client, completing at once. Expects the client to take
+# the API type and record the request without error, with the ids in the recorded request body.
+@pytest.mark.asyncio
+async def test_vllm_generate_request_runs_on_the_mock_client() -> None:
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.VLLMGenerate), mock_latency=0)
+
+    await client.process_request(VLLMGenerateAPIData(token_ids=[5, 6, 7]), stage_id=0, scheduled_time=0.0)
+
+    metric = collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert "'token_ids': [5, 6, 7]" in metric.request_data

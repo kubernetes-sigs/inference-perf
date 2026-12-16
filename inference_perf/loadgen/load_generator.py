@@ -136,6 +136,9 @@ def _reported_stage_rate(
 # before giving up and starting load anyway. Generous on purpose: a forkserver
 # worker has to rebuild a payload that can include a large tokenizer.
 WORKER_STARTUP_TIMEOUT_SEC = 300.0
+# How long that wait runs before it logs, once, that it is still waiting.
+# A forkserver worker can take tens of seconds to start, while the parent would otherwise log nothing.
+WORKER_STARTUP_LOG_AFTER_SEC = 1.0
 
 # Upper bound on how long the run waits for workers to exit after the stop signal.
 # A worker flushes its queued metrics on exit, so they reach the collector before its sentinel.
@@ -2252,7 +2255,9 @@ class LoadGenerator:
         before still proceeds.
         """
         watched = self.workers if workers is None else workers
-        deadline = time.monotonic() + WORKER_STARTUP_TIMEOUT_SEC
+        start = time.monotonic()
+        deadline = start + WORKER_STARTUP_TIMEOUT_SEC
+        logged_wait = False
         while True:
             # Readiness is per worker: one that signalled and then died is done
             # starting, but must not stand in for a live one still importing.
@@ -2270,12 +2275,16 @@ class LoadGenerator:
             if self.interrupt_sig:
                 logger.warning(f"interrupted with {len(starting)} of {len(watched)} workers still starting")
                 return
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 logger.warning(
                     f"{len(starting)} of {len(watched)} workers did not become ready within "
                     f"{WORKER_STARTUP_TIMEOUT_SEC}s; starting load anyway"
                 )
                 return
+            if not logged_wait and now - start >= WORKER_STARTUP_LOG_AFTER_SEC:
+                logger.info(f"Waiting for {len(starting)} of {len(watched)} worker(s) to start")
+                logged_wait = True
             await sleep(0.05)
 
     async def mp_run(self, client: ModelServerClient) -> None:

@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from pydantic import BaseModel, Field
 
 from inference_perf import main
 from inference_perf.config import Config
@@ -346,3 +347,29 @@ def test_main_cli_prints_the_request_report_of_a_stage(
     stdout = capsys.readouterr().out
     assert stdout.count("=== START_STAGE_0 ===") == 1
     assert '=== START_STAGE_0 ===\n{\n  "report": "stage_0_lifecycle_metrics"\n}\n=== END_STAGE_0 ===' in stdout
+
+
+# The full CLI parser (global flags + every Config field) renders `--help` text without raising.
+# A field description with a literal "%" (e.g. "~20-40% of its size") used to crash argparse with
+# "TypeError: %o format: an integer is required, not dict".
+def test_full_parser_help_renders() -> None:
+    parser = argparse.ArgumentParser()
+    add_global_args(parser)
+    add_pydantic_args(parser, Config)
+
+    help_text = parser.format_help()
+
+    assert "--data.synthetic_agentic.context_compaction.target_tokens" in help_text
+    assert "~20-40% of its size" in " ".join(help_text.split())
+
+
+# A "%" in a field description shows up once in --help and once in the generated docs row.
+def test_percent_in_description_is_escaped_for_help_only() -> None:
+    class PercentModel(BaseModel):
+        share: int = Field(default=1, description="Keep 50% of the window")
+
+    parser = argparse.ArgumentParser()
+    docs = add_pydantic_args(parser, PercentModel)
+
+    assert "Keep 50% of the window" in parser.format_help()
+    assert docs == ["| `--share` | int | Keep 50% of the window |"]

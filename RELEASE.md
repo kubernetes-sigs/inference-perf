@@ -67,7 +67,10 @@ branch instead of `main`. Push tags from git rather than publishing in the GitHu
 - `build-and-publish` builds the changelog from labelled PRs since the previous tag and creates
   the GitHub Release.
 - `python-package` verifies `pyproject.toml` matches the tag, builds the package, and uploads it to PyPI.
-- `docker` builds `linux/amd64` and tags it `vX.Y.Z` (and `latest` for the newest stable release).
+- `docker` builds `linux/amd64` and `linux/arm64` images natively on their
+  respective runners and pushes each architecture by digest.
+- `docker-manifest` merges the per-architecture digests into the `vX.Y.Z` and
+  `latest` manifest lists.
 - `helm-chart` packages `deploy/inference-perf` and pushes it to
   `oci://quay.io/inference-perf/charts/inference-perf`.
 
@@ -80,6 +83,7 @@ fix and re-run any failed job before announcing.
 - Verify each artifact:
   `pip install inference-perf==X.Y.Z`,
   `docker pull quay.io/inference-perf/inference-perf:vX.Y.Z`,
+  `docker buildx imagetools inspect quay.io/inference-perf/inference-perf:vX.Y.Z`,
   `helm show chart oci://quay.io/inference-perf/charts/inference-perf --version X.Y.Z`.
 - Announce in [#inference-perf](https://kubernetes.slack.com/?redir=%2Fmessages%2Finference-perf)
   on Kubernetes Slack and link the release page.
