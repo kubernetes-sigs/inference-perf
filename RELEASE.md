@@ -88,8 +88,8 @@ workflow as a stable tag, with these differences:
 - `python-package` verifies `pyproject.toml` matches the tag, builds the package, and uploads it to PyPI.
 - `docker` builds `linux/amd64` and `linux/arm64` images natively on their
   respective runners and pushes each architecture by digest.
-- `docker-manifest` merges the per-architecture digests into the `vX.Y.Z` and
-  `latest` manifest lists.
+- `docker-manifest` merges the per-architecture digests into the `vX.Y.Z` manifest
+  list (and `latest` for the newest stable release).
 - `helm-chart` packages `deploy/inference-perf` and pushes it to
   `oci://quay.io/inference-perf/charts/inference-perf`.
 

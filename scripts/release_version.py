@@ -383,7 +383,11 @@ def verify_tag(
     bump_rank = {BumpLevel.NONE: 0, BumpLevel.PATCH: 1, BumpLevel.MINOR: 2, BumpLevel.MAJOR: 3}
     if bump_rank[actual_bump] < bump_rank[evaluation.required_bump]:
         # Before 1.0 a kind/api-change PR requires a minor bump, so its reason is in major_reasons.
-        reasons = [*evaluation.major_reasons, *evaluation.minor_reasons]
+        reasons = (
+            list(evaluation.major_reasons)
+            if evaluation.required_bump == BumpLevel.MAJOR
+            else [*evaluation.major_reasons, *evaluation.minor_reasons]
+        )
         sample = "; ".join(reasons[:8])
         more = f" (+{len(reasons) - 8} more)" if len(reasons) > 8 else ""
         expected_tag = evaluation.previous.bump(evaluation.required_bump).tag
@@ -417,7 +421,8 @@ def find_previous_stable_tag(repo_root: Path, head: str, exclude_tag: Version | 
             continue
         if ver.is_prerelease:
             continue
-        if exclude_tag is not None and ver >= Version(exclude_tag.major, exclude_tag.minor, exclude_tag.patch):
+        # Exclude only the tag's own base X.Y.Z so newer stable tags merged into HEAD still anchor the previous release.
+        if exclude_tag is not None and ver == Version(exclude_tag.major, exclude_tag.minor, exclude_tag.patch):
             continue
         candidates.append(ver)
     return max(candidates) if candidates else Version(0, 0, 0)
