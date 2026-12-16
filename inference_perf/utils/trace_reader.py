@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import takewhile
-from typing import Iterator, Optional, List, Tuple
+from typing import Iterator, Optional, List, TextIO, Tuple
 from pathlib import Path
 import csv
+import gzip
+import json
 import logging
 import time
 
@@ -127,3 +130,91 @@ class AzurePublicDatasetReader(TraceReader):
             has_header = sniffer.has_header(f.read(2048))
             f.seek(0)
             return has_header
+
+
+@dataclass(frozen=True)
+class MooncakeRow:
+    """One request of a Mooncake trace, after every field was checked."""
+
+    timestamp_ms: int
+    input_length: int
+    output_length: int
+    hash_ids: Tuple[int, ...]
+
+
+_MOONCAKE_FIELDS = ("timestamp", "input_length", "output_length", "hash_ids")
+
+
+def _open_trace(path: Path) -> TextIO:
+    """Open a trace as text: a .gz with gzip, anything else through the replay readers' opener, which reads .zst."""
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8")
+    # Imported here: the replay package imports the data generators, and they import this module.
+    from inference_perf.datagen.replay.wire_trace_converter import open_trace_text
+
+    return open_trace_text(path)
+
+
+class MooncakeTraceReader(TraceReader):
+    """Trace reader for Mooncake's JSONL traces (github.com/kvcache-ai/Mooncake, FAST25-release).
+
+    One request per line: {"timestamp": 27482, "input_length": 6955, "output_length": 52, "hash_ids": [46, 47, 48]}.
+    timestamp is the arrival time in milliseconds. hash_ids name the prompt's blocks of block_size tokens, numbered
+    across the whole trace: two requests with equal leading ids share that prefix. A .jsonl.gz or .jsonl.zst is read
+    as it is.
+    """
+
+    def __init__(self, block_size: int = 512) -> None:
+        self.block_size = block_size
+
+    def load_rows(self, file_path: Path) -> List[MooncakeRow]:
+        """Every row in file order. The first row that breaks a rule fails the load, naming its line."""
+        rows: List[MooncakeRow] = []
+        with _open_trace(file_path) as f:
+            for line_num, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    rows.append(self._parse(json.loads(line)))
+                except ValueError as e:
+                    raise ValueError(f"{file_path} line {line_num}: {e}") from e
+        return rows
+
+    def _parse(self, entry: object) -> MooncakeRow:
+        if not isinstance(entry, dict):
+            raise ValueError(f"expected a JSON object, got {type(entry).__name__}")
+        missing = [key for key in _MOONCAKE_FIELDS if key not in entry]
+        if missing:
+            raise ValueError(f"missing {', '.join(missing)}")
+        for key in ("timestamp", "input_length", "output_length"):
+            value = entry[key]
+            # bool is an int subclass, so `true` would otherwise read as 1
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{key} must be a non-negative integer, got {value!r}")
+        hash_ids = entry["hash_ids"]
+        if not isinstance(hash_ids, list):
+            raise ValueError(f"hash_ids must be a list of integers, got {type(hash_ids).__name__}")
+        for hash_id in hash_ids:
+            if not isinstance(hash_id, int) or isinstance(hash_id, bool):
+                raise ValueError(f"hash_ids must be a list of integers, got {hash_id!r} in it")
+        input_length = entry["input_length"]
+        blocks = -(-input_length // self.block_size)
+        if len(hash_ids) > blocks:
+            raise ValueError(
+                f"{len(hash_ids)} hash_ids, but input_length {input_length} fills only {blocks} blocks of "
+                f"{self.block_size} tokens"
+            )
+        return MooncakeRow(entry["timestamp"], input_length, entry["output_length"], tuple(hash_ids))
+
+    def load_traces(self, file_path: Path) -> List[Tuple[float, int, int]]:
+        """(seconds after the earliest timestamp, input length, output length) per row, in file order."""
+        rows = self.load_rows(file_path)
+        if not rows:
+            return []
+        start = min(row.timestamp_ms for row in rows)
+        return [((row.timestamp_ms - start) / 1000, row.input_length, row.output_length) for row in rows]
+
+    def stream_token_entries(self, file_path: Path) -> Iterator[Tuple[int, int]]:
+        """(input length, output length) per row, in file order."""
+        for row in self.load_rows(file_path):
+            yield row.input_length, row.output_length
