@@ -331,6 +331,58 @@ def test_verify_tag_names_the_api_change_behind_a_pre_1_0_under_bump() -> None:
     ]
 
 
+# Post-1.0, a minor tag with both kind/api-change (#2) and kind/feature (#3) under-bumps required major v2.0.0;
+# Triggering changes lists only the major trigger (#2) and omits the unrelated feature (#3).
+def test_verify_tag_lists_only_major_triggers_on_major_under_bump() -> None:
+    ev = rv.evaluate_release(
+        rv.Version(1, 0, 0),
+        [
+            _pr(2, rv.KIND_API_CHANGE, title="Drop deprecated flag"),
+            _pr(3, rv.KIND_FEATURE, title="Add new workload"),
+        ],
+        rv.PackagingDiff(),
+    )
+    tag = rv.Version(1, 1, 0)
+    errors = rv.verify_tag(tag=tag, evaluation=ev, artifacts=_matching_artifacts(tag), on_release_branch=False)
+    assert errors == [
+        "Tag v1.1.0 (minor) under-bumps required major version v2.0.0. "
+        "Triggering changes: #2 (kind/api-change): Drop deprecated flag."
+    ]
+
+
+# With merged stable tags v0.7.0 and v0.8.0: excluding v0.7.1-rc.1 keeps v0.8.0 as the previous stable tag, while
+# excluding v0.8.0 drops only v0.8.0 itself and returns v0.7.0.
+def test_find_previous_stable_tag_keeps_newer_merged_tags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(rv, "_git", lambda _repo, *_args: "v0.7.0\nv0.8.0\n")
+    assert rv.find_previous_stable_tag(tmp_path, "HEAD", exclude_tag=rv.Version(0, 7, 1, "rc.1")) == rv.Version(0, 8, 0)
+    assert rv.find_previous_stable_tag(tmp_path, "HEAD", exclude_tag=rv.Version(0, 8, 0)) == rv.Version(0, 7, 0)
+
+
+# In a real git repo with v0.7.0 and v0.8.0 on main (and v0.7.1 unreleased): v0.7.1-rc.1 pushed on main after v0.8.0
+# exits 1 (not newer than v0.8.0), while v0.7.1-rc.1 on release-v0.7 branched from v0.7.0 exits 0 against v0.7.0.
+def test_verify_command_rejects_out_of_order_patch_prerelease_on_main(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _run_git(tmp_path, "init", "-q", "-b", "main")
+    _commit_release_files(tmp_path, rv.Version(0, 7, 0))
+    _run_git(tmp_path, "tag", "v0.7.0")
+    _run_git(tmp_path, "branch", "release-v0.7")
+    _commit_release_files(tmp_path, rv.Version(0, 8, 0))
+    _run_git(tmp_path, "tag", "v0.8.0")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "unused")
+    monkeypatch.setattr(rv, "_github_get", lambda _url, _token: [])
+
+    _commit_release_files(tmp_path, rv.Version(0, 7, 1, "rc.1"))
+    assert rv.main(["verify", "--tag", "v0.7.1-rc.1"]) == 1
+    assert "Prerelease tag v0.7.1-rc.1 must target a version newer than previous release v0.8.0." in capsys.readouterr().err
+
+    _run_git(tmp_path, "checkout", "-q", "release-v0.7")
+    _commit_release_files(tmp_path, rv.Version(0, 7, 1, "rc.1"))
+    assert rv.main(["verify", "--tag", "v0.7.1-rc.1"]) == 0
+    assert "Verified v0.7.1-rc.1 against v0.7.0" in capsys.readouterr().out
+
+
 # fetch_prs_for_range uses --first-parent, records deleted PR 404/410s as non-PR commits, and resolves plain issues via SHA.
 def test_fetch_prs_for_range_handles_deleted_pr_404_410_and_plain_issues(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -457,10 +509,34 @@ def test_release_changelog_starts_at_the_previous_stable_tag() -> None:
     assert changelog_steps[0]["with"]["ignorePreReleases"] is True
 
 
-# publish-on-change.yml never tags an image :latest, on a push to main or on a manual run with a chart_version.
+# publish-on-change.yml never tags an image :latest, on a push to main or on a manual run with chart_version=latest.
 def test_publish_on_change_never_tags_latest() -> None:
-    change_wf = (REPO_ROOT / ".github/workflows/publish-on-change.yml").read_text(encoding="utf-8")
-    assert "inference-perf:latest" not in change_wf
+    change_wf_text = (REPO_ROOT / ".github/workflows/publish-on-change.yml").read_text(encoding="utf-8")
+    assert "inference-perf:latest" not in change_wf_text
+    change_wf = yaml.safe_load(change_wf_text)
+    version_steps = [step for step in change_wf["jobs"]["version"]["steps"] if step.get("id") == "get_version"]
+    assert len(version_steps) == 1
+    run_script = version_steps[0]["run"]
+    assert 'if [[ "${VERSION}" == "latest" ]]; then' in run_script
+    assert "exit 1" in run_script
+
+
+# docker-manifest reads verify-tag's is_latest output and guards both imagetools create and inspect of :latest behind it;
+# the per-arch docker job no longer prints an unconditional :latest tag.
+def test_docker_manifest_gates_latest_on_is_latest() -> None:
+    rel_wf = yaml.safe_load((REPO_ROOT / ".github/workflows/publish-on-release.yml").read_text(encoding="utf-8"))
+    manifest = rel_wf["jobs"]["docker-manifest"]
+    assert manifest["env"]["IS_LATEST"] == "${{ needs.verify-tag.outputs.is_latest }}"
+    steps_by_name = {step["name"]: step["run"] for step in manifest["steps"] if "run" in step}
+    create_run = steps_by_name["Create multi-arch manifest"]
+    inspect_run = steps_by_name["Inspect multi-arch manifest"]
+    guard = 'if [[ "${IS_LATEST}" == "true" ]]; then'
+    assert guard in create_run
+    assert create_run.index(guard) < create_run.index("${IMAGE_NAME}:latest")
+    assert guard in inspect_run
+    assert inspect_run.index(guard) < inspect_run.index("${IMAGE_NAME}:latest")
+    docker_runs = "\n".join(step["run"] for step in rel_wf["jobs"]["docker"]["steps"] if "run" in step)
+    assert ":latest" not in docker_runs
 
 
 # .github/changelog-config.json covers every canonical kind/* label and publish workflows gate publishing and :latest.
@@ -474,7 +550,7 @@ def test_changelog_config_and_release_workflows_are_wired() -> None:
     rel_wf = yaml.safe_load(rel_wf_text)
     jobs = rel_wf["jobs"]
     assert "verify-tag" in jobs
-    for job_name in ("build-and-publish", "python-package", "docker", "helm-chart"):
+    for job_name in ("build-and-publish", "python-package", "docker", "docker-manifest", "helm-chart"):
         needs = jobs[job_name]["needs"]
         needs_list = [needs] if isinstance(needs, str) else list(needs)
         assert "verify-tag" in needs_list

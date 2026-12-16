@@ -41,6 +41,10 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.chart_version }}" != "" ]]; then
             # --- MANUAL RELEASE VERSION ---
             VERSION="${{ inputs.chart_version }}"
+            if [[ "${VERSION}" == "latest" ]]; then
+              echo "Error: chart_version cannot be 'latest'; only publish-on-release.yml updates :latest." >&2
+              exit 1
+            fi
             echo "Workflow manually triggered for version: $VERSION"
 
             # No :latest here either: only verify-tag in publish-on-release.yml decides which release is latest.
@@ -203,5 +207,3 @@ jobs:
 
           echo "Pushing Helm chart ${CHART_VERSION} to ${OCI_BASE_URL}"
           helm push helm-releases/inference-perf-${CHART_VERSION}.tgz ${OCI_BASE_URL}
-
-
