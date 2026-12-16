@@ -1655,8 +1655,12 @@ class LoadGenerator:
         if stage_task:
             stage_task.close()
             stage_task = None
-        stop_condition_met_at = stop_monitor.met_at if stop_monitor is not None else None
-        stop_condition_met_by = stop_monitor.met_by if stop_monitor is not None else None
+        # Only a stage still RUNNING here can have ended on its stop condition. The loop checks a signal, an open
+        # circuit breaker and the stage timeout before the condition, so one of those can already have ended the
+        # stage in the same turn that a result met it; that status stays the stop reason.
+        ended_on_condition = stage_status == StageStatus.RUNNING
+        stop_condition_met_at = stop_monitor.met_at if stop_monitor is not None and ended_on_condition else None
+        stop_condition_met_by = stop_monitor.met_by if stop_monitor is not None and ended_on_condition else None
         self._stop_monitor = None
 
         # A duration-bounded stage that exited before its deadline ran out of corpus, so

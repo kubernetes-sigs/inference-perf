@@ -15,6 +15,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from tokenize import TokenError
 from enum import Enum
 from typing import Annotated, List, Optional, Sequence, Union
 
@@ -64,7 +65,11 @@ class NamedStopCondition(StopConditionConfig):
     name: str = Field(
         ...,
         min_length=1,
-        description="Name recorded as the stop reason when this condition ends the stage, e.g. 'ttft_slo_breach'.",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+        description=(
+            "Name recorded as the stop reason when this condition ends the stage, e.g. 'ttft_slo_breach'. "
+            "A letter or digit, then letters, digits, '_', '.' or '-'."
+        ),
     )
 
 
@@ -112,7 +117,17 @@ def _compile_stop_conditions(conditions: Sequence[NamedStopCondition], duration:
         try:
             deadlines.append(Predicate(condition.condition, name=f"stop_conditions[{condition.name}]").boundary)
         except ValueError as e:
-            errors.append(str(e))
+            # Only a missing time bound is filled in by the shared deadline. Any other error is the entry as the
+            # user wrote it: swallowing it lets `(condition) | (t >= deadline)` repair unbalanced parentheses, and
+            # hides a later entry's syntax error behind the first entry's missing-deadline message.
+            message = str(e)
+            if "never holds on time alone" not in message and "can only hold on measured values" not in message:
+                raise
+            errors.append(message)
+        except (SyntaxError, TokenError) as e:
+            # The tokenizer raises these rather than ValueError. Reported against the user's text, not the
+            # deadline wrap, which can turn a spare ')' into a condition that parses.
+            raise ValueError(f"Could not parse stop_conditions[{condition.name}] {condition.condition!r}: {e}") from e
     if not deadlines:
         raise ValueError(
             "stop_conditions needs a deadline: set duration as the stage's ceiling, or give one entry a time "
@@ -155,7 +170,12 @@ class StandardLoadStage(LoadStage):
         ),
     )
     duration: Optional[int] = Field(
-        default=None, gt=0, description="Seconds to sustain the rate. Exactly one of duration or stop_condition is required."
+        default=None,
+        gt=0,
+        description=(
+            "Seconds to sustain the rate. Exactly one of duration or stop_condition is required "
+            "(or stop_conditions, with or without duration)."
+        ),
     )
     stop_condition: Optional[Union[str, StopConditionConfig]] = Field(
         default=None,

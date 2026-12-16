@@ -224,7 +224,7 @@ CORE_SPECS: tuple[MetricSpec[Any], ...] = (
             "Stages that ended, by stage and reason: the name of the stop_conditions entry that held, "
             "'stop_condition' when a stage's single stop_condition held, 'duration' when a time-bounded stage "
             "ran to its deadline, or 'failed', 'timed_out' or 'interrupted' when the stage ended abnormally. "
-            "A stage that finished its request or session count, replayed its trace (load type trace_replay), "
+            "A stage that finished its request, batch, or session count, replayed its trace (load type trace_replay), "
             "or ran out of corpus before its duration, is not counted."
         ),
         metric_type=Counter,

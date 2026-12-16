@@ -169,6 +169,60 @@ def test_standard_load_stage_stop_conditions_parse_error_names_the_entry() -> No
         StandardLoadStage(rate=1, duration=5, stop_conditions=[NamedStopCondition(name="typo", condition="errors >>= 3")])
 
 
+# 'errors >= 5) & (t >= 10' under duration 60 is unbalanced. Wrapping it as
+# '(errors >= 5) & (t >= 10) | (t >= 60.0)' would parse, so the error must name the user's text and not the wrap.
+def test_standard_load_stage_stop_conditions_unbalanced_parentheses_rejected() -> None:
+    with pytest.raises(ValueError, match=r"Could not parse stop_conditions\[error_limit\] 'errors >= 5\) & \(t >= 10'") as exc:
+        StandardLoadStage(
+            rate=10,
+            duration=60,
+            stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5) & (t >= 10")],
+        )
+    assert "t >= 60" not in str(exc.value)
+
+
+# 'errors >= 5) | (t >= 10' beside 't >= 60' must fail on the user's text. Swallowing the parse error would take
+# the deadline from the sibling (60) and drop the 10.
+def test_standard_load_stage_stop_conditions_unbalanced_entry_is_not_repaired_by_a_sibling() -> None:
+    with pytest.raises(ValueError, match=r"stop_conditions\[broken\]") as exc:
+        StandardLoadStage(
+            rate=10,
+            stop_conditions=[
+                NamedStopCondition(name="broken", condition="errors >= 5) | (t >= 10"),
+                NamedStopCondition(name="cap", condition="t >= 60"),
+            ],
+        )
+    assert "60.0" not in str(exc.value)
+
+
+# Without duration, a syntax error on a later entry is that entry's error. It must not be hidden behind the
+# first entry's missing-deadline message.
+def test_standard_load_stage_stop_conditions_later_syntax_error_is_not_hidden() -> None:
+    with pytest.raises(ValueError, match=r"Could not parse stop_conditions\[typo\]") as exc:
+        StandardLoadStage(
+            rate=10,
+            stop_conditions=[
+                NamedStopCondition(name="error_limit", condition="errors >= 10"),
+                NamedStopCondition(name="typo", condition="errors >>= 3"),
+            ],
+        )
+    assert "needs a deadline" not in str(exc.value)
+
+
+# A name is a Prometheus reason label: a letter or digit, then letters, digits, '_', '.' or '-'.
+# Whitespace, padding and a leading punctuation mark are rejected.
+@pytest.mark.parametrize("name", ["   ", "\n", " duration ", "error_limit ", " duration", "-bad", "has space"])
+def test_named_stop_condition_rejects_names_that_are_not_label_safe(name: str) -> None:
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        NamedStopCondition(name=name, condition="errors >= 1")
+
+
+# 'ttft_slo_breach', 'error.limit', 'a-b_c' and '1rule' match the name pattern.
+@pytest.mark.parametrize("name", ["ttft_slo_breach", "error.limit", "a-b_c", "1rule"])
+def test_named_stop_condition_accepts_label_safe_names(name: str) -> None:
+    assert NamedStopCondition(name=name, condition="t >= 1").name == name
+
+
 # 'avg_over_sent(ttft, 10, 30) > 1' reads 30 requests of a stage that sends 5 by its 5s deadline; the error names
 # the entry stop_conditions[slow].
 def test_standard_load_stage_stop_conditions_sent_bound_names_the_entry() -> None:

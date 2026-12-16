@@ -23,12 +23,14 @@ import asyncio
 import logging
 import time
 import unittest.mock
-from typing import Optional
+from typing import Generator, Mapping, Optional, Union
 
 import numpy as np
 import pytest
+from pydantic import BaseModel
 
-from inference_perf.apis import InferenceInfo, RequestLifecycleMetric
+from inference_perf.apis import InferenceAPIData, InferenceInfo, RequestLifecycleMetric
+from inference_perf.circuit_breaker.base import CircuitBreaker
 from inference_perf.client.modelserver import MockModelServerClient
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.config import (
@@ -41,12 +43,14 @@ from inference_perf.config import (
     NamedStopCondition,
     StandardLoadStage,
     StopConditionConfig,
+    TraceSessionReplayLoadStage,
 )
 from inference_perf.config.loadgen.config import ABNORMAL_STOP_REASONS
 from inference_perf.datagen import DataGenerator
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
 from inference_perf.loadgen.load_generator import LoadGenerator, StageLifecycleObserver, _stage_stop_reason
 from inference_perf.loadgen.load_timer import ConstantLoadTimer, PoissonLoadTimer
+from inference_perf.loadgen.stop_condition import StopConditionMonitor
 from inference_perf.metrics.request_collector import MultiprocessRequestMetricCollector
 from inference_perf.metrics.request_collector.local import LocalRequestMetricCollector
 from inference_perf.observability.context import StageContext
@@ -333,6 +337,155 @@ async def test_in_process_interrupt_is_not_overridden_by_failures_in_the_drain()
     assert info.status == StageStatus.INTERRUPTED
     assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
     assert reasons == ["interrupted"]
+
+
+# A breaker the test opens once the stop condition has already met, so the stage ends FAILED with the rule set.
+class _FlagBreaker(CircuitBreaker):
+    def __init__(self) -> None:
+        self.name = "errors"
+        self._open = False
+
+    def feed(self, metric: BaseModel) -> None:
+        return None
+
+    def is_open(self) -> bool:
+        return self._open
+
+    def reset(self) -> None:
+        self._open = False
+
+    def trip(self) -> None:
+        self._open = True
+
+
+# One chat request, so the in-process loop finishes dispatching while that request is still in flight.
+class _OneRequestDataGenerator(MockDataGenerator):
+    def get_data(self) -> Generator[InferenceAPIData, None, None]:
+        yield next(super().get_data())
+
+
+# The first failed result meets 'errors >= 1' (named error_limit) and, in that same observe call, raises the
+# interrupt or opens the breaker. The wait loop checks those before the condition, so the stage ends
+# INTERRUPTED or FAILED while the monitor is already met, and the recorded reason stays the abnormal status.
+# Scheduling the interrupt on a concurrent sleep races that check. With both delays at 0.05s, 1 of 36
+# parallel runs completed on error_limit instead of the interrupt.
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("trip", "status", "reason"),
+    [("interrupt", StageStatus.INTERRUPTED, "interrupted"), ("breaker", StageStatus.FAILED, "failed")],
+)
+async def test_met_condition_does_not_override_interrupt_or_open_breaker(trip: str, status: StageStatus, reason: str) -> None:
+    # "50" is an exact schedule (request k at t = k/50). The mock client's sleep is instant, so the failure is
+    # recorded during the wait for the next slot, before that slot's deadline, and the wait loop then sees the trip.
+    stage = StandardLoadStage(
+        rate="50", duration=10, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 1")]
+    )
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    observer = _StopReasons()
+    loadgen = LoadGenerator(
+        datagen, LoadConfig(type=LoadType.CONSTANT, stages=[stage], num_workers=0), stage_observer=observer
+    )
+    breaker = _FlagBreaker()
+    if trip == "breaker":
+        loadgen.circuit_breakers.append(breaker)
+    held: list[StopConditionMonitor] = []
+    original_for = LoadGenerator._stop_monitor_for
+    original_observe = StopConditionMonitor.observe
+
+    def capturing(
+        self: LoadGenerator,
+        stage_id: int,
+        stage_arg: Union[StandardLoadStage, TraceSessionReplayLoadStage],
+    ) -> Optional[StopConditionMonitor]:
+        monitor = original_for(self, stage_id, stage_arg)
+        if monitor is not None:
+            held.append(monitor)
+        return monitor
+
+    def observe_and_trip(
+        self: StopConditionMonitor,
+        metric: RequestLifecycleMetric,
+        now: float,
+        phases: Optional[Mapping[str, int]] = None,
+    ) -> None:
+        original_observe(self, metric, now, phases)
+        if self.met_at is None:
+            return
+        if trip == "breaker":
+            breaker.trip()
+        else:
+            loadgen.interrupt_sig = True
+
+    async def fail_immediately(_delay: float) -> None:
+        return None
+
+    collector = LocalRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    client = MockModelServerClient(collector, api_config, timeout=0.01, mock_latency=1.0)
+    with (
+        unittest.mock.patch.object(LoadGenerator, "_stop_monitor_for", capturing),
+        unittest.mock.patch.object(StopConditionMonitor, "observe", observe_and_trip),
+        unittest.mock.patch("inference_perf.client.modelserver.mock_client.asyncio.sleep", fail_immediately),
+    ):
+        await loadgen.run(client)
+
+    info = loadgen.stage_runtime_info[0]
+    assert len(held) == 1
+    assert held[0].met_at is not None
+    assert info.status == status
+    assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
+    assert observer.reasons == [reason]
+
+
+# One request at rate 50 under duration 30 with 'errors >= 1' named error_limit, scheduled immediately and failing
+# 0.05s after it is sent. The corpus ends before that failure, while the stage is still RUNNING and well short of
+# its deadline, and the failure lands as the in-flight request drains. Detaching the monitor before the drain is
+# what keeps the rule from being recorded; the deadline guard would not, because the failure is before it.
+@pytest.mark.timeout(30)
+async def test_in_process_drain_before_the_deadline_does_not_meet_on_a_running_stage() -> None:
+    stage = StandardLoadStage(
+        rate=50, duration=30, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 1")]
+    )
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = _OneRequestDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    observer = _StopReasons()
+    loadgen = LoadGenerator(
+        datagen, LoadConfig(type=LoadType.CONSTANT, stages=[stage], num_workers=0), stage_observer=observer
+    )
+    held: list[StopConditionMonitor] = []
+    original_for = LoadGenerator._stop_monitor_for
+
+    def capturing(
+        self: LoadGenerator,
+        stage_id: int,
+        stage_arg: Union[StandardLoadStage, TraceSessionReplayLoadStage],
+    ) -> Optional[StopConditionMonitor]:
+        monitor = original_for(self, stage_id, stage_arg)
+        if monitor is not None:
+            held.append(monitor)
+        return monitor
+
+    def immediate(self: ConstantLoadTimer, initial: Optional[float] = None) -> Generator[float, None, None]:
+        yield time.perf_counter() if initial is None else initial
+
+    collector = LocalRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    client = MockModelServerClient(collector, api_config, timeout=0.05, mock_latency=0.2)
+    with (
+        unittest.mock.patch.object(LoadGenerator, "_stop_monitor_for", capturing),
+        unittest.mock.patch.object(ConstantLoadTimer, "start_timer", immediate),
+    ):
+        await loadgen.run(client)
+
+    info = loadgen.stage_runtime_info[0]
+    assert any(metric.error is not None for metric in collector.get_metrics())
+    assert info.end_time - info.start_time < stage.effective_duration
+    assert len(held) == 1
+    assert held[0].met_at is None
+    assert info.status == StageStatus.COMPLETED
+    assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
+    assert observer.reasons == ["duration"]
 
 
 # Rate 2 for 1s with 'errors >= 1' named error_limit, every request failing 1.2s after it is sent: no failure lands

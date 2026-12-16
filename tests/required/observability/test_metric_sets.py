@@ -536,7 +536,9 @@ def test_spec_with_an_unknown_series_is_rejected() -> None:
 
 # "cause" is bounded the same way "error_type" is: an exception class name, a
 # signal name, or an exit code, never a message or an id. "modality" is one of
-# image, video or audio. "phase" is waiting or streaming.
+# image, video or audio. "phase" is waiting or streaming. "reason" is one of the
+# stop_conditions rule names configured for that stage, or one of the five built-in
+# stop reasons: duration, stop_condition, failed, timed_out, interrupted.
 ALLOWED_LABELS = {"stage", "status", "error_type", "cause", "modality", "phase", "reason"}
 
 # A histogram observes one quantity per request or media instance, named by its
