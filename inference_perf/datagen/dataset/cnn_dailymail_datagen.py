@@ -58,7 +58,7 @@ class CNNDailyMailDataGenerator(DataGenerator):
             if os.path.isfile(config.path) and config.path.endswith(".json"):
                 return itertools.cycle(load_dataset("json", data_files=config.path, streaming=True, split="train"))
             elif os.path.isdir(config.path):
-                json_files = [f for f in os.listdir(config.path) if f.endswith(".json")]
+                json_files = [os.path.join(config.path, f) for f in os.listdir(config.path) if f.endswith(".json")]
                 return itertools.cycle(load_dataset("json", data_files=json_files, streaming=True, split="train"))
             else:
                 raise ValueError(f"Invalid dataset path: {config.path}")
