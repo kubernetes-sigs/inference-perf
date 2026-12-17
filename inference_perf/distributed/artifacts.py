@@ -776,7 +776,7 @@ class StreamingSummaryAggregator:
         percentiles: list[float],
         *,
         stage_rate: Optional[float] = None,
-        stage_request_interval: Optional[str] = None,
+        stage_request_interval: Optional[float | str] = None,
         stage_concurrency: Optional[int] = None,
     ) -> dict[str, object]:
         """Materialize a ``ResponsesSummary``-compatible dict from the accumulated arrays."""
