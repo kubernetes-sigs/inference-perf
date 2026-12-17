@@ -66,8 +66,9 @@ class MockModelServerClient(ModelServerClient):
         response_metrics: Optional[UnaryResponseMetrics] = None,
         info: Optional[InferenceInfo] = None,
     ) -> InferenceInfo:
-        """The InferenceInfo a recorded metric carries, with the request's labels as the real clients report them.
+        """The InferenceInfo a recorded metric carries.
 
+        Carries the request's labels and graph event, as the real clients report them.
         Starts from ``info`` when the request's data returned one, as the real clients do.
         """
         if info is None:
@@ -76,6 +77,8 @@ class MockModelServerClient(ModelServerClient):
         info.lora_adapter = lora_adapter
         if data.labels:
             info.labels = data.labels
+        if data.graph_event_id:
+            info.graph_event_id = data.graph_event_id
         return info
 
     async def process_request(
@@ -91,6 +94,9 @@ class MockModelServerClient(ModelServerClient):
         # (on_request_finished). The clock starts once the body is built, so the wait for
         # a turn is not reported as latency.
         request_data = str(await data.to_request_body(effective_model_name, 3, False, False))
+        # Recorded on every outcome, so the reports can tie the request to its session.
+        session_id = data.session_id if isinstance(data.session_id, str) else None
+        request_session_id = data.request_session_id if isinstance(data.request_session_id, str) else None
         start = time.perf_counter()
         try:
             if self.timeout and self.timeout < self.mock_latency:
@@ -105,6 +111,8 @@ class MockModelServerClient(ModelServerClient):
             self.metrics_collector.record_metric(
                 RequestLifecycleMetric(
                     stage_id=stage_id,
+                    session_id=session_id,
+                    request_session_id=request_session_id,
                     request_data=request_data,
                     info=info,
                     error=None,
@@ -119,6 +127,8 @@ class MockModelServerClient(ModelServerClient):
             self.metrics_collector.record_metric(
                 RequestLifecycleMetric(
                     stage_id=stage_id,
+                    session_id=session_id,
+                    request_session_id=request_session_id,
                     request_data=request_data,
                     info=self._recorded_info(data, lora_adapter),
                     error=stage_teardown_cancelled_error(),
@@ -143,6 +153,8 @@ class MockModelServerClient(ModelServerClient):
             self.metrics_collector.record_metric(
                 RequestLifecycleMetric(
                     stage_id=stage_id,
+                    session_id=session_id,
+                    request_session_id=request_session_id,
                     request_data=request_data,
                     info=self._recorded_info(data, lora_adapter, UnaryResponseMetrics(output_tokens=0), failure_info),
                     error=ErrorResponseInfo(

@@ -92,6 +92,47 @@ async def test_otel_replay_records_request_labels() -> None:
     assert group == result.reports["summary_lifecycle_metrics.json"]
 
 
+# OTel replay of the two sample chains (3 chained events each) against the mock server.
+# Expects each of the 6 per-request entries to name its session and its graph event, so the
+# entries group into the two chains with the same three events in each.
+@pytest.mark.asyncio
+async def test_otel_replay_records_session_and_event_identity() -> None:
+    config = {
+        "data": {
+            "type": "otel_trace_replay",
+            "otel_trace_replay": {
+                "trace_files": [
+                    str(_OTEL_TRACES / "simple_chain.json"),
+                    str(_OTEL_TRACES / "simple_chain_alt.json"),
+                ],
+                "use_static_model": True,
+                "static_model_name": "mock_model",
+            },
+        },
+        "load": {
+            "type": "trace_session_replay",
+            "stages": [{"concurrent_sessions": 2}],
+            "num_workers": 2,
+            "worker_max_concurrency": 4,
+        },
+        "api": {"type": "chat"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=180)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    entries = result.reports["per_request_lifecycle_metrics.json"]
+    events = ["event_000_capital_question", "event_001_landmarks_question", "event_002_eiffel_tower_height"]
+    # Session ids are trace{slot}_{trace_id}. The replay shuffles the slots, so only the trace id is compared.
+    identities = [(entry["session_id"].partition("_")[2], entry["info"]["graph_event_id"]) for entry in entries]
+    assert sorted(identities) == [
+        (trace_id, event) for trace_id in ("paris_conversation_chain", "paris_conversation_chain_COPY") for event in events
+    ]
+
+
 # Two shared-prefix users in multi-turn chat against the mock server, three turns each
 # (6 requests), with and without a request timeout shorter than the mock latency.
 # Expects the run to end with all 6 recorded: a turn that completes or times out hands
