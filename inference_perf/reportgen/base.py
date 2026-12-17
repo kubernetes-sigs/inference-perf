@@ -1492,7 +1492,7 @@ class ReportGenerator:
         # Per-stage Prometheus summaries for the BR0.2 partials, kept only if the whole
         # section succeeds: no partial carries metrics the native report dropped.
         stage_server_metrics: Dict[int, ModelServerMetrics] = {}
-        raw_server_series: list[PrometheusRangeSeries] = []
+        raw_server_series: list[PrometheusRangeSeries] | None = None
         if report_config.prometheus:
             # This runs after the load has already been sent; a failure here must cost the
             # Prometheus section, not the lifecycle reports the run already produced.
@@ -1558,10 +1558,7 @@ class ReportGenerator:
             # One eid for the whole invocation: run.eid is what lets a
             # composer group the per-stage partials as a single experiment.
             br_run_eid = generate_experiment_eid()
-            # Only resolved when a partial actually carries server data, so a
-            # report config without a server (as in several unit tests) never
-            # has to answer for it.
-            raw_path = self._server_time_series_path() if raw_server_series else None
+            raw_path = self._server_time_series_path() if raw_server_series is not None else None
             for br_stage_id in sorted(set(br_stage_buckets) | session_stage_ids | rate_stage_ids):
                 # run.time needs the stage's wall-clock window: the request
                 # timestamps are monotonic and can't be mapped to epoch here.
@@ -1574,6 +1571,7 @@ class ReportGenerator:
                     if raw_server_series and stage_info is not None
                     else None
                 )
+                # Resolve the server label only when the partial has server data.
                 server_label = (
                     self._server_component_label()
                     if stage_metrics is not None or time_series is not None or raw_path is not None
@@ -2067,7 +2065,7 @@ class ReportGenerator:
 
     def generate_prometheus_time_series(
         self, runtime: PerfRuntimeParameters, config: PrometheusMetricsReportConfig
-    ) -> Tuple[List[ReportFile], list[PrometheusRangeSeries]]:
+    ) -> Tuple[List[ReportFile], list[PrometheusRangeSeries] | None]:
         """Export raw server and runner samples independently of the aggregate reports.
 
         Returns the files to write and their server series. A query failure
@@ -2077,7 +2075,7 @@ class ReportGenerator:
         client = self.metrics_client
         if not isinstance(client, PrometheusMetricsClient):
             logger.warning("Prometheus time-series export requires a configured Prometheus metrics client")
-            return [], []
+            return [], None
         step = config.raw_time_series_interval or client.scrape_interval
         reports: List[ReportFile] = []
         server = client.collect_server_time_series(runtime, step)
@@ -2085,7 +2083,7 @@ class ReportGenerator:
             reports.append(
                 ReportFile(
                     name="server_prometheus_time_series",
-                    contents=[s.model_dump(mode="json", exclude_unset=True) for s in server],
+                    contents=[s.model_dump(mode="json") for s in server],
                 )
             )
         if config.runtime_metric_filters is not None:
@@ -2099,10 +2097,10 @@ class ReportGenerator:
                 reports.append(
                     ReportFile(
                         name="runner_prometheus_time_series",
-                        contents=[s.model_dump(mode="json", exclude_unset=True) for s in runner],
+                        contents=[s.model_dump(mode="json") for s in runner],
                     )
                 )
-        return reports, server if server is not None else []
+        return reports, server
 
     def generate_prometheus_metrics_report(
         self,

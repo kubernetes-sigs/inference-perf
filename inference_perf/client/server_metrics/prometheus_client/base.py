@@ -42,7 +42,7 @@ def _prometheus_error_text(response: requests.Response) -> str:
 
 class PrometheusRangeSeries(BaseModel):
     metric: dict[str, str]
-    values: list[tuple[FiniteFloat, str]] = Field(default_factory=list)
+    values: list[tuple[FiniteFloat, str]]
 
 
 class _RangeMatrix(BaseModel):
@@ -275,7 +275,8 @@ class PrometheusMetricsClient(ServerMetricsClient):
         Sent as an HTTP POST: a selector covering a whole metric set can exceed
         common proxy URL limits (414).
         Classic histograms are returned as their ``_bucket``/``_count``/``_sum``
-        series; native histograms are outside the scope of this export.
+        series; runner histograms and counters can also return ``_created``
+        series. Native histograms are outside the scope of this export.
         """
         if not math.isfinite(start) or not math.isfinite(end) or end < start:
             raise ValueError("Prometheus range query requires finite, ordered timestamps")
@@ -307,14 +308,14 @@ class PrometheusMetricsClient(ServerMetricsClient):
             logger.error("Invalid Prometheus range response: expected a successful matrix")
             return None
         if result.warnings:
-            logger.warning("Prometheus range query returned %d warnings", len(result.warnings))
+            logger.warning(
+                "Prometheus range query returned %d warnings: %s", len(result.warnings), "; ".join(result.warnings[:3])[:500]
+            )
         return result.data.result
 
     def collect_server_time_series(self, runtime: PerfRuntimeParameters, step: float) -> Optional[list[PrometheusRangeSeries]]:
         metadata = runtime.model_server_metrics
         names = {name for _, metric in metadata for group in metric.candidate_names() for name in group}
-        if not names:
-            return []
         # Include legacy underscore names without collapsing or duplicating labeled streams.
         names.update(name.replace(":", "_") for name in tuple(names))
         return self._collect_time_series(runtime, step, names, metadata.filters)
@@ -333,11 +334,13 @@ class PrometheusMetricsClient(ServerMetricsClient):
     def _collect_time_series(
         self, runtime: PerfRuntimeParameters, step: float, names: set[str], filters: str
     ) -> Optional[list[PrometheusRangeSeries]]:
+        if not names:
+            return []
         # GMP rejects regex label matchers on __name__. The exact names are disjoint,
         # so the union keeps every replica even when all their other labels match.
         query = " or on(__name__) ".join(f"{name}{{{filters}}}" for name in sorted(names))
-        # The run's last scrape lands after its load window, and wait() sleeps for
-        # it: include it, or a run shorter than one step evaluates only at the start.
+        # Wait for the final scrape and include the extra time in the query window.
+        # The fixed evaluation grid may still end short of this upper bound.
         end = runtime.start_time + runtime.duration + self.scrape_interval + PROMETHEUS_SCRAPE_BUFFER_SEC
         return self.execute_range_query(query, start=runtime.start_time, end=end, step=step)
 

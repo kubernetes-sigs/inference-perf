@@ -119,10 +119,16 @@ component even if `per_stage` is off:
   `external_prefix_cache_queries`, `external_prefix_cache_hits`), the samples
   of exactly one matching stream inside the stage's `run.time` window. A field
   with no matching stream, with several replicas at once, or with no samples in
-  the stage is left out; those streams stay in the raw artifact.
-- `raw_data_path` points at `server_prometheus_time_series.json` when every
-  configured storage backend writes under the same filename prefix. With
-  different prefixes no one relative path fits, so the link is left out.
+  the stage is left out; those streams stay in the raw artifact. The five
+  counter-backed fields (`num_preemptions` and the four prefix-cache fields)
+  hold raw cumulative, process-lifetime totals, not the stage-scoped counts
+  in `aggregate`.
+- `raw_data_path` points at `server_prometheus_time_series.json` when the
+  export succeeds, even if the file contains `[]`, and all configured storage
+  backends use the same filename prefix. Resolve it from the storage `path`,
+  not from the directory containing the partial: for example, prefix `sub/`
+  gives `sub/server_prometheus_time_series.json`. If the prefixes differ,
+  the link is left out.
 
 See [reports.md](reports.md#prometheus-time-series-export) for the artifacts
 themselves.

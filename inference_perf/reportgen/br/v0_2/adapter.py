@@ -102,9 +102,9 @@ def build_results(
     native session report, they count towards ``total`` and nothing else.
 
     ``server_metrics`` maps a component label (the server type, e.g. ``vllm``)
-    to the stage's Prometheus summary. It fills
-    ``observability.components[].aggregate``; omitted, ``observability`` stays
-    ``None``.
+    to its stage Prometheus summary for ``observability.components[].aggregate``.
+    ``server_time_series`` and ``server_raw_paths`` map the same labels to
+    ``time_series`` and ``raw_data_path``, independently of the summary.
 
     ``dropped_requests`` is the stage's exact count of requests generated but
     never dispatched. It fills ``observability.drop_rate`` as a percent of the
@@ -132,6 +132,7 @@ def _build_observability(
     server_time_series: Mapping[str, TimeSeriesResourceMetrics],
     server_raw_paths: Mapping[str, str],
 ) -> Optional[Observability]:
+    """Emit components that have an aggregate, inline series, or raw artifact path."""
     components = []
     for label in dict.fromkeys((*server_metrics, *server_time_series, *server_raw_paths)):
         metrics = server_metrics.get(label)

@@ -15,6 +15,7 @@
 
 import json
 import logging
+from io import BytesIO
 from unittest.mock import Mock, patch
 
 import pytest
@@ -31,7 +32,11 @@ from inference_perf.client.server_metrics.base import (
 from inference_perf.client.server_metrics.prometheus_client.base import PrometheusMetricsClient, PrometheusRangeSeries
 from inference_perf.config import Config, PrometheusClientConfig
 from inference_perf.config.client.filestorage.config import GoogleCloudStorageConfig
-from inference_perf.config.reportgen.config import PrometheusMetricsReportConfig, ReportConfig
+from inference_perf.config.reportgen.config import (
+    PrometheusMetricsReportConfig,
+    ReportConfig,
+    RequestLifecycleMetricsReportConfig,
+)
 from inference_perf.metrics import RequestMetricCollector
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import ReportGenerator
@@ -117,6 +122,27 @@ def test_empty_metadata_does_not_query() -> None:
     post.assert_not_called()
 
 
+# No caller-supplied runner metric names means no range query.
+def test_empty_runner_metric_names_do_not_query() -> None:
+    with patch(HTTP_POST) as post:
+        assert _client().collect_runner_time_series(_runtime(), 1, ['job="runner"'], []) == []
+    post.assert_not_called()
+
+
+# Log a bounded excerpt of upstream warnings without discarding a successful result.
+def test_range_query_logs_bounded_warning_text(caplog: pytest.LogCaptureFixture) -> None:
+    warnings = ["partial response", "x" * 600, "another warning", "omitted"]
+    response = Mock(
+        content=json.dumps({"status": "success", "data": {"resultType": "matrix", "result": []}, "warnings": warnings})
+    )
+    with patch(HTTP_POST, return_value=response):
+        assert _client().execute_range_query("up", start=100, end=102, step=1) == []
+    [message] = [m for m in caplog.messages if "returned 4 warnings:" in m]
+    assert "partial response" in message
+    assert len(message.split(": ", 1)[1]) == 500
+    assert "omitted" not in message
+
+
 # A non-matrix body or an instant vector is not an empty matrix.
 @pytest.mark.parametrize(
     "body",
@@ -125,6 +151,7 @@ def test_empty_metadata_does_not_query() -> None:
         b'{"status":"error","error":"bad query"}',
         b'{"status":"success","data":{"resultType":"vector","result":[]}}',
         b'{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[100,0]]}]}}',
+        b'{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"histograms":[]}]}}',
     ],
 )
 def test_failed_range_query_is_missing(body: bytes) -> None:
@@ -153,6 +180,26 @@ def test_range_query_logs_status_and_error_text(caplog: pytest.LogCaptureFixture
         assert _client().execute_range_query("up", start=100, end=200, step=0.01) is None
     assert "HTTP 422" in caplog.text
     assert "exceeded maximum resolution of 11,000 points per timeseries" in caplog.text
+
+
+# Fall back to the response body, even if it is empty, not JSON, or has no error key.
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (b"proxy error", "proxy error"),
+        (b"", "(empty body)"),
+        (b'["bad"]', "['bad']"),
+        (b'{"status":"error"}', "{'status': 'error'}"),
+    ],
+)
+def test_range_query_logs_http_error_body_fallback(body: bytes, expected: str, caplog: pytest.LogCaptureFixture) -> None:
+    response = requests.Response()
+    response.status_code = 502
+    response.reason = "Bad Gateway"
+    response.raw = BytesIO(body)
+    with patch(HTTP_POST, return_value=response):
+        assert _client().execute_range_query("up", start=100, end=102, step=1) is None
+    assert f"HTTP 502 Bad Gateway: {expected}" in caplog.text
 
 
 # A connection error is logged and treated as missing, not raised into the run.
@@ -206,6 +253,8 @@ def test_time_series_options_warn_when_export_is_off(
         )
     assert config.raw_time_series is False
     assert "raw_time_series is off" in caplog.text
+    assert ("raw_time_series_interval" in caplog.text) is (interval is not None)
+    assert ("runtime_metric_filters" in caplog.text) is (filters is not None)
 
 
 # With the export on there is nothing to warn about.
@@ -248,6 +297,15 @@ def test_br_does_not_merge_replicas() -> None:
         PrometheusRangeSeries(metric={"__name__": "server:queue", "pod": pod}, values=[(101, "0")]) for pod in ("a", "b")
     ]
     assert build_resource_time_series(series, _runtime().model_server_metrics, 101, 102) is None
+
+
+# BR counter points retain the original cumulative values, not stage-local deltas.
+def test_br_resource_counter_keeps_cumulative_samples() -> None:
+    metadata = BaseMetrics(custom_metrics={"prefix_cache_hits": CounterMetric("server:cache_hits")})
+    stream = PrometheusRangeSeries(metric={"__name__": "server:cache_hits_total"}, values=[(101, "12"), (102, "15")])
+    data = build_resource_time_series([stream], metadata, 101, 102)
+    assert data is not None and data.prefix_cache_hits is not None
+    assert [point.value for point in data.prefix_cache_hits.series] == [12.0, 15.0]
 
 
 # Uniqueness is judged inside the stage: a pod replaced between stages leaves one stream per stage, not none.
@@ -412,6 +470,54 @@ async def test_stage_partial_carries_time_series_and_raw_path() -> None:
     assert component["raw_data_path"] == "server_prometheus_time_series.json"
     series = component["time_series"]["num_requests_waiting"]["series"]
     assert [point["value"] for point in series] == [1.0, 3.0]
+
+
+# With no aggregate, overlapping replicas or an empty matrix still leave a raw artifact link.
+@pytest.mark.parametrize("replicas", [0, 2])
+async def test_stage_partial_keeps_raw_link_without_inline_series(replicas: int) -> None:
+    report = ReportConfig(prometheus=PrometheusMetricsReportConfig(summary=False, per_stage=False, raw_time_series=True))
+    samples = [{"metric": {"__name__": "server_queue", "pod": str(pod)}, "values": [[101, "3"]]} for pod in range(replicas)]
+    gen = ReportGenerator(
+        _client(),
+        Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": [_request_metric()]}),
+        Config(server={"type": "vllm", "model_name": "m", "base_url": "http://127.0.0.1:1"}),
+    )
+    with patch.object(PrometheusMetricsClient, "wait"), patch(HTTP_POST, return_value=_response(*samples)):
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime_with_stage())}
+    assert reports["server_prometheus_time_series"] == samples
+    [component] = reports["inference-perf.partial.stage_0"]["results"]["observability"]["components"]
+    assert component == {"component_label": "vllm", "raw_data_path": "server_prometheus_time_series.json"}
+
+
+# Requests alone can produce a partial without runtime stage info; the raw link still works.
+async def test_stage_partial_without_stage_info_has_no_inline_series() -> None:
+    report = ReportConfig(
+        request_lifecycle=RequestLifecycleMetricsReportConfig(per_stage=False),
+        prometheus=PrometheusMetricsReportConfig(summary=False, raw_time_series=True),
+    )
+    sample = {"metric": {"__name__": "server_queue"}, "values": [[101, "3"]]}
+    gen = ReportGenerator(
+        _client(),
+        Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": [_request_metric()]}),
+        Config(server={"type": "vllm", "model_name": "m", "base_url": "http://127.0.0.1:1"}),
+    )
+    with patch.object(PrometheusMetricsClient, "wait"), patch(HTTP_POST, return_value=_response(sample)):
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime())}
+    [component] = reports["inference-perf.partial.stage_0"]["results"]["observability"]["components"]
+    assert component == {"component_label": "vllm", "raw_data_path": "server_prometheus_time_series.json"}
+
+
+# Without a configured server label, neither inline samples nor raw links form a BR component.
+async def test_stage_partial_without_server_label_has_no_component() -> None:
+    report = ReportConfig(prometheus=PrometheusMetricsReportConfig(summary=False, raw_time_series=True))
+    sample = {"metric": {"__name__": "server_queue"}, "values": [[101, "3"]]}
+    gen = ReportGenerator(
+        _client(), Mock(spec=RequestMetricCollector, **{"get_metrics.return_value": [_request_metric()]}), Config()
+    )
+    with patch.object(PrometheusMetricsClient, "wait"), patch(HTTP_POST, return_value=_response(sample)):
+        reports = {r.name: r.contents for r in await gen.generate_reports(report, _runtime_with_stage())}
+    assert reports["server_prometheus_time_series"] == [sample]
+    assert "observability" not in reports["inference-perf.partial.stage_0"]["results"]
 
 
 # Differently prefixed backends give the partial no single path to link, so raw_data_path is left out.

@@ -115,8 +115,9 @@ def build_partial_report(
     summary and fills ``results.observability.components``.
 
     ``server_time_series`` and ``server_raw_paths`` extend that component with
-    the stage's Prometheus samples and the relative path of the raw artifact.
-    A label in any of the three mappings gets a component.
+    the stage's Prometheus samples and the raw artifact path relative to the
+    storage root. A component is emitted when its aggregate, time series, or
+    raw artifact path is present.
 
     ``dropped_requests`` is the stage's exact count of requests never
     dispatched and fills ``results.observability.drop_rate``.
@@ -164,21 +165,20 @@ def without_inline_time_series(partial: dict[str, object]) -> dict[str, object]:
     components = observability.get("components")
     if not isinstance(components, list) or not any(isinstance(c, dict) and "time_series" in c for c in components):
         return partial
-    return {
-        **partial,
-        "results": {
-            **results,
-            "observability": {
-                **observability,
-                "components": [
-                    {key: value for key, value in component.items() if key != "time_series"}
-                    if isinstance(component, dict)
-                    else component
-                    for component in components
-                ],
-            },
-        },
-    }
+    logged_components = []
+    for component in components:
+        if isinstance(component, dict) and "time_series" in component:
+            component = {key: value for key, value in component.items() if key != "time_series"}
+            if set(component) == {"component_label"}:
+                continue
+        logged_components.append(component)
+    logged_observability = {key: value for key, value in observability.items() if key != "components"}
+    if logged_components:
+        logged_observability["components"] = logged_components
+    logged_results = {key: value for key, value in results.items() if key != "observability"}
+    if logged_observability:
+        logged_results["observability"] = logged_observability
+    return {**partial, "results": logged_results}
 
 
 def _build_run_time(stage_start: float | None, stage_end: float | None) -> RunTime | None:

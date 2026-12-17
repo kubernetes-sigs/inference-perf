@@ -79,12 +79,20 @@ class PrometheusMetricsReportConfig(StrictBaseModel):
         carry them and a CLI flag such as ``--report.prometheus.raw_time_series
         false`` can turn the export off for one run.
         """
-        if not self.raw_time_series and (self.raw_time_series_interval is not None or self.runtime_metric_filters is not None):
-            logger.warning(
-                "report.prometheus.raw_time_series is off, so raw_time_series_interval and runtime_metric_filters "
-                "have no effect; set report.prometheus.raw_time_series to true to use them"
-            )
+        _warn_ignored_time_series_options(self)
         return self
+
+
+def _warn_ignored_time_series_options(config: PrometheusMetricsReportConfig) -> None:
+    if config.raw_time_series:
+        return
+    ignored = []
+    if config.raw_time_series_interval is not None:
+        ignored.append("raw_time_series_interval")
+    if config.runtime_metric_filters is not None:
+        ignored.append("runtime_metric_filters")
+    if ignored:
+        logger.warning("report.prometheus.raw_time_series is off; ignoring %s", ", ".join(ignored))
 
 
 class SessionLifecycleReportConfig(StrictBaseModel):

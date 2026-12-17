@@ -287,7 +287,9 @@ evaluation timestamps in seconds, and Prometheus sample strings, unrounded. Use
 configured scrape interval. Prometheus applies its usual lookback and point limits, so
 raise the step for a long run if the server rejects the query. Queries are sent with
 HTTP POST to avoid server and proxy URL limits. Both sources use the same query
-window, which extends beyond the load window to capture the final scrape.
+window, which extends beyond the load window. Prometheus evaluates at fixed steps
+from the start, so a scrape after the last evaluation point is not captured even
+if it falls within the query window. A smaller step reduces this uncaptured tail.
 
 To also write `runner_prometheus_time_series.json`, start the runner's
 `observability.metrics` endpoint, have Prometheus scrape it, and identify this runner's
@@ -309,7 +311,8 @@ report:
 ```
 
 Classic histograms are exported through their `_bucket`, `_count` and `_sum` series;
-native histograms are not collected. A successful query with no matches writes `[]`.
+native histograms are not collected. The runner export can also include `*_created`
+series for histograms and counters. A successful query with no matches writes `[]`.
 A failed query writes no artifact for that source and logs the HTTP status and
 Prometheus' own error text, so a rejected query is never reported as a measured zero.
 
@@ -324,4 +327,5 @@ stage's window. A field is filled only when exactly one stream matches it and th
 stream has samples in the stage, so the partial never presents one replica's value as
 the stage's. Ambiguous streams and unmapped fields stay in the raw artifact, which the
 component links to through `raw_data_path` when all output backends share one filename
-prefix.
+prefix. The link is relative to the storage `path`, so a prefix such as `sub/` is part
+of the link, even if the stage partial is itself written under `sub/`.

@@ -36,6 +36,7 @@ from inference_perf.reportgen.br.v0_2 import build_partial_report, generate_expe
 from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
 from inference_perf.reportgen.br.v0_2.schema import VERSION
 
+import pytest
 import yaml
 
 
@@ -385,10 +386,24 @@ def test_without_inline_time_series_drops_only_the_points() -> None:
 
 # A partial that carries no component time series is returned unchanged, so a
 # caller can tell from identity whether it trimmed anything.
-def test_without_inline_time_series_is_a_no_op_without_points() -> None:
-    partial: dict[str, object] = {
-        "version": "0.2",
-        "results": {"observability": {"components": [{"component_label": "vllm"}]}},
-    }
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {"version": "0.2.1"},
+        {"results": {}},
+        {"results": {"observability": {"drop_rate": {"units": "percent", "mean": 3}}}},
+        {"results": {"observability": {"components": [{"component_label": "vllm"}]}}},
+        {"results": {"observability": {"components": ["not a component"]}}},
+    ],
+)
+def test_without_inline_time_series_is_a_no_op_without_points(partial: dict[str, object]) -> None:
     assert without_inline_time_series(partial) is partial
-    assert without_inline_time_series({"version": "0.2"}) == {"version": "0.2"}
+
+
+# Removing a series-only component also removes the now-empty wrappers but keeps any drop rate.
+@pytest.mark.parametrize("has_drop_rate", [False, True])
+def test_without_inline_time_series_drops_empty_component(has_drop_rate: bool) -> None:
+    drop = {"drop_rate": {"units": "percent", "mean": 3}} if has_drop_rate else {}
+    obs = {**drop, "components": [{"component_label": "vllm", "time_series": {"num_requests_running": {}}}]}
+    partial: dict[str, object] = {"results": {"observability": obs}}
+    assert without_inline_time_series(partial) == {"results": {"observability": drop} if drop else {}}

@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 import requests
 import textwrap
+import yaml
 
 from utils.benchmark import pythonpath_env, run_benchmark_minimal
 from utils.llm_d_inference_sim import LLMDInferenceSimRunner
@@ -111,6 +112,8 @@ def test_prometheus_range_collection(prometheus_server) -> None:
     ]
 
 
+# A simulator run exports both scrape targets and saves a valid BR partial
+# with inline samples; stdout keeps the artifact link but not the samples.
 @pytest.mark.asyncio
 @pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
 @pytest.mark.skipif(not is_prometheus_available(), reason="local environment missing prometheus")
@@ -171,11 +174,16 @@ async def test_prometheus_time_series_export(prometheus_server, tmp_path: pathli
     # The simulator exports these as gauges, so a single replica resolves each to one stream.
     assert component["time_series"]["num_requests_running"]["series"]
     BenchmarkReportV021.model_validate(partial)
-    logged_partial = result.stdout.split("=== START_PARTIAL_BR_V0_2_STAGE_0 ===", 1)[1].split(
-        "=== END_PARTIAL_BR_V0_2_STAGE_0 ===", 1
-    )[0]
-    assert "raw_data_path: server_prometheus_time_series.json" in logged_partial
-    assert "time_series:" not in logged_partial
+    start_marker = "=== START_PARTIAL_BR_V0_2_STAGE_0 ==="
+    end_marker = "=== END_PARTIAL_BR_V0_2_STAGE_0 ==="
+    assert start_marker in result.stdout
+    _, logged_yaml = result.stdout.split(start_marker, 1)
+    assert end_marker in logged_yaml
+    logged_partial = yaml.safe_load(logged_yaml.split(end_marker, 1)[0])
+    [logged_component] = logged_partial["results"]["observability"]["components"]
+    assert logged_component["raw_data_path"] == "server_prometheus_time_series.json"
+    assert "time_series" not in logged_component
+    BenchmarkReportV021.model_validate(logged_partial)
 
 
 @pytest.mark.asyncio
