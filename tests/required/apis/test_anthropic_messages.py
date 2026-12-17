@@ -381,3 +381,51 @@ async def test_session_anthropic_messages_in_band_error_body_raises() -> None:
 
     assert json.loads(str(exc_info.value)) == body
     assert registry.get_output_by_event_id("session_1:event_1") is None
+
+
+def _replayed_request() -> SessionAnthropicMessagesAPIData:
+    return SessionAnthropicMessagesAPIData(
+        messages=[ChatMessage(role="user", content="hello there")],
+        event_id="event_000",
+        registry=EventOutputRegistry(),
+        worker_tracker=WorkerSessionTracker(),
+        completion_queue=None,
+        total_events_in_session=1,
+    )
+
+
+# A direct or a replayed request, unary or streamed, whose usage splits a 223-token prompt the way
+# the Messages API does: input_tokens holds only the uncached part. Expects the whole prompt as the
+# request's input tokens, with the server's usage kept as sent. Null cache fields count as 0.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["unary", "streaming"])
+@pytest.mark.parametrize("replayed", [False, True], ids=["direct", "replay"])
+@pytest.mark.parametrize(
+    "usage, expected",
+    [
+        ({"input_tokens": 31, "cache_read_input_tokens": 192, "cache_creation_input_tokens": 0}, 223),
+        ({"input_tokens": 31, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 92}, 223),
+        ({"input_tokens": 223, "cache_read_input_tokens": None, "cache_creation_input_tokens": None}, 223),
+    ],
+    ids=["read", "read and created", "null"],
+)
+async def test_input_tokens_include_cached_prompt_tokens(
+    usage: dict[str, int | None], expected: int, replayed: bool, streaming: bool
+) -> None:
+    data = _replayed_request() if replayed else AnthropicMessagesAPIData(messages=[ChatMessage(role="user", content="hello")])
+    if streaming:
+        start = {"type": "message_start", "message": {"usage": usage}}
+        delta = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}
+        response = _mock_stream_response([f"data: {json.dumps(event)}\n\n".encode() for event in (start, delta)])
+    else:
+        response = _mock_response({"content": [{"type": "text", "text": "hi"}], "usage": usage})
+
+    info = await data.process_response(
+        response=response,
+        config=APIConfig(type=APIType.AnthropicMessages, streaming=streaming),
+        tokenizer=_mock_tokenizer(),
+    )
+
+    assert info.request_metrics.text.input_tokens == expected
+    assert info.response_metrics is not None
+    assert info.response_metrics.server_usage == usage
