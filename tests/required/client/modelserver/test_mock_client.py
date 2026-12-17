@@ -14,15 +14,17 @@
 """The mock client records what the real client records, including cancellations."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from inference_perf.apis import CompletionAPIData, VLLMGenerateAPIData
+from inference_perf.apis import ChatCompletionAPIData, ChatMessage, CompletionAPIData, VLLMGenerateAPIData
 from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.client.modelserver.mock_client import MockModelServerClient
 from inference_perf.config import APIConfig, APIType
+from inference_perf.config.apis.config import ResponseFormat, ResponseFormatType
 
 
 # A mock request with 60s latency, cancelled 50ms in. Expects one metric recorded
@@ -83,7 +85,7 @@ async def test_cancelled_request_records_request_labels() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error.error_type == STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
     assert metric.info.labels == {"tenant": "a"}
-    assert metric.request_data == str({"prompt": "x"})
+    assert metric.request_data == json.dumps({"prompt": "x"})
 
 
 # A labelled mock request with 1s latency under a 10ms timeout.
@@ -103,7 +105,7 @@ async def test_timed_out_request_records_request_labels_and_body() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error.error_type == "TimeoutError"
     assert metric.info.labels == {"tenant": "a"}
-    assert metric.request_data == str({"prompt": "x"})
+    assert metric.request_data == json.dumps({"prompt": "x"})
 
 
 # A mock request whose data carries no labels. Expects the recorded metric to have empty labels.
@@ -168,6 +170,31 @@ async def test_request_without_session_records_no_identity() -> None:
     assert metric.session_id is None
     assert metric.request_session_id is None
     assert metric.info.graph_event_id is None
+
+
+# A chat request with one tool, on a config that sets api.response_format json_object and
+# api.clean_tool_schemas. Expects the recorded request_data to be JSON with both options applied:
+# response_format added, and the tool schema's "title" and "default" dropped.
+@pytest.mark.asyncio
+async def test_recorded_body_carries_the_api_config_options() -> None:
+    collector = MagicMock()
+    api_config = APIConfig(
+        type=APIType.Chat,
+        response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT),
+        clean_tool_schemas=True,
+    )
+    client = MockModelServerClient(collector, api_config, mock_latency=0)
+    parameters = {"type": "object", "title": "Args", "properties": {"city": {"type": "string", "default": "Paris"}}}
+    data = ChatCompletionAPIData(
+        messages=[ChatMessage(role="user", content="hi")],
+        tool_definitions=[{"type": "function", "function": {"name": "weather", "parameters": parameters}}],
+    )
+
+    await client.process_request(data, stage_id=0, scheduled_time=0.0)
+
+    body = json.loads(collector.record_metric.call_args[0][0].request_data)
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["tools"][0]["function"]["parameters"] == {"type": "object", "properties": {"city": {"type": "string"}}}
 
 
 # `count` consecutive turns of one user session, "s", with prompts q0, q1, ...
@@ -285,4 +312,4 @@ async def test_vllm_generate_request_runs_on_the_mock_client() -> None:
 
     metric = collector.record_metric.call_args[0][0]
     assert metric.error is None
-    assert "'token_ids': [5, 6, 7]" in metric.request_data
+    assert json.loads(metric.request_data)["token_ids"] == [5, 6, 7]

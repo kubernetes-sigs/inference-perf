@@ -43,6 +43,27 @@ async def test_simple_mock_client_benchmark():
     assert summary_report["successes"]["count"] == 10
 
 
+# Two chat requests against the mock server with api.response_format json_object. Expects each
+# per-request entry's "request" to be JSON that carries the response_format the config sets.
+@pytest.mark.asyncio
+async def test_recorded_request_carries_the_response_format() -> None:
+    config = {
+        "data": {"type": "mock"},
+        "load": {"type": "constant", "stages": [{"rate": 2, "duration": 1}], "num_workers": 1},
+        "api": {"type": "chat", "response_format": {"type": "json_object"}},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=120)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    entries = result.reports["per_request_lifecycle_metrics.json"]
+    assert len(entries) == 2
+    for entry in entries:
+        assert json.loads(entry["request"])["response_format"] == {"type": "json_object"}
+
+
 # OTel replay of the two sample chains (6 requests) against the mock server, with one span
 # attribute the traces carry and one they lack mapped to labels. Every per-request entry
 # records provider=openai and the missing attribute's fallback, tier=default.

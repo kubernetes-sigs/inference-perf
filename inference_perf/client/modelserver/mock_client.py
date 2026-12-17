@@ -26,7 +26,9 @@ from inference_perf.payloads import RequestMetrics, Text
 from .base import ModelServerClient
 from .metrics import BaseMetrics
 from inference_perf.apis.base import stage_teardown_cancelled_error
+from inference_perf.apis.request_body import build_request_body
 import asyncio
+import json
 import time
 import logging
 
@@ -93,7 +95,15 @@ class MockModelServerClient(ModelServerClient):
         # turn; one cancelled later gives its turn back when the worker finishes its task
         # (on_request_finished). The clock starts once the body is built, so the wait for
         # a turn is not reported as latency.
-        request_data = str(await data.to_request_body(effective_model_name, 3, False, False))
+        payload = await build_request_body(
+            data,
+            self.api_config,
+            model_name=effective_model_name,
+            max_tokens=3,
+            ignore_eos=False,
+            streaming=False,
+        )
+        request_data = json.dumps(payload)
         # Recorded on every outcome, so the reports can tie the request to its session.
         session_id = data.session_id if isinstance(data.session_id, str) else None
         request_session_id = data.request_session_id if isinstance(data.request_session_id, str) else None
