@@ -19,6 +19,7 @@ from inference_perf.reportgen.base import (
     ReportGenerator,
     compute_request_latency_metrics,
     series_values,
+    extract_cached_prompt_tokens,
     summarize_prompt_token_usage,
     summarize_requests,
 )
@@ -629,6 +630,27 @@ def test_enrich_sessions_sums_cached_tokens_across_requests() -> None:
     assert session.total_input_tokens == 99
     assert session.total_cached_tokens == 32  # 0 + 20 + 12
     assert session.total_cacheable_input_tokens == 99  # server prompt_tokens: 20 + 40 + 39
+
+
+# Two Anthropic Messages requests, with prompts of 223 tokens (192 read from the cache) and 100 tokens
+# (0 read, 60 written to it). Expects each request's cached count over its whole prompt, not over
+# input_tokens, and 192 cached of 323 prompt tokens in the request summary.
+def test_anthropic_cache_usage_is_reported() -> None:
+    partly_cached = {"input_tokens": 31, "cache_read_input_tokens": 192, "cache_creation_input_tokens": 0}
+    cold = {"input_tokens": 40, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 60}
+
+    summary = summarize_prompt_token_usage(
+        [_cached_request("s1", 223, partly_cached), _cached_request("s1", 100, cold)], DEFAULT_PERCENTILES
+    )
+
+    assert extract_cached_prompt_tokens(partly_cached) == (192, 223)
+    assert extract_cached_prompt_tokens(cold) == (0, 100)
+    assert (summary["total"], summary["cached"], summary["uncached"]) == (323, 192, 131)
+
+
+# An Anthropic usage with no cache fields. Expects no cache information rather than a 0% hit rate.
+def test_anthropic_usage_without_cache_fields_reports_no_cache_info() -> None:
+    assert extract_cached_prompt_tokens({"input_tokens": 31, "output_tokens": 5}) is None
 
 
 def test_enrich_sessions_cached_none_without_server_usage() -> None:
