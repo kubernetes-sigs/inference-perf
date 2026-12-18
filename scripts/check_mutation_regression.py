@@ -32,7 +32,8 @@ cannot shadow an installed one, no source or test may name the harness, and
 mutmut must be the pinned release.
 
 `--all` mutates the whole package instead and reports survivors per module.
-`--all --shard N/M` mutates one of M size-balanced groups of its files, and
+`--all --prepare-stats FILE` collects stats and per-function runtime weights once,
+`--all --shard N/M` mutates one of M groups of files (or functions with `--stats`),
 `--all --merge` combines the shards' results into the whole-package report.
 """
 
@@ -82,6 +83,46 @@ NOTHING_MATCHES = "nothing matches"
 # a failing test during mutmut's own setup runs, which one retry absorbs when it is flaky
 SETUP_FAILURES = ("failed to collect stats", "Failed to run clean test")
 SPINNER = re.compile(r"^\s*[⠀-⣿] ")
+
+# Fixed per-mutant forkserver/pytest dispatch weight (seconds) added to estimated test time when balancing function shards.
+MUTANT_OVERHEAD_S = 0.05
+PREPARE_TIMINGS_PREFIX = "MUTATION_PREPARE_TIMINGS_JSON:"
+PREPARE_STATS_SOURCE = """
+import json
+import sys
+import time
+from os import makedirs
+from pathlib import Path
+from mutmut.__main__ import (
+    collect_or_load_stats,
+    copy_also_copy_files,
+    copy_src_dir,
+    create_mutants,
+    get_mutant_runner,
+    setup_source_paths,
+    store_lines_covered_by_tests,
+)
+
+max_children = int(sys.argv[1])
+t0 = time.monotonic()
+makedirs(Path("mutants"), exist_ok=True)
+copy_src_dir()
+copy_also_copy_files()
+setup_source_paths()
+store_lines_covered_by_tests()
+create_mutants(max_children)
+gen_s = time.monotonic() - t0
+
+t1 = time.monotonic()
+runner = get_mutant_runner(max_children)
+collect_or_load_stats(runner, apply_config_invalidation=True)
+stats_s = time.monotonic() - t1
+
+print("MUTATION_PREPARE_TIMINGS_JSON:" + json.dumps({
+    "mutant_generation_seconds": round(gen_s, 3),
+    "stats_collection_seconds": round(stats_s, 3),
+}))
+"""
 
 # Code that can tell it runs under mutmut can kill every mutant without checking anything, and no
 # test needs to know. Matched case-insensitively: "mutant" also covers MUTANT_UNDER_TEST and mutants/.
@@ -2206,6 +2247,235 @@ def shard_files(sizes: dict[str, int], index: int, count: int) -> list[str]:
     return sorted(groups[index - 1])
 
 
+def shard_functions(weights: dict[str, float], index: int, count: int) -> list[str]:
+    """The functions shard `index` of `count` mutates, balanced by estimated runtime weight.
+
+    Largest-weight-first greedy bin packing: ties break on the mangled function name and the shard
+    number, so every shard of the same stats bundle computes the exact same partition.
+    """
+    loads = [0.0] * count
+    groups: list[list[str]] = [[] for _ in range(count)]
+    for fn in sorted(weights, key=lambda name: (-weights[name], name)):
+        lightest = min(range(count), key=lambda i: (loads[i], i))
+        groups[lightest].append(fn)
+        loads[lightest] += weights[fn]
+    return sorted(groups[index - 1])
+
+
+def run_prepare_stats(side: Side, max_children: int, pytest_args: list[str]) -> dict[str, float]:
+    """Generate mutants and collect whole-package mutmut stats once, retrying one flaky setup failure."""
+    output = ""
+    run: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(2):
+        run = mutmut_python(side.tree, "-c", PREPARE_STATS_SOURCE, str(max_children))
+        output = (run.stdout + run.stderr).replace("\r", "\n")
+        if run.returncode == 0:
+            for line in reversed(output.splitlines()):
+                if line.startswith(PREPARE_TIMINGS_PREFIX):
+                    raw = json.loads(line.removeprefix(PREPARE_TIMINGS_PREFIX))
+                    if isinstance(raw, dict):
+                        return {str(k): float(v) for k, v in raw.items()}
+            return {"mutant_generation_seconds": 0.0, "stats_collection_seconds": 0.0}
+        if NO_COVERING_TESTS in output:
+            return {"mutant_generation_seconds": 0.0, "stats_collection_seconds": 0.0}
+        if not any(marker in output for marker in SETUP_FAILURES):
+            break
+        if attempt == 1:
+            raise diagnose_setup_failure(side, pytest_args)
+        side.note = "mutmut's setup test run failed once and passed on retry"
+    detail = "\n".join(line for line in output.splitlines() if line.strip() and not SPINNER.match(line))
+    code = run.returncode if run is not None else -1
+    raise MutationRunError(f"Preparing mutation stats failed in {side.tree} (exit {code}):\n{detail[-3000:]}")
+
+
+def mutmut_python(tree: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {**harness_env(tree), "MUTATION_MEMORY_HEADROOM": str(MUTANT_MEMORY_HEADROOM)}
+    return run_bounded([sys.executable, *args], tree, env)
+
+
+def load_prepared_stats(path: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Load and validate a `--prepare-stats` JSON bundle."""
+    try:
+        loaded = json.loads(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise MutationRunError(f"Invalid mutation stats file {path!r}: {e}") from e
+    if not isinstance(loaded, dict):
+        raise MutationRunError(f"Invalid mutation stats file {path!r}: expected JSON object")
+    mutmut_stats = loaded.get("mutmut_stats")
+    functions_meta = loaded.get("functions")
+    if not isinstance(mutmut_stats, dict) or not isinstance(functions_meta, dict):
+        raise MutationRunError(f"Invalid mutation stats file {path!r}: missing mutmut_stats or functions")
+    return mutmut_stats, functions_meta
+
+
+def prepare_stats_report(bundle: dict[str, Any]) -> str:
+    """Format phase timings and top weighted modules for a `--prepare-stats` run."""
+    phase = bundle.get("phase_seconds", {})
+    functions_meta = bundle.get("functions", {})
+    by_module: dict[str, list[float | int]] = {}
+    total_mutants = 0
+    total_weight_s = 0.0
+    for fn, info in functions_meta.items():
+        mod = fn.rpartition(".")[0]
+        mutants = len(info.get("mutants", []))
+        weight_s = float(info.get("weight_seconds", 0.0))
+        total_mutants += mutants
+        total_weight_s += weight_s
+        entry = by_module.setdefault(mod, [0, 0, 0.0])
+        entry[0] += 1
+        entry[1] += mutants
+        entry[2] += weight_s
+    lines = [
+        "### Prepared whole-package mutation stats",
+        "",
+        (
+            f"Functions: {len(functions_meta)}, mutants: {total_mutants}, "
+            f"estimated serial weight: {total_weight_s / 3600:.2f}h "
+            f"(gen {phase.get('mutant_generation_seconds', 0.0):.1f}s, "
+            f"stats {phase.get('stats_collection_seconds', 0.0):.1f}s, "
+            f"total {phase.get('total', 0.0):.1f}s)."
+        ),
+        "",
+        "| Module | Functions | Mutants | Est. weight (min) |",
+        "|---|---|---|---|",
+    ]
+    for mod, (fn_count, mut_count, weight_s) in sorted(by_module.items(), key=lambda kv: (-float(kv[1][2]), kv[0]))[:15]:
+        lines.append(f"| `{mod}` | {int(fn_count)} | {int(mut_count)} | {float(weight_s) / 60:.1f} |")
+    return "\n".join(lines) + "\n"
+
+
+def prepare_stats(args: argparse.Namespace) -> None:
+    """Collect whole-package mutmut stats and per-function runtime weights once for `--shard --stats`."""
+    started = time.monotonic()
+    config: dict[str, Any] = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["mutmut"]
+    workdir = Path(tempfile.mkdtemp(prefix="mutation-prepare-"))
+    global HARNESS_DIR
+    HARNESS_DIR = workdir.parent / (workdir.name + "-harness")
+    bundle: dict[str, Any] = {}
+    try:
+        export_working_tree(workdir)
+        side = Side(tree=workdir, tests=unit_suite(workdir), pragmas_stripped=strip_no_mutate_pragmas(workdir))
+        files = sorted(str(p.relative_to(workdir)) for p in (workdir / SOURCE_PREFIX).rglob("*.py"))
+        files = [f for f in files if mutable(f, config.get("do_not_mutate", []))]
+        pytest_args = [str(a) for a in config.get("pytest_add_cli_args", [])]
+        write_config(workdir, config, files, side.tests)
+        PROGRESS.stage = "collecting whole-package mutation stats"
+        phase = run_prepare_stats(side, args.max_children, pytest_args)
+        stats_path = workdir / "mutants" / "mutmut-stats.json"
+        if stats_path.is_file():
+            mutmut_stats: dict[str, Any] = json.loads(stats_path.read_text())
+        else:
+            mutmut_stats = {
+                "tests_by_mangled_function_name": {},
+                "duration_by_test": {},
+                "stats_time": 0.0,
+                "function_hashes": {},
+                "function_dependencies": {},
+                "config_fingerprint": {},
+                "watched_file_hashes": {},
+                "git_commit": None,
+            }
+        tests_by_fn: dict[str, list[str]] = mutmut_stats.get("tests_by_mangled_function_name", {})
+        durations: dict[str, float] = mutmut_stats.get("duration_by_test", {})
+        functions_meta: dict[str, dict[str, Any]] = {}
+        for rel in files:
+            meta_path = workdir / "mutants" / (rel + ".meta")
+            if not meta_path.is_file():
+                continue
+            exit_codes: dict[str, int | None] = json.loads(meta_path.read_text()).get("exit_code_by_key", {})
+            by_fn: dict[str, list[str]] = {}
+            for mutant_name in exit_codes:
+                fn = mutant_name.partition("__mutmut_")[0]
+                by_fn.setdefault(fn, []).append(mutant_name)
+            for fn, fn_mutants in sorted(by_fn.items()):
+                covering = tests_by_fn.get(fn, [])
+                est_test_s = sum(float(durations.get(t, 0.0)) for t in covering)
+                sorted_mutants = sorted(fn_mutants, key=mutant_order)
+                weight_s = len(sorted_mutants) * (MUTANT_OVERHEAD_S + est_test_s)
+                functions_meta[fn] = {
+                    "path": rel,
+                    "mutants": sorted_mutants,
+                    "covering_tests": len(covering),
+                    "estimated_test_seconds": round(est_test_s, 6),
+                    "weight_seconds": round(weight_s, 6),
+                }
+        phase["total"] = round(time.monotonic() - started, 3)
+        bundle = {
+            "version": 1,
+            "phase_seconds": phase,
+            "mutmut_stats": mutmut_stats,
+            "functions": functions_meta,
+        }
+    except BudgetExhausted:
+        message = f"Ran out of the {args.budget_minutes:g} minute budget while {PROGRESS.stage}."
+        print(f"ERROR: {message}")
+        report_error(message)
+        sys.exit(1)
+    except MutationRunError as e:
+        print(f"ERROR: {e}")
+        report_error(str(e))
+        sys.exit(1)
+    finally:
+        if args.keep:
+            print(f"Mutation tree kept in {workdir}")
+        else:
+            shutil.rmtree(workdir, ignore_errors=True)
+            shutil.rmtree(harness_dir(), ignore_errors=True)
+
+    out_path = Path(args.prepare_stats)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(bundle, indent=2) + "\n")
+    summary = prepare_stats_report(bundle)
+    print(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary)
+
+
+def format_shard_timings(paths: list[str]) -> str:
+    """Format a Markdown per-shard timing table from `--timings-output` files."""
+    rows: list[tuple[int, str, dict[str, Any]]] = []
+    for path in paths:
+        try:
+            loaded = json.loads(Path(path).read_text())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(loaded, dict):
+            continue
+        idx = loaded.get("shard_index")
+        rows.append((int(idx) if isinstance(idx, int) else 0, path, loaded))
+    if not rows:
+        return ""
+    rows.sort(key=lambda r: (r[0], r[1]))
+    lines = [
+        "| Shard | Functions | Mutants | Est. weight (min) | Wall time (min) | Not reached |",
+        "|---|---|---|---|---|---|",
+    ]
+    for _, path, d in rows:
+        idx, cnt = d.get("shard_index"), d.get("shard_count")
+        label = f"{idx}/{cnt}" if isinstance(idx, int) and isinstance(cnt, int) else path
+        est = d.get("estimated_weight_seconds")
+        est_min = f"{float(est) / 60:.1f}" if isinstance(est, (int, float)) else "-"
+        wall_min = f"{float(d.get('total_seconds', 0.0)) / 60:.1f}"
+        lines.append(
+            f"| {label} | {d.get('functions', 0)} | {d.get('mutants', 0)} | {est_min} | {wall_min} | {d.get('not_checked', 0)} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _module_breakdown(results: dict[str, str]) -> dict[str, dict[str, int]]:
+    totals: dict[str, dict[str, int]] = {}
+    for mutant, status in results.items():
+        mod = mutant.partition("__mutmut_")[0].rpartition(".")[0]
+        entry = totals.setdefault(mod, {"mutants": 0, "surviving": 0, "not_checked": 0})
+        entry["mutants"] += 1
+        if status in SURVIVED:
+            entry["surviving"] += 1
+        if status == "not checked":
+            entry["not_checked"] += 1
+    return totals
+
+
 def merge_shards(args: argparse.Namespace) -> None:
     """Combine the `--shard` runs' `--output` files into one whole-package report and `--output`.
 
@@ -2230,6 +2500,12 @@ def merge_shards(args: argparse.Namespace) -> None:
         problems.append(f"{args.expect_shards - len(args.merge)} of {args.expect_shards} shards wrote no results")
     budget_note = f"Partial night: {'; '.join(problems)}." if problems else ""
     summary = whole_package_report(results, budget_note, previous_surviving(args.previous_results))
+    timing_table = format_shard_timings(args.shard_timings) if args.shard_timings else ""
+    if timing_table:
+        if budget_note:
+            summary = summary.replace(f"{budget_note}\n\n", f"{budget_note}\n\n{timing_table}\n", 1)
+        else:
+            summary = f"{timing_table}\n{summary}"
     print(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
@@ -2248,6 +2524,7 @@ def whole_package(args: argparse.Namespace) -> None:
     and exits 1, so the workflow's step summary and artifact carry what the night reached. A `--shard`
     run whose partial read failed leaves `--output` unwritten, so `--merge` reports the shard missing.
     """
+    started = time.monotonic()
     config: dict[str, Any] = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["mutmut"]
     workdir = Path(tempfile.mkdtemp(prefix="mutation-all-"))
     global HARNESS_DIR, BUDGET
@@ -2256,44 +2533,99 @@ def whole_package(args: argparse.Namespace) -> None:
     shard = ""
     results: dict[str, str] = {}
     unreadable = False
+    wanted_fns: set[str] = set()
+    estimated_weight_s: float | None = None
+    selected_files_count = 0
+    selected_tests_count = 0
+    mutmut_seconds = 0.0
+    read_seconds = 0.0
     try:
         export_working_tree(workdir)
         side = Side(tree=workdir, tests=unit_suite(workdir), pragmas_stripped=strip_no_mutate_pragmas(workdir))
         files = sorted(str(p.relative_to(workdir)) for p in (workdir / SOURCE_PREFIX).rglob("*.py"))
         files = [f for f in files if mutable(f, config.get("do_not_mutate", []))]
-        if args.shard:
-            index, count = args.shard
-            sizes = {f: (workdir / f).stat().st_size for f in files}
-            mine = shard_files(sizes, index, count)
-            shard = f"shard {index} of {count} ({len(mine)} of {len(files)} source files)"
-            if not mine:
-                # mutmut reads an empty only_mutate as every file, so an empty shard would redo the whole package
-                raise MutationRunError(f"{shard.capitalize()} has nothing to mutate. Use fewer shards.")
-            print(f"Mutating {shard}.")
-            files = mine
-        write_config(workdir, config, files, side.tests)
-        PROGRESS.stage = "mutating the whole package"
-        try:
-            run_mutmut(side, [], args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
-            PROGRESS.stage = "reading the results"
-            read = mutmut(workdir, "results", "--all", "true")
-            if read.returncode != 0:
-                raise MutationRunError(f"mutmut results failed in {workdir} (exit {read.returncode}):\n{read.stderr[-3000:]}")
-        except BudgetExhausted:
-            # the budget is spent, so reading what the run settled must not go back through it
-            BUDGET = Budget(None)
-            budget_note = f"Ran out of the {args.budget_minutes:g} minute budget while {PROGRESS.stage}."
-            read = mutmut(workdir, "results", "--all", "true")
-            if read.returncode != 0:
-                # the kill can land mid-write and leave mutant state `mutmut results` refuses, so say
-                # what broke instead of passing a short table off as everything the night settled
-                print(f"mutmut results failed after the budget stop (exit {read.returncode}):\n{read.stderr[-3000:]}")
-                budget_note += " Reading the partial results failed, so the table may be missing mutants."
-                unreadable = True
-        for line in read.stdout.splitlines():
-            mutant, sep, status = line.strip().rpartition(": ")
-            if sep and "__mutmut_" in mutant:
-                results[mutant] = status
+        globs: list[str] = []
+        skip_mutmut = False
+        if args.stats:
+            mutmut_stats, functions_meta = load_prepared_stats(args.stats)
+            weights = {fn: float(info.get("weight_seconds", 0.0)) for fn, info in functions_meta.items()}
+            if args.shard:
+                index, count = args.shard
+                mine_fns = shard_functions(weights, index, count)
+                mine_files = sorted({str(functions_meta[fn]["path"]) for fn in mine_fns})
+                shard = f"shard {index} of {count} ({len(mine_fns)} of {len(functions_meta)} functions across {len(mine_files)} source files)"
+                if not mine_fns:
+                    # mutmut reads an empty glob/only_mutate as every file, so an empty shard would redo the whole package
+                    raise MutationRunError(f"{shard.capitalize()} has nothing to mutate. Use fewer shards.")
+                print(f"Mutating {shard}.")
+            else:
+                mine_fns = sorted(functions_meta)
+                mine_files = sorted({str(functions_meta[fn]["path"]) for fn in mine_fns})
+            wanted_fns = set(mine_fns)
+            estimated_weight_s = sum(weights[fn] for fn in mine_fns)
+            tests_by_fn = mutmut_stats.get("tests_by_mangled_function_name", {})
+            covering_nodes = {t for fn in mine_fns for t in tests_by_fn.get(fn, [])}
+            mine_tests = sorted({t.split("::")[0] for t in covering_nodes} & set(side.tests))
+            selected_files_count, selected_tests_count = len(mine_files), len(mine_tests)
+            if not mine_tests:
+                # No covering tests for any function in this shard: mutmut's forced-fail check would fail with no tests.
+                skip_mutmut = True
+                results = {str(m): "no tests" for fn in mine_fns for m in functions_meta[fn].get("mutants", [])}
+            else:
+                files = mine_files
+                globs = [f"{fn}__mutmut_*" for fn in mine_fns]
+                write_config(workdir, config, files, mine_tests)
+                (workdir / "mutants").mkdir(parents=True, exist_ok=True)
+                # Empty config_fingerprint skips mutmut's test_selection invalidation so pre-collected stats are reused.
+                preloaded = {**mutmut_stats, "config_fingerprint": {}}
+                (workdir / "mutants" / "mutmut-stats.json").write_text(json.dumps(preloaded))
+        else:
+            if args.shard:
+                index, count = args.shard
+                sizes = {f: (workdir / f).stat().st_size for f in files}
+                mine = shard_files(sizes, index, count)
+                shard = f"shard {index} of {count} ({len(mine)} of {len(files)} source files)"
+                if not mine:
+                    # mutmut reads an empty only_mutate as every file, so an empty shard would redo the whole package
+                    raise MutationRunError(f"{shard.capitalize()} has nothing to mutate. Use fewer shards.")
+                print(f"Mutating {shard}.")
+                files = mine
+            selected_files_count, selected_tests_count = len(files), len(side.tests)
+            write_config(workdir, config, files, side.tests)
+
+        if not skip_mutmut:
+            PROGRESS.stage = "mutating the whole package"
+            t_run = time.monotonic()
+            try:
+                run_mutmut(side, globs, args.max_children, [str(a) for a in config.get("pytest_add_cli_args", [])])
+                mutmut_seconds = time.monotonic() - t_run
+                PROGRESS.stage = "reading the results"
+                t_read = time.monotonic()
+                read = mutmut(workdir, "results", "--all", "true")
+                read_seconds = time.monotonic() - t_read
+                if read.returncode != 0:
+                    raise MutationRunError(
+                        f"mutmut results failed in {workdir} (exit {read.returncode}):\n{read.stderr[-3000:]}"
+                    )
+            except BudgetExhausted:
+                mutmut_seconds = time.monotonic() - t_run
+                # the budget is spent, so reading what the run settled must not go back through it
+                BUDGET = Budget(None)
+                budget_note = f"Ran out of the {args.budget_minutes:g} minute budget while {PROGRESS.stage}."
+                t_read = time.monotonic()
+                read = mutmut(workdir, "results", "--all", "true")
+                read_seconds = time.monotonic() - t_read
+                if read.returncode != 0:
+                    # the kill can land mid-write and leave mutant state `mutmut results` refuses, so say
+                    # what broke instead of passing a short table off as everything the night settled
+                    print(f"mutmut results failed after the budget stop (exit {read.returncode}):\n{read.stderr[-3000:]}")
+                    budget_note += " Reading the partial results failed, so the table may be missing mutants."
+                    unreadable = True
+            for line in read.stdout.splitlines():
+                mutant, sep, status = line.strip().rpartition(": ")
+                if sep and "__mutmut_" in mutant:
+                    if not wanted_fns or mutant.partition("__mutmut_")[0] in wanted_fns:
+                        results[mutant] = status
     except MutationRunError as e:
         print(f"ERROR: {e}")
         report_error(str(e))
@@ -2317,6 +2649,25 @@ def whole_package(args: argparse.Namespace) -> None:
         print(f"Not writing {args.output}: the shard's partial results could not be read in full.")
     else:
         Path(args.output).write_text(json.dumps(results, indent=2) + "\n")
+        if args.timings_output:
+            distinct_fns = len(wanted_fns) if wanted_fns else len({m.partition("__mutmut_")[0] for m in results})
+            timings_record: dict[str, Any] = {
+                "shard_index": args.shard[0] if args.shard else None,
+                "shard_count": args.shard[1] if args.shard else None,
+                "functions": distinct_fns,
+                "files": selected_files_count,
+                "test_files": selected_tests_count,
+                "mutants": len(results),
+                "surviving": surviving_count(results),
+                "not_checked": sum(1 for s in results.values() if s == "not checked"),
+                "estimated_weight_seconds": round(estimated_weight_s, 3) if estimated_weight_s is not None else None,
+                "mutmut_run_seconds": round(mutmut_seconds, 3),
+                "results_read_seconds": round(read_seconds, 3),
+                "total_seconds": round(time.monotonic() - started, 3),
+                "budget_exhausted": bool(budget_note),
+                "modules": _module_breakdown(results),
+            }
+            Path(args.timings_output).write_text(json.dumps(timings_record, indent=2) + "\n")
     if budget_note:
         if os.environ.get("GITHUB_ACTIONS"):
             print(f"::error title=Nightly mutation::{budget_note}")
@@ -2351,7 +2702,22 @@ def main() -> None:
         "--shard",
         type=parse_shard,
         metavar="N/M",
-        help="With --all: mutate only shard N of M size-balanced groups of the source files",
+        help="With --all: mutate only shard N of M balanced groups (by file size, or function weight with --stats)",
+    )
+    parser.add_argument(
+        "--prepare-stats",
+        metavar="STATS",
+        help="With --all: pre-collect mutmut stats and per-function runtime weights into STATS",
+    )
+    parser.add_argument(
+        "--stats",
+        metavar="STATS",
+        help="With --all: reuse a --prepare-stats bundle to skip stats collection and balance shards by weight",
+    )
+    parser.add_argument(
+        "--timings-output",
+        metavar="TIMINGS",
+        help="With --all: write phase and module timing diagnostics to TIMINGS",
     )
     parser.add_argument(
         "--merge",
@@ -2365,12 +2731,28 @@ def main() -> None:
         metavar="M",
         help="With --merge (required): the number of shards, so a shard that wrote no file makes the night partial",
     )
+    parser.add_argument(
+        "--shard-timings",
+        nargs="*",
+        metavar="TIMINGS",
+        help="With --merge: include a per-shard timing table from --timings-output files",
+    )
     args = parser.parse_args()
     merging = args.merge is not None
-    if (args.shard or merging) and not args.all:
+    if (args.shard or merging or args.prepare_stats or args.stats or args.timings_output) and not args.all:
+        if args.prepare_stats or args.stats or args.timings_output:
+            parser.error("--prepare-stats, --stats and --timings-output need --all")
         parser.error("--shard and --merge need --all")
+    if args.prepare_stats and (args.shard or merging or args.stats or args.timings_output):
+        parser.error("--prepare-stats runs alone with --all")
     if args.shard and merging:
         parser.error("--shard and --merge are separate runs")
+    if args.stats and merging:
+        parser.error("--stats and --merge are separate runs")
+    if args.timings_output and merging:
+        parser.error("--timings-output and --merge are separate runs")
+    if args.shard_timings is not None and not merging:
+        parser.error("--shard-timings needs --merge")
     if args.expect_shards is not None and not merging:
         parser.error("--expect-shards needs --merge")
     if merging and (args.expect_shards is None or args.expect_shards < 1):
@@ -2378,7 +2760,9 @@ def main() -> None:
     global BUDGET
     BUDGET = Budget(args.budget_minutes)
     if args.all:
-        if merging:
+        if args.prepare_stats:
+            prepare_stats(args)
+        elif merging:
             merge_shards(args)
         else:
             whole_package(args)
