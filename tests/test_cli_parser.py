@@ -173,6 +173,26 @@ def test_main_cli_keeps_other_value_errors(monkeypatch: pytest.MonkeyPatch, quie
         main.main_cli()
 
 
+# `inference-perf --analyze a` exits 1 when analyze_reports returns False, as it does when
+# matplotlib is not installed or "a" has no stage report.
+def test_main_cli_exits_1_when_the_analysis_stops(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
+    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: False)
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", "a"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main.main_cli()
+
+    assert exit_info.value.code == 1
+
+
+# `inference-perf --analyze a` returns without exiting when analyze_reports returns True.
+def test_main_cli_returns_when_the_analysis_draws_the_charts(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
+    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: True)
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", "a"])
+
+    main.main_cli()
+
+
 # `inference-perf --analyze a --analyze-group-by-labels tenant tenant,priority` groups the requests
 # of "a" by those two label groups, then draws the charts as it does without the flag.
 def test_main_cli_groups_by_labels_before_charts(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:

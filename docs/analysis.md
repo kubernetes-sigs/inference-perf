@@ -12,6 +12,8 @@ inference-perf --analyze <path-to-reports-dir>
 
 This command reads the `stage_N_lifecycle_metrics.json` files that the latest run listed in `validation.json`, the manifest every run writes beside its reports, and generates a set of PNG charts. A fixed report path that is reused by a run with fewer stages keeps the older stage files; they are not in the manifest, so they are skipped with a warning. A directory without a usable `validation.json`, such as one written before v0.7.0, falls back to reading every stage file in it.
 
+The command exits with status 1 if it stops before drawing the charts: `matplotlib` is not installed (install it with `pip install .[analysis]`), or a report directory has no stage lifecycle metrics files. The log says which. An option that is not valid, such as an `--analyze-rate` other than `achieved` or `requested`, exits with status 2.
+
 ## Comparing Runs
 
 To plot several runs on the same charts, give more than one report directory and an existing output directory with `-u`:

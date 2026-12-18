@@ -251,7 +251,7 @@ def analyze_reports(
     labels: Optional[List[str]] = None,
     rate: str = "achieved",
     latency_stat: str = "mean",
-) -> None:
+) -> bool:
     """
     Analyzes performance reports to generate charts.
 
@@ -264,6 +264,10 @@ def analyze_reports(
             "requested" reads load_summary.requested_rate, the rate set for the stage.
         latency_stat: The latency statistic to plot: "mean", "median", "min", "max" or a percentile
             such as "p90". A percentile must be in report.request_lifecycle.percentiles of the run.
+
+    Returns:
+        False if the analysis stopped before drawing the charts: matplotlib is not installed, or a
+        report directory has no stage lifecycle metrics files. The error is logged. True otherwise.
 
     Raises:
         AnalysisOptionError: If labels, rate or latency_stat is not valid. It is a ValueError.
@@ -286,7 +290,7 @@ def analyze_reports(
             "matplotlib is not installed. Please install it to use the --analyze feature.\n"
             "You can install it via 'pip install .[analysis]'"
         )
-        return
+        return False
 
     chartset = {}
 
@@ -299,7 +303,7 @@ def analyze_reports(
 
         if not stage_files:
             logger.error(f"No stage lifecycle metrics files found in {report_dir}")
-            return
+            return False
 
         # Latency data (concurrency)
         concurrency_vs_ttft: List[Tuple[float, float]] = []
@@ -734,3 +738,5 @@ def analyze_reports(
                 "Goodput vs Request Rate",
                 analysis_path / "goodput_vs_qps.png",
             )
+
+    return True

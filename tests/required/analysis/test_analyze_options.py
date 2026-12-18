@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -342,6 +343,41 @@ def test_a_folder_of_batch_reports_has_nothing_to_plot(
 
     assert f"No stage lifecycle metrics files found in {tmp_path}" in caplog.text
     assert figures == {}
+
+
+# A report with two stages is plotted and analyze_reports returns True.
+def test_analyze_reports_returns_true_when_the_charts_are_drawn(tmp_path: Path, figures: Dict[str, Figure]) -> None:
+    report = _write_report(tmp_path, "run")
+
+    assert analyze_reports([str(report)]) is True
+    assert str(report / "latency_vs_qps.png") in figures
+
+
+# A report directory that does not exist has no stage report: the error is logged, no chart is
+# saved and analyze_reports returns False.
+def test_analyze_reports_returns_false_for_a_directory_without_stage_reports(
+    tmp_path: Path, figures: Dict[str, Figure], caplog: pytest.LogCaptureFixture
+) -> None:
+    missing = tmp_path / "missing"
+
+    with caplog.at_level(logging.ERROR, logger="inference_perf.analysis.analyze"):
+        assert analyze_reports([str(missing)]) is False
+
+    assert f"No stage lifecycle metrics files found in {missing}" in caplog.text
+    assert figures == {}
+
+
+# Without matplotlib (here hidden from the import), analyze_reports logs how to install it and returns False.
+def test_analyze_reports_returns_false_without_matplotlib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    report = _write_report(tmp_path, "run")
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+
+    with caplog.at_level(logging.ERROR, logger="inference_perf.analysis.analyze"):
+        assert analyze_reports([str(report)]) is False
+
+    assert "matplotlib is not installed" in caplog.text
 
 
 # Stage 0 has no requested_rate. With rate="requested" it is skipped with a warning,
