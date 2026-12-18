@@ -82,6 +82,34 @@ def test_more_stage_reports_than_configured_stages_is_a_global_error() -> None:
     assert any(f.check == "cross_report.configured_stages" for f in result.global_findings.errors)
 
 
+# A sweep run: config.yaml has load.stages [] and a load.sweep block, and the sweep ran the two stages
+# that have reports. That is not a stage report the config does not declare: no configured_stages error.
+def test_sweep_stages_are_not_undeclared_stages() -> None:
+    sweep = {"type": "linear", "num_stages": 2, "stage_duration": 2}
+    reports = [
+        ReportFile(name="config", file_type="yaml", contents={"load": {"type": "constant", "stages": [], "sweep": sweep}})
+        if r.get_filename() == "config.yaml"
+        else r
+        for r in make_report_set()
+    ]
+
+    result = _validate(reports)
+    assert not any(f.check == "cross_report.configured_stages" for f in result.all_errors() + result.all_warnings())
+
+
+# The same empty load.stages without a sweep block still reports the two stage reports as undeclared.
+def test_stage_reports_without_sweep_or_stages_are_undeclared() -> None:
+    reports = [
+        ReportFile(name="config", file_type="yaml", contents={"load": {"type": "constant", "stages": [], "sweep": None}})
+        if r.get_filename() == "config.yaml"
+        else r
+        for r in make_report_set()
+    ]
+
+    result = _validate(reports)
+    assert any(f.check == "cross_report.configured_stages" for f in result.global_findings.errors)
+
+
 def test_fewer_stage_reports_than_configured_stages_is_a_warning() -> None:
     reports = [r for r in make_report_set(with_br_partials=False) if r.get_filename() != "stage_1_lifecycle_metrics.json"]
 

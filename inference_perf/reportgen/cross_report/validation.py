@@ -135,8 +135,14 @@ class CrossReportValidator(ReportSetValidator):
         return []
 
     def _check_configured_stages(self, reports: ReportSet) -> List[Finding]:
-        """Emitted stage reports must correspond to stages the config declares."""
+        """Emitted stage reports must correspond to stages the config declares.
+
+        A run with ``load.sweep`` is skipped: the sweep generates its stages at run
+        time, so the config declares none.
+        """
         config = reports.contents(CONFIG_FILENAME)
+        if isinstance(config, dict) and get_path(config, "load", "sweep") is not None:
+            return []
         stages = get_path(config, "load", "stages") if isinstance(config, dict) else None
         if not isinstance(stages, list):
             return []
