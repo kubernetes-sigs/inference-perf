@@ -15,11 +15,12 @@
 """Metric exposition surfaces (Prometheus, pushgateway, etc.) for inference-perf."""
 
 from .prometheus import PrometheusMetricsServer
-from inference_perf.observability.context import RunContext, StageContext
+from inference_perf.observability.context import CoordinatorContext, RunContext, StageContext, WorkerContext
 
 from .registry import MetricSpec, MetricStability, MetricsHub, ObservedRequest, PrometheusMetric, build_metrics
 
 __all__ = [
+    "CoordinatorContext",
     "MetricSpec",
     "MetricStability",
     "MetricsHub",
@@ -28,5 +29,6 @@ __all__ = [
     "PrometheusMetricsServer",
     "RunContext",
     "StageContext",
+    "WorkerContext",
     "build_metrics",
 ]

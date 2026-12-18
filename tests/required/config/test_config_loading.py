@@ -770,3 +770,52 @@ def test_audio_example_config_loads() -> None:
     assert config.data.multimodal is not None
     assert config.data.multimodal.audio is not None
     assert config.data.multimodal.audio.durations == 5.0
+
+
+# Writes a config dict to a temporary YAML file and loads it through read_config, the path the CLI takes.
+def _read_config_from(config_content: dict[str, object]) -> Config:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump(config_content, tmp)
+        tmp_path = tmp.name
+    try:
+        return read_config(tmp_path)
+    finally:
+        os.remove(tmp_path)
+
+
+# A YAML file with request_interval 0.1 for 3s loads through read_config whether load.type is omitted
+# or explicitly set to constant, and model_dump -> model_validate round-trips cleanly.
+def test_read_config_request_interval_stage_with_omitted_or_constant_load_type() -> None:
+    for load_cfg in (
+        {"stages": [{"request_interval": 0.1, "duration": 3}]},
+        {"type": "constant", "stages": [{"request_interval": 0.1, "duration": 3}]},
+    ):
+        config = _read_config_from({"data": {"type": "mock"}, "load": load_cfg})
+        stage = config.load.stages[0]
+        assert isinstance(stage, StandardLoadStage)
+        assert stage.request_interval == 0.1
+        assert stage.request_schedule.expected_requests == 30
+        for mode in ("python", "json"):
+            reloaded = Config.model_validate(config.model_dump(mode=mode))
+            reloaded_stage = reloaded.load.stages[0]
+            assert isinstance(reloaded_stage, StandardLoadStage)
+            assert reloaded_stage.request_interval == 0.1
+
+
+# load.type: poisson and load.type: trace_replay are rejected alongside request_interval through read_config
+# and CLI overrides.
+def test_read_config_request_interval_stage_rejects_conflicting_load_type() -> None:
+    for load_type in ("poisson", "trace_replay"):
+        with pytest.raises(ValueError, match="request_interval"):
+            _read_config_from(
+                {"data": {"type": "mock"}, "load": {"type": load_type, "stages": [{"request_interval": 0.1, "duration": 3}]}}
+            )
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
+        yaml.dump({"data": {"type": "mock"}, "load": {"stages": [{"request_interval": 0.1, "duration": 3}]}}, tmp)
+        tmp_path = tmp.name
+    try:
+        with pytest.raises(ValueError, match="load.type"):
+            read_config(tmp_path, {"load": {"type": "poisson"}})
+    finally:
+        os.remove(tmp_path)

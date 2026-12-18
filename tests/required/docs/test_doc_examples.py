@@ -35,6 +35,7 @@ from typing import Callable, Dict, List, Tuple, Type
 
 import numpy as np
 import pytest
+import sympy
 import yaml
 from pydantic import BaseModel, ValidationError
 
@@ -45,6 +46,7 @@ from inference_perf.observability.metrics.registry import exposition_name
 from inference_perf.observability.metrics.sets import ALL_SPECS
 from inference_perf.utils.numeric.expression import DISTRIBUTIONS, SERIES, SIGNALS, Expression, Predicate
 from inference_perf.utils.numeric.expression.distributions import DOCS_HEADER, docs_rows
+from inference_perf.utils.numeric.request_schedule import RequestSchedule
 from inference_perf.utils.numeric.expression.measured import AGGREGATES, SIGNAL_LABELS, WINDOWS
 
 DOCS = sorted((Path(__file__).resolve().parents[3] / "docs").glob("*.md"))
@@ -204,6 +206,72 @@ def _check_send_times(row: Row) -> None:
     assert round(float(times[-1]), 3) == last, f"{rate} over {window}s"
 
 
+# A request_interval's 20000 seeded draws must have the claimed mean gap (within 2%) and the
+# claimed spread-to-mean ratio (within 0.03). A number has no spread.
+def _check_request_interval(row: Row) -> None:
+    expr, mean, ratio = _code(row[0]), float(row[1]), float(row[2])
+    draws = np.asarray(Expression(expr, minimum=0).sample(rng=np.random.default_rng(0), size=20000))
+    assert math.isclose(float(draws.mean()), mean, rel_tol=0.02), f"{expr}: mean {draws.mean():.4f}, doc says {mean}"
+    assert math.isclose(float(draws.std() / draws.mean()), ratio, abs_tol=0.03), (
+        f"{expr}: ratio {draws.std() / draws.mean():.3f}"
+    )
+
+
+# A request_interval that is not random, over a window of the given seconds, must send exactly the claimed
+# requests, the first within 10ms of the claimed second, or 'none' when it sends nothing.
+def _check_request_interval_over_time(row: Row) -> None:
+    request_interval, window, requests, first = _code(row[0]), int(row[1]), int(row[2]), row[3]
+    offsets = StandardLoadStage(request_interval=request_interval, duration=window).request_schedule.offsets
+    assert len(offsets) == requests, f"{request_interval} over {window}s"
+    if requests == 0:
+        assert first == "none", f"{request_interval} over {window}s"
+    else:
+        assert abs(float(offsets[0]) - float(first)) <= 0.01, f"{request_interval} over {window}s: first at {offsets[0]}"
+
+
+# A random request_interval over t must send the claimed mean requests (within 2%, over 200 seeded
+# schedules), and the area under the named curve over the window must be the claimed area (nearest whole).
+def _check_random_request_interval_over_time(row: Row) -> None:
+    request_interval, curve, window, mean, area = _code(row[0]), _code(row[1]), int(row[2]), float(row[3]), int(row[4])
+    expression = Expression(request_interval, minimum=0, duration=window, time_in_parameters=True)
+    counts = [len(RequestSchedule(expression, window, np.random.default_rng(seed)).offsets) for seed in range(200)]
+    assert math.isclose(sum(counts) / len(counts), mean, rel_tol=0.02), f"{request_interval}: mean {sum(counts) / len(counts)}"
+    assert round(StandardLoadStage(rate=curve, duration=window).rate_schedule.total) == area, f"{curve} over {window}s"
+
+
+# Which parameters of a distribution may vary with t: 'nothing', 'both', or the one named, as the table of
+# distributions has it. A row may name several distributions that share an answer.
+def _check_may_vary_with_time(row: Row) -> None:
+    names = re.findall(r"`([A-Za-z]+)", row[0])
+    assert names, row
+    for name in names:
+        distribution = DISTRIBUTIONS[name]
+        standard = distribution.standard
+        free = [p for p in distribution.parameters if standard is not None and p not in standard.fixed]
+        if row[1] == "nothing":
+            assert free == [], name
+        elif row[1] == "both":
+            assert free == list(distribution.parameters) and len(free) == 2, name
+        else:
+            assert free == [_code(row[1])], name
+        # and the grammar agrees: every parameter it lists loads with t in it and passes require_valid_draws,
+        # and no other parameter may vary with t
+        for parameter in distribution.parameters:
+            if distribution.takes_list:
+                continue
+            use = distribution.use([sympy.Symbol("t") + 1 if p == parameter else 1 for p in distribution.parameters])
+            if parameter in free:
+                use.require_standard()
+                if name == "Uniform":
+                    args = ["1 + t", "20"] if parameter == "left" else ["1", "2 + t"]
+                else:
+                    args = ["2 + t" if p == parameter else "2" for p in distribution.parameters]
+                Expression(f"{name}({', '.join(args)})", duration=10, time_in_parameters=True).require_valid_draws()
+            else:
+                with pytest.raises(ValueError, match="cannot vary with t"):
+                    use.require_standard()
+
+
 # Each example in a rejected table must raise when built the way its table says.
 def _rejects(build: Callable[[str], object]) -> Callable[[Row], None]:
     def check(row: Row) -> None:
@@ -233,6 +301,17 @@ CHECKS: Dict[Tuple[str, ...], Callable[[Row], None]] = {
     ("Rate", "Window (s)", "Requests", "Mean req/s"): _check_rate,
     ("Rate expression", "Window (s)", "First three sends (s)", "Last send (s)"): _check_send_times,
     ("Rejected rate", "Why"): _rejects(lambda raw: StandardLoadStage(rate=raw, duration=60)),
+    ("Request interval", "Mean gap (s)", "Spread / mean", "Arrivals"): _check_request_interval,
+    ("Request interval over t", "Window (s)", "Requests", "First request (s)"): _check_request_interval_over_time,
+    (
+        "Random request interval over t",
+        "Curve (req/s)",
+        "Window (s)",
+        "Mean requests",
+        "Area under the curve",
+    ): _check_random_request_interval_over_time,
+    ("Distribution", "May vary with `t`"): _check_may_vary_with_time,
+    ("Rejected request_interval", "Why"): _rejects(lambda raw: StandardLoadStage(request_interval=raw, duration=60)),
 }
 
 MODELS: Dict[str, Type[BaseModel]] = {"load": LoadConfig, "data": DataConfig}
@@ -308,6 +387,14 @@ def test_distribution_table_matches_the_code() -> None:
     tables = _distribution_tables()
     assert len(tables) == 1, f"expected one table with header {DOCS_HEADER}, found {len(tables)}"
     assert tables[0] == [list(row) for row in docs_rows()]
+
+
+# The table of which parameters may vary with t names every distribution in the code's table once.
+def test_may_vary_with_time_table_lists_every_distribution() -> None:
+    header = ("Distribution", "May vary with `t`")
+    cells = [row[0] for doc in DOCS for h, rows in _tables(doc.read_text()) if h == header for row in rows]
+    named = [name for cell in cells for name in re.findall(r"`([A-Za-z]+)", cell)]
+    assert sorted(named) == sorted(DISTRIBUTIONS)
 
 
 # Every row of the code's table is named in the docs table and nothing else is: the first cell of each docs row,
