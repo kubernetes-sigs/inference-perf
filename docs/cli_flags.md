@@ -544,6 +544,9 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.request_lifecycle.max_error_messages` | int | Cap on the number of distinct example error messages retained per error label in the failure report, and per substitution entry. |
 | `--report.prometheus.summary` | boolean | Generate a summary report across the whole run. |
 | `--report.prometheus.per_stage` | boolean | Generate a report for each load stage. |
+| `--report.prometheus.raw_time_series` | boolean | Export timestamped Prometheus series for the run. |
+| `--report.prometheus.raw_time_series_interval` | float | Range-query step in seconds; defaults to the scrape interval. |
+| `--report.prometheus.runtime_metric_filters` | JSON | PromQL label matchers identifying the runner's scrape target. Omit to export only model-server series. |
 | `--report.session_lifecycle.summary` | boolean | Generate a summary report across the whole run. |
 | `--report.session_lifecycle.per_stage` | boolean | Generate a report for each load stage. |
 | `--report.session_lifecycle.per_session` | boolean | Generate a report with per-session details. |

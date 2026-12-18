@@ -732,7 +732,19 @@ report:
   prometheus:
     summary: true             # Include Prometheus metrics summary
     per_stage: false          # Disable Prometheus stage breakdown
+    raw_time_series: false    # Export the run's series as server_/runner_prometheus_time_series.json
+    raw_time_series_interval: null # Range-query step in seconds; null uses metrics.prometheus.scrape_interval
+    runtime_metric_filters: null # Non-empty list of PromQL matchers for the runner's target; null exports only server series
 ```
+
+`raw_time_series` is off by default, so existing reports are unchanged and no
+range queries are sent. Turning it on exports the model server's series, and the
+runner's own series when `runtime_metric_filters` picks out its scrape target;
+see [reports.md](reports.md#prometheus-time-series-export) for the artifacts,
+the BR v0.2 fields they feed, and the classic-histogram scope. The interval and
+filters stay valid while the export is off, so a CLI flag such as
+`--report.prometheus.raw_time_series false` can turn it off for one run; a
+warning says they have no effect.
 
 For metrics-only per-request reports, disable the raw fields and enable
 `computed_metrics` instead — this removes the multi-GB raw payloads while
