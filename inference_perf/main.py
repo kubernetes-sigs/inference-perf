@@ -85,6 +85,8 @@ from inference_perf.observability.metrics import PrometheusMetricsServer, RunCon
 from inference_perf.observability.metrics.prometheus import linger_until
 from inference_perf.reportgen import ReportGenerator
 from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
+from inference_perf.reportgen.metric_time_series import MetricTimeSeriesCollector
+from inference_perf.reportgen.stack_record import StackRecordCaptureAdapter
 from inference_perf.utils import CustomTokenizer, ReportFile, add_global_args, add_pydantic_args, unflatten_dict
 from inference_perf.utils.cli_summary import extract_stage_id, print_summary_table
 from inference_perf.observability.logging import setup_logging
@@ -595,6 +597,29 @@ def main_cli() -> None:
         )
     )
 
+    # Optional StackRecord capture + MetricTimeSeries Parquet collection powered by llmd-benchmark-report.
+    mts_enabled = bool(config.report and config.report.metric_time_series and config.report.metric_time_series.enabled)
+    mts_collector: Optional[MetricTimeSeriesCollector] = None
+    if mts_enabled:
+        local_dir = (
+            config.storage.local_storage.path
+            if config.storage and config.storage.local_storage and config.storage.local_storage.path
+            else "."
+        )
+        mts_collector = MetricTimeSeriesCollector.from_config(
+            config,
+            base_dir=local_dir,
+            metrics_registry=metrics_hub.registry,
+        )
+        mts_collector.start()
+
+    mts_active = mts_collector is not None and mts_collector.active
+    stack_capture = StackRecordCaptureAdapter.from_config(config, defer_scrub=mts_active)
+    if mts_active and mts_collector is not None:
+        stack_capture.start(on_snapshot=mts_collector.on_snapshot)
+    else:
+        stack_capture.start()
+
     # Run Perf Test
     try:
         perfrunner.run()
@@ -604,6 +629,14 @@ def main_cli() -> None:
     run_end = time.monotonic()
 
     end_time = time.time()
+    stack_reports = stack_capture.finish()
+    if mts_active and mts_collector is not None:
+        _, final_stack_record = mts_collector.finish(
+            stages=loadgen.stage_runtime_info,
+            raw_stack_record=stack_capture.raw_record,
+        )
+        if final_stack_record is not None:
+            stack_reports.append(StackRecordCaptureAdapter.to_report_file(final_stack_record))
 
     # Bringing workers up is process setup, not benchmark work. Under forkserver
     # each worker is rebuilt in a fresh interpreter, so counting that startup
@@ -625,6 +658,8 @@ def main_cli() -> None:
             stages=loadgen.stage_runtime_info,
         ),
     )
+
+    reports.extend(stack_reports)
 
     # Save Reports
     perfrunner.save_reports(reports=reports)

@@ -132,3 +132,44 @@ class ReportConfig(StrictBaseModel):
     goodput: Optional[GoodputConfig] = Field(
         default=None, description="Goodput reporting: the share of requests meeting the configured SLOs."
     )
+    stack_record: Optional["StackRecordReportConfig"] = Field(
+        default=None,
+        description="Optional StackRecord capture powered by llmd-benchmark-report.",
+    )
+    metric_time_series: Optional["MetricTimeSeriesReportConfig"] = Field(
+        default=None,
+        description="Optional MetricTimeSeries Parquet collection driven by StackRecord discovery.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_metric_time_series_requires_stack_record(self) -> "ReportConfig":
+        if self.metric_time_series is not None and self.metric_time_series.enabled:
+            if self.stack_record is None or not self.stack_record.enabled:
+                raise ValueError("report.metric_time_series.enabled requires report.stack_record.enabled: true")
+        return self
+
+
+class StackRecordReportConfig(StrictBaseModel):
+    enabled: bool = Field(
+        default=False,
+        description="Capture a privacy-scrubbed StackRecord (from llmd-benchmark-report) alongside benchmark reports.",
+    )
+    scrub: bool = Field(
+        default=True,
+        description="Apply the default privacy scrub policy before writing stack-record.json.",
+    )
+
+
+class MetricTimeSeriesReportConfig(StrictBaseModel):
+    enabled: bool = Field(
+        default=False,
+        description="Scrape discovered /metrics endpoints and provider hardware telemetry into a MetricTimeSeries Parquet artifact.",
+    )
+    interval_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        description="Scrape interval in seconds for live /metrics polling (hardware providers may clamp to their native cadence).",
+    )
+
+
+ReportConfig.model_rebuild()
