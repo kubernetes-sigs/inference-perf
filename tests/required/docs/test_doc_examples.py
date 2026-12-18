@@ -43,7 +43,8 @@ from inference_perf.config.common import validate_length_expression
 from inference_perf.config.datagen.multimodal import ImageDatagenConfig
 from inference_perf.observability.metrics.registry import exposition_name
 from inference_perf.observability.metrics.sets import ALL_SPECS
-from inference_perf.utils.numeric.expression import DISTRIBUTIONS, SERIES, SIGNALS, Expression, Predicate
+from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
+from inference_perf.utils.numeric.expression import DISTRIBUTIONS, SERIES, SIGNALS, Expression, PiecewiseLinear, Predicate
 from inference_perf.utils.numeric.expression.distributions import DOCS_HEADER, docs_rows
 from inference_perf.utils.numeric.expression.measured import AGGREGATES, SIGNAL_LABELS, WINDOWS
 
@@ -204,6 +205,19 @@ def _check_send_times(row: Row) -> None:
     assert round(float(times[-1]), 3) == last, f"{rate} over {window}s"
 
 
+# Breakpoints must equal the claimed comma-separated times. Input: '`Min(1 + t/6, 64)`', '0, 378'.
+def _check_breakpoints(row: Row) -> None:
+    expr = _code(row[0])
+    starts = [round(s.start, 6) for s in PiecewiseLinear(expr).segments]
+    assert starts == [float(x) for x in row[1].split(",")], f"{expr}: breakpoints {starts}"
+
+
+# A concurrency level must start and peak at the claimed levels. Input: '`floor(Min(1 + t/6, 64))`', '1', '64'.
+def _check_concurrency(row: Row) -> None:
+    schedule = ConcurrencySchedule(_code(row[0]))
+    assert (schedule.initial, schedule.peak) == (int(row[1]), int(row[2])), f"{row[0]}: {schedule.initial}, {schedule.peak}"
+
+
 # Each example in a rejected table must raise when built the way its table says.
 def _rejects(build: Callable[[str], object]) -> Callable[[Row], None]:
     def check(row: Row) -> None:
@@ -233,6 +247,10 @@ CHECKS: Dict[Tuple[str, ...], Callable[[Row], None]] = {
     ("Rate", "Window (s)", "Requests", "Mean req/s"): _check_rate,
     ("Rate expression", "Window (s)", "First three sends (s)", "Last send (s)"): _check_send_times,
     ("Rejected rate", "Why"): _rejects(lambda raw: StandardLoadStage(rate=raw, duration=60)),
+    ("Piecewise-linear expression", "Breakpoints"): _check_breakpoints,
+    ("Rejected piecewise-linear expression", "Why"): _rejects(PiecewiseLinear),
+    ("Concurrency level", "Start", "Peak"): _check_concurrency,
+    ("Rejected concurrency level", "Why"): _rejects(ConcurrencySchedule),
 }
 
 MODELS: Dict[str, Type[BaseModel]] = {"load": LoadConfig, "data": DataConfig}
