@@ -13,7 +13,7 @@
 # limitations under the License.
 from abc import ABC, abstractmethod
 from enum import Enum, auto
-from typing import Optional
+from typing import Optional, Union
 from pydantic import BaseModel, Field
 
 from inference_perf.client.batch.models import BatchJobRecord
@@ -36,7 +36,10 @@ class StageStatus(Enum):
 
 class StageRuntimeInfo(BaseModel):
     stage_id: int
-    rate: float
+    # The configured request rate (or nominal rate for a request_interval stage),
+    # or None when a request_interval expression has no defined nominal rate.
+    rate: Optional[float]
+    request_interval: Optional[Union[float, str]] = None
     # End of the load window. Stage teardown (draining or cancelling in-flight
     # requests) happens after end_time and is reported in teardown_duration,
     # so metrics windows derived from [start_time, end_time] exclude it.
