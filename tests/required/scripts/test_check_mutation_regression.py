@@ -2402,3 +2402,174 @@ def test_main_runs_only_undecided_mutants_in_full(
     assert (record["settled_by_changed_tests"], record["undecided_by_changed_tests"]) == (1, {f"{F}1": "head"})
     assert [(a["path"], a["line"]) for a in record["annotations"]] == [("inference_perf/m.py", 2)]
     assert "::error file=inference_perf/m.py,line=2,title=Surviving mutant::" in capsys.readouterr().out
+
+
+# Greedy weight sharding packs largest-weight functions first and breaks ties on function name and shard index.
+def test_shard_functions_balances_weights_and_breaks_ties(cmr: ModuleType) -> None:
+    weights = {
+        "inference_perf.a.x_heavy": 100.0,
+        "inference_perf.b.x_med1": 60.0,
+        "inference_perf.c.x_med2": 50.0,
+        "inference_perf.d.x_light": 10.0,
+    }
+    first, second = cmr.shard_functions(weights, 1, 2), cmr.shard_functions(weights, 2, 2)
+    assert first == ["inference_perf.a.x_heavy", "inference_perf.d.x_light"]
+    assert second == ["inference_perf.b.x_med1", "inference_perf.c.x_med2"]
+    assert sorted(first + second) == sorted(weights)
+
+    tied = {"c": 5.0, "a": 5.0, "b": 5.0}
+    assert [cmr.shard_functions(tied, i, 3) for i in (1, 2, 3)] == [["a"], ["b"], ["c"]]
+
+
+# Invalid combinations of --prepare-stats, --stats, --timings-output and --shard-timings fail at parse time.
+def test_prepare_and_stats_flags_are_checked_before_anything_runs(
+    cmr: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv, rule in (
+        (["--prepare-stats", "s.json"], "--prepare-stats, --stats and --timings-output need --all"),
+        (["--stats", "s.json"], "--prepare-stats, --stats and --timings-output need --all"),
+        (["--timings-output", "t.json"], "--prepare-stats, --stats and --timings-output need --all"),
+        (["--all", "--prepare-stats", "s.json", "--shard", "1/2"], "--prepare-stats runs alone with --all"),
+        (["--all", "--prepare-stats", "s.json", "--stats", "s.json"], "--prepare-stats runs alone with --all"),
+        (["--all", "--stats", "s.json", "--merge", "a.json"], "--stats and --merge are separate runs"),
+        (["--all", "--timings-output", "t.json", "--merge", "a.json"], "--timings-output and --merge are separate runs"),
+        (["--all", "--shard-timings", "t.json"], "--shard-timings needs --merge"),
+    ):
+        monkeypatch.setattr("sys.argv", ["check", *argv])
+        with pytest.raises(SystemExit) as exited:
+            cmr.main()
+        assert exited.value.code == 2
+        assert rule in capsys.readouterr().err
+
+
+# Shard 3 of 3 over a two-function --stats bundle gets no functions and fails without calling mutmut.
+def test_whole_package_shard_with_stats_and_no_functions_fails(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    whole_package_repo(tmp_path, monkeypatch)
+    stats_file = tmp_path / "stats.json"
+    stats_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mutmut_stats": {"tests_by_mangled_function_name": {}, "duration_by_test": {}},
+                "functions": {
+                    "inference_perf.m.x_f": {"path": "inference_perf/m.py", "mutants": [], "weight_seconds": 1.0},
+                    "inference_perf.m.x_g": {"path": "inference_perf/m.py", "mutants": [], "weight_seconds": 1.0},
+                },
+            }
+        )
+    )
+    output = tmp_path / "mutation.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--shard", "3/3", "--stats", str(stats_file), "--output", str(output)])
+
+    def never(*a: object) -> tuple[str, bool]:
+        raise AssertionError("an empty function shard ran mutmut")
+
+    monkeypatch.setattr(cmr, "run_mutmut", never)
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert not output.exists()
+    assert "Shard 3 of 3 (0 of 2 functions across 0 source files) has nothing to mutate." in capsys.readouterr().out
+
+
+# Real mutmut end-to-end: big.py holds two functions split across different shards, unused.py has no
+# covering tests, none of the three shards runs stats collection, and merging reproduces the unsharded
+# results plus the per-shard timing table.
+def test_prepared_stats_shards_split_single_file_skip_stats_and_merge_with_real_mutmut(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    write_tree(
+        repo,
+        {
+            "pyproject.toml": '[tool.mutmut]\nsource_paths = ["inference_perf"]\n',
+            "inference_perf/__init__.py": "",
+            "inference_perf/big.py": "def f(x):\n    return x > 1\n\n\ndef g(x):\n    return x < 5\n",
+            "inference_perf/unused.py": "def u(x):\n    return x + 1\n",
+            "tests/test_f.py": "from inference_perf.big import f\n\n\ndef test_f():\n    assert f(2)\n",
+            "tests/test_g.py": "from inference_perf.big import g\n\n\ndef test_g():\n    assert g(1)\n",
+        },
+    )
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "two-function file plus uncovered file")
+    monkeypatch.chdir(repo)
+
+    whole_out = tmp_path / "whole.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--output", str(whole_out)])
+    cmr.main()
+
+    stats_out = tmp_path / "stats.json"
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--prepare-stats", str(stats_out)])
+    cmr.main()
+    bundle = json.loads(stats_out.read_text())
+    assert set(bundle["functions"]) == {"inference_perf.big.x_f", "inference_perf.big.x_g", "inference_perf.unused.x_u"}
+    assert "total" in bundle["phase_seconds"]
+
+    real_run_mutmut = cmr.run_mutmut
+    mutmut_outputs: list[str] = []
+
+    def spy_run_mutmut(side: object, globs: list[str], max_children: int, pytest_args: list[str]) -> tuple[str, bool]:
+        out, uncovered = real_run_mutmut(side, globs, max_children, pytest_args)
+        mutmut_outputs.append(out)
+        return out, uncovered
+
+    monkeypatch.setattr(cmr, "run_mutmut", spy_run_mutmut)
+
+    shard_outs = [tmp_path / f"shard_{i}.json" for i in (1, 2, 3)]
+    timing_outs = [tmp_path / f"timing_{i}.json" for i in (1, 2, 3)]
+    for i in (1, 2, 3):
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "check",
+                "--all",
+                "--shard",
+                f"{i}/3",
+                "--stats",
+                str(stats_out),
+                "--timings-output",
+                str(timing_outs[i - 1]),
+                "--output",
+                str(shard_outs[i - 1]),
+            ],
+        )
+        cmr.main()
+
+    assert mutmut_outputs and all("Running stats" not in out for out in mutmut_outputs)
+    shard_fn_sets = [{m.partition("__mutmut_")[0] for m in json.loads(p.read_text())} for p in shard_outs]
+    assert shard_fn_sets.count({"inference_perf.big.x_f"}) == 1
+    assert shard_fn_sets.count({"inference_perf.big.x_g"}) == 1
+    assert shard_fn_sets.count({"inference_perf.unused.x_u"}) == 1
+    unused_idx = shard_fn_sets.index({"inference_perf.unused.x_u"})
+    assert set(json.loads(shard_outs[unused_idx].read_text()).values()) == {"no tests"}
+
+    capsys.readouterr()
+    merged_out = tmp_path / "merged.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "check",
+            "--all",
+            "--merge",
+            *[str(p) for p in shard_outs],
+            "--expect-shards",
+            "3",
+            "--shard-timings",
+            *[str(p) for p in timing_outs],
+            "--output",
+            str(merged_out),
+        ],
+    )
+    cmr.main()
+
+    assert json.loads(merged_out.read_text()) == json.loads(whole_out.read_text())
+    merge_stdout = capsys.readouterr().out
+    assert "| Shard | Functions | Mutants | Est. weight (min) | Wall time (min) | Not reached |" in merge_stdout
+    assert "| 1/3 |" in merge_stdout
+    assert "| 2/3 |" in merge_stdout
+    assert "| 3/3 |" in merge_stdout
