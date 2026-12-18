@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import logging
+import sys
 from argparse import ArgumentParser
 
 import yaml
@@ -208,7 +209,7 @@ def main_cli() -> None:
             # Before the charts: grouping needs neither matplotlib nor the per-stage reports.
             if args.analyze_group_by_labels:
                 analyze_label_slices(args.analyze, args.analyze_group_by_labels)
-            analyze_reports(
+            analyzed = analyze_reports(
                 args.analyze,
                 args.unified_analysis_dir,
                 labels=args.analyze_labels,
@@ -217,6 +218,11 @@ def main_cli() -> None:
             )
         except AnalysisOptionError as e:
             parser.error(str(e))
+        # analyze_reports logged why it stopped. Exit 1, so a script that runs --analyze sees it.
+        # With --analyze-group-by-labels the grouping succeeded, and it needs neither matplotlib
+        # nor the per-stage reports, so the command exits 0 as before.
+        if not analyzed and not args.analyze_group_by_labels:
+            sys.exit(1)
         return
     if args.analyze_group_by_labels:
         parser.error("--analyze-group-by-labels needs --analyze with the report directories to group.")

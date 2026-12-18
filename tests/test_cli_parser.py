@@ -128,8 +128,9 @@ def quiet_main(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_main_cli_passes_analysis_flags(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
     calls: list[tuple[list[str], str | None, dict[str, object]]] = []
 
-    def fake_analyze_reports(report_dirs: list[str], analysis_dir: str | None = None, **kwargs: object) -> None:
+    def fake_analyze_reports(report_dirs: list[str], analysis_dir: str | None = None, **kwargs: object) -> bool:
         calls.append((report_dirs, analysis_dir, kwargs))
+        return True
 
     monkeypatch.setattr(main, "analyze_reports", fake_analyze_reports)
     monkeypatch.setattr(
@@ -173,14 +174,53 @@ def test_main_cli_keeps_other_value_errors(monkeypatch: pytest.MonkeyPatch, quie
         main.main_cli()
 
 
+# `inference-perf --analyze a` exits 1 when analyze_reports returns False, as it does when
+# matplotlib is not installed or "a" has no stage report.
+def test_main_cli_exits_1_when_the_analysis_stops(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
+    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: False)
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", "a"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main.main_cli()
+
+    assert exit_info.value.code == 1
+
+
+# `inference-perf --analyze a` returns without exiting when analyze_reports returns True.
+def test_main_cli_returns_when_the_analysis_draws_the_charts(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
+    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: True)
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", "a"])
+
+    main.main_cli()
+
+
+# `inference-perf --analyze a --analyze-group-by-labels tenant` groups the requests of "a" and returns
+# without exiting when analyze_reports then returns False, as it does without matplotlib: the
+# grouping needs neither matplotlib nor the per-stage reports.
+def test_main_cli_does_not_exit_when_grouping_succeeds_and_the_charts_stop(
+    monkeypatch: pytest.MonkeyPatch, quiet_main: None
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(main, "analyze_label_slices", lambda dirs, groups: calls.append("slices"))
+    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: False)
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", "a", "--analyze-group-by-labels", "tenant"])
+
+    main.main_cli()
+
+    assert calls == ["slices"]
+
+
 # `inference-perf --analyze a --analyze-group-by-labels tenant tenant,priority` groups the requests
 # of "a" by those two label groups, then draws the charts as it does without the flag.
 def test_main_cli_groups_by_labels_before_charts(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
     calls: list[tuple[str, list[str], object]] = []
     monkeypatch.setattr(main, "analyze_label_slices", lambda dirs, groups: calls.append(("slices", dirs, groups)))
-    monkeypatch.setattr(
-        main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: calls.append(("charts", dirs, None))
-    )
+
+    def fake_analyze_reports(dirs: list[str], analysis_dir: str | None = None, **kwargs: object) -> bool:
+        calls.append(("charts", dirs, None))
+        return True
+
+    monkeypatch.setattr(main, "analyze_reports", fake_analyze_reports)
     monkeypatch.setattr(
         sys, "argv", ["inference-perf", "--analyze", "a", "--analyze-group-by-labels", "tenant", "tenant,priority"]
     )
@@ -194,7 +234,12 @@ def test_main_cli_groups_by_labels_before_charts(monkeypatch: pytest.MonkeyPatch
 def test_main_cli_does_not_group_without_the_flag(monkeypatch: pytest.MonkeyPatch, quiet_main: None) -> None:
     calls: list[str] = []
     monkeypatch.setattr(main, "analyze_label_slices", lambda dirs, groups: calls.append("slices"))
-    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: calls.append("charts"))
+
+    def fake_analyze_reports(dirs: list[str], analysis_dir: str | None = None, **kwargs: object) -> bool:
+        calls.append("charts")
+        return True
+
+    monkeypatch.setattr(main, "analyze_reports", fake_analyze_reports)
     monkeypatch.setattr(sys, "argv", ["inference-perf", "--analyze", "a"])
 
     main.main_cli()
