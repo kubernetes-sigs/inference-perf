@@ -21,6 +21,7 @@ from inference_perf.config import (
     APIType,
     EmbeddingsConfig,
     EmbeddingsEncodingFormat,
+    GenerativeScoringConfig,
     ModelServerType,
     RerankConfig,
     ResponseFormat,
@@ -128,6 +129,53 @@ def test_rerank_rejects_streaming_set_from_cli() -> None:
     # must also catch `--api.type rerank --api.streaming true`.
     with pytest.raises(ValidationError, match="streaming is not supported for the rerank API"):
         read_config(cli_overrides={"api": {"type": "rerank", "streaming": True}})
+
+
+# api.type generative_scoring with label token ids [9454] -> accepted, 10 items per request by default.
+def test_generative_scoring_accepted_with_label_token_ids() -> None:
+    cfg = APIConfig(type=APIType.GenerativeScoring, generative_scoring=GenerativeScoringConfig(label_token_ids=[9454]))
+    assert cfg.generative_scoring is not None
+    assert cfg.generative_scoring.item_count == 10
+
+
+# api.type generative_scoring without options -> rejected: the route needs label_token_ids.
+def test_generative_scoring_requires_its_options() -> None:
+    with pytest.raises(ValidationError, match="generative_scoring.label_token_ids is required"):
+        APIConfig(type=APIType.GenerativeScoring)
+
+
+# generative_scoring options with api.type rerank -> rejected.
+def test_generative_scoring_options_only_with_their_type() -> None:
+    with pytest.raises(ValidationError, match="generative_scoring options are only valid"):
+        APIConfig(type=APIType.Rerank, generative_scoring=GenerativeScoringConfig(label_token_ids=[1]))
+
+
+# Empty label token ids, a negative id, or 0 items -> rejected.
+@pytest.mark.parametrize(
+    "options", [{"label_token_ids": []}, {"label_token_ids": [-1]}, {"label_token_ids": [1], "item_count": 0}]
+)
+def test_generative_scoring_options_are_validated(options: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        GenerativeScoringConfig.model_validate(options)
+
+
+# api.type generative_scoring with streaming on -> rejected: the response is one body with no generated text.
+def test_generative_scoring_rejects_streaming() -> None:
+    with pytest.raises(ValidationError, match="streaming is not supported for the generative_scoring API"):
+        APIConfig(
+            type=APIType.GenerativeScoring,
+            streaming=True,
+            generative_scoring=GenerativeScoringConfig(label_token_ids=[1]),
+        )
+
+
+# api.type generative_scoring and its label token ids from the CLI -> both read.
+def test_generative_scoring_read_from_cli() -> None:
+    cfg = read_config(
+        cli_overrides={"api": {"type": "generative_scoring", "generative_scoring": {"label_token_ids": [9454, 2753]}}}
+    )
+    assert cfg.api.generative_scoring is not None
+    assert cfg.api.generative_scoring.label_token_ids == [9454, 2753]
 
 
 def test_rerank_config_defaults() -> None:

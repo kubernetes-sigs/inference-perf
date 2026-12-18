@@ -22,6 +22,7 @@ from inference_perf.apis import (
     ChatCompletionAPIData,
     CompletionAPIData,
     EmbeddingsAPIData,
+    GenerativeScoringAPIData,
     LazyLoadInferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
@@ -36,6 +37,7 @@ from inference_perf.config import (
     DataGenType,
     DistributionType,
     EmbeddingsConfig,
+    GenerativeScoringConfig,
     RerankConfig,
 )
 from inference_perf.datagen.synthetic import synthetic_datagen
@@ -212,6 +214,28 @@ def test_synthetic_datagen_rerank_batches_without_output_distribution() -> None:
     assert isinstance(data, RerankAPIData)
     assert tokenizer.count_tokens(data.query) == generator.input_lengths[4]
     assert [tokenizer.count_tokens(doc) for doc in data.documents] == list(generator.input_lengths[5:8])
+
+
+# api.type generative_scoring with 3 items, no output_distribution -> accepted, as scoring generates no text.
+# Each request carries one query plus 3 items, each with its own sampled length: 4 lengths per request.
+def test_synthetic_datagen_generative_scoring_without_output_distribution() -> None:
+    api_config = APIConfig(
+        type=APIType.GenerativeScoring, generative_scoring=GenerativeScoringConfig(item_count=3, label_token_ids=[7])
+    )
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+    )
+    tokenizer = DummyCustomTokenizer()
+
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+
+    assert len(generator.input_lengths) == 5 * 4
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=1))
+    assert isinstance(data, GenerativeScoringAPIData)
+    assert tokenizer.count_tokens(data.query) == generator.input_lengths[4]
+    assert [tokenizer.count_tokens(item) for item in data.items] == list(generator.input_lengths[5:8])
+    assert data.label_token_ids == [7]
 
 
 def test_synthetic_datagen_rerank_default_document_count() -> None:

@@ -22,6 +22,7 @@ from inference_perf.apis import (
     ChatMessage,
     CompletionAPIData,
     EmbeddingsAPIData,
+    GenerativeScoringAPIData,
     InferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
@@ -48,6 +49,7 @@ class MockDataGenerator(DataGenerator):
             APIType.OllamaChat,
             APIType.AudioTranscription,
             APIType.AudioTranslation,
+            APIType.GenerativeScoring,
         ]
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
@@ -95,6 +97,13 @@ class MockDataGenerator(DataGenerator):
         elif self.api_config.type == APIType.AudioTranslation:
             while True:
                 yield AudioTranslationAPIData(audio=SyntheticAudioSpec(duration=1.0, insertion_point=0.0))
+        elif self.api_config.type == APIType.GenerativeScoring:
+            scoring_options = self.api_config.generative_scoring
+            item_count = scoring_options.item_count if scoring_options else 1
+            while True:
+                i += 1
+                items = [f"mock item {i}-{j}" for j in range(item_count)]
+                yield GenerativeScoringAPIData.from_query_and_items(f"mock query {i}", items, scoring_options)
         else:
             raise Exception("Unsupported API type")
 
