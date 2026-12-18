@@ -17,7 +17,7 @@ from typing import Any, List, Mapping, Optional
 
 import yaml
 from inference_perf.config.common import StrictBaseModel
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from inference_perf.config.apis import APIConfig, APIType
 from inference_perf.config.circuit_breaker import CircuitBreakerConfig
@@ -403,9 +403,15 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
 
     # The echoed config is the copy people paste into bug reports, so it goes out
     # with its credentials masked. merged_cfg itself keeps them, since the run
-    # needs them.
+    # needs them. The stages are models by now, which yaml.dump would write as
+    # !!python/object tags that yaml.safe_load cannot read, so the echo has their fields.
+    echoed_cfg = merged_cfg
+    load_section = merged_cfg.get("load")
+    if isinstance(load_section, dict) and isinstance(load_section.get("stages"), list):
+        stages = [stage.model_dump(mode="json") if isinstance(stage, BaseModel) else stage for stage in load_section["stages"]]
+        echoed_cfg = {**merged_cfg, "load": {**load_section, "stages": stages}}
     logger.info(
         "Benchmarking with the following config:\n\n%s\n",
-        yaml.dump(redact(merged_cfg, Config), sort_keys=False, default_flow_style=False),
+        yaml.dump(redact(echoed_cfg, Config), sort_keys=False, default_flow_style=False),
     )
     return Config(**merged_cfg)
