@@ -15,10 +15,28 @@
 TGI's wire format (system_fingerprint, empty request ids, role repeated in every
 streaming delta, flat {"error", "error_type"} body at 422)."""
 
-from backend_client_suite import CHAT_TEXT, COMPLETION_TEXT, MODEL, Backend, BackendClientSuite
+import json
+from unittest.mock import MagicMock
 
+import pytest
+from backend_client_suite import (
+    BASE_URI,
+    CHAT_TEXT,
+    COMPLETION_PROMPT,
+    COMPLETION_TEXT,
+    MODEL,
+    Backend,
+    BackendClientSuite,
+    FakeStreamingResponse,
+    FakeUnaryResponse,
+    make_client,
+    make_session,
+    recorded_metric,
+)
+
+from inference_perf.apis import StreamedResponseMetrics, TGIGenerateAPIData
 from inference_perf.client.modelserver.tgi_client import TGImodelServerClient
-from inference_perf.config import APIType
+from inference_perf.config import APIConfig, APIType
 
 BACKEND = Backend(
     client_cls=TGImodelServerClient,
@@ -148,11 +166,89 @@ BACKEND = Backend(
         "object": "list",
         "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "meta-llama"}],
     },
-    expected_supported_apis=[APIType.Completion, APIType.Chat],
+    expected_supported_apis=[APIType.Completion, APIType.Chat, APIType.TGIGenerate],
     expected_metric_filters=[],
     queue_metric_name="tgi_queue_size",
 )
 
 
+# COMPLETION_TEXT as the 8 tokens TGI generates for it, the last the special EOS, written from TGI's router
+# (router/src/lib.rs: Token, StreamResponse, StreamDetails, Details).
+GENERATE_TOKENS = [
+    {"id": token_id, "text": text, "logprob": -0.5, "special": text == "</s>"}
+    for token_id, text in [
+        (12366, " Paris"),
+        (11, ","),
+        (279, " the"),
+        (6864, " capital"),
+        (315, " of"),
+        (9822, " France"),
+        (13, "."),
+        (2, "</s>"),
+    ]
+]
+GENERATE_DETAILS = {"finish_reason": "eos_token", "generated_tokens": 8, "seed": None}
+
+
+# /generate_stream's body for GENERATE_TOKENS: one `data:` event per token, details on the last, no [DONE].
+def generate_stream() -> bytes:
+    events = []
+    for i, token in enumerate(GENERATE_TOKENS):
+        last = i == len(GENERATE_TOKENS) - 1
+        event = {
+            "index": i + 1,
+            "token": token,
+            "generated_text": COMPLETION_TEXT if last else None,
+            "details": {**GENERATE_DETAILS, "input_length": 7} if last else None,
+        }
+        events.append("data:" + json.dumps(event) + "\n\n")
+    return "".join(events).encode()
+
+
 class TestTGIClient(BackendClientSuite):
     backend = BACKEND
+
+    # Prompt "The capital of France is", unary -> POST /generate with inputs + parameters and no model field;
+    # 7 prompt tokens from the x-prompt-tokens header (not the stub tokenizer's 5), 8 output tokens from details.
+    @pytest.mark.asyncio
+    async def test_generate_request(self) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.TGIGenerate, streaming=False))
+        body = {"generated_text": COMPLETION_TEXT, "details": {**GENERATE_DETAILS, "prefill": [], "tokens": GENERATE_TOKENS}}
+        response = FakeUnaryResponse(json.dumps(body))
+        response.headers["x-prompt-tokens"] = "7"
+        session = await make_session(client, response)
+
+        await session.process_request(TGIGenerateAPIData(prompt=COMPLETION_PROMPT), stage_id=0, scheduled_time=0.0)
+
+        assert isinstance(session.session, MagicMock)
+        call = session.session.post.call_args
+        assert call.args[0] == f"{BASE_URI}/generate"
+        assert json.loads(call.kwargs["data"]) == {
+            "inputs": COMPLETION_PROMPT,
+            "parameters": {"max_new_tokens": client.max_completion_tokens, "details": True},
+        }
+        metric = recorded_metric(client)
+        assert metric.error is None
+        assert metric.info.request_metrics.text.input_tokens == 7
+        assert metric.info.response_metrics.output_tokens == 8
+        assert metric.info.response_metrics.finish_reason == "eos_token"
+
+    # The same generation streamed -> POST /generate_stream; 8 token events, the EOS included, give 8 output
+    # tokens and 8 token times; 7 prompt and 8 completion tokens from the last event's details.
+    @pytest.mark.asyncio
+    async def test_generate_streaming_request(self) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.TGIGenerate, streaming=True))
+        session = await make_session(client, FakeStreamingResponse([generate_stream()]))
+
+        await session.process_request(TGIGenerateAPIData(prompt=COMPLETION_PROMPT), stage_id=0, scheduled_time=0.0)
+
+        assert isinstance(session.session, MagicMock)
+        call = session.session.post.call_args
+        assert call.args[0] == f"{BASE_URI}/generate_stream"
+        metric = recorded_metric(client)
+        assert metric.error is None
+        assert isinstance(metric.info.response_metrics, StreamedResponseMetrics)
+        assert metric.info.request_metrics.text.input_tokens == 7
+        assert metric.info.response_metrics.output_tokens == 8
+        assert len(metric.info.response_metrics.output_token_times) == 8
+        assert metric.info.response_metrics.server_usage == {"prompt_tokens": 7, "completion_tokens": 8}

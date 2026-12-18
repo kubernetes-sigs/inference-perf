@@ -19,6 +19,7 @@ from inference_perf.apis import (
     OllamaGenerateAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, EmbeddingsConfig, RerankConfig
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
@@ -75,6 +76,16 @@ def test_mock_datagen_sglang_generate() -> None:
     data = next(generator.get_data())
 
     assert isinstance(data, SGLangGenerateAPIData)
+    assert data.prompt == "1 2 3 1"
+
+
+# api.type tgi_generate -> the first request is a TGI /generate request with prompt "1 2 3 1".
+def test_mock_datagen_tgi_generate() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.TGIGenerate), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, TGIGenerateAPIData)
     assert data.prompt == "1 2 3 1"
 
 

@@ -276,6 +276,17 @@ class Config(StrictBaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_tgi_generate_lora(self) -> "Config":
+        """Reject a LoRA traffic split on TGI's /generate, which would send every request to the base model.
+
+        TGI picks an adapter with parameters.adapter_id, not the model field the split sets, and this
+        API does not send adapter_id.
+        """
+        if self.api.type == APIType.TGIGenerate and self.load.lora_traffic_split:
+            raise ValueError("load.lora_traffic_split is not supported with api.type 'tgi_generate'")
+        return self
+
+    @model_validator(mode="after")
     def validate_batch_load(self) -> "Config":
         return _validate_batch_load(self)
 

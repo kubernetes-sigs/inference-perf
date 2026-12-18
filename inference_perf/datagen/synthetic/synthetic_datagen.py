@@ -30,6 +30,7 @@ from inference_perf.apis import (
     OllamaGenerateAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -114,6 +115,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             APIType.SGLangGenerate,
             APIType.OllamaGenerate,
             APIType.OllamaChat,
+            APIType.TGIGenerate,
         ]
 
     def is_io_distribution_supported(self) -> bool:
@@ -215,6 +217,11 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
                 messages=[ChatMessage(role="user", content=prompt_text)],
                 max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
+        elif self.api_config.type == APIType.TGIGenerate:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return TGIGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n % len(self.output_lengths)])
         elif self.api_config.type == APIType.Embeddings:
             batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
             start = (n % batch_count) * self.embeddings_batch_size

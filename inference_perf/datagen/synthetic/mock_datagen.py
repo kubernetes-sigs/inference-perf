@@ -27,6 +27,7 @@ from inference_perf.apis import (
     OllamaGenerateAPIData,
     RerankAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.payloads import SyntheticAudioSpec
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -48,6 +49,7 @@ class MockDataGenerator(DataGenerator):
             APIType.OllamaChat,
             APIType.AudioTranscription,
             APIType.AudioTranslation,
+            APIType.TGIGenerate,
         ]
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
@@ -95,6 +97,10 @@ class MockDataGenerator(DataGenerator):
         elif self.api_config.type == APIType.AudioTranslation:
             while True:
                 yield AudioTranslationAPIData(audio=SyntheticAudioSpec(duration=1.0, insertion_point=0.0))
+        elif self.api_config.type == APIType.TGIGenerate:
+            while True:
+                i += 1
+                yield TGIGenerateAPIData(prompt=f"1 2 3 {i}")
         else:
             raise Exception("Unsupported API type")
 
