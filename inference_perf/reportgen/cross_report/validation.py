@@ -171,7 +171,15 @@ class CrossReportValidator(ReportSetValidator):
         warning. Rates are only ordered while they are all numeric; if any
         stage carries a future non-numeric rate type, the check skips rather
         than guess an ordering.
+
+        A run with ``load.type: concurrent`` is skipped. Its stages are set by
+        ``concurrency_level`` and ``num_requests``, not by a rate, and the
+        ``requested_rate`` of such a stage holds its ``num_requests``, so a stage
+        that sends fewer requests than the one before it is not a ramp down.
         """
+        config = reports.contents(CONFIG_FILENAME)
+        if isinstance(config, dict) and get_path(config, "load", "type") == "concurrent":
+            return []
         ordered: List[tuple[int, float]] = []
         sent_nothing: set[int] = set()
         for stage_id, contents in sorted(reports.stage_lifecycle_files().items()):

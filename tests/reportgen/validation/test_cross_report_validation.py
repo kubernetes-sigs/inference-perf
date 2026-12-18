@@ -97,6 +97,43 @@ def test_decreasing_stage_rate_is_a_warning() -> None:
     assert any(f.check == "cross_report.stage_rates" for f in result.global_findings.warnings)
 
 
+# Two concurrent stages: num_requests 8 at concurrency_level 1, then num_requests 4 at concurrency_level 4.
+# Their reports carry requested_rate 8.0 and 4.0, the stages' num_requests, which is not a ramp down: no warning.
+def test_concurrent_stages_with_fewer_requests_are_not_a_decreasing_rate() -> None:
+    reports, contents = tampered(make_report_set(), STAGE_0_FILE)
+    contents["load_summary"]["requested_rate"] = 8.0
+    reports, contents = tampered(reports, "stage_1_lifecycle_metrics.json")
+    contents["load_summary"]["requested_rate"] = 4.0
+    concurrent_stages = [{"num_requests": 8, "concurrency_level": 1}, {"num_requests": 4, "concurrency_level": 4}]
+    reports = [
+        ReportFile(name="config", file_type="yaml", contents={"load": {"type": "concurrent", "stages": concurrent_stages}})
+        if r.get_filename() == "config.yaml"
+        else r
+        for r in reports
+    ]
+
+    result = _validate(reports)
+    assert not any(f.check == "cross_report.stage_rates" for f in result.global_findings.warnings)
+
+
+# The same requested_rate 8.0 then 4.0 in a run with load.type constant is a ramp down: it warns.
+def test_constant_stages_with_a_decreasing_rate_warn() -> None:
+    reports, contents = tampered(make_report_set(), STAGE_0_FILE)
+    contents["load_summary"]["requested_rate"] = 8.0
+    reports, contents = tampered(reports, "stage_1_lifecycle_metrics.json")
+    contents["load_summary"]["requested_rate"] = 4.0
+    constant_stages = [{"rate": 8, "duration": 5}, {"rate": 4, "duration": 5}]
+    reports = [
+        ReportFile(name="config", file_type="yaml", contents={"load": {"type": "constant", "stages": constant_stages}})
+        if r.get_filename() == "config.yaml"
+        else r
+        for r in reports
+    ]
+
+    result = _validate(reports)
+    assert any(f.check == "cross_report.stage_rates" for f in result.global_findings.warnings)
+
+
 def test_equal_stage_rates_are_clean() -> None:
     # Monotonically increasing means non-decreasing: a sweep may repeat a
     # rate, and the helpers give every stage the same rate.
