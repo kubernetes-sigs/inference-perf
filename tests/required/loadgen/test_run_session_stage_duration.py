@@ -146,9 +146,6 @@ class ScriptedSessionGenerator(SessionGenerator):
             "num_events": 1,
         }
 
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        return [0]
-
     def get_session_events(self, session_index: int) -> List[LazyLoadInferenceAPIData]:
         return [LazyLoadInferenceAPIData(data_index=session_index, preferred_worker_id=-1)]
 

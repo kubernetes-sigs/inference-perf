@@ -71,9 +71,6 @@ class _InstantSessionGenerator(SessionGenerator):
     def get_session_info(self, session_index: int) -> Dict[str, Any]:
         return {"session_id": f"session-{session_index}"}
 
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        return []
-
     def get_session_events(self, session_index: int) -> List[LazyLoadInferenceAPIData]:
         return []
 

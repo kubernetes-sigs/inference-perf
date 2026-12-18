@@ -1976,10 +1976,6 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
             raise RuntimeError(f"Session {session_index} ({self._session_ids[session_index]!r}) produced no graph")
         return session
 
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        self._ensure_session_built(session_index)
-        return list(range(len(self._session_events.get(session_index, []))))
-
     def get_session_info(self, session_index: int) -> Dict[str, Any]:
         session = self._get_session(session_index)
         num_events = len(self._session_events.get(session_index, []))
