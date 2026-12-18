@@ -218,7 +218,9 @@ def main_cli() -> None:
         except AnalysisOptionError as e:
             parser.error(str(e))
         # analyze_reports logged why it stopped. Exit 1, so a script that runs --analyze sees it.
-        if analyzed is False:
+        # With --analyze-group-by-labels the grouping succeeded, and it needs neither matplotlib
+        # nor the per-stage reports, so the command exits 0 as before.
+        if not analyzed and not args.analyze_group_by_labels:
             sys.exit(1)
         return
     if args.analyze_group_by_labels:

@@ -266,7 +266,7 @@ def analyze_reports(
             such as "p90". A percentile must be in report.request_lifecycle.percentiles of the run.
 
     Returns:
-        False if the analysis stopped before drawing the charts: matplotlib is not installed, or a
+        False if the analysis stopped before finishing the charts: matplotlib is not installed, or a
         report directory has no stage lifecycle metrics files. The error is logged. True otherwise.
 
     Raises:
