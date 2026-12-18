@@ -20,6 +20,7 @@ merging overrides, timestamp substitution, and the whole-config validators
 defined on ``Config`` itself.
 """
 
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -111,6 +112,30 @@ def test_read_config_cli_overrides_win() -> None:
         assert config.data.type == DataGenType.Mock
     finally:
         os.remove(tmp_path)
+
+
+# A constant stage with a named stop condition and two concurrent stages: the config echoed at startup
+# loads with yaml.safe_load, and its load.stages are the stages' fields, e.g. {"rate": 4.0, "duration": 30, ...}.
+@pytest.mark.parametrize(
+    "load",
+    [
+        {
+            "type": "constant",
+            "stages": [{"rate": 4, "duration": 30, "stop_conditions": [{"name": "enough", "condition": "completed >= 6"}]}],
+        },
+        {
+            "type": "concurrent",
+            "stages": [{"num_requests": 8, "concurrency_level": 1}, {"num_requests": 4, "concurrency_level": 4}],
+        },
+    ],
+)
+def test_read_config_echoes_stages_as_plain_yaml(load: dict[str, object], caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="inference_perf.config.config"):
+        config = read_config(cli_overrides={"data": {"type": "mock"}, "load": load})
+
+    echoed = caplog.text.split("Benchmarking with the following config:\n\n", 1)[1]
+    assert "!!python" not in echoed
+    assert yaml.safe_load(echoed)["load"]["stages"] == [stage.model_dump(mode="json") for stage in config.load.stages]
 
 
 def test_read_config_timestamp_substitution() -> None:
