@@ -39,10 +39,11 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 from inference_perf.config import DataConfig, LoadConfig, StandardLoadStage
-from inference_perf.config.common import validate_length_expression
+from inference_perf.config.common import Distribution, validate_length_expression
 from inference_perf.config.datagen.multimodal import ImageDatagenConfig
 from inference_perf.observability.metrics.registry import exposition_name
 from inference_perf.observability.metrics.sets import ALL_SPECS
+from inference_perf.utils.numeric.distribution.utils import compile_legacy_distribution
 from inference_perf.utils.numeric.expression import DISTRIBUTIONS, SERIES, SIGNALS, Expression, Predicate
 from inference_perf.utils.numeric.expression.distributions import DOCS_HEADER, docs_rows
 from inference_perf.utils.numeric.expression.measured import AGGREGATES, SIGNAL_LABELS, WINDOWS
@@ -204,6 +205,15 @@ def _check_send_times(row: Row) -> None:
     assert round(float(times[-1]), 3) == last, f"{rate} over {window}s"
 
 
+# A legacy distribution block row must compile to the claimed expression (with long floats rounded to 3 dp).
+def _check_legacy_block(row: Row) -> None:
+    block = Distribution.model_validate(yaml.safe_load(_code(row[0])))
+    compiled = re.sub(
+        r"\d+\.\d{4,}", lambda m: f"{float(m.group(0)):.3f}", str(compile_legacy_distribution(block, integer=True))
+    )
+    assert compiled == _code(row[1]), row
+
+
 # Each example in a rejected table must raise when built the way its table says.
 def _rejects(build: Callable[[str], object]) -> Callable[[Row], None]:
     def check(row: Row) -> None:
@@ -214,6 +224,7 @@ def _rejects(build: Callable[[str], object]) -> Callable[[Row], None]:
 
 
 CHECKS: Dict[Tuple[str, ...], Callable[[Row], None]] = {
+    ("Block", "Expression"): _check_legacy_block,
     ("Expression", "Mean"): _check_mean,
     ("Expression", "Lower", "Upper"): _check_bounds,
     ("Condition", "Holds from (s)"): _check_condition,

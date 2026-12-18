@@ -162,21 +162,27 @@ the stage itself:
 | `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus, `unknown` for `mock` |
 | `stage` | the stage index |
 | `input_seq_len` | `data.input_distribution` for `synthetic`, and for `random` without a trace; otherwise the mean input length of the stage's successful requests, as `other`. A `synthetic` request with several inputs (an `embeddings` batch, a `rerank` query and its documents) also reports that mean, since its length is a sum of draws |
-| `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `sglang_generate`) and a server type other than `ollama` |
+| `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `sglang_generate`) and a server type other than `ollama` |
 | `prefix` | `shared_prefix`: the system prompt length, the groups and the prompts per group, one prefix per group |
 | `multi_turn` | `conversation_replay`, with `max_turns` from `turns_per_conversation`, and `shared_prefix` with `enable_multi_turn_chat`, without `max_turns`: each prompt is its own session, and its turns follow the stage's request count. The other data types with sessions (`synthetic_agentic`, `billsum_conversations`, session trace replay) do not report it yet |
 | `rate_qps`, `concurrency` | the stage's rate for `constant` and `poisson` (left out at rate 0: the schema needs a positive rate), its concurrency level for `concurrent`; neither for the trace load types or `batch` |
-| `native.config` | the run's config as in `config.yaml`, without its null fields. `validation.json` checks the distributions under `results` only, since this copy keeps fields the run does not use, such as a `uniform` length's default `mean` |
+| `native.config` | the run's config as in `config.yaml`, without its null fields. `validation.json` checks the distributions under `results` only |
 
-Lengths map `normal` to `gaussian`, `uniform` to `uniform` (valued at the
-midpoint of `min` and `max`), `fixed` to `fixed`, and the other distribution
-types to `other`. A `min` below 0 or a `max` below 1 is left out, as the schema requires. A length written as an expression string is `fixed` when it
-is a constant, and otherwise `other` with its exact mean and the bounds that
-can be proven. An expression whose mean cannot be derived (`floor`, `Min`, a
-product of draws) is treated as not configured: `input_seq_len` falls back to
-the mean of the requests sent, and `output_seq_len`, `prefix` and `max_turns`
-are left out. A stage with no configured input length and no successful
-request has no `scenario`.
+A bare integer or constant expression maps to `fixed`. An expression wrapping a
+single random variable (with optional constant shift/scale, `Min`/`Max`
+clamping, and `floor`/`ceiling` rounding) maps `Normal` to `gaussian` (with its
+nominal mean and `std_dev`), `Uniform` to `uniform` (valued at the midpoint of
+its bounds when unclamped or endpoint-adjusted by at most 1), and other
+distributions to `other`, carrying the expression's proven bounds (leaving out
+a `min` below 0 or a `max` below 1, as the schema requires). Exact linear
+combinations of discrete draws also report `other` with their exact mean and
+proven bounds. Expressions that cannot be summarized (composite expressions
+under rounding or clamping, products of draws, `Piecewise`, a heavily censored
+`Uniform`, or a clamped distribution whose nominal mean falls outside its
+bounds) are treated as not configured: `input_seq_len` falls back to the mean
+of the requests sent, and `output_seq_len`, `prefix` and `max_turns` are left
+out. A stage with no configured input length and no successful request has no
+`scenario`.
 
 ## Composing with other producers
 

@@ -20,6 +20,46 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (trace_session_replay) | yes | no | A [condition](#conditions) without `_over_sent` windows. |
 
+A whole-number field also takes a bare number, which is a fixed value. A uniform over whole numbers
+is `floor(Uniform(1, 4))`: 1, 2 and 3 each have the same weight, where `floor(Uniform(1, 3) + 1/2)`
+gives the two ends half the weight of the middle.
+
+## Legacy distribution blocks
+
+Every numeric length, count, latency, and placement field above used to take a `{type, min, max, mean, std_dev}`
+block. The block is deprecated: it still loads, rewritten to the expression it stood for, and the log
+shows that expression so the config can be updated. The block's `min` and `max` become a `Min`/`Max`
+clamp, `variance` becomes the `std_dev` it implies, and `total_count` is ignored because the number of
+values to pre-generate comes from the load stages. On a whole-number field the result goes under
+`floor(... + 1/2)`, the rounding the block applied, unless it is whole-numbered already like
+`Min(Poisson(3), 10)`.
+
+| Block | Expression |
+| --- | --- |
+| `{type: fixed, mean: 99.9}` | `99` (the truncated mean, as a bare number) |
+| `{mean: 512, std_dev: 200, min: 10, max: 1024}` | `floor(Min(Max(Normal(512, 200), 10), 1024) + 1/2)` |
+| `{type: uniform, min: 10, max: 100}` | `floor(Min(Uniform(10, 101), 100) + 1/2)`, or `floor(Uniform(10, 100) + 1/2)` on `data.input_distribution` and `data.output_distribution` under `synthetic`/`random` (dataset types rewrite any legacy filter block to `floor(Uniform(min, max))`, or `min` when `min == max`) |
+| `{type: lognormal, mean: 150, std_dev: 60, min: 1, max: 4096}` | `floor(Min(Max(LogNormal(4.936, 0.385), 1), 4096) + 1/2)`, the underlying normal's parameters moment-matched to the block's mean and std_dev |
+| `{type: poisson, mean: 3, min: 0, max: 10}` | `Min(Poisson(3), 10)` |
+| `{type: skew_normal, mean: 200, std_dev: 80, skew: 2.5, min: 10, max: 2000}` | `floor(Min(Max(200 + 80*(0.928*Abs(Normal(0, 1)) + 0.371*Normal(0, 1)), 10), 2000) + 1/2)`, the Azzalini two-normal form |
+
+Under `synthetic` and `random`, `data.input_distribution` and `data.output_distribution` compile with the parameterisations
+their old sampler used, so a `uniform` there stays `floor(Uniform(min, max) + 1/2)` and a `lognormal` is shifted by
+`min`. Under dataset types (`shareGPT`, `cnn_dailymail`, `billsum_conversations`, `infinity_instruct`), those fields are
+token filter bounds only, so any legacy block compiles to `floor(Uniform(min, max))` (or `min` when `min == max`) to
+preserve `[min, max]` filtering, including `min: 0` max-only filters. Same seed, same config gives the same draws run
+after run; the draws differ from those the block produced before it was compiled this way.
+
+`LogNormal(mu, sigma)` takes the underlying normal's parameters rather than the target lognormal's `mean` and `std_dev`. To convert a desired unclipped `(mean, std_dev)` into `(mu, sigma)`:
+
+```text
+sigma_sq = log(1 + (std_dev / mean)**2)
+sigma    = sqrt(sigma_sq)
+mu       = log(mean) - sigma_sq / 2
+```
+
+For `data.input_distribution` and `data.output_distribution`, the legacy sampler shifted by `min`, so substitute `mean - min` for `mean` above and add `min` back (`min + LogNormal(mu, sigma)`). For `skew_normal`, the Azzalini two-normal coefficients are `delta = skew / sqrt(1 + skew**2)` and `sqrt(1 - delta**2)`.
+
 ## Grammar
 
 | Element | Examples | Notes |
