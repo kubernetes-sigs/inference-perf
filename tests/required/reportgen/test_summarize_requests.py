@@ -588,6 +588,19 @@ def _cache_session(session_id: str = "s1") -> SessionLifecycleMetric:
     )
 
 
+# Three successes: a 3-byte body, a 2-byte body that recorded 1000 bytes received, and one read
+# back without its response. Expects response_size_bytes over 3 and 1000 only, and null when
+# no success has a known size.
+def test_summarize_requests_response_size_bytes() -> None:
+    whole, stripped, unknown = (_cached_request("s1", 1, None) for _ in range(3))
+    whole.response_data = "aé"
+    stripped.response_data, stripped.response_size_bytes = "{}", 1000
+
+    sizes = summarize_requests([whole, stripped, unknown], [50]).successes["response_size_bytes"]
+    assert (sizes["min"], sizes["max"], sizes["mean"]) == (3, 1000, 501.5)
+    assert summarize_requests([unknown], [50]).successes["response_size_bytes"] is None
+
+
 def test_summarize_sessions_omits_retry_keys_when_nothing_retried() -> None:
     """The session report gains no retry keys on a run that never retried.
 
