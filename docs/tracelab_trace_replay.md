@@ -9,20 +9,21 @@ concurrently, maintaining causal/dependency fidelity.
 Dataset + paper: https://tracelab.cs.washington.edu / https://arxiv.org/abs/2606.30560
 
 > Note: the public TraceLab trace is sanitized — raw prompts, completions, and tool payloads are removed.
-> Each round's prompt is reconstructed as a single user message holding the whole prompt: the leading
-> `prefix_tokens` of the previous round's prompt are reused and the rest is fresh synthetic text, sized so
-> the message tokenizes to exactly `input_tokens_total` (cache misses share nothing; compacting rounds
-> shrink). Expected outputs are sized to the recorded `output_tokens`, and a round that recorded zero
+> Each round's prompt is reconstructed as a single user message holding the whole prompt: a leading run
+> of the previous round's prompt is reused and the rest is fresh synthetic text, sized so the message
+> tokenizes to exactly `input_tokens_total`. The reused run is the whole previous prompt when the input did
+> not shrink, and the recorded `prefix_tokens` after a compaction (the input shrank): `prefix_tokens` is the
+> recording provider's prompt-cache read, which a provider cache miss lowers below what the conversation
+> shared. Expected outputs are sized to the recorded `output_tokens`, and a round that recorded zero
 > output tokens falls back to `default_max_tokens`. Inter-round spacing comes from `timing_events`
 > timestamps when present, else the round's tool latency.
 >
 > KV-cache profile: every prompt is the offline-built one, so a server with prefix caching can reuse the
-> leading `prefix_tokens` of the previous round when that text is unchanged. Prompt reuse is tracked in
+> leading run the round shares with the previous one. Prompt reuse is tracked in
 > token space (the previous round's token ids are kept, not re-tokenized from text) and the shared run is
 > decoded without special tokens, so a BOS-prepending tokenizer (gemma, Llama 3, Mistral) cannot shift every
-> later token by one position per round and zero out prefix-cache block hits. A round with
-> `prefix_tokens = 0` (cache miss) shares nothing and reprocesses the whole prompt, and a compacting
-> round truncates the shared prefix so reuse stops at the divergence point. Live model outputs are never
+> later token by one position per round and zero out prefix-cache block hits. A compacting round
+> truncates the shared prefix so reuse stops at the divergence point. Live model outputs are never
 > fed back into later prompts: unlike OTel/Weka replay, a round's response does not change its
 > successors' inputs.
 >
