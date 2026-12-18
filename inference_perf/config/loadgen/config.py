@@ -735,6 +735,21 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None
             logger.warning("Stage %d will send zero requests: %s.", i, stage.zero_requests_reason)
 
 
+def _check_worker_max_concurrency(load_type: LoadType, worker_max_concurrency: int) -> None:
+    """Reject worker_max_concurrency=0 for load types that cannot run open-loop.
+
+    Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
+    """
+    if worker_max_concurrency == 0 and load_type in (
+        LoadType.TRACE_SESSION_REPLAY,
+        LoadType.BATCH,
+    ):
+        raise ValueError(
+            f"worker_max_concurrency=0 (unlimited) is not supported for the {load_type.value.upper()} load type; "
+            "it applies to constant, poisson and trace_replay loads"
+        )
+
+
 class LoadConfig(StrictBaseModel):
     type: LoadType = Field(default=LoadType.CONSTANT, description="Load pattern used to schedule requests.")
     interval: float = Field(default=1.0, description="Seconds to wait between stages.")
@@ -750,7 +765,16 @@ class LoadConfig(StrictBaseModel):
         default_factory=default_cpu_count,
         description="Number of worker processes sending requests. Defaults to the cgroup-aware CPU count.",
     )
-    worker_max_concurrency: int = Field(default=100, description="Maximum concurrent in-flight requests per worker.")
+    worker_max_concurrency: int = Field(
+        default=100,
+        ge=0,
+        description=(
+            "Maximum concurrent in-flight requests per worker. Set to 0 for unlimited concurrency "
+            "(open-loop dispatch) on constant, poisson, and trace_replay loads; ignored for "
+            "concurrent loads (which size concurrency per stage), and not valid for "
+            "trace_session_replay or batch loads."
+        ),
+    )
     worker_max_tcp_connections: int = Field(default=2500, description="Maximum TCP connections per worker.")
     trace: Optional[TraceConfig] = Field(
         default=None, description="Request timing trace to replay. Only used by the 'trace_replay' load type."
@@ -818,6 +842,8 @@ class LoadConfig(StrictBaseModel):
         # Validate that sweep is not used with concurrent, trace session replay or batch load types
         if self.type in (LoadType.CONCURRENT, LoadType.TRACE_SESSION_REPLAY, LoadType.BATCH) and self.sweep is not None:
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
+
+        _check_worker_max_concurrency(self.type, self.worker_max_concurrency)
 
         # Validate stage types match load type
         _check_stage_types(self.type, self.stages)
