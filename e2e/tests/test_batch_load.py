@@ -13,7 +13,7 @@
 # limitations under the License.
 """`load.type: batch` from the command line to the Batch API and back (#1069).
 
-The unit tests replace the batch job or run it on its own. This runs `inference-perf --config_file` the way a
+The unit tests replace the batch job or run it on its own. This runs `inference-perf --config-file` the way a
 user does, against an in-process stand-in for /v1/files and /v1/batches, so main.py's wiring, the stage loop
 and a run that ends with no request metrics are covered together.
 """
