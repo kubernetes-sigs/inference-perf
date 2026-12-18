@@ -26,6 +26,7 @@ UNCAPPED_WAIT_MS = 2**31 - 1
 
 class TraceFormat(Enum):
     AZURE_PUBLIC_DATASET = "AzurePublicDataset"
+    MOONCAKE = "Mooncake"
 
 
 class BadToolCallHandling(str, Enum):
@@ -129,6 +130,11 @@ class ToolChoiceMode(str, Enum):
 class TraceConfig(StrictBaseModel):
     file: str = Field(description="Path to the trace file to replay.")
     format: TraceFormat = Field(default=TraceFormat.AZURE_PUBLIC_DATASET, description="Format of the trace file.")
+    block_size: int = Field(
+        default=512,
+        gt=0,
+        description="Tokens per prefix block, one block per entry of a row's hash_ids. Only the Mooncake format reads it.",
+    )
 
 
 class ConversationReplayConfig(StrictBaseModel):

@@ -17,6 +17,7 @@ from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageSta
 from inference_perf.datagen.base import BaseGenerator
 from inference_perf.utils.numeric.rate_schedule import RateSchedule
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+from inference_perf.utils.trace_reader import MooncakeTraceReader, TraceReader
 from inference_perf.utils.request_queue import RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
@@ -962,8 +963,11 @@ class LoadGenerator:
             if self.trace is None:
                 raise ValueError("Trace file is required for trace replay load generator")
 
+            self.trace_reader: TraceReader
             if self.trace.format == TraceFormat.AZURE_PUBLIC_DATASET:
                 self.trace_reader = AzurePublicDatasetReader()
+            elif self.trace.format == TraceFormat.MOONCAKE:
+                self.trace_reader = MooncakeTraceReader(block_size=self.trace.block_size)
             else:
                 raise ValueError(f"Unsupported trace format: {self.trace.format}")
         self.lora_adapters: Optional[List[str]] = None

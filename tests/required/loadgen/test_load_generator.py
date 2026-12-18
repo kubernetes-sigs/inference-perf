@@ -32,6 +32,7 @@ from inference_perf.config.circuit_breaker import CircuitBreakerConfig, MetricsS
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.utils.mp_context import MP_CONTEXT
 from inference_perf.utils.request_queue import Drained, RequestQueue
+from inference_perf.utils.trace_reader import MooncakeTraceReader
 
 # Patch asyncio.TaskGroup for Python < 3.11
 if sys.version_info < (3, 11):
@@ -226,6 +227,19 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
         self.load_generator.trace_reader = MagicMock()
         timer = self.load_generator.get_timer(10, 5)
         self.assertIsInstance(timer, TraceReplayLoadTimer)
+
+    # load.type trace_replay with a Mooncake trace and block_size 16. Expects the Mooncake reader, with that block size.
+    def test_trace_replay_reads_a_mooncake_trace(self) -> None:
+        config = LoadConfig(
+            type=LoadType.TRACE_REPLAY,
+            stages=[StandardLoadStage(rate=1, duration=1)],
+            trace=TraceConfig(file="trace.jsonl", format=TraceFormat.MOONCAKE, block_size=16),
+        )
+        with patch("inference_perf.loadgen.load_generator.get_circuit_breaker"):
+            load_generator = LoadGenerator(self.mock_datagen, config)
+        reader = load_generator.trace_reader
+        assert isinstance(reader, MooncakeTraceReader)
+        self.assertEqual(reader.block_size, 16)
 
     @patch("inference_perf.loadgen.load_generator.sleep", new_callable=AsyncMock)
     @patch("inference_perf.loadgen.load_generator.time")
