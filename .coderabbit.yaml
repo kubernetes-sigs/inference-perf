@@ -1,0 +1,87 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# Non-binding first-pass PR review configuration for inference-perf.
+# See https://github.com/kubernetes-sigs/inference-perf/issues/1237.
+language: en-US
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+
+reviews:
+  profile: chill
+  # Replaces the deprecated request_changes_workflow setting.
+  auto_approvals:
+    enabled: false
+
+  # Keep PR descriptions untouched and trim walkthrough noise.
+  # Set high_level_summary: true to include a summary inside the walkthrough
+  # comment without editing the PR body.
+  high_level_summary: false
+  high_level_summary_in_walkthrough: true
+  collapse_walkthrough: true
+  in_progress_fortune: false
+  poem: false
+  enable_prompt_for_ai_agents: false
+
+  # Disable both: turning off review_progress alone falls back to a
+  # CodeRabbit commit status. Keeps Tide and merge_gate.yml unaffected.
+  review_progress: false
+  commit_status: false
+
+  # Prow and OWNERS own labels (including required kind/*) and reviewers.
+  suggested_labels: false
+  suggested_reviewers: false
+
+  # Any commit or PR created by @coderabbitai fails CNCF EasyCLA and violates
+  # Kubernetes AI co-author rules.
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+
+  # CI already runs ruff (and mypy, which is not a CodeRabbit tool) via
+  # `pdm run validate`. Disable Python linters here to avoid duplicate or
+  # conflicting comments from CodeRabbit's bundled versions.
+  tools:
+    ruff:
+      enabled: false
+    flake8:
+      enabled: false
+    pylint:
+      enabled: false
+
+  path_filters:
+    - "!pdm.lock"
+    - "!flake.lock"
+    - "!docs/cli_flags.md"
+    - "!docs/runtime_metrics.md"
+
+  auto_review:
+    enabled: true
+    # Review on initial open rather than on every subsequent push.
+    auto_incremental_review: false
+    drafts: false
+    base_branches:
+      - "main"
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+    ignore_usernames:
+      - "dependabot[bot]"
+      - "k8s-infra-cherrypick-robot"
+    # Do not exclude bare `do-not-merge`: .github/workflows/merge_gate.yml
+    # applies it on every PR until required CI workflows complete.
+    labels:
+      - "!do-not-merge/work-in-progress"
+      - "!cncf-cla: no"
+
+chat:
+  auto_reply: false
