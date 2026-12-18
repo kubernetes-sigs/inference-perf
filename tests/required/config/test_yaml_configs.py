@@ -60,6 +60,7 @@ NON_CONFIG_PREFIXES = {
 }
 NON_CONFIG_FILES = {
     "cloudbuild.yaml": "Google Cloud Build config",
+    ".coderabbit.yaml": "CodeRabbit PR review config",
     ".pre-push-config.yaml": "pre-commit config",
     "examples/vllm/docker-compose.yml": "docker-compose service definition",
     "examples/vllm/prometheus.yml": "Prometheus scrape config",
