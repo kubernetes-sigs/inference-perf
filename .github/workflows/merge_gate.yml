@@ -4,8 +4,9 @@ name: Merge Gate
 # only required status check on this repo is EasyCLA. This workflow makes
 # tide wait for CI: it applies the `do-not-merge` label (which tide's query
 # for kubernetes-sigs treats as a merge blocker) whenever a PR is opened or
-# updated, and removes it once the latest run of every CI workflow for the
-# PR's head commit has succeeded.
+# updated — and, on workflow_run completion, applies it if missing while any
+# required workflow has not succeeded — and removes it once the latest run of
+# every CI workflow for the PR's head commit has succeeded.
 #
 # The bare `do-not-merge` label is used (not `do-not-merge/hold`) so this
 # workflow never interferes with a human `/hold`, which Prow manages via the
@@ -29,6 +30,10 @@ on:
 permissions:
   pull-requests: write
   actions: read
+
+concurrency:
+  group: merge-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
 
 # explicit bash runs every step with -eo pipefail, so a pipe can't swallow a
 # failure. tests/test_check_workflow_shell.py holds every workflow to it.
@@ -65,41 +70,60 @@ jobs:
               return;
             }
 
-            // workflow_run completed: check whether every required workflow
-            // succeeded for this head commit.
-            const headSha = context.payload.workflow_run.head_sha;
-            const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
-              ...context.repo,
-              head_sha: headSha,
-              per_page: 100,
-            });
-            for (const name of REQUIRED_WORKFLOWS) {
-              const wfRuns = runs
-                .filter(r => r.name === name && r.event === 'pull_request')
-                .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-              if (wfRuns.length === 0) {
-                core.info(`${name}: no run for ${headSha} yet; keeping label`);
-                return;
-              }
-              const latest = wfRuns[0];
-              if (latest.status !== 'completed' || latest.conclusion !== 'success') {
-                core.info(`${name}: ${latest.status}/${latest.conclusion}; keeping label`);
-                return;
-              }
-            }
-
-            // All required workflows green: unlabel every open PR whose
-            // current head is this commit.
+            // workflow_run completed: check open PRs matching this head SHA
+            // first so runs for closed PRs or non-PR commits do no extra work.
             // `listPullRequestsAssociatedWithCommit` does not reliably resolve an
             // upstream PR when the head commit exists only in a contributor's fork.
             // List open PRs and match their current head SHA instead.
+            const headSha = context.payload.workflow_run.head_sha;
             const prs = await github.paginate(github.rest.pulls.list, {
               ...context.repo,
               state: 'open',
               per_page: 100,
             });
-            for (const pr of prs) {
-              if (pr.head.sha !== headSha) continue;
+            const matchingPrs = prs.filter(pr => pr.head.sha === headSha);
+            if (matchingPrs.length === 0) {
+              core.info(`No open PR at ${headSha}; nothing to do`);
+              return;
+            }
+
+            const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+              ...context.repo,
+              head_sha: headSha,
+              per_page: 100,
+            });
+            let blockingReason = null;
+            for (const name of REQUIRED_WORKFLOWS) {
+              const wfRuns = runs
+                .filter(r => r.name === name && r.event === 'pull_request')
+                .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+              if (wfRuns.length === 0) {
+                blockingReason = `${name}: no run for ${headSha} yet`;
+                break;
+              }
+              const latest = wfRuns[0];
+              if (latest.status !== 'completed' || latest.conclusion !== 'success') {
+                blockingReason = `${name}: ${latest.status}/${latest.conclusion}`;
+                break;
+              }
+            }
+
+            if (blockingReason !== null) {
+              core.info(`${blockingReason}; ensuring ${GATE_LABEL} is set`);
+              for (const pr of matchingPrs) {
+                if (pr.labels.some(l => l.name === GATE_LABEL)) continue;
+                await github.rest.issues.addLabels({
+                  ...context.repo,
+                  issue_number: pr.number,
+                  labels: [GATE_LABEL],
+                });
+                core.info(`Added ${GATE_LABEL} to #${pr.number}`);
+              }
+              return;
+            }
+
+            // All required workflows green: unlabel every matching open PR.
+            for (const pr of matchingPrs) {
               if (!pr.labels.some(l => l.name === GATE_LABEL)) continue;
               try {
                 await github.rest.issues.removeLabel({
