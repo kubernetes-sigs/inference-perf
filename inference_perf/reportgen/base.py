@@ -251,7 +251,9 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     from a genuine 0% hit rate.
 
     Supports the **nested** layout (OpenAI, vLLM) where ``prompt_tokens`` is the
-    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it.
+    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it, and
+    the Responses API's spelling of it, ``input_tokens`` and
+    ``input_tokens_details.cached_tokens``.
 
     Returns ``None`` when the dict carries no cache field, so "the server never
     reported" stays distinguishable from a genuine 0% rate.
@@ -262,10 +264,12 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     if not server_usage:
         return None
 
-    prompt_tokens_details = server_usage.get("prompt_tokens_details")
+    prompt_key, prompt_tokens_details = "prompt_tokens", server_usage.get("prompt_tokens_details")
+    if not prompt_tokens_details:
+        prompt_key, prompt_tokens_details = "input_tokens", server_usage.get("input_tokens_details")
     if prompt_tokens_details and prompt_tokens_details.get("cached_tokens") is not None:
         cached = int(safe_float(prompt_tokens_details.get("cached_tokens")))
-        prompt = int(safe_float(server_usage.get("prompt_tokens")))
+        prompt = int(safe_float(server_usage.get(prompt_key)))
     else:
         return None
 
@@ -318,7 +322,8 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     The per-request value is the server-reported usage.prompt_tokens when the server
     provided it, otherwise the client-side tokenization — resolved once by
     _resolve_prompt_tokens at response-processing time and stored in request_metrics.
-    Also reports the cached/uncached split from usage.prompt_tokens_details when present.
+    Also reports the cached/uncached split from usage.prompt_tokens_details (input_tokens_details
+    on the Responses API) when present.
     How many of these requests fell back to the client-side count is counted separately,
     by count_client_fallbacks.
     """
@@ -329,7 +334,11 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     for metric in metrics:
         response_metrics = metric.info.response_metrics
         server_usage = response_metrics.server_usage if response_metrics else None
-        prompt_tokens_details = (server_usage.get("prompt_tokens_details") or {}) if server_usage else {}
+        prompt_tokens_details = (
+            (server_usage.get("prompt_tokens_details") or server_usage.get("input_tokens_details") or {})
+            if server_usage
+            else {}
+        )
 
         prompt_tokens_value = safe_float(metric.info.request_metrics.text.input_tokens)
         prompt_tokens_total += prompt_tokens_value

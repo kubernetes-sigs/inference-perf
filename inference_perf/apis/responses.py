@@ -103,12 +103,16 @@ def _usage(response: Mapping[str, object]) -> Optional[dict[str, object]]:
 
 
 def _failed_payload(data: Mapping[str, object]) -> Optional[str]:
-    """JSON text of an ``error`` event or of a response whose status is ``failed``, else None."""
+    """JSON text of an ``error`` event or of a response whose status is ``failed``, else None.
+
+    For a ``response.failed`` event it is the response object, whose top-level ``error``
+    lets failures group by message rather than by event.
+    """
     if data.get("type") == "error":
         return json.dumps(data)
     response = data.get("response") if data.get("type") == "response.failed" else data
     if isinstance(response, dict) and response.get("status") == "failed":
-        return json.dumps(data)
+        return json.dumps(response)
     return None
 
 

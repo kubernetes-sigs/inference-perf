@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Unit tests for api.type responses: request bodies, stream and unary parsing, and errors."""
+
 import json
 from collections.abc import AsyncGenerator, Mapping
 from unittest.mock import AsyncMock, MagicMock
@@ -19,23 +21,27 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from inference_perf.apis import ChatMessage, ResponsesAPIData, StreamedResponseMetrics
+from inference_perf.apis.base import parse_error_message
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError
 from inference_perf.apis.responses import responses_input_item
 from inference_perf.config import APIConfig, APIType, ResponseFormat
 
 
+# Counts whitespace-separated words, so "a b c" -> 3.
 def _mock_tokenizer() -> MagicMock:
     tokenizer = MagicMock()
     tokenizer.count_tokens.side_effect = lambda text, *args, **kwargs: len((text or "").split())
     return tokenizer
 
 
+# A unary response whose JSON body is `payload`.
 def _mock_response(payload: Mapping[str, object]) -> MagicMock:
     response = MagicMock()
     response.json = AsyncMock(return_value=payload)
     return response
 
 
+# A streamed response that sends each event as one SSE frame (event and data lines).
 def _mock_stream_response(events: list[dict[str, object]]) -> MagicMock:
     response = MagicMock()
     content = MagicMock()
@@ -49,6 +55,7 @@ def _mock_stream_response(events: list[dict[str, object]]) -> MagicMock:
     return response
 
 
+# The terminal response.<status> event, whose response object carries `fields`.
 def _completed(status: str = "completed", **fields: object) -> dict[str, object]:
     response = {"id": "resp_1", "object": "response", "status": status, "output": [], **fields}
     return {"type": f"response.{status}", "response": response}
@@ -147,10 +154,16 @@ async def test_responses_streaming_incomplete_reports_reason() -> None:
     assert info.response_metrics.finish_reason == "max_output_tokens"
 
 
-# A stream without a terminal event -> input tokens fall back to the client count.
+# response.created, as vLLM sends it first, then text and no terminal event -> input tokens
+# fall back to the client count and no finish reason: response.created is not terminal.
 async def test_responses_streaming_without_usage_counts_prompt() -> None:
     data = ResponsesAPIData(messages=[ChatMessage(role="user", content="one two three")])
-    response = _mock_stream_response([{"type": "response.output_text.delta", "delta": "ok"}])
+    response = _mock_stream_response(
+        [
+            {"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "usage": None}},
+            {"type": "response.output_text.delta", "delta": "ok"},
+        ]
+    )
 
     info = await data.process_response(response=response, config=STREAMING, tokenizer=_mock_tokenizer())
 
@@ -174,6 +187,36 @@ async def test_responses_streaming_error_events_raise(event: dict[str, object]) 
 
     with pytest.raises(InBandError, match="boom"):
         await data.process_response(response=response, config=STREAMING, tokenizer=_mock_tokenizer())
+
+
+# A response.failed event -> the error text is the response object, so its error message is found.
+async def test_responses_streaming_failed_event_reports_the_response_error() -> None:
+    data = ResponsesAPIData(messages=[ChatMessage(role="user", content="hello")])
+    event = _completed("failed", error={"code": "server_error", "message": "boom"})
+    response = _mock_stream_response([event])
+
+    with pytest.raises(InBandError) as raised:
+        await data.process_response(response=response, config=STREAMING, tokenizer=_mock_tokenizer())
+
+    assert parse_error_message(str(raised.value)) == "boom"
+
+
+# Each of text, reasoning and a terminal usage alone makes a stream a success.
+@pytest.mark.parametrize(
+    "events",
+    [
+        [{"type": "response.output_text.delta", "delta": "hi"}],
+        [{"type": "response.reasoning_text.delta", "delta": "think"}],
+        [_completed(usage={"input_tokens": 2, "output_tokens": 0})],
+    ],
+    ids=["text only", "reasoning only", "usage only"],
+)
+async def test_responses_streaming_any_one_of_text_reasoning_or_usage_succeeds(events: list[dict[str, object]]) -> None:
+    data = ResponsesAPIData(messages=[ChatMessage(role="user", content="hello")])
+
+    info = await data.process_response(response=_mock_stream_response(events), config=STREAMING, tokenizer=_mock_tokenizer())
+
+    assert info.response_metrics is not None
 
 
 # A stream with no text and no usage -> EmptyResponseError.
@@ -225,6 +268,25 @@ async def test_responses_unary_failed_raises(body: dict[str, object]) -> None:
 
     with pytest.raises(InBandError):
         await data.process_response(response=_mock_response(body), config=UNARY, tokenizer=_mock_tokenizer())
+
+
+# Each of output_text, reasoning and usage alone makes a unary body a success.
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"output": [{"type": "message", "content": [{"type": "output_text", "text": "hi"}]}]},
+        {"output": [{"type": "reasoning", "content": [{"type": "reasoning_text", "text": "think"}]}]},
+        {"output": [], "usage": {"input_tokens": 2, "output_tokens": 0}},
+    ],
+    ids=["text only", "reasoning only", "usage only"],
+)
+async def test_responses_unary_any_one_of_text_reasoning_or_usage_succeeds(fields: dict[str, object]) -> None:
+    data = ResponsesAPIData(messages=[ChatMessage(role="user", content="hello")])
+    body = {"object": "response", "status": "completed", **fields}
+
+    info = await data.process_response(response=_mock_response(body), config=UNARY, tokenizer=_mock_tokenizer())
+
+    assert info.response_metrics is not None
 
 
 # A unary body with no output and no usage -> EmptyResponseError.
