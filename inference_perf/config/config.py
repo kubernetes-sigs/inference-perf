@@ -339,7 +339,8 @@ def read_config(config_file: Optional[str] = None, cli_overrides: Optional[dict[
     cfg: dict[str, Any] = {}
     if config_file:
         logger.info("Using configuration from: %s", config_file)
-        with open(config_file, "r") as stream:
+        # YAML is UTF-8; without encoding=, open() uses the locale encoding (cp1252 on most Windows hosts).
+        with open(config_file, "r", encoding="utf-8") as stream:
             cfg = yaml.safe_load(stream) or {}
 
     default_cfg = Config().model_dump(mode="json")
