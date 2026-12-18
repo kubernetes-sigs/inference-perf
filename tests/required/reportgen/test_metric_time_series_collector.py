@@ -26,6 +26,7 @@ import threading
 import time
 from types import ModuleType
 from typing import Optional
+import urllib.parse
 
 from pydantic import ValidationError
 import pytest
@@ -761,3 +762,320 @@ def test_gke_gmp_promql_regex_and_pod_attribution_filtering(tmp_path: Path) -> N
     dcgm_vals = sorted(float(r["value"]) for r in rows if r["metric_name"] == "DCGM_FI_DEV_GPU_UTIL")
     assert dcgm_vals == [77.0, 88.0]
     assert mts_mod.reconcile_stack_and_metrics(sr_obj, mts_obj, base_dir=tmp_path, check_coverage=True) == []
+
+
+# Two-step GMP prefix discovery queries `/api/v1/label/__name__/values?match[]=...`, deduplicates against baseline
+# metrics, skips `_bucket`/`_created` and unrelated/malformed names, and routes each scope to its expected selector and step.
+# Inputs: GPU node, fake `http_get` returning DCGM prof, CM pod/node, node-exporter, bucket/created, and unrelated names.
+# Expected: exact bounded `query_range` calls with right labels/steps, inferred counter/gauge types, and zero reconcile issues.
+def test_gke_gmp_prefix_discovery_selects_and_queries_matching_metrics(tmp_path: Path) -> None:
+    mts_mod, sr_mod, k8s_mod = _import_mts_and_stack_modules()
+    seen_get_urls: list[str] = []
+    seen_posts: list[dict[str, str]] = []
+    post_lock = threading.Lock()
+
+    # Return a curated mix of matching, duplicate baseline, skipped-suffix, unrelated, and invalid metric names.
+    def _fake_get(url: str, headers: Mapping[str, str], timeout_sec: float) -> tuple[int, str]:
+        del timeout_sec
+        assert headers.get("Authorization") == "Bearer tok-disc"
+        seen_get_urls.append(url)
+        return (
+            200,
+            json.dumps(
+                {
+                    "status": "success",
+                    "data": [
+                        "DCGM_FI_DEV_GPU_UTIL",
+                        "DCGM_FI_PROF_SM_ACTIVE",
+                        "kubernetes_io:container_memory_used_bytes",
+                        "kubernetes_io:pod_network_received_bytes_count",
+                        "kubernetes_io:node_cpu_core_usage_time",
+                        "node_nvme_io_time_seconds_total",
+                        "node_disk_read_time_seconds_bucket",
+                        "node_disk_read_time_seconds_created",
+                        "unrelated_app_requests_total",
+                        "bad-metric{name}",
+                    ],
+                }
+            ),
+        )
+
+    # Record every query_range POST and echo one sample for each newly discovered metric.
+    def _fake_post(url: str, form: Mapping[str, str], headers: Mapping[str, str], timeout_sec: float) -> tuple[int, str]:
+        del headers, timeout_sec
+        assert url.endswith("/api/v1/query_range")
+        with post_lock:
+            seen_posts.append(dict(form))
+        q = form["query"]
+        ts = (float(form["start"]) + float(form["end"])) / 2.0
+        for name, labels, val in (
+            ("DCGM_FI_PROF_SM_ACTIVE", {"Hostname": "gke-gpu-1", "gpu": "0"}, "0.82"),
+            (
+                "kubernetes_io:container_memory_used_bytes",
+                {"namespace_name": "ns-disc", "pod_name": "vllm-0", "node": "gke-gpu-1"},
+                "1024",
+            ),
+            (
+                "kubernetes_io:pod_network_received_bytes_count",
+                {"namespace_name": "ns-disc", "pod_name": "vllm-0", "node": "gke-gpu-1"},
+                "2048",
+            ),
+            ("kubernetes_io:node_cpu_core_usage_time", {"node_name": "gke-gpu-1"}, "55.5"),
+            ("node_nvme_io_time_seconds_total", {"node": "gke-gpu-1", "device": "nvme0n1"}, "12.0"),
+        ):
+            if q.startswith(f"last_over_time({name}{{"):
+                return (
+                    200,
+                    json.dumps(
+                        {
+                            "status": "success",
+                            "data": {
+                                "resultType": "matrix",
+                                "result": [{"metric": {"__name__": name, **labels}, "values": [[ts, val]]}],
+                            },
+                        }
+                    ),
+                )
+        return (200, json.dumps({"status": "success", "data": {"resultType": "matrix", "result": []}}))
+
+    with _FakeMetricsHttpServer("vllm:num_requests_running 2\n") as srv:
+        pod = _serving_pod("vllm-0", "ns-disc", uid="uid-vllm-0", port=srv.port, node_name="gke-gpu-1")
+        svc = _serving_service("ns-disc", srv.port)
+        node = _gke_node("gke-gpu-1", project="proj-disc")
+        snap = k8s_mod.RawClusterSnapshot(cluster_id="cid-disc", objects=[pod, svc], nodes=[node])
+        cfg = Config(
+            report=ReportConfig(
+                stack_record=StackRecordReportConfig(enabled=True, scrub=True),
+                metric_time_series=MetricTimeSeriesReportConfig(enabled=True, interval_seconds=0.1),
+            ),
+            server=ModelServerClientConfig(
+                base_url=f"http://vllm-demo-svc.ns-disc.svc.cluster.local:{srv.port}", model_name="m"
+            ),
+        )
+        provider = GkeGmpHardwareProvider(
+            token_provider=lambda: ("tok-disc", None),
+            http_post=_fake_post,
+            http_get=_fake_get,
+        )
+        collector = MetricTimeSeriesCollector.from_config(cfg, base_dir=tmp_path, hardware_providers=[provider])
+        collector.start()
+        adapter = StackRecordCaptureAdapter.from_config(cfg, reader=_ScriptedK8sReader([snap, snap]), defer_scrub=True)
+        adapter.start(on_snapshot=collector.on_snapshot)
+        time.sleep(0.15)
+        adapter.finish()
+        final_mts, final_sr = collector.finish(raw_stack_record=adapter.raw_record)
+
+    assert final_mts is not None and final_sr is not None
+    assert len(seen_get_urls) == 1
+    parsed_url = urllib.parse.urlparse(seen_get_urls[0])
+    assert parsed_url.path == "/v1/projects/proj-disc/location/global/prometheus/api/v1/label/__name__/values"
+    match_param = urllib.parse.parse_qs(parsed_url.query)["match[]"][0]
+    assert "DCGM_FI_DEV_" in match_param and "node_nvme_" in match_param and "kubernetes_io:pod_network_" in match_param
+
+    queries_by_text = [p["query"] for p in seen_posts]
+    # Duplicate baseline metric is queried only once.
+    assert sum(1 for q in queries_by_text if q.startswith("last_over_time(DCGM_FI_DEV_GPU_UTIL{")) == 1
+    assert any(
+        p["query"].startswith('last_over_time(DCGM_FI_PROF_SM_ACTIVE{Hostname=~"gke-gpu-1"}[60s])') and p["step"] == "15s"
+        for p in seen_posts
+    )
+    assert any(
+        p["query"].startswith('last_over_time(kubernetes_io:node_cpu_core_usage_time{node_name=~"gke-gpu-1"}[120s])')
+        and p["step"] == "60s"
+        for p in seen_posts
+    )
+    assert any(
+        p["query"].startswith('last_over_time(node_nvme_io_time_seconds_total{node=~"gke-gpu-1"}[60s])') and p["step"] == "15s"
+        for p in seen_posts
+    )
+    for skipped in ("_bucket", "_created", "unrelated_app_requests_total", "bad-metric"):
+        assert not any(skipped in q for q in queries_by_text)
+
+    mts_obj = mts_mod.MetricTimeSeries.from_json((tmp_path / "metric-time-series.json").read_text(encoding="utf-8"))
+    sr_obj = sr_mod.StackRecord.model_validate(final_sr.model_dump(mode="json", exclude_none=True))
+    assert mts_obj.metrics["DCGM_FI_PROF_SM_ACTIVE"].type == "gauge"
+    assert mts_obj.metrics["kubernetes_io:container_memory_used_bytes"].type == "gauge"
+    assert mts_obj.metrics["kubernetes_io:pod_network_received_bytes_count"].type == "counter"
+    assert mts_obj.metrics["kubernetes_io:node_cpu_core_usage_time"].type == "counter"
+    assert mts_obj.metrics["node_nvme_io_time_seconds_total"].type == "counter"
+    assert mts_mod.reconcile_stack_and_metrics(sr_obj, mts_obj, base_dir=tmp_path, check_coverage=True) == []
+
+
+# Prefix discovery on TPU omits DCGM prefixes, keeps all TPU baseline metrics, and respects `max_discovered_metrics`.
+# Inputs: TPU node, `max_discovered_metrics=2`, fake `http_get` returning 4 extra matching metrics plus a DCGM metric.
+# Expected: no `DCGM_FI_` in discovery selector or POSTs, all 5 TPU baseline queries sent, and only 2 extra queries appended.
+def test_gke_gmp_prefix_discovery_tpu_excludes_dcgm_and_respects_cap(tmp_path: Path) -> None:
+    mts_mod, sr_mod, k8s_mod = _import_mts_and_stack_modules()
+    seen_get_urls: list[str] = []
+    seen_queries: list[str] = []
+    post_lock = threading.Lock()
+
+    # Return four eligible non-baseline metrics plus one DCGM metric that must be ignored on TPU.
+    def _fake_get(url: str, headers: Mapping[str, str], timeout_sec: float) -> tuple[int, str]:
+        del headers, timeout_sec
+        seen_get_urls.append(url)
+        return (
+            200,
+            json.dumps(
+                {
+                    "status": "success",
+                    "data": [
+                        "DCGM_FI_DEV_GPU_UTIL",
+                        "kubernetes_io:container_accelerator_new_metric",
+                        "kubernetes_io:container_cpu_core_usage_time",
+                        "node_memory_MemAvailable_bytes",
+                        "node_nvme_read_bytes_total",
+                    ],
+                }
+            ),
+        )
+
+    # Record posted PromQL strings and return empty matrices.
+    def _fake_post(url: str, form: Mapping[str, str], headers: Mapping[str, str], timeout_sec: float) -> tuple[int, str]:
+        del url, headers, timeout_sec
+        with post_lock:
+            seen_queries.append(form["query"])
+        return (200, json.dumps({"status": "success", "data": {"resultType": "matrix", "result": []}}))
+
+    with _FakeMetricsHttpServer("vllm:num_requests_running 1\n") as srv:
+        pod = _serving_pod(
+            "vllm-tpu-0",
+            "ns-tpu",
+            uid="uid-tpu-0",
+            port=srv.port,
+            node_name="gke-tpu-1",
+            accel_resource="google.com/tpu",
+        )
+        svc = _serving_service("ns-tpu", srv.port)
+        node = _gke_node("gke-tpu-1", project="proj-tpu", is_tpu=True)
+        snap = k8s_mod.RawClusterSnapshot(cluster_id="cid-tpu", objects=[pod, svc], nodes=[node])
+        cfg = Config(
+            report=ReportConfig(
+                stack_record=StackRecordReportConfig(enabled=True, scrub=True),
+                metric_time_series=MetricTimeSeriesReportConfig(enabled=True, interval_seconds=0.1),
+            ),
+            server=ModelServerClientConfig(
+                base_url=f"http://vllm-demo-svc.ns-tpu.svc.cluster.local:{srv.port}", model_name="m"
+            ),
+        )
+        provider = GkeGmpHardwareProvider(
+            token_provider=lambda: ("tok-tpu", None),
+            http_post=_fake_post,
+            http_get=_fake_get,
+            max_discovered_metrics=2,
+        )
+        collector = MetricTimeSeriesCollector.from_config(cfg, base_dir=tmp_path, hardware_providers=[provider])
+        collector.start()
+        adapter = StackRecordCaptureAdapter.from_config(cfg, reader=_ScriptedK8sReader([snap, snap]), defer_scrub=True)
+        adapter.start(on_snapshot=collector.on_snapshot)
+        time.sleep(0.15)
+        adapter.finish()
+        final_mts, final_sr = collector.finish(raw_stack_record=adapter.raw_record)
+
+    assert final_mts is not None and final_sr is not None
+    assert "DCGM_FI_" not in urllib.parse.unquote(seen_get_urls[0])
+    assert not any("DCGM_" in q for q in seen_queries)
+    # 5 TPU baseline metrics + 2 capped extra metrics (sorted alphabetically).
+    assert len(seen_queries) == 7
+    assert any("kubernetes_io:container_accelerator_new_metric" in q for q in seen_queries)
+    assert any("kubernetes_io:container_cpu_core_usage_time" in q for q in seen_queries)
+    assert not any("node_memory_MemAvailable_bytes" in q for q in seen_queries)
+    assert not any("node_nvme_read_bytes_total" in q for q in seen_queries)
+    sr_obj = sr_mod.StackRecord.model_validate(final_sr.model_dump(mode="json", exclude_none=True))
+    mts_obj = mts_mod.MetricTimeSeries.from_json((tmp_path / "metric-time-series.json").read_text(encoding="utf-8"))
+    assert mts_mod.reconcile_stack_and_metrics(sr_obj, mts_obj, base_dir=tmp_path, check_coverage=True) == []
+
+
+# Helper running one GKE GPU collection pass with a given discovery GET behavior and returning call counts and skipped plane reasons.
+# Inputs: temp dir, fake `http_get`, and `discover_metrics` toggle.
+# Expected: returns `(get_calls, post_calls, skipped_reasons)` for assertion in fallback/skip tests.
+def _run_gmp_discovery_case(
+    tmp_path: Path,
+    *,
+    mode: str,
+    discover_metrics: bool = True,
+) -> tuple[int, int, list[tuple[str, str]]]:
+    mts_mod, _sr_mod, k8s_mod = _import_mts_and_stack_modules()
+    counts = {"get": 0, "post": 0}
+    lock = threading.Lock()
+
+    # Simulate HTTP 500, HTTP 403, invalid JSON, timeout, or empty success from the discovery endpoint.
+    def _fake_get(url: str, headers: Mapping[str, str], timeout_sec: float) -> tuple[int, str]:
+        del url, headers, timeout_sec
+        with lock:
+            counts["get"] += 1
+        if mode == "timeout":
+            raise TimeoutError("timed out")
+        if mode == "forbidden":
+            return 403, "denied"
+        if mode == "http500":
+            return 500, "boom"
+        if mode == "badjson":
+            return 200, "not-json"
+        return 200, json.dumps({"status": "success", "data": []})
+
+    # Count query_range POST calls and return empty matrices.
+    def _fake_post(url: str, form: Mapping[str, str], headers: Mapping[str, str], timeout_sec: float) -> tuple[int, str]:
+        del url, form, headers, timeout_sec
+        with lock:
+            counts["post"] += 1
+        return 200, json.dumps({"status": "success", "data": {"resultType": "matrix", "result": []}})
+
+    with _FakeMetricsHttpServer("vllm:num_requests_running 1\n") as srv:
+        pod = _serving_pod("vllm-0", "ns-fb", uid="uid-fb-0", port=srv.port, node_name="gke-fb-1")
+        svc = _serving_service("ns-fb", srv.port)
+        node = _gke_node("gke-fb-1", project="proj-fb")
+        snap = k8s_mod.RawClusterSnapshot(cluster_id="cid-fb", objects=[pod, svc], nodes=[node])
+        cfg = Config(
+            report=ReportConfig(
+                stack_record=StackRecordReportConfig(enabled=True, scrub=True),
+                metric_time_series=MetricTimeSeriesReportConfig(enabled=True, interval_seconds=0.1),
+            ),
+            server=ModelServerClientConfig(
+                base_url=f"http://vllm-demo-svc.ns-fb.svc.cluster.local:{srv.port}", model_name="m"
+            ),
+        )
+        provider = GkeGmpHardwareProvider(
+            token_provider=lambda: ("tok", None),
+            http_post=_fake_post,
+            http_get=_fake_get,
+            discover_metrics=discover_metrics,
+        )
+        collector = MetricTimeSeriesCollector.from_config(cfg, base_dir=tmp_path, hardware_providers=[provider])
+        collector.start()
+        adapter = StackRecordCaptureAdapter.from_config(cfg, reader=_ScriptedK8sReader([snap, snap]), defer_scrub=True)
+        adapter.start(on_snapshot=collector.on_snapshot)
+        time.sleep(0.1)
+        adapter.finish()
+        collector.finish(raw_stack_record=adapter.raw_record)
+
+    mts_obj = mts_mod.MetricTimeSeries.from_json((tmp_path / "metric-time-series.json").read_text(encoding="utf-8"))
+    skipped = [(s.plane, s.reason) for s in (mts_obj.provenance.skipped or [])]
+    return counts["get"], counts["post"], skipped
+
+
+# GMP discovery handles transient errors, invalid JSON, 403 Forbidden, and `discover_metrics=False` cleanly.
+# Inputs: five isolated runs covering `http500`, `timeout`, `badjson`, `forbidden`, and `discover_metrics=False`.
+# Expected: transient errors fall back to 8 baseline GPU queries; 403 emits zero POSTs + Forbidden skip; disabled skips GET.
+@pytest.mark.parametrize(
+    ("mode", "discover", "want_get", "want_post", "want_forbidden"),
+    [
+        ("http500", True, 1, 8, False),
+        ("timeout", True, 1, 8, False),
+        ("badjson", True, 1, 8, False),
+        ("forbidden", True, 1, 0, True),
+        ("http500", False, 0, 8, False),
+    ],
+)
+def test_gke_gmp_prefix_discovery_fallback_on_error_and_skip_on_forbidden(
+    tmp_path: Path,
+    mode: str,
+    discover: bool,
+    want_get: int,
+    want_post: int,
+    want_forbidden: bool,
+) -> None:
+    got_get, got_post, skipped = _run_gmp_discovery_case(tmp_path, mode=mode, discover_metrics=discover)
+    assert got_get == want_get
+    assert got_post == want_post
+    assert (("node-hardware", "Forbidden") in skipped) is want_forbidden

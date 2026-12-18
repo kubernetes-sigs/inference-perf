@@ -23,12 +23,14 @@ Managed Prometheus (GMP) provider for GPU and TPU nodes.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 import datetime
 import importlib
 import json
 import logging
 import re
-from typing import Optional, Protocol
+from typing import Literal, Optional, Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,6 +60,46 @@ _GKE_CONTAINER_TPU_EXTRA_METRICS: tuple[tuple[str, str], ...] = (
     ("kubernetes_io:container_accelerator_memory_bandwidth_utilization", "gauge"),
     ("kubernetes_io:container_accelerator_tensorcore_utilization", "gauge"),
 )
+
+GmpMetricScope = Literal["dcgm", "cm_pod", "cm_node", "node_exporter"]
+
+
+@dataclass(frozen=True)
+class GmpPrefixRule:
+    """Maps a discovered GMP metric-name prefix to its PromQL filter scope and step."""
+
+    prefix: str
+    scope: GmpMetricScope
+    accel_kinds: Optional[frozenset[str]] = None
+
+
+# Prefix rules used for two-step GMP discovery (`/api/v1/label/__name__/values?match[]=...`).
+# GMP rejects regex matchers on `__name__` inside `query_range`, so discovering active names
+# once per run by prefix avoids chasing individual metric names as DCGM, GKE, or exporters add them.
+_DEFAULT_GMP_PREFIX_RULES: tuple[GmpPrefixRule, ...] = (
+    GmpPrefixRule("DCGM_FI_DEV_", "dcgm", frozenset({"gpu", "mixed", "unknown"})),
+    GmpPrefixRule("DCGM_FI_PROF_", "dcgm", frozenset({"gpu", "mixed", "unknown"})),
+    GmpPrefixRule("kubernetes_io:container_accelerator_", "cm_pod"),
+    GmpPrefixRule("kubernetes_io:container_cpu_", "cm_pod"),
+    GmpPrefixRule("kubernetes_io:container_memory_", "cm_pod"),
+    GmpPrefixRule("kubernetes_io:container_ephemeral_storage_", "cm_pod"),
+    GmpPrefixRule("kubernetes_io:pod_network_", "cm_pod"),
+    GmpPrefixRule("kubernetes_io:pod_volume_", "cm_pod"),
+    GmpPrefixRule("kubernetes_io:node_cpu_", "cm_node"),
+    GmpPrefixRule("kubernetes_io:node_memory_", "cm_node"),
+    GmpPrefixRule("kubernetes_io:node_network_", "cm_node"),
+    GmpPrefixRule("kubernetes_io:node_ephemeral_storage_", "cm_node"),
+    GmpPrefixRule("node_cpu_", "node_exporter"),
+    GmpPrefixRule("node_memory_", "node_exporter"),
+    GmpPrefixRule("node_disk_", "node_exporter"),
+    GmpPrefixRule("node_nvme_", "node_exporter"),
+    GmpPrefixRule("node_network_", "node_exporter"),
+    GmpPrefixRule("node_infiniband_", "node_exporter"),
+)
+
+_VALID_PROM_METRIC_NAME = re.compile(r"^[A-Za-z_:][A-Za-z0-9_:]*$")
+_SKIPPED_DISCOVERED_SUFFIXES = ("_bucket", "_created")
+_COUNTER_METRIC_SUFFIXES = ("_total", "_count", "_sum", "_usage_time")
 
 
 class _ResolvedNodeTarget(Protocol):
@@ -128,6 +170,7 @@ class _MTSModule(Protocol):
 
 TokenProvider = Callable[[], tuple[str, Optional[str]]]
 HttpPostFn = Callable[[str, Mapping[str, str], Mapping[str, str], float], tuple[int, str]]
+HttpGetHeadersFn = Callable[[str, Mapping[str, str], float], tuple[int, str]]
 
 
 class HardwareMetricsProvider(Protocol):
@@ -195,6 +238,39 @@ def _promql_regex_union(values: Sequence[str]) -> str:
     return "|".join(escaped)
 
 
+def _default_http_get(
+    url: str,
+    headers: Mapping[str, str],
+    timeout_sec: float,
+) -> tuple[int, str]:
+    req = urllib.request.Request(url, headers=dict(headers), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            body = resp.read().decode("utf-8", errors="replace")
+            return status_code, body
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace") if err.fp is not None else ""
+        return int(err.code), body
+
+
+def _parse_prom_label_values(raw_body: str) -> Optional[list[str]]:
+    try:
+        decoded = json.loads(raw_body)
+    except ValueError:
+        return None
+    if not isinstance(decoded, dict) or decoded.get("status") != "success":
+        return None
+    data = decoded.get("data")
+    if not isinstance(data, list):
+        return None
+    return [str(item) for item in data if isinstance(item, str)]
+
+
+def _infer_metric_type(metric_name: str) -> str:
+    return "counter" if metric_name.endswith(_COUNTER_METRIC_SUFFIXES) else "gauge"
+
+
 def _bounded_selector(selector: str, lookback_sec: float) -> str:
     """Wrap a selector so a series ends within ``lookback_sec`` of its last sample.
 
@@ -221,14 +297,27 @@ class GkeGmpHardwareProvider:
         *,
         token_provider: Optional[TokenProvider] = None,
         http_post: Optional[HttpPostFn] = None,
+        http_get: Optional[HttpGetHeadersFn] = None,
         timeout_sec: float = 30.0,
         dcgm_min_step_sec: float = 15.0,
         cloud_monitoring_min_step_sec: float = 60.0,
         dcgm_lookback_sec: float = 60.0,
         cloud_monitoring_lookback_sec: float = 120.0,
+        discover_metrics: bool = True,
+        prefix_rules: Sequence[GmpPrefixRule] = _DEFAULT_GMP_PREFIX_RULES,
+        max_discovered_metrics: int = 200,
+        max_workers: int = 8,
     ) -> None:
         self._token_provider = token_provider or _default_gcp_token_provider
         self._http_post = http_post or _default_http_post
+        # When a caller injects a fake `http_post` without `http_get` (for offline tests),
+        # avoid issuing live GETs to GMP and fall back to the baseline metric list.
+        if http_get is not None:
+            self._http_get: Optional[HttpGetHeadersFn] = http_get
+        elif http_post is None:
+            self._http_get = _default_http_get
+        else:
+            self._http_get = None
         self._timeout_sec = timeout_sec
         self._dcgm_min_step_sec = dcgm_min_step_sec
         self._cloud_monitoring_min_step_sec = cloud_monitoring_min_step_sec
@@ -236,6 +325,10 @@ class GkeGmpHardwareProvider:
         # Monitoring accelerator metrics): tolerates one missed sample without a gap.
         self._dcgm_lookback_sec = dcgm_lookback_sec
         self._cloud_monitoring_lookback_sec = cloud_monitoring_lookback_sec
+        self._discover_metrics = discover_metrics
+        self._prefix_rules = tuple(prefix_rules)
+        self._max_discovered_metrics = max(0, max_discovered_metrics)
+        self._max_workers = max(1, max_workers)
 
     def matches(self, hints: Sequence[_HardwareHint]) -> bool:
         return any(h.provider == "gke-gmp" and bool(h.node_targets) for h in hints)
@@ -294,43 +387,42 @@ class GkeGmpHardwareProvider:
             if not node_names:
                 continue
 
+            headers = {"Authorization": f"Bearer {token}"}
             accel_kind = hint.accelerator_kind
             cm_step = max(interval_seconds, self._cloud_monitoring_min_step_sec)
             dcgm_step = max(interval_seconds, self._dcgm_min_step_sec)
             effective_step = cm_step if accel_kind == "tpu" else dcgm_step
 
-            # Build per-query specs: (metric_name, metric_type, promql, step_seconds).
-            queries: list[tuple[str, str, str, float]] = []
-            ns_re = _promql_regex_union(pod_namespaces)
-            pod_re = _promql_regex_union(pod_names)
-            node_re = _promql_regex_union(node_names)
+            discovered: list[tuple[str, GmpMetricScope]] = []
+            if self._discover_metrics and self._http_get is not None and self._max_discovered_metrics > 0:
+                disc_result, disc_forbidden = self._discover_metric_names(
+                    base_endpoint=base_endpoint,
+                    accel_kind=accel_kind,
+                    headers=headers,
+                )
+                if disc_forbidden:
+                    logger.warning("GKE GMP metric discovery returned HTTP 401/403; skipping node-hardware plane")
+                    writer.add_skipped_plane(
+                        mts_mod.SkippedPlane(
+                            plane="node-hardware",
+                            reason="Forbidden",
+                            fallback="skipped",
+                        )
+                    )
+                    return
+                if disc_result is not None:
+                    discovered = disc_result
 
-            if accel_kind in ("gpu", "mixed", "unknown"):
-                # Query by Hostname only and filter pod/namespace attribution in Python so
-                # both GKE managed DCGM (`pod`/`namespace`) and OSS Prometheus
-                # (`exported_pod`/`exported_namespace`) match cleanly.
-                dcgm_selectors: list[str] = []
-                if node_re:
-                    dcgm_selectors.append(f'Hostname=~"{node_re}"')
-                dcgm_filter = ",".join(dcgm_selectors)
-                dcgm_lookback = max(self._dcgm_lookback_sec, dcgm_step)
-                for mname, mtype in _GKE_DCGM_GPU_METRICS:
-                    queries.append((mname, mtype, _bounded_selector(f"{mname}{{{dcgm_filter}}}", dcgm_lookback), dcgm_step))
+            queries = self._build_queries(
+                accel_kind=accel_kind,
+                pod_namespaces=pod_namespaces,
+                pod_names=pod_names,
+                node_names=node_names,
+                dcgm_step=dcgm_step,
+                cm_step=cm_step,
+                discovered=discovered,
+            )
 
-            cm_selectors: list[str] = []
-            if ns_re:
-                cm_selectors.append(f'namespace_name=~"{ns_re}"')
-            if pod_re:
-                cm_selectors.append(f'pod_name=~"{pod_re}"')
-            cm_filter = ",".join(cm_selectors)
-            cm_metrics = list(_GKE_CONTAINER_ACCEL_BASE_METRICS)
-            if accel_kind in ("tpu", "mixed"):
-                cm_metrics.extend(_GKE_CONTAINER_TPU_EXTRA_METRICS)
-            cm_lookback = max(self._cloud_monitoring_lookback_sec, cm_step)
-            for mname, mtype in cm_metrics:
-                queries.append((mname, mtype, _bounded_selector(f"{mname}{{{cm_filter}}}", cm_lookback), cm_step))
-
-            headers = {"Authorization": f"Bearer {token}"}
             default_node_name = node_names[0]
             default_target = node_target_by_name[default_node_name]
             registered_targets = False
@@ -339,94 +431,224 @@ class GkeGmpHardwareProvider:
             start_ts = f"{window_start.astimezone(_UTC).timestamp():.3f}"
             end_ts = f"{window_end.astimezone(_UTC).timestamp():.3f}"
 
-            for metric_name, metric_type, promql, step_sec in queries:
-                form = {
-                    "query": promql,
-                    "start": start_ts,
-                    "end": end_ts,
-                    "step": f"{step_sec:g}s",
-                }
-                try:
-                    status_code, raw_body = self._http_post(query_url, form, headers, self._timeout_sec)
-                except Exception as exc:
-                    logger.warning("GKE GMP query failed for %s: %s", metric_name, exc)
-                    writer.add_skipped_plane(
-                        mts_mod.SkippedPlane(
-                            plane="node-hardware",
-                            reason="Unreachable",
-                            fallback="skipped",
-                        )
+            with ThreadPoolExecutor(max_workers=min(self._max_workers, max(1, len(queries)))) as pool:
+                futures: list[Future[tuple[int, str]]] = [
+                    pool.submit(
+                        self._http_post,
+                        query_url,
+                        {"query": promql, "start": start_ts, "end": end_ts, "step": f"{step_sec:g}s"},
+                        headers,
+                        self._timeout_sec,
                     )
-                    return
-
-                if status_code in (401, 403):
-                    logger.warning("GKE GMP returned HTTP %d; skipping node-hardware plane", status_code)
-                    writer.add_skipped_plane(
-                        mts_mod.SkippedPlane(
-                            plane="node-hardware",
-                            reason="Forbidden",
-                            fallback="skipped",
-                        )
-                    )
-                    access_denied = True
-                    break
-
-                if not registered_targets:
-                    writer.add_backend(
-                        mts_mod.BackendInfo(
-                            collector="google-managed-prometheus",
-                            dialect="gmp",
-                            interval_seconds=effective_step,
-                            endpoint=base_endpoint,
-                        )
-                    )
-                    for nt in hint.node_targets:
-                        writer.register_target(
-                            nt.to_scrape_target(
-                                active_from=window_start,
-                                default_interval_seconds=effective_step,
+                    for _mn, _mt, promql, step_sec in queries
+                ]
+                for (metric_name, metric_type, _promql, _step_sec), fut in zip(queries, futures, strict=True):
+                    try:
+                        status_code, raw_body = fut.result()
+                    except Exception as exc:
+                        for pending in futures:
+                            pending.cancel()
+                        logger.warning("GKE GMP query failed for %s: %s", metric_name, exc)
+                        writer.add_skipped_plane(
+                            mts_mod.SkippedPlane(
+                                plane="node-hardware",
+                                reason="Unreachable",
+                                fallback="skipped",
                             )
                         )
-                    registered_targets = True
+                        return
 
-                if status_code != 200:
-                    err = mts_mod.ScrapeError(
-                        ts=datetime.datetime.now(_UTC),
-                        code=status_code,
-                        reason=f"HTTP{status_code}",
+                    if status_code in (401, 403):
+                        for pending in futures:
+                            pending.cancel()
+                        logger.warning("GKE GMP returned HTTP %d; skipping node-hardware plane", status_code)
+                        writer.add_skipped_plane(
+                            mts_mod.SkippedPlane(
+                                plane="node-hardware",
+                                reason="Forbidden",
+                                fallback="skipped",
+                            )
+                        )
+                        access_denied = True
+                        break
+
+                    if not registered_targets:
+                        writer.add_backend(
+                            mts_mod.BackendInfo(
+                                collector="google-managed-prometheus",
+                                dialect="gmp",
+                                interval_seconds=effective_step,
+                                endpoint=base_endpoint,
+                            )
+                        )
+                        for nt in hint.node_targets:
+                            writer.register_target(
+                                nt.to_scrape_target(
+                                    active_from=window_start,
+                                    default_interval_seconds=effective_step,
+                                )
+                            )
+                        registered_targets = True
+
+                    if status_code != 200:
+                        err = mts_mod.ScrapeError(
+                            ts=datetime.datetime.now(_UTC),
+                            code=status_code,
+                            reason=f"HTTP{status_code}",
+                        )
+                        writer.record_scrape_result(default_target.target_id, succeeded=False, error=err)
+                        continue
+
+                    parsed = _parse_prom_query_range(raw_body)
+                    if parsed is None:
+                        err = mts_mod.ScrapeError(
+                            ts=datetime.datetime.now(_UTC),
+                            code=status_code,
+                            reason="InvalidJson",
+                        )
+                        writer.record_scrape_result(default_target.target_id, succeeded=False, error=err)
+                        continue
+
+                    self._write_series_to_writer(
+                        series_list=parsed,
+                        default_metric_name=metric_name,
+                        metric_type=metric_type,
+                        node_target_by_name=node_target_by_name,
+                        allowed_pods=frozenset(pod_names),
+                        allowed_namespaces=frozenset(pod_namespaces),
+                        default_target=default_target,
+                        default_node_name=default_node_name,
+                        window_start=window_start,
+                        window_end=window_end,
+                        writer=writer,
+                        mts_mod=mts_mod,
                     )
-                    writer.record_scrape_result(default_target.target_id, succeeded=False, error=err)
-                    continue
-
-                parsed = _parse_prom_query_range(raw_body)
-                if parsed is None:
-                    err = mts_mod.ScrapeError(
-                        ts=datetime.datetime.now(_UTC),
-                        code=status_code,
-                        reason="InvalidJson",
-                    )
-                    writer.record_scrape_result(default_target.target_id, succeeded=False, error=err)
-                    continue
-
-                self._write_series_to_writer(
-                    series_list=parsed,
-                    default_metric_name=metric_name,
-                    metric_type=metric_type,
-                    node_target_by_name=node_target_by_name,
-                    allowed_pods=frozenset(pod_names),
-                    allowed_namespaces=frozenset(pod_namespaces),
-                    default_target=default_target,
-                    default_node_name=default_node_name,
-                    window_start=window_start,
-                    window_end=window_end,
-                    writer=writer,
-                    mts_mod=mts_mod,
-                )
-                for nt in hint.node_targets:
-                    writer.record_scrape_result(nt.target_id, succeeded=True)
+                    for nt in hint.node_targets:
+                        writer.record_scrape_result(nt.target_id, succeeded=True)
 
             if access_denied:
                 return
+
+    def _discover_metric_names(
+        self,
+        *,
+        base_endpoint: str,
+        accel_kind: str,
+        headers: Mapping[str, str],
+    ) -> tuple[Optional[list[tuple[str, GmpMetricScope]]], bool]:
+        """Discover active GMP metric names matching configured prefixes.
+
+        Returns ``(matches, forbidden)``. ``matches`` is ``None`` on transient failure so
+        the caller falls back to the baseline metric list without failing the run.
+        """
+        if self._http_get is None:
+            return None, False
+        active_rules = [r for r in self._prefix_rules if r.accel_kinds is None or accel_kind in r.accel_kinds]
+        if not active_rules:
+            return [], False
+        # Longest prefix first so a more specific rule wins when prefixes overlap.
+        ordered_rules = sorted(active_rules, key=lambda r: len(r.prefix), reverse=True)
+        regex = "(?:" + "|".join(re.escape(r.prefix) for r in active_rules) + ").*"
+        query = urllib.parse.urlencode({"match[]": f'{{__name__=~"{regex}"}}'})
+        url = f"{base_endpoint}/api/v1/label/__name__/values?{query}"
+        try:
+            status_code, raw_body = self._http_get(url, headers, self._timeout_sec)
+        except Exception as exc:
+            logger.warning("GKE GMP metric discovery failed; falling back to baseline metrics: %s", exc)
+            return None, False
+        if status_code in (401, 403):
+            return None, True
+        if status_code != 200:
+            logger.warning("GKE GMP metric discovery returned HTTP %d; falling back to baseline metrics", status_code)
+            return None, False
+        names = _parse_prom_label_values(raw_body)
+        if names is None:
+            logger.warning("GKE GMP metric discovery returned invalid JSON; falling back to baseline metrics")
+            return None, False
+
+        matched: list[tuple[str, GmpMetricScope]] = []
+        for name in sorted(set(names)):
+            if not _VALID_PROM_METRIC_NAME.match(name) or name.endswith(_SKIPPED_DISCOVERED_SUFFIXES):
+                continue
+            for rule in ordered_rules:
+                if name.startswith(rule.prefix):
+                    matched.append((name, rule.scope))
+                    break
+        return matched, False
+
+    def _build_queries(
+        self,
+        *,
+        accel_kind: str,
+        pod_namespaces: Sequence[str],
+        pod_names: Sequence[str],
+        node_names: Sequence[str],
+        dcgm_step: float,
+        cm_step: float,
+        discovered: Sequence[tuple[str, GmpMetricScope]],
+    ) -> list[tuple[str, str, str, float]]:
+        """Build exact, lookback-bounded query_range specs from baseline + discovered metrics."""
+        ns_re = _promql_regex_union(pod_namespaces)
+        pod_re = _promql_regex_union(pod_names)
+        node_re = _promql_regex_union(node_names)
+
+        dcgm_filter = f'Hostname=~"{node_re}"' if node_re else ""
+        cm_pod_parts: list[str] = []
+        if ns_re:
+            cm_pod_parts.append(f'namespace_name=~"{ns_re}"')
+        if pod_re:
+            cm_pod_parts.append(f'pod_name=~"{pod_re}"')
+        cm_pod_filter = ",".join(cm_pod_parts)
+        cm_node_filter = f'node_name=~"{node_re}"' if node_re else ""
+        node_exp_filter = f'node=~"{node_re}"' if node_re else ""
+
+        dcgm_lookback = max(self._dcgm_lookback_sec, dcgm_step)
+        cm_lookback = max(self._cloud_monitoring_lookback_sec, cm_step)
+
+        scope_cfg: dict[GmpMetricScope, tuple[str, float, float]] = {
+            "dcgm": (dcgm_filter, dcgm_lookback, dcgm_step),
+            "cm_pod": (cm_pod_filter, cm_lookback, cm_step),
+            "cm_node": (cm_node_filter, cm_lookback, cm_step),
+            "node_exporter": (node_exp_filter, dcgm_lookback, dcgm_step),
+        }
+
+        queries: list[tuple[str, str, str, float]] = []
+        seen: set[str] = set()
+
+        def _append(mname: str, mtype: str, scope: GmpMetricScope) -> bool:
+            if mname in seen:
+                return False
+            label_filter, lookback, step = scope_cfg[scope]
+            if not label_filter:
+                return False
+            seen.add(mname)
+            queries.append((mname, mtype, _bounded_selector(f"{mname}{{{label_filter}}}", lookback), step))
+            return True
+
+        # Baseline GPU and accelerator metrics are always queued first so discovery caps or
+        # transient discovery failures never drop core metrics.
+        if accel_kind in ("gpu", "mixed", "unknown"):
+            for mname, mtype in _GKE_DCGM_GPU_METRICS:
+                _append(mname, mtype, "dcgm")
+        for mname, mtype in _GKE_CONTAINER_ACCEL_BASE_METRICS:
+            _append(mname, mtype, "cm_pod")
+        if accel_kind in ("tpu", "mixed"):
+            for mname, mtype in _GKE_CONTAINER_TPU_EXTRA_METRICS:
+                _append(mname, mtype, "cm_pod")
+
+        extra_added = 0
+        for mname, scope in discovered:
+            if mname in seen:
+                continue
+            if extra_added >= self._max_discovered_metrics:
+                logger.warning(
+                    "GKE GMP discovered metrics capped at %d extra metrics; omitting remaining names",
+                    self._max_discovered_metrics,
+                )
+                break
+            if _append(mname, _infer_metric_type(mname), scope):
+                extra_added += 1
+        return queries
 
     def _write_series_to_writer(
         self,
