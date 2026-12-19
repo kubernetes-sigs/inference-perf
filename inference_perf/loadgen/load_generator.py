@@ -995,6 +995,8 @@ class LoadGenerator:
         self._stop_monitor: Optional[StopConditionMonitor] = None
         self._local_stop_event: Optional[Event] = None
         self.sweep_config = load_config.sweep
+        # Why the sweep's saturation probe failed, so the run ran none of its stages; None otherwise.
+        self.preprocess_error: Optional[str] = None
         self.interrupt_sig = False
         self.session_metrics_collector = session_metrics_collector
         self.teardown_grace_seconds = load_config.stage_teardown_grace_seconds
@@ -2456,6 +2458,7 @@ class LoadGenerator:
                 )
             except Exception as e:
                 logger.error(f"Preprocessing exception: {e}")
+                self.preprocess_error = str(e)
                 stop_signal.set()
                 await self._await_workers_exit()
                 return

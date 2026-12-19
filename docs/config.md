@@ -533,6 +533,8 @@ load:
     saturation_percentile: 95   # Percentile of sampled rates to select as saturation point
 ```
 
+A sweep that runs no stage exits with status 1 after writing its reports: the saturation probe did not gather enough samples (raise `num_requests` or `timeout`), or `load.num_workers` is `0`, where the probe does not run. A run interrupted with Ctrl+C exits as before.
+
 #### Batch Load
 
 `load.type: batch` sends records through the OpenAI Batch API (`/v1/files` and `/v1/batches`), as
