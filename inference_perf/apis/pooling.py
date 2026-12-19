@@ -67,7 +67,7 @@ class PoolingAPIData(InferenceAPIData):
     def _resolve_prompt_tokens(self, server_usage: object, tokenizer: CustomTokenizer) -> int:
         """Input tokens as reported by the server, falling back to client-side tokenization."""
         prompt_tokens = server_usage.get("prompt_tokens") if isinstance(server_usage, dict) else None
-        if isinstance(prompt_tokens, int):
+        if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
             return prompt_tokens
         return tokenizer.count_tokens(self.input)
 

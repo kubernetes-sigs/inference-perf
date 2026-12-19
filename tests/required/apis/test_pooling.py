@@ -109,6 +109,15 @@ async def test_response_without_usage_counts_the_input_client_side() -> None:
     assert (info.response_metrics.vector_count, info.response_metrics.vector_size) == (1, 2)
 
 
+# usage.prompt_tokens of true is not a count -> the input "x y z" counted client-side as 3 tokens, not 1.
+async def test_boolean_prompt_tokens_count_the_input_client_side() -> None:
+    body = {**_pooling_body([0.1, 0.9]), "usage": {**USAGE, "prompt_tokens": True}}
+
+    info = await PoolingAPIData(input="x y z").process_response(_unary(body), CONFIG, _tokenizer())
+
+    assert info.input_tokens == 3
+
+
 # A 200 whose body is vLLM's error object -> InBandError.
 async def test_error_payload_is_an_error() -> None:
     body = {"error": {"message": "Unsupported task: 'classify'", "type": "BadRequestError", "code": 400}}

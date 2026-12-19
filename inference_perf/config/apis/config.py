@@ -153,7 +153,8 @@ class APIConfig(StrictBaseModel):
         default=APIType.Completion,
         description=(
             "API endpoint to benchmark: text completion, chat completion, Anthropic messages, "
-            "embeddings, rerank, vLLM's /pooling, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
+            "embeddings, rerank, vLLM's /pooling (experimental: its output fields may change until #1219 settles), "
+            "SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs."
         ),
     )
