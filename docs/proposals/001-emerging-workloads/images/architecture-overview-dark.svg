@@ -1,0 +1,275 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 784" width="1280" height="784" role="img" aria-label="inference-perf Emerging Workloads Enhancement Architecture">
+  <title>Emerging Workloads Benchmark Architecture (Dark)</title>
+  <desc>Three-layer architecture showing reused inference-perf runtime primitives and ReplayGraph hardening, two general-purpose core capability extensions (agent_trajectory_replay and synthetic_agentic frontier primitives), and seven standardized workload-catalog domains.</desc>
+  <defs>
+    <style>
+      text {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      }
+      .title { font-size: 17.5px; font-weight: 700; fill: #F8FAFC; }
+      .subtitle { font-size: 11.5px; fill: #94A3B8; }
+      .tier-label { font-size: 11px; font-weight: 700; letter-spacing: 0.65px; fill: #94A3B8; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #F8FAFC; }
+      .card-sub { font-size: 11px; font-weight: 600; fill: #94A3B8; }
+      .card-body { font-size: 10.8px; fill: #CBD5E1; }
+      .domain-title { font-size: 12.5px; font-weight: 700; fill: #F8FAFC; }
+      .domain-body { font-size: 10.5px; fill: #CBD5E1; }
+      .pill-text { font-size: 10px; font-weight: 600; }
+      .legend-text { font-size: 10.5px; font-weight: 600; fill: #CBD5E1; }
+      .arrow-label { font-size: 10.5px; font-weight: 700; }
+    </style>
+
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#60A5FA"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#A78BFA"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#FBBF24"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#818CF8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer adaptive canvas -->
+  <rect x="8" y="8" width="1264" height="768" rx="16" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="40" class="title">Emerging Workloads Benchmark Architecture</text>
+  <text x="32" y="60" class="subtitle">Reused runtime primitives → 2 general-purpose extensions → 7 catalog domains</text>
+
+  <!-- Complete 5-channel Color-Coded Arrow Legend -->
+  <rect x="478" y="21" width="770" height="46" rx="10" fill="#1E293B" stroke="#475569" stroke-width="1"/>
+
+  <line x1="494" y1="44" x2="522" y2="44" stroke="#60A5FA" stroke-width="2.4" marker-end="url(#arrow-blue)"/>
+  <text x="530" y="48" class="legend-text">DAG &amp; Load</text>
+
+  <line x1="608" y1="44" x2="636" y2="44" stroke="#A78BFA" stroke-width="2.4" marker-end="url(#arrow-violet)"/>
+  <text x="644" y="48" class="legend-text">Multimodal Media</text>
+
+  <line x1="752" y1="44" x2="780" y2="44" stroke="#818CF8" stroke-width="2.4" marker-end="url(#arrow-indigo)"/>
+  <text x="788" y="48" class="legend-text">Trajectory Replay</text>
+
+  <line x1="898" y1="44" x2="926" y2="44" stroke="#34D399" stroke-width="2.4" marker-end="url(#arrow-emerald)"/>
+  <text x="934" y="48" class="legend-text">Synthetic Agentic</text>
+
+  <line x1="1048" y1="44" x2="1076" y2="44" stroke="#FBBF24" stroke-width="2.4" stroke-dasharray="5,3.5" marker-end="url(#arrow-amber)"/>
+  <text x="1084" y="48" class="legend-text">Direct OTel Ref (D1–D2)</text>
+
+  <!-- ===================================================================== -->
+  <!-- TIER 1: REUSED EXISTING RUNTIME & HARDENING                           -->
+  <!-- ===================================================================== -->
+  <rect x="32" y="82" width="1216" height="142" rx="12" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  <text x="48" y="104" class="tier-label">LAYER 1 · EXISTING INFERENCE-PERF RUNTIME PRIMITIVES (+ REPLAYGRAPH HARDENING)</text>
+
+  <!-- T1-1: otel_trace_replay -->
+  <rect x="48" y="116" width="224" height="94" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <rect x="48" y="116" width="5" height="94" rx="2.5" fill="#FBBF24"/>
+  <text x="64" y="138" class="card-title">otel_trace_replay</text>
+  <text x="64" y="158" class="card-body">Exgentic/agent-llm-traces-v2</text>
+  <text x="64" y="175" class="card-body">SWE-bench, TAU2, AppWorld</text>
+  <text x="64" y="192" class="card-body">Direct OTel baseline reference</text>
+
+  <!-- T1-2: LoadType.TRACE_SESSION_REPLAY -->
+  <rect x="288" y="116" width="224" height="94" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <rect x="288" y="116" width="5" height="94" rx="2.5" fill="#60A5FA"/>
+  <text x="304" y="138" class="card-title">TRACE_SESSION_REPLAY</text>
+  <text x="304" y="158" class="card-body">concurrent_sessions &amp; session_rate</text>
+  <text x="304" y="175" class="card-body">duration &amp; SLO stop_condition</text>
+  <text x="304" y="192" class="card-body">Multi-worker async scheduling</text>
+
+  <!-- T1-3: ReplayGraphSessionGeneratorBase -->
+  <rect x="528" y="116" width="224" height="94" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <rect x="528" y="116" width="5" height="94" rx="2.5" fill="#60A5FA"/>
+  <text x="544" y="138" class="card-title">ReplayGraphSessionBase</text>
+  <text x="544" y="158" class="card-body">Runtime max_retained_images</text>
+  <text x="544" y="175" class="card-body">Parity ignore_eos &amp; substitution</text>
+  <text x="544" y="192" class="card-body">Branch-isolated DAG failures</text>
+
+  <!-- T1-4: mediagen + payloads -->
+  <rect x="768" y="116" width="224" height="94" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <rect x="768" y="116" width="5" height="94" rx="2.5" fill="#A78BFA"/>
+  <text x="784" y="138" class="card-title">mediagen + payloads</text>
+  <text x="784" y="158" class="card-body">Seeded PNG/JPEG synthesis</text>
+  <text x="784" y="175" class="card-body">ImageDatagenConfig resolutions</text>
+  <text x="784" y="192" class="card-body">replayed_images pixel/byte metrics</text>
+
+  <!-- T1-5: synthetic_agentic -->
+  <rect x="1008" y="116" width="224" height="94" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <rect x="1008" y="116" width="5" height="94" rx="2.5" fill="#34D399"/>
+  <text x="1024" y="138" class="card-title">synthetic_agentic</text>
+  <text x="1024" y="158" class="card-body">Tool loops &amp; sub-agent fan-out</text>
+  <text x="1024" y="175" class="card-body">context_compaction resets</text>
+  <text x="1024" y="192" class="card-body">Pluggable JSON domain themes</text>
+
+  <!-- ===================================================================== -->
+  <!-- TIER 2: TWO GENERAL-PURPOSE CORE CAPABILITIES                         -->
+  <!-- ===================================================================== -->
+  <rect x="116" y="290" width="1132" height="196" rx="12" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  <text x="132" y="311" class="tier-label">LAYER 2 · CORE CAPABILITY EXTENSIONS</text>
+
+  <!-- C1: Universal Agent Trajectory Replay -->
+  <rect x="132" y="324" width="536" height="148" rx="9" fill="#1E293B" stroke="#475569" stroke-width="1.3"/>
+  <rect x="132" y="324" width="536" height="5" rx="2.5" fill="#818CF8"/>
+
+  <rect x="148" y="339" width="76" height="20" rx="10" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="186" y="353" text-anchor="middle" class="pill-text" fill="#A5B4FC">Capability 1</text>
+  <text x="234" y="353" class="card-title">Universal Agent Trajectory Replay</text>
+  <text x="148" y="374" class="card-sub">data.type: agent_trajectory_replay · Lazy ReplayGraph compiler</text>
+  <text x="148" y="396" class="card-body">• Harbor ATIF v1.x (step.observation.results, external subagent_trajectory_ref)</text>
+  <text x="148" y="414" class="card-body">• OpenAI / ShareGPT JSONL &amp; HF streaming (SWE-smith, tau, Cyber, MLE)</text>
+  <text x="148" y="432" class="card-body">• Multimodal GUI steps (OSWorld, AndroidWorld, WebArena) + PIL/synth fallback</text>
+  <text x="148" y="450" class="card-body">• Runtime image_retention_window, isolated attempts_per_session &amp; wait anchoring</text>
+
+  <!-- C2: Synthetic Agentic Frontier Primitives -->
+  <rect x="692" y="324" width="540" height="148" rx="9" fill="#1E293B" stroke="#475569" stroke-width="1.3"/>
+  <rect x="692" y="324" width="540" height="5" rx="2.5" fill="#34D399"/>
+
+  <rect x="708" y="339" width="76" height="20" rx="10" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="746" y="353" text-anchor="middle" class="pill-text" fill="#6EE7B7">Capability 2</text>
+  <text x="794" y="353" class="card-title">Synthetic Agentic Frontier Primitives</text>
+  <text x="708" y="374" class="card-sub">Backwards-compatible extensions to data.type: synthetic_agentic</text>
+  <text x="708" y="396" class="card-body">• tool_result_tokens + mid-loop context_compaction (unbounded token counts)</text>
+  <text x="708" y="414" class="card-body">• system_head_scope (session | theme | global) + sub-agent ::sa: suffixes</text>
+  <text x="708" y="432" class="card-body">• multimodal (image_probability, resolution pinning, patch-based visual tokens)</text>
+  <text x="708" y="450" class="card-body">• attempts_per_session — K parallel Best-of-N / pass^k / RL shared-prefix roots</text>
+
+  <!-- ===================================================================== -->
+  <!-- ROUTING CHANNELS: LAYER 1 -> LAYER 2 (rendered cleanly on top)        -->
+  <!-- ===================================================================== -->
+  <path d="M 400 210 L 400 246 M 640 210 L 640 246 M 385 246 L 770 246" fill="none" stroke="#60A5FA" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M 385 246 L 385 321" fill="none" stroke="#60A5FA" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+  <path d="M 770 246 L 770 321" fill="none" stroke="#60A5FA" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+
+  <line x1="756" y1="268" x2="784" y2="268" stroke="#0F172A" stroke-width="7"/>
+  <path d="M 880 210 L 880 268 M 540 268 L 940 268" fill="none" stroke="#A78BFA" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M 540 268 L 540 321" fill="none" stroke="#A78BFA" stroke-width="2.5" marker-end="url(#arrow-violet)"/>
+  <path d="M 940 268 L 940 321" fill="none" stroke="#A78BFA" stroke-width="2.5" marker-end="url(#arrow-violet)"/>
+
+  <path d="M 1120 210 L 1120 321" fill="none" stroke="#34D399" stroke-width="2.5" marker-end="url(#arrow-emerald)"/>
+
+  <!-- ===================================================================== -->
+  <!-- TIER 3: SEVEN WORKLOAD CATALOG DOMAINS                                -->
+  <!-- ===================================================================== -->
+  <rect x="32" y="544" width="1216" height="214" rx="12" fill="#162033" stroke="#334155" stroke-width="1.2"/>
+  <text x="96" y="566" class="tier-label">LAYER 3 · 7 WORKLOAD CATALOG DOMAINS (WORKLOAD-CATALOG/ + THEMES + REALIZED-SHAPE TESTS)</text>
+
+  <!-- D1: Agentic Coding -->
+  <rect x="50" y="604" width="160" height="140" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <text x="62" y="623" class="pill-text" fill="#94A3B8">DOMAIN 1</text>
+  <text x="62" y="640" class="domain-title">Agentic Coding</text>
+  <text x="62" y="658" class="domain-body">CursorBench, Term-Bench</text>
+  <text x="62" y="673" class="domain-body">FrontierCode, SWE-sweep</text>
+  <text x="62" y="688" class="domain-body">orca, chipagents, swe-serve</text>
+  <text x="62" y="703" class="domain-body">9 profiles · 2 new themes</text>
+  <rect x="62" y="716" width="44" height="18" rx="9" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="84" y="728.5" text-anchor="middle" class="pill-text" fill="#A5B4FC">Replay</text>
+  <rect x="110" y="716" width="42" height="18" rx="9" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="131" y="728.5" text-anchor="middle" class="pill-text" fill="#6EE7B7">Synth</text>
+  <rect x="156" y="716" width="40" height="18" rx="9" fill="#451A03" stroke="#92400E" stroke-width="1"/>
+  <text x="176" y="728.5" text-anchor="middle" class="pill-text" fill="#FCD34D">OTel</text>
+
+  <!-- D2: Knowledge Work -->
+  <rect x="220" y="604" width="160" height="140" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <text x="232" y="623" class="pill-text" fill="#94A3B8">DOMAIN 2</text>
+  <text x="232" y="640" class="domain-title">Knowledge Work</text>
+  <text x="232" y="658" class="domain-body">AutomationBench (SaaS)</text>
+  <text x="232" y="673" class="domain-body">Agents' Last Exam (122)</text>
+  <text x="232" y="688" class="domain-body">tau3 (4× pass^k), Office</text>
+  <text x="232" y="703" class="domain-body">5 profiles · 2 new themes</text>
+  <rect x="232" y="716" width="44" height="18" rx="9" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="254" y="728.5" text-anchor="middle" class="pill-text" fill="#A5B4FC">Replay</text>
+  <rect x="280" y="716" width="42" height="18" rx="9" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="301" y="728.5" text-anchor="middle" class="pill-text" fill="#6EE7B7">Synth</text>
+  <rect x="326" y="716" width="40" height="18" rx="9" fill="#451A03" stroke="#92400E" stroke-width="1"/>
+  <text x="346" y="728.5" text-anchor="middle" class="pill-text" fill="#FCD34D">OTel</text>
+
+  <!-- D3: Science & Math -->
+  <rect x="390" y="604" width="160" height="140" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <text x="402" y="623" class="pill-text" fill="#94A3B8">DOMAIN 3</text>
+  <text x="402" y="640" class="domain-title">Science &amp; Math</text>
+  <text x="402" y="658" class="domain-body">Term-Bench-Science (5×)</text>
+  <text x="402" y="673" class="domain-body">RiemannBench (long OSL)</text>
+  <text x="402" y="688" class="domain-body">CUDA/Triton RL (8×), Sim</text>
+  <text x="402" y="703" class="domain-body">5 profiles · 3 new themes</text>
+  <rect x="402" y="716" width="48" height="18" rx="9" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="426" y="728.5" text-anchor="middle" class="pill-text" fill="#A5B4FC">Replay</text>
+  <rect x="456" y="716" width="48" height="18" rx="9" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="480" y="728.5" text-anchor="middle" class="pill-text" fill="#6EE7B7">Synth</text>
+
+  <!-- D4: Cybersecurity -->
+  <rect x="560" y="604" width="160" height="140" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <text x="572" y="623" class="pill-text" fill="#94A3B8">DOMAIN 4</text>
+  <text x="572" y="640" class="domain-title">Cybersecurity</text>
+  <text x="572" y="658" class="domain-body">WebExploit, ExploitGym</text>
+  <text x="572" y="673" class="domain-body">SEC-bench Pro, CWE-v2</text>
+  <text x="572" y="688" class="domain-body">AutoBax, IPI (5×), Cyber</text>
+  <text x="572" y="703" class="domain-body">7 profiles · 3 new themes</text>
+  <rect x="572" y="716" width="48" height="18" rx="9" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="596" y="728.5" text-anchor="middle" class="pill-text" fill="#A5B4FC">Replay</text>
+  <rect x="626" y="716" width="48" height="18" rx="9" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="650" y="728.5" text-anchor="middle" class="pill-text" fill="#6EE7B7">Synth</text>
+
+  <!-- D5: Multimodal Agentic -->
+  <rect x="730" y="604" width="160" height="140" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <text x="742" y="623" class="pill-text" fill="#94A3B8">DOMAIN 5</text>
+  <text x="742" y="640" class="domain-title">Multimodal Agentic</text>
+  <text x="742" y="658" class="domain-body">MKA (Climb WSR)</text>
+  <text x="742" y="673" class="domain-body">OSWorld / WebArena CUA</text>
+  <text x="742" y="688" class="domain-body">Controlled Sliding vs Comp</text>
+  <text x="742" y="703" class="domain-body">4 profiles · 2 new themes</text>
+  <rect x="742" y="716" width="48" height="18" rx="9" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="766" y="728.5" text-anchor="middle" class="pill-text" fill="#A5B4FC">Replay</text>
+  <rect x="796" y="716" width="48" height="18" rx="9" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="820" y="728.5" text-anchor="middle" class="pill-text" fill="#6EE7B7">Synth</text>
+
+  <!-- D6: MLE & RSI Bench -->
+  <rect x="900" y="604" width="160" height="140" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <text x="912" y="623" class="pill-text" fill="#94A3B8">DOMAIN 6</text>
+  <text x="912" y="640" class="domain-title">MLE &amp; RSI Bench</text>
+  <text x="912" y="658" class="domain-body">MLE Bench (fan-out + EDA)</text>
+  <text x="912" y="673" class="domain-body">RSI Bench (3× hypotheses)</text>
+  <text x="912" y="688" class="domain-body">Long GPU training waits</text>
+  <text x="912" y="703" class="domain-body">3 profiles · 2 new themes</text>
+  <rect x="912" y="716" width="48" height="18" rx="9" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="936" y="728.5" text-anchor="middle" class="pill-text" fill="#A5B4FC">Replay</text>
+  <rect x="966" y="716" width="48" height="18" rx="9" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="990" y="728.5" text-anchor="middle" class="pill-text" fill="#6EE7B7">Synth</text>
+
+  <!-- D7: Cross-OS & Mobile -->
+  <rect x="1070" y="604" width="160" height="140" rx="8" fill="#1E293B" stroke="#475569" stroke-width="1.2"/>
+  <text x="1082" y="623" class="pill-text" fill="#94A3B8">DOMAIN 7</text>
+  <text x="1082" y="640" class="domain-title">Cross-OS &amp; Mobile</text>
+  <text x="1082" y="658" class="domain-body">Win / macOS / Linux Fleet</text>
+  <text x="1082" y="673" class="domain-body">AndroidWorld (portrait)</text>
+  <text x="1082" y="688" class="domain-body">iOS Simulator (bimodal)</text>
+  <text x="1082" y="703" class="domain-body">4 profiles · 4 new themes</text>
+  <rect x="1082" y="716" width="48" height="18" rx="9" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="1106" y="728.5" text-anchor="middle" class="pill-text" fill="#A5B4FC">Replay</text>
+  <rect x="1136" y="716" width="48" height="18" rx="9" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="1160" y="728.5" text-anchor="middle" class="pill-text" fill="#6EE7B7">Synth</text>
+
+  <!-- ===================================================================== -->
+  <!-- ROUTING CHANNELS: LAYER 2 -> LAYER 3 & LEFT AMBER BYPASS              -->
+  <!-- ===================================================================== -->
+  <path d="M 72 210 L 72 580 L 300 580" fill="none" stroke="#FBBF24" stroke-width="2.5" stroke-dasharray="6,4" stroke-linejoin="round"/>
+  <path d="M 130 580 L 130 601" fill="none" stroke="#FBBF24" stroke-width="2.5" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+  <path d="M 300 580 L 300 601" fill="none" stroke="#FBBF24" stroke-width="2.5" stroke-dasharray="4,3" marker-end="url(#arrow-amber)"/>
+
+  <rect x="36" y="370" width="72" height="36" rx="8" fill="#451A03" stroke="#92400E" stroke-width="1"/>
+  <text x="72" y="385" text-anchor="middle" class="pill-text" fill="#FCD34D">Direct OTel</text>
+  <text x="72" y="399" text-anchor="middle" class="pill-text" fill="#FCD34D">SWE / TAU2</text>
+
+  <path d="M 400 472 L 400 541" fill="none" stroke="#818CF8" stroke-width="2.8" marker-end="url(#arrow-indigo)"/>
+  <rect x="272" y="496" width="256" height="24" rx="12" fill="#1E1B4B" stroke="#3730A3" stroke-width="1"/>
+  <text x="400" y="512" text-anchor="middle" class="arrow-label" fill="#A5B4FC">Replay Profiles → All 7 Domains</text>
+
+  <path d="M 962 472 L 962 541" fill="none" stroke="#34D399" stroke-width="2.8" marker-end="url(#arrow-emerald)"/>
+  <rect x="820" y="496" width="284" height="24" rx="12" fill="#022C22" stroke="#065F46" stroke-width="1"/>
+  <text x="962" y="512" text-anchor="middle" class="arrow-label" fill="#6EE7B7">Synthetic &amp; Sweep Profiles → All 7 Domains</text>
+</svg>
