@@ -45,6 +45,7 @@ from typing import Iterator, List, Mapping, Optional, Any, Dict, Sequence, Tuple
 import aiohttp
 import asyncio
 import random
+import re
 from asyncio import sleep
 import json
 import math
@@ -53,6 +54,7 @@ import logging
 import requests
 import ssl
 import urllib.parse
+import uuid
 
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,11 @@ _READINESS_POLL_INTERVAL_SEC = 1.0
 _READINESS_PROBE_TIMEOUT_SEC = 5.0
 # Probed when a profile names no readiness route of its own.
 _READINESS_FALLBACK_ROUTE = "/v1/models"
+
+# SSE lines may also end in CRLF or a lone CR; they are normalized to LF before events are split.
+_SSE_LINE_ENDING = re.compile(r"\r\n?")
+# An event's payload is its `data` lines joined; comments and other fields may sit between them.
+_SSE_DATA_FIELD = re.compile(r"^data: ?(.*)", re.MULTILINE)
 
 
 class OpenAIMetrics(BaseMetrics):
@@ -420,6 +427,18 @@ def _update_headers_case_insensitive(target: dict[str, str], source: dict[str, s
         target[k] = v
 
 
+def _ensure_request_id(headers: dict[str, str], header_key: Optional[str]) -> Optional[str]:
+    """Return the ID sent under ``header_key``, generating one unless the headers set it; None if no key is set."""
+    if not header_key:
+        return None
+    for name, value in headers.items():
+        if name.lower() == header_key.lower():
+            return value
+    request_id = uuid.uuid4().hex
+    headers[header_key] = request_id
+    return request_id
+
+
 def _build_request_headers(
     api_config: APIConfig, api_key: Optional[str], *, default_content_type: Optional[str] = "application/json"
 ) -> dict[str, str]:
@@ -471,6 +490,48 @@ def _strip_embeddings_vectors(response_content: str) -> str:
     if not isinstance(body, dict):
         return response_content
     return json.dumps({key: body[key] for key in ("model", "usage") if key in body})
+
+
+def _iter_response_objects(body: str) -> Iterator[dict[str, object]]:
+    """Yield the body parsed as a JSON object, or each event of a streamed body that parses as one."""
+    # JSON nested too deeply to parse raises RecursionError, which is not a ValueError.
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        text = _SSE_LINE_ENDING.sub("\n", body)
+        start = 0
+        # Only a blank line ends an event, so an unterminated tail is skipped.
+        while (end := text.find("\n\n", start)) != -1:
+            event = text[start:end]
+            start = end + 2
+            try:
+                data = json.loads("\n".join(_SSE_DATA_FIELD.findall(event)))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(data, dict):
+                yield data
+        return
+    if isinstance(data, dict):
+        yield data
+
+
+def _as_request_id(candidate: object) -> Optional[str]:
+    """Return ``candidate`` as a string ID if it is a non-blank string or an integer, else None."""
+    # bool is a subclass of int, so True would otherwise be reported as "True".
+    if isinstance(candidate, bool) or not isinstance(candidate, (str, int)):
+        return None
+    return str(candidate).strip() or None
+
+
+def _read_server_request_id(headers: Mapping[str, str], body: str) -> Optional[str]:
+    """Return the ``id`` in the body, from the first streamed event that has one, else the ``x-request-id`` header."""
+    for data in _iter_response_objects(body):
+        # Anthropic's message_start nests the ID in message, SGLang's /generate in meta_info.
+        for source in (data, data.get("message"), data.get("meta_info")):
+            request_id = _as_request_id(source.get("id")) if isinstance(source, dict) else None
+            if request_id is not None:
+                return request_id
+    return _as_request_id(headers.get("x-request-id"))
 
 
 def is_retryable_transport_error(exc: BaseException) -> bool:
@@ -770,6 +831,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
             session_token = self._session_tokens.get(session_id)
             if session_token:
                 headers[session_token_header] = session_token
+
+        # Generated before the attempt loop, so every retry of this request carries the same ID.
+        request_id = _ensure_request_id(headers, self.client.api_config.request_id_header_key)
 
         request_data = json.dumps(payload)
         # Keep what the wire payload actually asked for (not the client defaults),
@@ -1073,6 +1137,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
         if data.graph_event_id:
             info.graph_event_id = data.graph_event_id
 
+        # Read before the embeddings body is stripped below, which drops its `id`.
+        server_request_id = _read_server_request_id(response.headers, response_content) if response is not None else None
+
         # Only a successful body is stripped. A failed one is kept whole because it
         # carries the server's error message, including a 200 recorded as a failure.
         if self.client.api_config.type == APIType.Embeddings and error is None:
@@ -1082,6 +1149,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
             stage_id=stage_id,
             session_id=data.session_id if isinstance(data.session_id, str) else None,
             request_session_id=data.request_session_id if isinstance(data.request_session_id, str) else None,
+            request_id=request_id,
+            server_request_id=server_request_id,
             request_data=request_data,
             response_data=response_content,
             info=info,

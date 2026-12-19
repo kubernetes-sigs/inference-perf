@@ -1222,6 +1222,10 @@ def build_per_request_lifecycle_entry(
         entry["session_id"] = metric.session_id
     if metric.request_session_id is not None:
         entry["request_session_id"] = metric.request_session_id
+    if metric.request_id is not None:
+        entry["request_id"] = metric.request_id
+    if metric.server_request_id is not None:
+        entry["server_request_id"] = metric.server_request_id
     # Per-request SLOs, whatever per_request_fields is and on failed and cancelled requests
     # too, so goodput can be rebuilt from this file. A set of requests has goodput metrics
     # when any of them carries an SLO, a failed or cancelled one included.

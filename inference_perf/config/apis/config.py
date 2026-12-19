@@ -207,6 +207,12 @@ class APIConfig(StrictBaseModel):
         default=None,
         description="Response header carrying a server-assigned session token, replayed as a request header on later requests of the same session to keep router session affinity.",
     )
+    # Request header carrying a client-generated request ID, which vLLM builds its own ID
+    # from. It is set before sending, so a request that timed out can still be found in logs.
+    request_id_header_key: Optional[str] = Field(
+        default="x-request-id",
+        description="Header used to send a client-generated ID with each request, reported as request_id in per-request entries. An empty string turns this off; a request ID set through api.headers is still sent but not reported.",
+    )
 
     @model_validator(mode="after")
     def validate_no_generation_options(self) -> "APIConfig":

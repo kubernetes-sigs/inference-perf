@@ -43,6 +43,7 @@ api:
   slo_request_latency_header: "x-slo-request-latency-ms" # Optional header name for request latency/deadline SLO, default is x-slo-request-latency-<slo_unit>
   clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
   return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
+  request_id_header_key: "x-request-id"  # Optional header for the client-generated request ID (see reports.md), default is x-request-id; "" sends no ID
 ```  
 
 Tool parameter schemas (from trace replay or agentic datagen) are sent to the server unchanged by default. Some servers reject valid JSON Schema that they do not support. For example, vLLM with the xgrammar backend and llm-d-inference-sim reject `default`, `title`, numeric/array constraints, `anyOf`/`oneOf`, object-valued `additionalProperties` and `type: object` without `properties`. Set `clean_tool_schemas: true` to rewrite each schema into a subset these servers accept. This applies to `chat` (`tools[].function.parameters`) and `anthropic_messages` (`tools[].input_schema`). The rewrite changes the prompt the server tokenizes, so enable it only when the server rejects the recorded schemas. This also means the token count emitted from the server is different from the client-side tokenization.
@@ -772,6 +773,9 @@ be grouped by load stage. These fields are included regardless of `per_request_f
 In `trace_session_replay` runs, each entry also carries a top-level
 `session_id` naming the session the request belongs to, regardless of
 `per_request_fields`. Other workloads do not set it.
+
+When available, `request_id` and `server_request_id` are included as top-level
+fields, regardless of `per_request_fields`. See [Report Files](reports.md#report-files).
 
 `computed_metrics` (off by default) adds a `computed_metrics` block to each
 successful entry with `request_latency`, `normalized_time_per_output_token`,
