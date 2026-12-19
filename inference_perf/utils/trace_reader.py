@@ -162,9 +162,11 @@ class MooncakeTraceReader(TraceReader):
     timestamp is the arrival time in milliseconds. hash_ids name the prompt's blocks of block_size tokens, numbered
     across the whole trace: two requests with equal leading ids share that prefix. A .jsonl.gz or .jsonl.zst is read
     as it is.
+
+    block_size None skips the check of hash_ids against input_length, for a reader that only takes the send times.
     """
 
-    def __init__(self, block_size: int = 512) -> None:
+    def __init__(self, block_size: Optional[int] = 512) -> None:
         self.block_size = block_size
 
     def load_rows(self, file_path: Path) -> List[MooncakeRow]:
@@ -186,11 +188,12 @@ class MooncakeTraceReader(TraceReader):
         missing = [key for key in _MOONCAKE_FIELDS if key not in entry]
         if missing:
             raise ValueError(f"missing {', '.join(missing)}")
-        for key in ("timestamp", "input_length", "output_length"):
+        # output_length is sent as max_tokens, and the client sends a max_tokens of 0 as unset (its default, 30)
+        for key, least in (("timestamp", 0), ("input_length", 0), ("output_length", 1)):
             value = entry[key]
             # bool is an int subclass, so `true` would otherwise read as 1
-            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise ValueError(f"{key} must be a non-negative integer, got {value!r}")
+            if not isinstance(value, int) or isinstance(value, bool) or value < least:
+                raise ValueError(f"{key} must be a {'positive' if least else 'non-negative'} integer, got {value!r}")
         hash_ids = entry["hash_ids"]
         if not isinstance(hash_ids, list):
             raise ValueError(f"hash_ids must be a list of integers, got {type(hash_ids).__name__}")
@@ -198,12 +201,13 @@ class MooncakeTraceReader(TraceReader):
             if not isinstance(hash_id, int) or isinstance(hash_id, bool):
                 raise ValueError(f"hash_ids must be a list of integers, got {hash_id!r} in it")
         input_length = entry["input_length"]
-        blocks = -(-input_length // self.block_size)
-        if len(hash_ids) > blocks:
-            raise ValueError(
-                f"{len(hash_ids)} hash_ids, but input_length {input_length} fills only {blocks} blocks of "
-                f"{self.block_size} tokens"
-            )
+        if self.block_size is not None:
+            blocks = -(-input_length // self.block_size)
+            if len(hash_ids) > blocks:
+                raise ValueError(
+                    f"{len(hash_ids)} hash_ids, but input_length {input_length} fills only {blocks} blocks of "
+                    f"{self.block_size} tokens"
+                )
         return MooncakeRow(entry["timestamp"], input_length, entry["output_length"], tuple(hash_ids))
 
     def load_traces(self, file_path: Path) -> List[Tuple[float, int, int]]:

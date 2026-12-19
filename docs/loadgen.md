@@ -258,9 +258,9 @@ Mooncake's FAST'25 traces hold one JSON object per line, in a `.jsonl` file or c
 {"timestamp": 27482, "input_length": 6955, "output_length": 52, "hash_ids": [46, 47, 48]}
 ```
 
-`timestamp` is the arrival time in milliseconds and the lengths are token counts. `hash_ids` are the ids of the prompt's blocks of `block_size` tokens (512 in Mooncake's traces), numbered across the whole trace: requests with equal leading ids share that prefix. A line with a missing field, a boolean or negative count, a hash id that is not an integer, or more hash ids than `ceil(input_length / block_size)` fails the load, naming the line.
+`timestamp` is the arrival time in milliseconds and the lengths are token counts. `hash_ids` are the ids of the prompt's blocks of `block_size` tokens (512 in Mooncake's traces), numbered across the whole trace: requests with equal leading ids share that prefix. A line with a missing field, a boolean or negative count, an `output_length` of 0 (it is sent as `max_tokens`, where 0 means the client's default of 30), a hash id that is not an integer, or more hash ids than `ceil(input_length / block_size)` fails the load, naming the line.
 
-Name the format on both sides, as for AzurePublicDataset:
+Name the format on both sides, as for AzurePublicDataset. `block_size` goes under `data.trace` only: `load.trace` takes just the send times.
 
 <!-- checked-example -->
 ```yaml
@@ -283,7 +283,7 @@ data:
 
 Under `trace_replay` the earliest timestamp is sent at t = 0 and every request at its offset from it. With `data.trace` alone, a `constant` or `poisson` stage sends each row once, in file order; a `constant` stage needs `rate * duration` of at least the number of rows.
 
-A Mooncake trace records no text, so the prompts are built from the Shakespeare text in `inference_perf/assets`:
+A Mooncake trace records no text, so the prompts are built from `data.corpus_file_path`, by default the Shakespeare text in `inference_perf/assets`:
 
 - Each hash id is a fixed run of `block_size` tokens, picked from `load.base_seed` and the id alone, so requests with equal leading hash ids send equal leading tokens, from any worker.
 - Blocks start and end on word boundaries, so the tokenizer does not merge tokens across them. The first block is shorter by the special tokens the tokenizer adds (a BOS), so block k is prompt tokens `[k * block_size, (k + 1) * block_size)`.

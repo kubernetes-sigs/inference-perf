@@ -133,7 +133,8 @@ class TraceConfig(StrictBaseModel):
     block_size: int = Field(
         default=512,
         gt=0,
-        description="Tokens per prefix block, one block per entry of a row's hash_ids. Only the Mooncake format reads it.",
+        description="Tokens per prefix block, one block per entry of a row's hash_ids. Only data.trace with the Mooncake"
+        " format reads it: load.trace takes only the send times.",
     )
 
 

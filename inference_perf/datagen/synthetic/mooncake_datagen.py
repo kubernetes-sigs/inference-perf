@@ -14,8 +14,8 @@
 """Prompts for a Mooncake trace (data.type random with data.trace.format Mooncake).
 
 A Mooncake row records no text, only lengths and hash_ids: the ids of the prompt's blocks of block_size
-tokens, numbered across the whole trace. The prompt is built from token runs of a corpus (the Shakespeare
-text the weka replay reads):
+tokens, numbered across the whole trace. The prompt is built from token runs of a corpus (data.corpus_file_path,
+by default the Shakespeare text the weka replay reads):
 
 - A hash_id is a fixed run of block_size tokens, picked from (load.base_seed, hash_id) alone, so requests
   with equal leading hash_ids send equal leading tokens, from any worker process.
@@ -126,7 +126,14 @@ class MooncakeTraceDataGenerator(DataGenerator, LazyLoadDataMixin):
             raise ValueError(f"Mooncake trace {self.trace.file} has no rows")
 
         hf_tokenizer = tokenizer.get_tokenizer()
-        path = corpus_path if corpus_path is not None else DEFAULT_CORPUS
+        if corpus_path is not None:
+            path = corpus_path
+        elif config.corpus_file_path:
+            path = Path(config.corpus_file_path)
+        else:
+            path = DEFAULT_CORPUS
+        if not path.is_file():
+            raise FileNotFoundError(f"Prompt corpus file not found: {path}")
         self.corpus = np.asarray(hf_tokenizer.encode(path.read_text(encoding="utf-8"), add_special_tokens=False), np.int64)
         if len(self.corpus) == 0:
             raise ValueError(f"Prompt corpus {path} tokenized to nothing")
@@ -191,7 +198,8 @@ class MooncakeTraceDataGenerator(DataGenerator, LazyLoadDataMixin):
             if current_len < target_len:
                 fill = self._fill_starts(line_index * _MAX_ATTEMPTS + len(seen))
                 return current + self._run(fill, target_len - current_len)
-            return current[: len(current) - (current_len - target_len)]
+            # More tokens over the target than there are in current (a BOS counts but is not in current): none left.
+            return current[: max(len(current) - (current_len - target_len), 0)]
 
         text, _ = converge_to_exact_length_text(self.tokenizer, row.input_length, tokens, adjust)
         return text

@@ -15,6 +15,7 @@
 
 import gzip
 import json
+import sys
 from pathlib import Path
 from typing import Dict, List, Sequence
 
@@ -25,10 +26,15 @@ from inference_perf.config import TraceConfig, TraceFormat
 from inference_perf.loadgen.load_timer import TraceReplayLoadTimer
 from inference_perf.utils.trace_reader import MooncakeRow, MooncakeTraceReader
 
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
 ROWS: List[Dict[str, object]] = [
     {"timestamp": 27482, "input_length": 6955, "output_length": 52, "hash_ids": list(range(46, 60))},
     {"timestamp": 30535, "input_length": 6472, "output_length": 26, "hash_ids": list(range(46, 52)) + [60, 61]},
-    {"timestamp": 32426, "input_length": 100, "output_length": 0, "hash_ids": []},
+    {"timestamp": 32426, "input_length": 100, "output_length": 1, "hash_ids": []},
 ]
 
 
@@ -46,14 +52,14 @@ def test_rows_are_read_in_file_order(tmp_path: Path) -> None:
     assert rows == [
         MooncakeRow(27482, 6955, 52, tuple(range(46, 60))),
         MooncakeRow(30535, 6472, 26, tuple(range(46, 52)) + (60, 61)),
-        MooncakeRow(32426, 100, 0, ()),
+        MooncakeRow(32426, 100, 1, ()),
     ]
 
 
 # Timestamps 27482, 30535 and 32426 ms. Expects offsets 0, 3.053 and 4.944 s next to each row's lengths.
 def test_load_traces_shifts_the_earliest_timestamp_to_zero(tmp_path: Path) -> None:
     traces = MooncakeTraceReader().load_traces(_write(tmp_path / "trace.jsonl", ROWS))
-    assert traces == [(0.0, 6955, 52), (3.053, 6472, 26), (4.944, 100, 0)]
+    assert traces == [(0.0, 6955, 52), (3.053, 6472, 26), (4.944, 100, 1)]
 
 
 # The earliest timestamp (1000 ms) is on the second line, not the first. Expects offsets 0.5, 0 and 2 s in file order.
@@ -83,7 +89,6 @@ def test_reads_a_gzip_trace(tmp_path: Path) -> None:
 
 # The same rows zstd-compressed as trace.jsonl.zst. Expects the same three rows.
 def test_reads_a_zstd_trace(tmp_path: Path) -> None:
-    zstd = pytest.importorskip("backports.zstd")
     trace = tmp_path / "trace.jsonl.zst"
     with zstd.open(trace, "wt", encoding="utf-8") as f:
         f.write("".join(json.dumps(row) + "\n" for row in ROWS))
@@ -93,7 +98,7 @@ def test_reads_a_zstd_trace(tmp_path: Path) -> None:
 # stream_token_entries over the three rows. Expects (input_length, output_length) per row.
 def test_stream_token_entries_yields_the_lengths(tmp_path: Path) -> None:
     entries = list(MooncakeTraceReader().stream_token_entries(_write(tmp_path / "trace.jsonl", ROWS)))
-    assert entries == [(6955, 52), (6472, 26), (100, 0)]
+    assert entries == [(6955, 52), (6472, 26), (100, 1)]
 
 
 GOOD: Dict[str, object] = {"timestamp": 0, "input_length": 1024, "output_length": 8, "hash_ids": [1, 2]}
@@ -109,12 +114,13 @@ GOOD: Dict[str, object] = {"timestamp": 0, "input_length": 1024, "output_length"
         ({k: v for k, v in GOOD.items() if k != "hash_ids"}, "missing hash_ids"),
         ({**GOOD, "timestamp": True}, "timestamp must be a non-negative integer, got True"),
         ({**GOOD, "input_length": False}, "input_length must be a non-negative integer, got False"),
-        ({**GOOD, "output_length": True}, "output_length must be a non-negative integer, got True"),
+        ({**GOOD, "output_length": True}, "output_length must be a positive integer, got True"),
         ({**GOOD, "timestamp": -1}, "timestamp must be a non-negative integer, got -1"),
         ({**GOOD, "input_length": -1}, "input_length must be a non-negative integer, got -1"),
-        ({**GOOD, "output_length": -1}, "output_length must be a non-negative integer, got -1"),
+        ({**GOOD, "output_length": -1}, "output_length must be a positive integer, got -1"),
+        ({**GOOD, "output_length": 0}, "output_length must be a positive integer, got 0"),
         ({**GOOD, "timestamp": 1.5}, "timestamp must be a non-negative integer, got 1.5"),
-        ({**GOOD, "output_length": "8"}, "output_length must be a non-negative integer, got '8'"),
+        ({**GOOD, "output_length": "8"}, "output_length must be a positive integer, got '8'"),
         ({**GOOD, "hash_ids": 1}, "hash_ids must be a list of integers, got int"),
         ({**GOOD, "hash_ids": [1, "2"]}, "hash_ids must be a list of integers, got '2' in it"),
         ({**GOOD, "hash_ids": [1, 2.0]}, "hash_ids must be a list of integers, got 2.0 in it"),
@@ -153,6 +159,16 @@ def test_the_block_size_sets_the_hash_id_limit(tmp_path: Path) -> None:
     assert MooncakeTraceReader(block_size=16).load_rows(_write(tmp_path / "t.jsonl", [row]))[0].hash_ids == (7, 8, 9)
     with pytest.raises(ValueError, match="fills only 1 blocks of 512 tokens"):
         MooncakeTraceReader().load_rows(_write(tmp_path / "t.jsonl", [row]))
+
+
+# block_size None, as the load side reads a trace for its send times: 3 hash_ids on input_length 40 load, where the
+# default 512 allows 1. Expects the other rules to hold: output_length 0 still fails.
+def test_no_block_size_skips_the_hash_id_limit(tmp_path: Path) -> None:
+    row = {**GOOD, "input_length": 40, "hash_ids": [7, 8, 9]}
+    reader = MooncakeTraceReader(block_size=None)
+    assert reader.load_rows(_write(tmp_path / "t.jsonl", [row]))[0].hash_ids == (7, 8, 9)
+    with pytest.raises(ValueError, match="output_length must be a positive integer, got 0"):
+        reader.load_rows(_write(tmp_path / "t.jsonl", [{**row, "output_length": 0}]))
 
 
 # TraceConfig with format Mooncake and no block_size. Expects the default 512; 0 and -1 are rejected.

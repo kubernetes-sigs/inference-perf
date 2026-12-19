@@ -17,7 +17,7 @@ import json
 import logging
 import pickle
 from pathlib import Path
-from typing import List, Optional, Sequence, TypedDict
+from typing import Callable, List, Optional, Sequence, Tuple, TypedDict
 
 import numpy as np
 import pytest
@@ -34,6 +34,7 @@ from inference_perf.config import (
     TraceConfig,
     TraceFormat,
 )
+import inference_perf.datagen.synthetic.mooncake_datagen as mooncake_datagen
 from inference_perf.datagen.synthetic.mooncake_datagen import DEFAULT_CORPUS, MooncakeTraceDataGenerator, _Starts
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
@@ -297,6 +298,47 @@ def test_prompts_come_from_the_given_corpus(tmp_path: Path) -> None:
     empty.write_text("")
     with pytest.raises(ValueError, match="empty.txt tokenized to nothing"):
         _generator(_trace(tmp_path / "t.jsonl"), tokenizer, empty)
+
+
+# Corpus 3000..3999 set as data.corpus_file_path, with no corpus_path, as the synthetic, weka and tracelab generators
+# read it. Expects every prompt word to come from it, and a path to no file to fail naming the path.
+def test_prompts_come_from_data_corpus_file_path(tmp_path: Path) -> None:
+    corpus = tmp_path / "mine.txt"
+    corpus.write_text(" ".join(str(n) for n in range(3000, 4000)))
+    tokenizer = _NumberTokenizer(tmp_path)
+    trace = TraceConfig(file=str(_trace(tmp_path / "t.jsonl")), format=TraceFormat.MOONCAKE, block_size=BLOCK)
+
+    def build(path: Path) -> MooncakeTraceDataGenerator:
+        data = DataConfig(type=DataGenType.Random, trace=trace, corpus_file_path=str(path))
+        return MooncakeTraceDataGenerator(APIConfig(type=APIType.Completion), data, tokenizer, seed=42)
+
+    generator = build(corpus)
+    words = {w for i in range(len(TRACE)) for w in _prompt(generator, i).split()}
+    assert words <= {str(n) for n in range(3000, 4000)}
+    with pytest.raises(FileNotFoundError, match="missing.txt"):
+        build(tmp_path / "missing.txt")
+
+
+# The end step asked for 5 tokens fewer than a 3-token prompt measures (a BOS or a merge counts toward the measured
+# length but is not in the token list). Expects no tokens left, as generate_random_exact_length_text returns, not the
+# first token, which a negative slice end would keep.
+def test_trimming_more_than_the_prompt_holds_leaves_nothing(
+    tmp_path: Path, numbers: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trimmed: List[Optional[List[int]]] = []
+
+    def converge(
+        tokenizer: CustomTokenizer,
+        target_len: int,
+        tokens: List[int],
+        adjust: Callable[[List[int], int, int], Optional[List[int]]],
+    ) -> Tuple[str, List[int]]:
+        trimmed.append(adjust([1, 2, 3], target_len + 5, target_len))
+        return "", []
+
+    monkeypatch.setattr(mooncake_datagen, "converge_to_exact_length_text", converge)
+    _prompt(_generator(_trace(tmp_path / "t.jsonl"), _NumberTokenizer(tmp_path), numbers), 0)
+    assert trimmed == [[]]
 
 
 # No base seed. Expects the prompts of base seed 0.

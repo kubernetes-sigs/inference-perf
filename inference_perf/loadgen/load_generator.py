@@ -945,7 +945,8 @@ class LoadGenerator:
             if self.trace.format == TraceFormat.AZURE_PUBLIC_DATASET:
                 self.trace_reader = AzurePublicDatasetReader()
             elif self.trace.format == TraceFormat.MOONCAKE:
-                self.trace_reader = MooncakeTraceReader(block_size=self.trace.block_size)
+                # The load side takes only the send times, so data.trace.block_size alone sizes the hash_ids blocks.
+                self.trace_reader = MooncakeTraceReader(block_size=None)
             else:
                 raise ValueError(f"Unsupported trace format: {self.trace.format}")
         self.lora_adapters: Optional[List[str]] = None

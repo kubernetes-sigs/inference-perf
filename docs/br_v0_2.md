@@ -133,7 +133,7 @@ the stage itself:
 | Field | From |
 |---|---|
 | `tool`, `tool_version` | `inference-perf` and its installed version (`unknown` when it is not installed) |
-| `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus, `unknown` for `mock` |
+| `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus (including `random` with a `Mooncake` trace, whose prompts are corpus text), `unknown` for `mock` |
 | `stage` | the stage index |
 | `input_seq_len` | `data.input_distribution` for `synthetic`, and for `random` without a trace; otherwise the mean input length of the stage's successful requests, as `other`. A `synthetic` request with several inputs (an `embeddings` batch, a `rerank` query and its documents) also reports that mean, since its length is a sum of draws |
 | `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `sglang_generate`) and a server type other than `ollama` |

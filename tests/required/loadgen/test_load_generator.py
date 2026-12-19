@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import tempfile
 import unittest
 from itertools import count, repeat
+from pathlib import Path
 from unittest.mock import MagicMock, AsyncMock, patch
 import multiprocessing as mp
 import asyncio
@@ -228,18 +230,24 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
         timer = self.load_generator.get_timer(10, 5)
         self.assertIsInstance(timer, TraceReplayLoadTimer)
 
-    # load.type trace_replay with a Mooncake trace and block_size 16. Expects the Mooncake reader, with that block size.
-    def test_trace_replay_reads_a_mooncake_trace(self) -> None:
-        config = LoadConfig(
-            type=LoadType.TRACE_REPLAY,
-            stages=[StandardLoadStage(rate=1, duration=1)],
-            trace=TraceConfig(file="trace.jsonl", format=TraceFormat.MOONCAKE, block_size=16),
-        )
-        with patch("inference_perf.loadgen.load_generator.get_circuit_breaker"):
-            load_generator = LoadGenerator(self.mock_datagen, config)
-        reader = load_generator.trace_reader
-        assert isinstance(reader, MooncakeTraceReader)
-        self.assertEqual(reader.block_size, 16)
+    # load.type trace_replay with a Mooncake trace whose row names 3 blocks of 16 tokens (input_length 40), and
+    # load.trace.block_size left at 512, as when only data.trace sets block_size: 16. Expects the Mooncake reader to
+    # check no hash_ids against a block size, since the load side takes only the send times, and the row to load.
+    def test_trace_replay_reads_only_the_send_times_of_a_mooncake_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            trace.write_text('{"timestamp": 0, "input_length": 40, "output_length": 8, "hash_ids": [7, 8, 9]}\n')
+            config = LoadConfig(
+                type=LoadType.TRACE_REPLAY,
+                stages=[StandardLoadStage(rate=1, duration=1)],
+                trace=TraceConfig(file=str(trace), format=TraceFormat.MOONCAKE),
+            )
+            with patch("inference_perf.loadgen.load_generator.get_circuit_breaker"):
+                load_generator = LoadGenerator(self.mock_datagen, config)
+            reader = load_generator.trace_reader
+            assert isinstance(reader, MooncakeTraceReader)
+            self.assertIsNone(reader.block_size)
+            self.assertEqual(reader.load_traces(trace), [(0.0, 40, 8)])
 
     @patch("inference_perf.loadgen.load_generator.sleep", new_callable=AsyncMock)
     @patch("inference_perf.loadgen.load_generator.time")

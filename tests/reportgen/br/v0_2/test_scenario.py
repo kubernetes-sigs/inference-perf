@@ -182,6 +182,15 @@ def test_the_source_follows_the_data_type(data_type: str, source: str) -> None:
     assert _standardized({"data": {"type": data_type}})["source"] == source
 
 
+# Random data replaying a trace: an AzurePublicDataset trace gives lengths only, so the prompts are vocabulary draws,
+# while a Mooncake trace's prompts are built from corpus text.
+@pytest.mark.parametrize(("trace_format", "source"), [("AzurePublicDataset", "random"), ("Mooncake", "sampled")])
+def test_random_data_with_a_mooncake_trace_is_sampled(trace_format: str, source: str) -> None:
+    data = {"type": "random", "trace": {"file": "trace.jsonl", "format": trace_format}}
+
+    assert _standardized({"data": data})["source"] == source
+
+
 # ShareGPT, and random data replaying a trace, configure no input length: the block reports
 # the mean of the 100 and 300 tokens sent, as "other", and no output length.
 @pytest.mark.parametrize("data", [{"type": "shareGPT"}, {**_RANDOM, "trace": {"file": "trace.csv"}}])
