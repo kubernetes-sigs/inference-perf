@@ -38,7 +38,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.return_token_ids` | boolean | Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. Streaming chat and completion only. A server that does not know the field may reject the request. |
 | `--api.session_token_header_key` | str | Response header carrying a server-assigned session token, replayed as a request header on later requests of the same session to keep router session affinity. |
 | `--data.type` | Enum (mock, shareGPT, synthetic, random, shared_prefix, cnn_dailymail, infinity_instruct, billsum_conversations, otel_trace_replay, weka_trace_replay, tracelab_trace_replay, conversation_replay, visionarena, synthetic_agentic) | Dataset or generator used to produce prompts. |
-| `--data.path` | str | Path to the downloaded ShareGPT dataset. Only used by the 'shareGPT' type. |
+| `--data.path` | str | Path to a local dataset: a .json file or a directory of .json files. Only used by the 'shareGPT', 'cnn_dailymail', 'billsum_conversations' and 'infinity_instruct' types. Required for 'billsum_conversations' and 'infinity_instruct'. |
 | `--data.load_timeout` | float | Deadline in seconds for Hub dataset initialization, including startup row reads. Does not bound later streaming iteration. Null disables the deadline. |
 | `--data.corpus_file_path` | str | Path to a text file to use as the prompt tokenization corpus instead of the default hardcoded sonnet |
 | `--data.input_distribution` | string | Input (prompt) length distribution in tokens: a distribution, or (for the 'synthetic' and 'random' types) an expression string like 'floor(Uniform(256, 768))'. At least 1. Dataset types use the distribution's min/max as filter bounds. |
@@ -509,7 +509,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--load.sweep.stage_duration` | int | Duration of each generated stage in seconds. |
 | `--load.sweep.saturation_percentile` | float | Percentile of observed request rates taken as the saturation point. |
 | `--load.num_workers` | int | Number of worker processes sending requests. Defaults to the cgroup-aware CPU count. |
-| `--load.worker_max_concurrency` | int | Maximum concurrent in-flight requests per worker. |
+| `--load.worker_max_concurrency` | int | Maximum concurrent in-flight requests per worker. Set to 0 for unlimited concurrency (open-loop dispatch) on constant, poisson, and trace_replay loads; ignored for concurrent loads (which size concurrency per stage), and not valid for trace_session_replay or batch loads. |
 | `--load.worker_max_tcp_connections` | int | Maximum TCP connections per worker. |
 | `--load.trace.file` | str | Path to the trace file to replay. |
 | `--load.trace.format` | Enum (AzurePublicDataset) | Format of the trace file. |
@@ -544,6 +544,9 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.request_lifecycle.max_error_messages` | int | Cap on the number of distinct example error messages retained per error label in the failure report, and per substitution entry. |
 | `--report.prometheus.summary` | boolean | Generate a summary report across the whole run. |
 | `--report.prometheus.per_stage` | boolean | Generate a report for each load stage. |
+| `--report.prometheus.raw_time_series` | boolean | Export timestamped Prometheus series for the run. |
+| `--report.prometheus.raw_time_series_interval` | float | Range-query step in seconds; defaults to the scrape interval. |
+| `--report.prometheus.runtime_metric_filters` | JSON | PromQL label matchers identifying the runner's scrape target. Omit to export only model-server series. |
 | `--report.session_lifecycle.summary` | boolean | Generate a summary report across the whole run. |
 | `--report.session_lifecycle.per_stage` | boolean | Generate a report for each load stage. |
 | `--report.session_lifecycle.per_session` | boolean | Generate a report with per-session details. |

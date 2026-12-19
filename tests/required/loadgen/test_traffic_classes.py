@@ -110,9 +110,6 @@ class _FakeSessionGenerator(SessionGenerator):
     def get_session_count(self) -> int:
         return len(self._session_ids)
 
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        return [session_index * 100 + i for i in range(self._events_per_session)]
-
     def get_session_info(self, session_index: int) -> Dict[str, object]:
         return {"session_id": self._session_ids[session_index]}
 
