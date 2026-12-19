@@ -40,9 +40,10 @@ TOKENS = [
 TEXT = " café au"
 
 
-# /generate_stream's SSE body for `tokens`, one `data:` event per token as TGI's router writes them (no space
-# after the colon, no [DONE]). The last event carries generated_text and, unless `details` is None, details.
-def _tgi_stream(tokens: List[Dict[str, object]], details: Optional[Dict[str, object]]) -> List[bytes]:
+# /generate_stream's SSE body for `tokens`, one event per token and no [DONE]. TGI 3.3.7 (axum 0.7) writes
+# `data: ` with a space; releases on axum 0.6 wrote `data:`. The last event carries generated_text and, unless
+# `details` is None, details.
+def _tgi_stream(tokens: List[Dict[str, object]], details: object, prefix: bytes = b"data: ") -> List[bytes]:
     events = []
     for i, token in enumerate(tokens):
         last = i == len(tokens) - 1
@@ -52,7 +53,7 @@ def _tgi_stream(tokens: List[Dict[str, object]], details: Optional[Dict[str, obj
             "generated_text": TEXT if last else None,
             "details": details if last else None,
         }
-        events.append(b"data:" + json.dumps(event).encode() + b"\n\n")
+        events.append(prefix + json.dumps(event).encode() + b"\n\n")
     return events
 
 
@@ -127,24 +128,26 @@ def test_requested_max_tokens_without_an_int(payload: Mapping[str, object]) -> N
     assert TGIGenerateAPIData(prompt="hi").requested_max_tokens(payload) is None
 
 
-# Five token events, one an empty-text byte token and the last the special EOS -> 5 output tokens and 5 token
-# times, text " café au" without the EOS, and the counts and stop reason from the last event's details.
-async def test_stream_counts_one_token_per_event() -> None:
+# Five token events, one an empty-text byte token and the last the special EOS, framed `data: ` (TGI 3.3.7) or
+# `data:` (older releases) -> 5 token times, text " café au" without the EOS, its 2 words as the output length
+# (counted as for completion), and the counts and stop reason from the last event's details.
+@pytest.mark.parametrize("prefix", [b"data: ", b"data:"])
+async def test_stream_counts_one_token_per_event(prefix: bytes) -> None:
     data = TGIGenerateAPIData(prompt="p")
 
-    info = await data.process_response(_streamed(_tgi_stream(TOKENS, DETAILS)), STREAMING, _tokenizer())
+    info = await data.process_response(_streamed(_tgi_stream(TOKENS, DETAILS, prefix)), STREAMING, _tokenizer())
 
     metrics = info.response_metrics
     assert isinstance(metrics, StreamedResponseMetrics)
     assert data.model_response == TEXT
-    assert metrics.output_tokens == 5
+    assert metrics.output_tokens == 2
     assert len(metrics.chunk_times) == 5
     assert metrics.output_token_times == metrics.chunk_times
     assert metrics.token_ids_returned is True
     assert metrics.server_usage == {"prompt_tokens": 7, "completion_tokens": 5}
     assert metrics.finish_reason == "eos_token"
     assert info.input_tokens == 7
-    assert info.extra_info["raw_response"].startswith("data:{")
+    assert info.extra_info["raw_response"].startswith(prefix.decode() + "{")
 
 
 # The same stream through the report: the 5 token times are kept and match details.generated_tokens, so no
@@ -169,7 +172,7 @@ async def test_stream_feeds_the_reports_token_timeline() -> None:
 
 
 # A stream whose last event has no details (an older TGI, or a proxy that drops them) -> no usage and no stop
-# reason; the prompt "x y z" counted client-side as 3, still 5 tokens from the events.
+# reason; the prompt "x y z" counted client-side as 3, still 5 token times and the 2 words of text.
 async def test_stream_without_details_counts_the_prompt_client_side() -> None:
     info = await TGIGenerateAPIData(prompt="x y z").process_response(
         _streamed(_tgi_stream(TOKENS, None)), STREAMING, _tokenizer()
@@ -178,8 +181,46 @@ async def test_stream_without_details_counts_the_prompt_client_side() -> None:
     assert isinstance(info.response_metrics, StreamedResponseMetrics)
     assert info.response_metrics.server_usage is None
     assert info.response_metrics.finish_reason is None
-    assert info.response_metrics.output_tokens == 5
+    assert len(info.response_metrics.output_token_times) == 5
+    assert info.response_metrics.output_tokens == 2
     assert info.input_tokens == 3
+
+
+# A token without `text` (TGI always sends one; a proxy might not) -> still one token time, and no text.
+async def test_stream_token_without_text_counts_and_adds_no_text() -> None:
+    no_text: Dict[str, object] = {"id": 1185, "logprob": -2.0, "special": False}
+    data = TGIGenerateAPIData(prompt="p")
+
+    info = await data.process_response(
+        _streamed(_tgi_stream([TOKENS[0], no_text, TOKENS[4]], DETAILS)), STREAMING, _tokenizer()
+    )
+
+    assert isinstance(info.response_metrics, StreamedResponseMetrics)
+    assert len(info.response_metrics.output_token_times) == 3
+    assert data.model_response == " caf"
+
+
+# A successful stream with an extra event that carries no token ({"index": 0}) -> not a token time.
+async def test_stream_event_without_a_token_is_not_counted() -> None:
+    chunks = _tgi_stream(TOKENS, DETAILS)
+    info = await TGIGenerateAPIData(prompt="p").process_response(
+        _streamed(chunks[:2] + [b'data: {"index": 0}\n\n'] + chunks[2:]), STREAMING, _tokenizer()
+    )
+
+    assert isinstance(info.response_metrics, StreamedResponseMetrics)
+    assert len(info.response_metrics.output_token_times) == 5
+
+
+# A last event whose details is not an object ("x") -> no usage and no stop reason, and not a failure.
+async def test_stream_details_that_are_not_an_object_give_no_usage() -> None:
+    info = await TGIGenerateAPIData(prompt="x y z").process_response(
+        _streamed(_tgi_stream(TOKENS, "x")), STREAMING, _tokenizer()
+    )
+
+    assert isinstance(info.response_metrics, StreamedResponseMetrics)
+    assert info.response_metrics.server_usage is None
+    assert info.response_metrics.finish_reason is None
+    assert len(info.response_metrics.output_token_times) == 5
 
 
 # A stream with no token event (only a keep-alive comment) -> EmptyResponseError, not a zero-token success.
@@ -191,7 +232,7 @@ async def test_empty_stream_is_an_error() -> None:
 # Two tokens, then the error event TGI streams when generation fails mid-request -> InBandError.
 async def test_stream_error_event_is_an_error() -> None:
     error = (
-        b'data:{"error":"Request failed during generation: Server error: CUDA out of memory","error_type":"generation"}\n\n'
+        b'data: {"error":"Request failed during generation: Server error: CUDA out of memory","error_type":"generation"}\n\n'
     )
     with pytest.raises(InBandError, match="CUDA out of memory"):
         await TGIGenerateAPIData(prompt="p").process_response(
@@ -199,11 +240,11 @@ async def test_stream_error_event_is_an_error() -> None:
         )
 
 
-# /generate's body for " Paris." (2 tokens, stopped at max_new_tokens) and its x-prompt-tokens header of 7
-# -> those counts as usage, 2 output tokens from details.tokens, finish reason "length".
+# /generate's body for " Paris now" (2 tokens, stopped at max_new_tokens) and its x-prompt-tokens header of 7
+# -> those counts as usage, the 2 words of text as the output length, finish reason "length".
 async def test_unary_response() -> None:
     body = {
-        "generated_text": " Paris.",
+        "generated_text": " Paris now",
         "details": {
             "finish_reason": "length",
             "generated_tokens": 2,
@@ -211,7 +252,7 @@ async def test_unary_response() -> None:
             "prefill": [],
             "tokens": [
                 {"id": 6233, "text": " Paris", "logprob": -0.12, "special": False},
-                {"id": 29889, "text": ".", "logprob": -0.4, "special": False},
+                {"id": 1286, "text": " now", "logprob": -0.4, "special": False},
             ],
         },
     }
@@ -220,14 +261,15 @@ async def test_unary_response() -> None:
     info = await data.process_response(_unary(body, {"x-prompt-tokens": "7"}), UNARY, _tokenizer())
 
     assert isinstance(info.response_metrics, UnaryResponseMetrics)
-    assert data.model_response == " Paris."
+    assert data.model_response == " Paris now"
     assert info.response_metrics.output_tokens == 2
     assert info.response_metrics.server_usage == {"prompt_tokens": 7, "completion_tokens": 2}
     assert info.response_metrics.finish_reason == "length"
     assert info.input_tokens == 7
 
 
-# A unary body that is only the EOS: empty text, 1 generated token, 4 prompt tokens -> a 1-token success.
+# A unary body that is only the EOS: empty text, 1 generated token, 4 prompt tokens -> a success with no visible
+# output and the server's 1 completion token.
 async def test_unary_response_of_only_the_eos() -> None:
     eos = {"id": 2, "text": "</s>", "logprob": -0.05, "special": True}
     body = {
@@ -238,8 +280,22 @@ async def test_unary_response_of_only_the_eos() -> None:
     info = await TGIGenerateAPIData(prompt="p").process_response(_unary(body, {"x-prompt-tokens": "4"}), UNARY, _tokenizer())
 
     assert isinstance(info.response_metrics, UnaryResponseMetrics)
-    assert info.response_metrics.output_tokens == 1
+    assert info.response_metrics.output_tokens == 0
+    assert info.response_metrics.server_usage == {"prompt_tokens": 4, "completion_tokens": 1}
     assert info.response_metrics.finish_reason == "eos_token"
+
+
+# A unary body with "generated_text": null, details and the header -> a success with empty text, from the counts.
+async def test_unary_response_with_null_text_and_counts() -> None:
+    body = {"generated_text": None, "details": {"finish_reason": "length", "generated_tokens": 3}}
+    data = TGIGenerateAPIData(prompt="p")
+
+    info = await data.process_response(_unary(body, {"x-prompt-tokens": "4"}), UNARY, _tokenizer())
+
+    assert data.model_response == ""
+    assert isinstance(info.response_metrics, UnaryResponseMetrics)
+    assert info.response_metrics.output_tokens == 0
+    assert info.response_metrics.server_usage == {"prompt_tokens": 4, "completion_tokens": 3}
 
 
 # A unary body "a b" with no details and no x-prompt-tokens header -> prompt "x y z" counted client-side as 3

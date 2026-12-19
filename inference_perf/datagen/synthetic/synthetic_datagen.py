@@ -85,6 +85,11 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.output_lengths = (
             pregenerate_lengths(output_spec, total_count, self.rng) if output_spec is not None else np.array([], dtype=np.int_)
         )
+        if api_config.type == APIType.TGIGenerate and (min_input := int(self.input_lengths.min())) < 1:
+            raise ValueError(
+                f"Minimum input length ({min_input}) must be at least 1 with api.type: tgi_generate: "
+                "TGI rejects an empty inputs string."
+            )
         if self.config and self.config.corpus_file_path:
             corpus_path = Path(self.config.corpus_file_path)
         else:

@@ -51,7 +51,7 @@ See [docs/design.md](./docs/design.md) for a detailed walkthrough of each compon
 
 ### 🔌 Engine & Protocol Agnostic
 - Verified support for **vLLM**, **SGLang**, **TGI**, and **Ollama** (plus Mock), with Prometheus / Google Managed Prometheus server-side metrics for vLLM, SGLang, and TGI.
-- Supports OpenAI Completion, Chat, Embeddings, Rerank, Audio Transcription/Translation, and Batch APIs, Anthropic Messages, vLLM native `/inference/v1/generate` (token IDs), SGLang native `/generate`, Ollama native `/api/generate` & `/api/chat`, structured outputs, async HTTP 202 polling, and any OpenAI-compatible serving stack (e.g., llm-d, Dynamo, Gateway API Inference Extension).
+- Supports OpenAI Completion, Chat, Embeddings, Rerank, Audio Transcription/Translation, and Batch APIs, Anthropic Messages, vLLM native `/inference/v1/generate` (token IDs), SGLang native `/generate`, Ollama native `/api/generate` & `/api/chat`, TGI native `/generate` & `/generate_stream` (experimental), structured outputs, async HTTP 202 polling, and any OpenAI-compatible serving stack (e.g., llm-d, Dynamo, Gateway API Inference Extension).
 
 ---
 

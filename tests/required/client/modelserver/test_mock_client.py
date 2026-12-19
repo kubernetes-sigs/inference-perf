@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from inference_perf.apis import VLLMGenerateAPIData
+from inference_perf.apis import TGIGenerateAPIData, VLLMGenerateAPIData
 from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.client.modelserver.mock_client import MockModelServerClient
@@ -236,3 +236,16 @@ async def test_vllm_generate_request_runs_on_the_mock_client() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error is None
     assert "'token_ids': [5, 6, 7]" in metric.request_data
+
+
+# A tgi_generate request on the mock client -> recorded without an error, with the body it built.
+@pytest.mark.asyncio
+async def test_tgi_generate_request_runs_on_the_mock_client() -> None:
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.TGIGenerate), mock_latency=0)
+
+    await client.process_request(TGIGenerateAPIData(prompt="hi", max_tokens=4), stage_id=0, scheduled_time=0.0)
+
+    metric = collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert "'inputs': 'hi'" in metric.request_data

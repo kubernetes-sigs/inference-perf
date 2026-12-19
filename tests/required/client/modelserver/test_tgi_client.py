@@ -190,7 +190,7 @@ GENERATE_TOKENS = [
 GENERATE_DETAILS = {"finish_reason": "eos_token", "generated_tokens": 8, "seed": None}
 
 
-# /generate_stream's body for GENERATE_TOKENS: one `data:` event per token, details on the last, no [DONE].
+# /generate_stream's body for GENERATE_TOKENS: one `data: ` event per token, details on the last, no [DONE].
 def generate_stream() -> bytes:
     events = []
     for i, token in enumerate(GENERATE_TOKENS):
@@ -201,7 +201,7 @@ def generate_stream() -> bytes:
             "generated_text": COMPLETION_TEXT if last else None,
             "details": {**GENERATE_DETAILS, "input_length": 7} if last else None,
         }
-        events.append("data:" + json.dumps(event) + "\n\n")
+        events.append("data: " + json.dumps(event) + "\n\n")
     return "".join(events).encode()
 
 
@@ -209,7 +209,8 @@ class TestTGIClient(BackendClientSuite):
     backend = BACKEND
 
     # Prompt "The capital of France is", unary -> POST /generate with inputs + parameters and no model field;
-    # 7 prompt tokens from the x-prompt-tokens header (not the stub tokenizer's 5), 8 output tokens from details.
+    # 7 prompt tokens from the x-prompt-tokens header (not the stub tokenizer's 5), the text's 5 words as the
+    # output length, and details' 8 generated tokens as the server's count.
     @pytest.mark.asyncio
     async def test_generate_request(self) -> None:
         client = make_client(self.backend, APIConfig(type=APIType.TGIGenerate, streaming=False))
@@ -230,11 +231,12 @@ class TestTGIClient(BackendClientSuite):
         metric = recorded_metric(client)
         assert metric.error is None
         assert metric.info.request_metrics.text.input_tokens == 7
-        assert metric.info.response_metrics.output_tokens == 8
+        assert metric.info.response_metrics.output_tokens == 5
+        assert metric.info.response_metrics.server_usage == {"prompt_tokens": 7, "completion_tokens": 8}
         assert metric.info.response_metrics.finish_reason == "eos_token"
 
-    # The same generation streamed -> POST /generate_stream; 8 token events, the EOS included, give 8 output
-    # tokens and 8 token times; 7 prompt and 8 completion tokens from the last event's details.
+    # The same generation streamed -> POST /generate_stream; 8 token events, the EOS included, give 8 token
+    # times, the text's 5 words the output length; 7 prompt and 8 completion tokens from the last event's details.
     @pytest.mark.asyncio
     async def test_generate_streaming_request(self) -> None:
         client = make_client(self.backend, APIConfig(type=APIType.TGIGenerate, streaming=True))
@@ -249,6 +251,16 @@ class TestTGIClient(BackendClientSuite):
         assert metric.error is None
         assert isinstance(metric.info.response_metrics, StreamedResponseMetrics)
         assert metric.info.request_metrics.text.input_tokens == 7
-        assert metric.info.response_metrics.output_tokens == 8
+        assert metric.info.response_metrics.output_tokens == 5
         assert len(metric.info.response_metrics.output_token_times) == 8
         assert metric.info.response_metrics.server_usage == {"prompt_tokens": 7, "completion_tokens": 8}
+
+
+# server.ignore_eos is true by default. With api.type tgi_generate -> one startup warning that TGI cannot
+# generate past the EOS; with completion (TGI's OpenAI route takes ignore_eos) -> none.
+@pytest.mark.parametrize("api_type, warned", [(APIType.TGIGenerate, True), (APIType.Completion, False)])
+def test_ignore_eos_warning_for_tgi_generate(api_type: APIType, warned: bool, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger="inference_perf.client.modelserver.tgi_client"):
+        make_client(BACKEND, APIConfig(type=api_type))
+
+    assert any("has no option to generate past" in r.getMessage() for r in caplog.records) is warned

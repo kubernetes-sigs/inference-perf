@@ -155,7 +155,7 @@ class APIConfig(StrictBaseModel):
             "API endpoint to benchmark: text completion, chat completion, Anthropic messages, "
             "embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, "
-            "or TGI's native /generate and /generate_stream."
+            "or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream)."
         ),
     )
     streaming: bool = Field(

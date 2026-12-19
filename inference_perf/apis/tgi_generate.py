@@ -19,8 +19,9 @@ stop reason nor its token counts.
 
 /generate_stream sends one SSE event per generated token, special tokens such
 as the closing EOS included, and the last event adds ``details``. Each event is
-one token time, and their number is the output token count, so the report has
-no text to re-tokenize.
+one token time: the report keeps that timeline and checks its length against
+``details.generated_tokens``. The output length is the visible text counted
+without special tokens, as for ``completion``.
 """
 
 from dataclasses import dataclass, field
@@ -147,7 +148,8 @@ class TGIGenerateAPIData(InferenceAPIData):
                 response_metrics=StreamedResponseMetrics(
                     response_chunks=parsed.response_chunks,
                     chunk_times=parsed.chunk_times,
-                    output_tokens=len(parsed.chunk_times),
+                    # The visible text, counted as for completion; the EOS is in the timeline only.
+                    output_tokens=tokenizer.count_tokens(self.model_response, add_special_tokens=False),
                     # One arrival time per token event, so the report keeps them and checks their
                     # number against details.generated_tokens exactly.
                     output_token_times=parsed.chunk_times,
@@ -174,12 +176,8 @@ class TGIGenerateAPIData(InferenceAPIData):
             output_text = ""
         if not output_text and usage is None:
             raise EmptyResponseError()
-        # details.tokens has one entry per generated token, the EOS included, as the stream has one event each.
-        tokens = details.get("tokens") if details is not None else None
-        if isinstance(tokens, list):
-            output_len = len(tokens)
-        else:
-            output_len = tokenizer.count_tokens(output_text, add_special_tokens=False)
+        # The visible text, counted as for completion. details.generated_tokens, the EOS included, is the server's count.
+        output_len = tokenizer.count_tokens(output_text, add_special_tokens=False)
         self.model_response = output_text
         return InferenceInfo(
             request_metrics=RequestMetrics(text=Text(input_tokens=self._resolve_prompt_tokens(usage, tokenizer))),
