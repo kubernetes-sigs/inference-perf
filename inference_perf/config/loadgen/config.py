@@ -736,10 +736,7 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None
 
 
 def _check_worker_max_concurrency(load_type: LoadType, worker_max_concurrency: int) -> None:
-    """Reject worker_max_concurrency=0 for load types that cannot run open-loop.
-
-    Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
-    """
+    """Reject worker_max_concurrency=0 for load types that cannot run open-loop."""
     if worker_max_concurrency == 0 and load_type in (
         LoadType.TRACE_SESSION_REPLAY,
         LoadType.BATCH,
