@@ -17,7 +17,7 @@ from inference_perf.apis import (
     AudioTranscriptionAPIData,
     AudioTranslationAPIData,
     EmbeddingsAPIData,
-    GenerativeScoringAPIData,
+    VLLMGenerativeScoringAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
     RerankAPIData,
@@ -29,7 +29,7 @@ from inference_perf.config import (
     DataConfig,
     DataGenType,
     EmbeddingsConfig,
-    GenerativeScoringConfig,
+    VLLMGenerativeScoringConfig,
     RerankConfig,
 )
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
@@ -89,24 +89,24 @@ def test_mock_datagen_sglang_generate() -> None:
     assert data.prompt == "1 2 3 1"
 
 
-# api.type generative_scoring with 2 items and label token ids [7] -> the first request scores
+# api.type vllm_generative_scoring with 2 items and label token ids [7] -> the first request scores
 # "mock item 1-0" and "mock item 1-1" against "mock query 1" by [7].
 def test_mock_datagen_generative_scoring() -> None:
-    options = GenerativeScoringConfig(item_count=2, label_token_ids=[7])
+    options = VLLMGenerativeScoringConfig(item_count=2, label_token_ids=[7])
     generator = MockDataGenerator(
-        APIConfig(type=APIType.GenerativeScoring, generative_scoring=options), DataConfig(type=DataGenType.Mock), None
+        APIConfig(type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=options), DataConfig(type=DataGenType.Mock), None
     )
 
     data = next(generator.get_data())
 
-    assert isinstance(data, GenerativeScoringAPIData)
+    assert isinstance(data, VLLMGenerativeScoringAPIData)
     assert (data.query, data.items, data.label_token_ids) == ("mock query 1", ["mock item 1-0", "mock item 1-1"], [7])
 
 
-# api.type generative_scoring in a config built without validation, so without its options -> the first
+# api.type vllm_generative_scoring in a config built without validation, so without its options -> the first
 # request fails with the config error instead of sending requests the server rejects.
 def test_mock_datagen_generative_scoring_without_options() -> None:
-    api_config = APIConfig.model_construct(type=APIType.GenerativeScoring, generative_scoring=None)
+    api_config = APIConfig.model_construct(type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=None)
     generator = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
 
     with pytest.raises(ValueError, match="label_token_ids is required"):

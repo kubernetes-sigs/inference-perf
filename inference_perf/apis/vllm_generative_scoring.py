@@ -18,20 +18,27 @@ one prompt per item, the query followed by the item, runs one decode step on
 each, and returns per item the probability of the first of the request's label
 token ids. The response is one score per item and no text, so, as for rerank,
 only request latency is reported.
+
+``usage`` is kept as sent, and vLLM counts one completion token per item, its
+decode step. With ``report.request_lifecycle.use_server_output_tokens: true``
+the reports read that count as the output tokens, so NTPOT is the request
+latency divided by the items scored, and the output token rates and the BR v0.2
+``output_length`` count scored items. With the flag off (the default) the
+output is 0 tokens and NTPOT is unset.
 """
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from aiohttp import ClientResponse
 
 from inference_perf.apis import InferenceAPIData, InferenceInfo, UnaryResponseMetrics
-from inference_perf.apis.response_errors import InBandError, in_band_error
-from inference_perf.config import APIConfig, APIType, GenerativeScoringConfig
+from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
+from inference_perf.config import APIConfig, APIType, VLLMGenerativeScoringConfig
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 
-class GenerativeScoringAPIData(InferenceAPIData):
+class VLLMGenerativeScoringAPIData(InferenceAPIData):
     query: str
     items: List[str]
     # Token ids whose next-token probabilities score each item. The score is the first one's.
@@ -39,17 +46,17 @@ class GenerativeScoringAPIData(InferenceAPIData):
 
     @classmethod
     def from_query_and_items(
-        cls, query: str, items: List[str], options: Optional[GenerativeScoringConfig]
-    ) -> "GenerativeScoringAPIData":
+        cls, query: str, items: List[str], options: Optional[VLLMGenerativeScoringConfig]
+    ) -> "VLLMGenerativeScoringAPIData":
         """Build a request scoring `items` against `query` by the configured label token ids."""
         if not items:
             raise ValueError("a generative scoring request needs at least one item")
         if options is None:
-            raise ValueError("generative_scoring.label_token_ids is required when type is 'generative_scoring'")
+            raise ValueError("vllm_generative_scoring.label_token_ids is required when type is 'vllm_generative_scoring'")
         return cls(query=query, items=items, label_token_ids=options.label_token_ids)
 
     def get_api_type(self) -> APIType:
-        return APIType.GenerativeScoring
+        return APIType.VLLMGenerativeScoring
 
     def get_route(self) -> str:
         return "/generative_scoring"
@@ -60,10 +67,10 @@ class GenerativeScoringAPIData(InferenceAPIData):
         query_tokens = tokenizer.count_tokens(self.query)
         return sum(query_tokens + tokenizer.count_tokens(item, add_special_tokens=False) for item in self.items)
 
-    def _resolve_prompt_tokens(self, server_usage: object, tokenizer: CustomTokenizer) -> int:
+    def _resolve_prompt_tokens(self, server_usage: Optional[Dict[str, object]], tokenizer: CustomTokenizer) -> int:
         """Input tokens as reported by the server, falling back to client-side tokenization."""
-        prompt_tokens = server_usage.get("prompt_tokens") if isinstance(server_usage, dict) else None
-        if isinstance(prompt_tokens, int):
+        prompt_tokens = server_usage.get("prompt_tokens") if server_usage is not None else None
+        if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
             return prompt_tokens
         return self._count_prompt_tokens(tokenizer)
 
@@ -86,7 +93,14 @@ class GenerativeScoringAPIData(InferenceAPIData):
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data)) is not None:
             raise InBandError(error_payload)
+        if not isinstance(data, dict):
+            raise EmptyResponseError()
         server_usage = data.get("usage")
+        if not isinstance(server_usage, dict):
+            server_usage = None
+        # A body with neither scores nor usage is not a scoring response.
+        if not data.get("data") and server_usage is None:
+            raise EmptyResponseError()
         # The scores are not kept: only latency and token counts are measured. With
         # no generated text there are no token timestamps, so TTFT, TPOT and ITL stay
         # unset in the reports.

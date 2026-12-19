@@ -18,11 +18,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from inference_perf.apis import VLLMGenerateAPIData
+from inference_perf.apis import VLLMGenerateAPIData, VLLMGenerativeScoringAPIData
 from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.client.modelserver.mock_client import MockModelServerClient
-from inference_perf.config import APIConfig, APIType
+from inference_perf.config import APIConfig, APIType, VLLMGenerativeScoringConfig
 
 
 # A mock request with 60s latency, cancelled 50ms in. Expects one metric recorded
@@ -236,3 +236,20 @@ async def test_vllm_generate_request_runs_on_the_mock_client() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error is None
     assert "'token_ids': [5, 6, 7]" in metric.request_data
+
+
+# A vllm_generative_scoring request of 2 items on the mock client -> recorded without an error, with its items.
+@pytest.mark.asyncio
+async def test_vllm_generative_scoring_request_runs_on_the_mock_client() -> None:
+    collector = MagicMock()
+    api_config = APIConfig(
+        type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=VLLMGenerativeScoringConfig(label_token_ids=[7])
+    )
+    client = MockModelServerClient(collector, api_config, mock_latency=0)
+    data = VLLMGenerativeScoringAPIData(query="q", items=["a", "b"], label_token_ids=[7])
+
+    await client.process_request(data, stage_id=0, scheduled_time=0.0)
+
+    metric = collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert "'items': ['a', 'b']" in metric.request_data

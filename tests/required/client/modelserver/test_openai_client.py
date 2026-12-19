@@ -36,7 +36,7 @@ from inference_perf.apis import (
     ChatMessage,
     EmbeddingsAPIData,
     ErrorResponseInfo,
-    GenerativeScoringAPIData,
+    VLLMGenerativeScoringAPIData,
     InferenceInfo,
     RerankAPIData,
     SessionLifecycleMetric,
@@ -413,7 +413,7 @@ async def test_embeddings_request_round_trip(mock_client: MagicMock) -> None:
 # model, query, items and label_token_ids, operation "generative_scoring", 21 prompt tokens from usage.
 @pytest.mark.asyncio
 async def test_generative_scoring_request_round_trip(mock_client: MagicMock) -> None:
-    mock_client.api_config.type = APIType.GenerativeScoring
+    mock_client.api_config.type = APIType.VLLMGenerativeScoring
     mock_client.api_config.streaming = False
     mock_client.api_config.session_id_header_key = None
     mock_client.api_key = None
@@ -442,7 +442,7 @@ async def test_generative_scoring_request_round_trip(mock_client: MagicMock) -> 
     mock_post_ctx.__aexit__ = AsyncMock(return_value=None)
     session.session.post.return_value = mock_post_ctx
 
-    data = GenerativeScoringAPIData(query="Is Paris in France?", items=["Yes.", "No."], label_token_ids=[9454])
+    data = VLLMGenerativeScoringAPIData(query="Is Paris in France?", items=["Yes.", "No."], label_token_ids=[9454])
     await session.process_request(data, stage_id=1, scheduled_time=0.0)
 
     assert session.session.post.call_args.args[0] == "http://test-uri/generative_scoring"

@@ -469,7 +469,7 @@ def main_cli() -> None:
                     APIType.Rerank,
                     APIType.AudioTranscription,
                     APIType.AudioTranslation,
-                    APIType.GenerativeScoring,
+                    APIType.VLLMGenerativeScoring,
                 ):
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"

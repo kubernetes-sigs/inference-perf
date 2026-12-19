@@ -141,12 +141,16 @@ def _output_enforced(config: Config) -> bool:
 
 
 def _inputs_per_request(config: Config) -> int:
-    """How many inputs one request carries: an embeddings batch, or a rerank query and its documents."""
+    """How many inputs one request carries: an embeddings batch, a rerank query and its documents, or a
+    generative scoring query and its items."""
     api = config.api
     if api.type == APIType.Embeddings:
         return api.embeddings.batch_size if api.embeddings else 1
     if api.type == APIType.Rerank:
         return (api.rerank or RerankConfig()).document_count + 1
+    if api.type == APIType.VLLMGenerativeScoring:
+        # As in the synthetic generator, which draws item_count + 1 lengths per request.
+        return (api.vllm_generative_scoring.item_count if api.vllm_generative_scoring else 1) + 1
     return 1
 
 
