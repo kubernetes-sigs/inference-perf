@@ -27,6 +27,7 @@ from .audio import AudioTranscriptionAPIData, AudioTranslationAPIData
 from .chat import ChatCompletionAPIData, ChatMessage
 from .completion import CompletionAPIData
 from .anthropic_messages import AnthropicMessagesAPIData
+from .responses import ResponsesAPIData
 from .embeddings import EmbeddingsAPIData
 from .rerank import RerankAPIData
 from .sglang_generate import SGLangGenerateAPIData
@@ -48,6 +49,7 @@ __all__ = [
     "CompletionAPIData",
     "ResponseMetrics",
     "AnthropicMessagesAPIData",
+    "ResponsesAPIData",
     "EmbeddingsAPIData",
     "RerankAPIData",
     "SGLangGenerateAPIData",

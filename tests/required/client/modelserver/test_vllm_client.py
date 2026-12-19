@@ -196,6 +196,7 @@ BACKEND = Backend(
         APIType.Completion,
         APIType.Chat,
         APIType.AnthropicMessages,
+        APIType.Responses,
         APIType.Embeddings,
         APIType.Rerank,
         APIType.AudioTranscription,
