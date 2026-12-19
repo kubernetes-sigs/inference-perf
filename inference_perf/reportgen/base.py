@@ -16,7 +16,7 @@ import logging
 import json
 import re
 from collections import defaultdict
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Union, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union, TYPE_CHECKING
 from inference_perf.apis.tool_output import tool_argument_deltas, tool_name_deltas
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
@@ -35,6 +35,7 @@ from inference_perf.apis import (
     StreamedResponseMetrics,
     UnaryResponseMetrics,
 )
+from inference_perf.apis.anthropic_messages import anthropic_prompt_tokens
 from inference_perf.apis.chat import reasoning_field
 from inference_perf.apis.ollama import output_text as ollama_output_text, reasoning_text as ollama_reasoning_text
 from inference_perf.apis.response_errors import InBandError
@@ -43,6 +44,7 @@ from inference_perf.utils.numeric.expression import SERIES
 from inference_perf.client.server_metrics import ServerMetricsClient, PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import ModelServerMetrics, StageRuntimeInfo, StageStatus
 from inference_perf.client.server_metrics.prometheus_client import PrometheusMetricsClient
+from inference_perf.client.server_metrics.prometheus_client.base import PrometheusRangeSeries
 from inference_perf.metrics.request_collector import RequestMetricCollector
 from inference_perf.config import (
     Config,
@@ -251,7 +253,9 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     from a genuine 0% hit rate.
 
     Supports the **nested** layout (OpenAI, vLLM) where ``prompt_tokens`` is the
-    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it.
+    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it, and
+    the **Anthropic** layout where ``cache_read_input_tokens`` is reported next to
+    ``input_tokens``, which leaves it out.
 
     Returns ``None`` when the dict carries no cache field, so "the server never
     reported" stays distinguishable from a genuine 0% rate.
@@ -266,6 +270,9 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     if prompt_tokens_details and prompt_tokens_details.get("cached_tokens") is not None:
         cached = int(safe_float(prompt_tokens_details.get("cached_tokens")))
         prompt = int(safe_float(server_usage.get("prompt_tokens")))
+    elif server_usage.get("cache_read_input_tokens") is not None:
+        cached = int(safe_float(server_usage.get("cache_read_input_tokens")))
+        prompt = anthropic_prompt_tokens(server_usage) or 0
     else:
         return None
 
@@ -318,7 +325,8 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     The per-request value is the server-reported usage.prompt_tokens when the server
     provided it, otherwise the client-side tokenization — resolved once by
     _resolve_prompt_tokens at response-processing time and stored in request_metrics.
-    Also reports the cached/uncached split from usage.prompt_tokens_details when present.
+    Also reports the cached/uncached split from usage.prompt_tokens_details, or from the
+    Anthropic usage.cache_read_input_tokens, when present.
     How many of these requests fell back to the client-side count is counted separately,
     by count_client_fallbacks.
     """
@@ -330,11 +338,14 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
         response_metrics = metric.info.response_metrics
         server_usage = response_metrics.server_usage if response_metrics else None
         prompt_tokens_details = (server_usage.get("prompt_tokens_details") or {}) if server_usage else {}
+        cached_tokens = prompt_tokens_details.get("cached_tokens")
+        if cached_tokens is None and server_usage:
+            cached_tokens = server_usage.get("cache_read_input_tokens")
 
         prompt_tokens_value = safe_float(metric.info.request_metrics.text.input_tokens)
         prompt_tokens_total += prompt_tokens_value
         per_request.append(prompt_tokens_value)
-        prompt_tokens_cached += safe_float(prompt_tokens_details.get("cached_tokens"))
+        prompt_tokens_cached += safe_float(cached_tokens)
 
     result = {
         "total": prompt_tokens_total,
@@ -1491,6 +1502,7 @@ class ReportGenerator:
         # Per-stage Prometheus summaries for the BR0.2 partials, kept only if the whole
         # section succeeds: no partial carries metrics the native report dropped.
         stage_server_metrics: Dict[int, ModelServerMetrics] = {}
+        raw_server_series: list[PrometheusRangeSeries] | None = None
         if report_config.prometheus:
             # This runs after the load has already been sent; a failure here must cost the
             # Prometheus section, not the lifecycle reports the run already produced.
@@ -1502,6 +1514,17 @@ class ReportGenerator:
                 stage_server_metrics = collected
             except Exception:
                 logger.exception("Prometheus metrics report generation failed; continuing without it")
+            if report_config.prometheus.raw_time_series:
+                try:
+                    time_series_reports, collected_series = self.generate_prometheus_time_series(
+                        runtime_parameters, report_config.prometheus
+                    )
+                    lifecycle_reports.extend(time_series_reports)
+                    # Assigned only once the files are queued: a partial that
+                    # links to the raw artifact must never outlive a failed export.
+                    raw_server_series = collected_series
+                except Exception:
+                    logger.exception("Prometheus time-series export failed; continuing with the other reports")
 
         # Session metrics are enriched once, ahead of the partial-report loop:
         # the BR0.2 partial carries the same per-session token totals the native
@@ -1536,6 +1559,7 @@ class ReportGenerator:
             # Imported here rather than at module top: the br.v0_2 adapter
             # imports effective_output_tokens from this module.
             from inference_perf.reportgen.br.v0_2 import build_partial_report, generate_experiment_eid, generate_run_uid
+            from inference_perf.reportgen.br.v0_2.adapter import build_resource_time_series
 
             br_stage_buckets: dict[int, List[RequestLifecycleMetric]] = defaultdict(list)
             for metric in request_metrics:
@@ -1544,11 +1568,25 @@ class ReportGenerator:
             # One eid for the whole invocation: run.eid is what lets a
             # composer group the per-stage partials as a single experiment.
             br_run_eid = generate_experiment_eid()
+            raw_path = self._server_time_series_path() if raw_server_series is not None else None
             for br_stage_id in sorted(set(br_stage_buckets) | session_stage_ids | rate_stage_ids):
                 # run.time needs the stage's wall-clock window: the request
                 # timestamps are monotonic and can't be mapped to epoch here.
                 stage_info = runtime_parameters.stages.get(br_stage_id)
                 stage_metrics = stage_server_metrics.get(br_stage_id)
+                time_series = (
+                    build_resource_time_series(
+                        raw_server_series, runtime_parameters.model_server_metrics, stage_info.start_time, stage_info.end_time
+                    )
+                    if raw_server_series and stage_info is not None
+                    else None
+                )
+                # Resolve the server label only when the partial has server data.
+                server_label = (
+                    self._server_component_label()
+                    if stage_metrics is not None or time_series is not None or raw_path is not None
+                    else None
+                )
                 partial = build_partial_report(
                     br_stage_buckets.get(br_stage_id, []),
                     tokenizer,
@@ -1565,10 +1603,12 @@ class ReportGenerator:
                     ),
                     # The component is labelled with the server type (#799).
                     server_metrics=(
-                        {self.config.server.type.value: stage_metrics}
-                        if stage_metrics is not None and self.config.server is not None
-                        else None
+                        {server_label: stage_metrics} if stage_metrics is not None and server_label is not None else None
                     ),
+                    server_time_series={server_label: time_series}
+                    if server_label is not None and time_series is not None
+                    else None,
+                    server_raw_paths={server_label: raw_path} if server_label is not None and raw_path is not None else None,
                     # A lower bound would read as the stage's drop rate, so only an exact count is used.
                     dropped_requests=stage_info.dropped_requests if stage_info and stage_info.dropped_requests_exact else None,
                     config=self.config,
@@ -2015,6 +2055,62 @@ class ReportGenerator:
             )
 
         return reports
+
+    def _server_component_label(self) -> Optional[str]:
+        """The BR0.2 observability component label: the configured server type (#799)."""
+        server = self.config.server
+        return server.type.value if server is not None else None
+
+    def _server_time_series_path(self) -> Optional[str]:
+        storage = self.config.storage
+        if storage is None:
+            return None
+        prefixes = {
+            target.report_file_prefix or ""
+            for target in (storage.local_storage, storage.google_cloud_storage, storage.simple_storage_service)
+            if target is not None
+        }
+        # A single partial is copied to every backend; no one path fits different prefixes.
+        return f"{next(iter(prefixes))}server_prometheus_time_series.json" if len(prefixes) == 1 else None
+
+    def generate_prometheus_time_series(
+        self, runtime: PerfRuntimeParameters, config: PrometheusMetricsReportConfig
+    ) -> Tuple[List[ReportFile], list[PrometheusRangeSeries] | None]:
+        """Export raw server and runner samples independently of the aggregate reports.
+
+        Returns the files to write and their server series. A query failure
+        returned by the client skips only that source; if report construction
+        raises, the caller has neither queued these files nor used their series.
+        """
+        client = self.metrics_client
+        if not isinstance(client, PrometheusMetricsClient):
+            logger.warning("Prometheus time-series export requires a configured Prometheus metrics client")
+            return [], None
+        step = config.raw_time_series_interval or client.scrape_interval
+        reports: List[ReportFile] = []
+        server = client.collect_server_time_series(runtime, step)
+        if server is not None:
+            reports.append(
+                ReportFile(
+                    name="server_prometheus_time_series",
+                    contents=[s.model_dump(mode="json") for s in server],
+                )
+            )
+        if config.runtime_metric_filters is not None:
+            # Function-local: observability.metrics.registry imports this module.
+            from inference_perf.observability.metrics.registry import exposition_sample_names
+            from inference_perf.observability.metrics.sets import ALL_SPECS
+
+            runner_names = {name for spec in ALL_SPECS for name in exposition_sample_names(spec)}
+            runner = client.collect_runner_time_series(runtime, step, config.runtime_metric_filters, runner_names)
+            if runner is not None:
+                reports.append(
+                    ReportFile(
+                        name="runner_prometheus_time_series",
+                        contents=[s.model_dump(mode="json") for s in runner],
+                    )
+                )
+        return reports, server
 
     def generate_prometheus_metrics_report(
         self,

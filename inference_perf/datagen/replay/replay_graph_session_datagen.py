@@ -52,6 +52,7 @@ from inference_perf.apis import (
     UnaryResponseMetrics,
 )
 from inference_perf.apis.anthropic_messages import (
+    anthropic_prompt_tokens,
     build_anthropic_request_body,
     count_anthropic_output_tokens,
     count_anthropic_prompt_tokens,
@@ -1470,13 +1471,13 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
             parsed, output_message = await parse_anthropic_stream_response(response)
             finish_reason = parsed.finish_reason
             output_text, server_usage = parsed.output_text, parsed.server_usage
-            input_tokens = (server_usage or {}).get("input_tokens")
+            input_tokens = anthropic_prompt_tokens(server_usage)
             output_len = count_anthropic_output_tokens(tokenizer, output_text, parsed.reasoning_text)
             output_len += count_tool_tokens(tokenizer, [*parsed.tool_names, *parsed.tool_arguments])
             base_info = InferenceInfo(
                 request_metrics=RequestMetrics(
                     text=Text(
-                        input_tokens=int(input_tokens)
+                        input_tokens=input_tokens
                         if input_tokens is not None
                         else count_anthropic_prompt_tokens(self.messages, tokenizer, self.tool_definitions)
                     ),
@@ -1506,13 +1507,13 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
             usage = data.get("usage") or {}
             finish_reason = finish_reason_of(data)
             output_text, output_message = parse_anthropic_content(data.get("content"))
-            input_tokens = usage.get("input_tokens")
+            input_tokens = anthropic_prompt_tokens(usage)
             output_len = count_anthropic_output_tokens(tokenizer, output_text, parse_anthropic_thinking(data.get("content")))
             output_len += count_tool_tokens(tokenizer, message_tool_texts(output_message))
             base_info = InferenceInfo(
                 request_metrics=RequestMetrics(
                     text=Text(
-                        input_tokens=int(input_tokens)
+                        input_tokens=input_tokens
                         if input_tokens is not None
                         else count_anthropic_prompt_tokens(self.messages, tokenizer, self.tool_definitions)
                     ),
@@ -1974,10 +1975,6 @@ class ReplayGraphSessionGeneratorBase(SessionGenerator, LazyLoadDataMixin):
         if session is None:
             raise RuntimeError(f"Session {session_index} ({self._session_ids[session_index]!r}) produced no graph")
         return session
-
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        self._ensure_session_built(session_index)
-        return list(range(len(self._session_events.get(session_index, []))))
 
     def get_session_info(self, session_index: int) -> Dict[str, Any]:
         session = self._get_session(session_index)

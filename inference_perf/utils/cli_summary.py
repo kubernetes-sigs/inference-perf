@@ -214,84 +214,31 @@ def print_summary_table(reports: List[ReportFile]) -> None:
         latency = successes.get("latency", {})
 
         # Request Latency (E2E)
-        req_lat = latency.get("request_latency")
-        req_lat_mean = req_lat_med = req_lat_p90 = "-"
-        if req_lat:
-            mean = req_lat.get("mean", 0.0) * 1000.0
-            median = req_lat.get("median", 0.0) * 1000.0
-            p90 = req_lat.get("p90", 0.0) * 1000.0
-            req_lat_mean = f"{mean:0.1f}"
-            req_lat_med = f"{median:0.1f}"
-            req_lat_p90 = f"{p90:0.1f}"
+        req_lat_mean, req_lat_med, req_lat_p90 = _mean_median_p90(latency.get("request_latency"), scale=1000.0)
 
         # TTFT
-        ttft = latency.get("time_to_first_token")
-        ttft_mean = ttft_med = ttft_p90 = "-"
-        if ttft:
-            mean = ttft.get("mean", 0.0) * 1000.0
-            median = ttft.get("median", 0.0) * 1000.0
-            p90 = ttft.get("p90", 0.0) * 1000.0
-            ttft_mean = f"{mean:0.1f}"
-            ttft_med = f"{median:0.1f}"
-            ttft_p90 = f"{p90:0.1f}"
+        ttft_mean, ttft_med, ttft_p90 = _mean_median_p90(latency.get("time_to_first_token"), scale=1000.0)
 
         # ITL
-        itl = latency.get("inter_token_latency")
-        itl_mean = itl_med = itl_p90 = "-"
-        if itl:
-            mean = itl.get("mean", 0.0) * 1000.0
-            median = itl.get("median", 0.0) * 1000.0
-            p90 = itl.get("p90", 0.0) * 1000.0
-            itl_mean = f"{mean:0.1f}"
-            itl_med = f"{median:0.1f}"
-            itl_p90 = f"{p90:0.1f}"
+        itl_mean, itl_med, itl_p90 = _mean_median_p90(latency.get("inter_token_latency"), scale=1000.0)
 
         # TPOT
-        tpot = latency.get("time_per_output_token")
-        tpot_mean = tpot_med = tpot_p90 = "-"
-        if tpot:
-            mean = tpot.get("mean", 0.0) * 1000.0
-            median = tpot.get("median", 0.0) * 1000.0
-            p90 = tpot.get("p90", 0.0) * 1000.0
-            tpot_mean = f"{mean:0.1f}"
-            tpot_med = f"{median:0.1f}"
-            tpot_p90 = f"{p90:0.1f}"
+        tpot_mean, tpot_med, tpot_p90 = _mean_median_p90(latency.get("time_per_output_token"), scale=1000.0)
 
         # Normalized TPOT
-        norm_tpot = latency.get("normalized_time_per_output_token")
-        norm_tpot_mean = norm_tpot_med = norm_tpot_p90 = "-"
-        if norm_tpot:
-            mean = norm_tpot.get("mean", 0.0) * 1000.0
-            median = norm_tpot.get("median", 0.0) * 1000.0
-            p90 = norm_tpot.get("p90", 0.0) * 1000.0
-            norm_tpot_mean = f"{mean:0.1f}"
-            norm_tpot_med = f"{median:0.1f}"
-            norm_tpot_p90 = f"{p90:0.1f}"
+        norm_tpot_mean, norm_tpot_med, norm_tpot_p90 = _mean_median_p90(
+            latency.get("normalized_time_per_output_token"), scale=1000.0
+        )
 
         # Token Length extraction. "prompt_len" is the pre-unification name for
         # "prompt_tokens"; keep reading it so older reports still render.
-        prompt_tokens = successes.get("prompt_tokens") or successes.get("prompt_len")
-        prompt_mean = prompt_med = prompt_p90 = "-"
-        if prompt_tokens:
-            prompt_mean = f"{prompt_tokens.get('mean', 0.0):0.1f}"
-            prompt_med = f"{prompt_tokens.get('median', 0.0):0.1f}"
-            prompt_p90 = f"{prompt_tokens.get('p90', 0.0):0.1f}"
+        prompt_mean, prompt_med, prompt_p90 = _mean_median_p90(successes.get("prompt_tokens") or successes.get("prompt_len"))
 
-        output_len = successes.get("output_len")
-        output_mean = output_med = output_p90 = "-"
-        if output_len:
-            output_mean = f"{output_len.get('mean', 0.0):0.1f}"
-            output_med = f"{output_len.get('median', 0.0):0.1f}"
-            output_p90 = f"{output_len.get('p90', 0.0):0.1f}"
+        output_mean, output_med, output_p90 = _mean_median_p90(successes.get("output_len"))
 
         # Server-reported output tokens (usage.completion_tokens), the independent count
         # that output_len is compared against.
-        server_output = successes.get("output_tokens")
-        srv_out_mean = srv_out_med = srv_out_p90 = "-"
-        if isinstance(server_output, dict) and "mean" in server_output:
-            srv_out_mean = f"{server_output.get('mean', 0.0):0.1f}"
-            srv_out_med = f"{server_output.get('median', 0.0):0.1f}"
-            srv_out_p90 = f"{server_output.get('p90', 0.0):0.1f}"
+        srv_out_mean, srv_out_med, srv_out_p90 = _mean_median_p90(successes.get("output_tokens"))
 
         # Populate Table 1
         summary_row = [
@@ -376,6 +323,21 @@ def _fmt(value: Optional[float], places: int) -> str:
     would read as "sessions took no time" instead of "no session finished".
     """
     return "-" if value is None else f"{value:.{places}f}"
+
+
+def _mean_median_p90(distribution: object, scale: float = 1.0) -> tuple[str, str, str]:
+    """The Mean, Med and P90 cells of one summarized distribution, each multiplied by ``scale``.
+
+    A statistic the report does not carry is a dash: the whole distribution when a stage
+    had no samples for it, the median or p90 when ``report.request_lifecycle.percentiles``
+    leaves out 50 or 90.
+    """
+    stats = distribution if isinstance(distribution, dict) else {}
+    mean, median, p90 = (
+        _fmt(value * scale if isinstance(value := stats.get(key), (int, float)) else None, 1)
+        for key in ("mean", "median", "p90")
+    )
+    return mean, median, p90
 
 
 def print_session_summary_tables(reports: List[ReportFile]) -> None:

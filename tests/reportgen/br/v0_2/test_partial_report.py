@@ -33,8 +33,10 @@ from inference_perf.apis import (
 from inference_perf.apis.base import stage_teardown_cancelled_error
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.br.v0_2 import build_partial_report, generate_experiment_eid, generate_run_uid
+from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
 from inference_perf.reportgen.br.v0_2.schema import VERSION
 
+import pytest
 import yaml
 
 
@@ -359,3 +361,49 @@ def _deep_merge(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
         else:
             out[k] = a[k]
     return out
+
+
+# --- log view of a partial -----------------------------------------------------
+
+
+# Strip the inline points without changing the original partial, other
+# components, or the link to the raw artifact.
+def test_without_inline_time_series_drops_only_the_points() -> None:
+    link = {"component_label": "vllm", "raw_data_path": "server_prometheus_time_series.json"}
+    points = {"num_requests_running": {"series": [{"ts": "2026-01-01T00:00:00Z", "value": 1.0}]}}
+    server = {**link, "time_series": points}
+    runner = {"component_label": "runner"}
+    partial: dict[str, object] = {
+        "version": "0.2.1",
+        "results": {"observability": {"components": [server, runner]}},
+    }
+    logged = without_inline_time_series(partial)
+
+    assert logged is not partial
+    assert logged == {"version": "0.2.1", "results": {"observability": {"components": [link, runner]}}}
+    assert server["time_series"] == points
+
+
+# A partial that carries no component time series is returned unchanged, so a
+# caller can tell from identity whether it trimmed anything.
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {"version": "0.2.1"},
+        {"results": {}},
+        {"results": {"observability": {"drop_rate": {"units": "percent", "mean": 3}}}},
+        {"results": {"observability": {"components": [{"component_label": "vllm"}]}}},
+        {"results": {"observability": {"components": ["not a component"]}}},
+    ],
+)
+def test_without_inline_time_series_is_a_no_op_without_points(partial: dict[str, object]) -> None:
+    assert without_inline_time_series(partial) is partial
+
+
+# Removing a series-only component also removes the now-empty wrappers but keeps any drop rate.
+@pytest.mark.parametrize("has_drop_rate", [False, True])
+def test_without_inline_time_series_drops_empty_component(has_drop_rate: bool) -> None:
+    drop = {"drop_rate": {"units": "percent", "mean": 3}} if has_drop_rate else {}
+    obs = {**drop, "components": [{"component_label": "vllm", "time_series": {"num_requests_running": {}}}]}
+    partial: dict[str, object] = {"results": {"observability": obs}}
+    assert without_inline_time_series(partial) == {"results": {"observability": drop} if drop else {}}

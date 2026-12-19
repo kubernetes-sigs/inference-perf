@@ -105,7 +105,7 @@ Configures the test data generation methodology:
 ```yaml
 data:
   type: mock|shareGPT|synthetic|random|shared_prefix|cnn_dailymail|billsum_conversations|infinity_instruct|otel_trace_replay|visionarena # Data generation type
-  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # For shareGPT type, path where dataset to be used is present. Path needs to be set for cnn_dailymail, billsum_conversations and infinity_instruct as well
+  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # Local dataset: a .json file or a directory of .json files. Optional for shareGPT and cnn_dailymail, required for billsum_conversations and infinity_instruct
   load_timeout: 300.0                                  # Dataset loading deadline (seconds); null disables
   input_distribution:                                 # For synthetic/random types
     min: 10                                           # Minimum prompt length (tokens)
@@ -409,7 +409,26 @@ load:
 
 The last example is useful for catching misconfigurations such as wrong credentials early; when running against a cold-starting server with `server.wait_for: reachable` or `none`, guard it with a warmup window (for example `(t >= 60) & (avg_over_last(error, 20) >= 1)`) so startup 503s do not abort the stage.
 
-A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
+A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`, with `stop_condition_met_by` set to `stop_condition`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
+
+Several criteria in one `|` expression share one `hold`, and the log does not say which of them fired. `stop_conditions` takes a list of named conditions instead, each with its own `hold`, in place of `stop_condition`. `duration` is then optional and is the stage's ceiling. Without it, at least one entry must hold on time alone (e.g. `t >= 600`), and the earliest such time is the deadline. An entry over measured terms alone, such as `errors >= 10`, is valid, since the deadline ends the stage anyway. Every entry is evaluated on every evaluation. The first to hold on `hold` consecutive evaluations ends the stage; on the same evaluation the earlier entry in the list wins. Its name is logged and recorded as `stop_condition_met_by`. Names must be unique within a stage, and each is a letter or digit followed by letters, digits, `_`, `.` or `-`. `duration`, `stop_condition`, `failed`, `timed_out` and `interrupted` are reserved: `inference_perf_stage_stops_total` counts each stage that ends under a `reason` label, which is the entry's name, `stop_condition` for a single `stop_condition`, `duration` for a stage that runs to its deadline, or the lowercase status of a stage that ends abnormally. A deadline that comes from a time-only entry, such as `name: cap` with `condition: "t >= 120"`, still records `reason="duration"`, not that entry's name.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: constant
+  stages:
+  - rate: 40
+    duration: 600                     # the ceiling
+    stop_conditions:
+    - name: ttft_slo_breach
+      condition: "(t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)"
+      hold: 3                         # debounce the windowed quantile
+    - name: stall_detected
+      condition: "(in_flight > 0) & (since_last_completion > 30)"
+    - name: error_limit
+      condition: "errors >= 10"
+```
 
 A `trace_session_replay` stage takes `stop_condition` too, in place of `duration` or `num_sessions`. At most one of the three is set. Reaching the condition stops admitting sessions and ends the stage COMPLETED, and sessions still running are recorded as truncated, the same as at a `duration` deadline. `_over_sent` windows are rejected on these stages, since a session's events are sent as the requests they wait on finish, not in the order they are queued.
 
@@ -713,7 +732,19 @@ report:
   prometheus:
     summary: true             # Include Prometheus metrics summary
     per_stage: false          # Disable Prometheus stage breakdown
+    raw_time_series: false    # Export the run's series as server_/runner_prometheus_time_series.json
+    raw_time_series_interval: null # Range-query step in seconds; null uses metrics.prometheus.scrape_interval
+    runtime_metric_filters: null # Non-empty list of PromQL matchers for the runner's target; null exports only server series
 ```
+
+`raw_time_series` is off by default, so existing reports are unchanged and no
+range queries are sent. Turning it on exports the model server's series, and the
+runner's own series when `runtime_metric_filters` picks out its scrape target;
+see [reports.md](reports.md#prometheus-time-series-export) for the artifacts,
+the BR v0.2 fields they feed, and the classic-histogram scope. The interval and
+filters stay valid while the export is off, so a CLI flag such as
+`--report.prometheus.raw_time_series false` can turn it off for one run; a
+warning says they have no effect.
 
 For metrics-only per-request reports, disable the raw fields and enable
 `computed_metrics` instead — this removes the multi-GB raw payloads while
@@ -938,7 +969,7 @@ tokenizer:
   pretrained_model_name_or_path: ./models/SmolLM2-135M-Instruct
 data:
   type: shareGPT
-  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # path to the downloaded shareGPT dataset
+  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # path to the downloaded shareGPT dataset (a .json file or a directory of .json files)
 metrics:
   type: prometheus
   prometheus:

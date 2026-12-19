@@ -15,7 +15,7 @@ Inference Perf generates load at the specified request rate based on a multi-pro
 Choose the right machine to run inference-perf on. The maximum concurrency you can get from the benchmarking tool and the ability to hit the desired QPS relies on the machine on which you are running on. Especially the number of CPUs / cores and the clock speed help with the concurrency. 
 
 **For rate-based load types (`constant`, `poisson`):**
-Maximum concurrency you can reach is bounded by `num_workers * worker_max_concurrency`. You can only have as many in-flight requests. Our recommendation is to not change `num_workers` since it is automatically set by inference-perf to `min(CPU affinity, cgroup CPU quota when present, host CPUs)` and change `worker_max_concurrency` when needed. It is set to `100` by default. But more powerful CPUs can handle up to 1000. Note that a fractional CPU quota (e.g. `limits.cpu: "500m"`) yields `num_workers=1`, which lowers the `num_workers * worker_max_concurrency` ceiling; the resolved value and its source are logged at debug level on startup, and the effective config is printed on startup.
+Maximum concurrency you can reach is bounded by `num_workers * worker_max_concurrency` unless `worker_max_concurrency: 0` is set to lift the ceiling (open-loop dispatch). You can only have as many in-flight requests. Our recommendation is to not change `num_workers` since it is automatically set by inference-perf to `min(CPU affinity, cgroup CPU quota when present, host CPUs)` and change `worker_max_concurrency` when needed. It is set to `100` by default. But more powerful CPUs can handle up to 1000. Note that a fractional CPU quota (e.g. `limits.cpu: "500m"`) yields `num_workers=1`, which lowers the `num_workers * worker_max_concurrency` ceiling; the resolved value and its source are logged at debug level on startup, and the effective config is printed on startup.
 
 **For concurrent load type (`concurrent`):**
 The tool automatically manages worker allocation based on your specified `concurrency_level`. The `worker_max_concurrency` setting is ignored for concurrent load types, as workers are dynamically allocated to achieve the exact concurrency specified. When the data generator pins requests to workers (`shared_prefix` with `enable_multi_turn_chat`, `conversation_replay`), `concurrency_level` is split across only the workers those pins can reach, so a run with a single pinned group still delivers the full `concurrency_level`.
@@ -79,6 +79,46 @@ load:
   `data.conversation_replay.num_conversations`
 - `rate` and `duration` are not allowed and will cause validation errors
 - `sweep` configuration is incompatible with concurrent load type
+
+### Benchmark an overloaded server: open loop
+
+By default a worker takes one of its `worker_max_concurrency` permits *before*
+it waits for a request's scheduled time and holds it until the request finishes.
+Once `num_workers * worker_max_concurrency` requests are outstanding, later
+sends go out late: the load becomes closed-loop and the server is offered only
+what it can absorb.
+
+With `worker_max_concurrency: 0`, `constant`, `poisson`, and `trace_replay`
+requests are sent at their scheduled times however many are in flight. Size the
+connection pool for it (`worker_max_tcp_connections: 0` means no limit);
+otherwise sends wait for a free connection after they are timestamped, which
+shows up as latency rather than as schedule delay.
+
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 50
+    duration: 120
+  worker_max_concurrency: 0
+  worker_max_tcp_connections: 0
+```
+
+Check `load_summary.schedule_delay` (send time minus scheduled time) and
+`load_summary.achieved_rate` in each stage report: under open-loop dispatch the
+delay stays in the milliseconds and the achieved rate matches the requested one,
+however slow the server is.
+
+For unbounded rate-based runs (and affinity-pinning data generators), each
+worker owns its own request channel (round-robin sharded across workers). For
+stateless lazy data generators (such as `random`, which builds a prompt that
+tokenizes to the requested length), each worker builds payloads on a dedicated
+thread so a long prompt being built does not hold back a request that is
+already due. Building still costs client CPU: a long random prompt takes on the
+order of 100 ms of one core, so with long prompts the rate one worker can
+sustain is limited, and a rate above `num_workers` times that limit shows up as
+a growing schedule delay. Give the load generator enough workers, and cores for
+them, for the highest rate in the sweep.
 
 ### Run with specific concurrency instead of QPS (Legacy approach)
 
