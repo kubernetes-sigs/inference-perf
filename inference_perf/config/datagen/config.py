@@ -100,7 +100,10 @@ class SharedPrefix(StrictBaseModel):
 
     enable_multi_turn_chat: bool = Field(
         default=False,
-        description="Send each group's prompts as consecutive turns of one chat conversation. Requires api.type completion.",
+        description=(
+            "Send each group's prompts as consecutive turns of one chat conversation. "
+            "Requires api.type completion or vllm_generate."
+        ),
     )
     multimodal: Optional[SyntheticMultimodalDatagenConfig] = Field(
         default=None, description="Attach synthetic multimodal content (images, video, audio) to generated prompts."
