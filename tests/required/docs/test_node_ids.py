@@ -13,10 +13,11 @@
 # limitations under the License.
 """Node IDs collected under tests/required/docs must select their tests again in the same interpreter.
 
-mutmut collects the tests in-process, records the node IDs that cover each function and passes them back to
-pytest.main for every mutant. pytest keeps the ids it generated on the parametrize mark and escapes them again on a
-second collection, so an id with a newline or a backslash no longer matches: exit code 4, and mutmut records the
-mutant as a timeout without running a test (#1222).
+The mutation run records the node IDs that cover each function, then forks its workers from a process that has
+already run a warm-up --collect-only, so each worker's run of those IDs is a second collection in that interpreter.
+pytest keeps the ids it generated on the parametrize mark and escapes them again on a second collection, so an id
+with a newline or a backslash no longer matches: exit code 4, which the run records as a timeout without running a
+test (#1222).
 """
 
 import json
@@ -25,7 +26,7 @@ import sys
 from pathlib import Path
 
 # Run in a fresh interpreter from the repo root: collect tests/required/docs, pass every collected node ID back to
-# pytest.main in the same process, and write both runs' IDs and the second exit code to the JSON file in argv[1].
+# pytest.main in the same process, and write both runs' IDs and exit codes to the JSON file in argv[1].
 _RECOLLECT = """
 import json
 import sys
@@ -43,10 +44,10 @@ class Ids:
 
 args = ["--collect-only", "-q", "-p", "no:cacheprovider"]
 first, second = Ids(), Ids()
-pytest.main([*args, "tests/required/docs"], plugins=[first])
+first_code = pytest.main([*args, "tests/required/docs"], plugins=[first])
 code = pytest.main([*args, *first.ids], plugins=[second])
 with open(sys.argv[1], "w") as out:
-    json.dump({"code": int(code), "first": first.ids, "second": second.ids}, out)
+    json.dump({"first_code": int(first_code), "code": int(code), "first": first.ids, "second": second.ids}, out)
 """
 
 
@@ -61,6 +62,8 @@ def test_collected_node_ids_collect_again_in_process(tmp_path: Path) -> None:
     assert out.exists(), result.stdout[-2000:] + result.stderr[-2000:]
     runs = json.loads(out.read_text())
     not_found = [line for line in (result.stdout + result.stderr).splitlines() if "not found" in line]
+    # tests/required/docs holds this file too, so a collection error elsewhere still leaves IDs to pass back.
+    assert runs["first_code"] == 0, f"exit code {runs['first_code']} collecting tests/required/docs"
     assert runs["first"], "nothing collected under tests/required/docs"
     assert runs["code"] == 0, f"exit code {runs['code']} on the collected IDs: {not_found[:3]}"
     assert runs["second"] == runs["first"]
