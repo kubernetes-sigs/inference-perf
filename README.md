@@ -121,6 +121,7 @@ Explore detailed documentation for specific topics:
 | **E2E Tests** | Contributor guide to the end-to-end test tier: running and extending it. | [e2e_tests.md](./docs/e2e_tests.md) |
 | **Mutation Testing** | Contributor guide to the advisory mutation ratchet: what it checks and what each failure means. | [mutation_testing.md](./docs/mutation_testing.md) |
 | **Versioning & Stability** | Release cadence, SemVer rules, and 1.x stability contract. | [versioning.md](./docs/versioning.md) |
+| **Supported versions** | Python, Kubernetes, and container image platforms covered for 1.x. | [versioning.md](./docs/versioning.md#supported-versions) |
 
 ---
 

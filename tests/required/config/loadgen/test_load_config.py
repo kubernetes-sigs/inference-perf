@@ -31,6 +31,7 @@ from inference_perf.config import (
     LoadConfig,
     LoadType,
     MultiLoRAConfig,
+    NamedStopCondition,
     StandardLoadStage,
     StageGenType,
     StopConditionConfig,
@@ -65,6 +66,176 @@ def test_standard_load_stage_requires_nonnegative_rate_and_positive_duration() -
     with pytest.raises(ValidationError):
         StandardLoadStage(rate=10, duration=0)
     assert StandardLoadStage(rate=0, duration=60).expected_requests == 0
+
+
+# The issue's example, three named stop_conditions under duration 600: the deadline is 600, the stage's
+# condition is the entries joined by '|' with 't >= 600', and each entry keeps its name and hold, compiled
+# against the deadline so 'errors >= 10' alone is valid.
+def test_standard_load_stage_stop_conditions_named_rules() -> None:
+    stage = StandardLoadStage(
+        rate=40,
+        duration=600,
+        stop_conditions=[
+            NamedStopCondition(
+                name="ttft_slo_breach", condition="(t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)", hold=3
+            ),
+            NamedStopCondition(name="stall_detected", condition="(in_flight > 0) & (since_last_completion > 30)"),
+            NamedStopCondition(name="error_limit", condition="errors >= 10"),
+        ],
+    )
+    assert stage.effective_duration == 600.0
+    assert stage.predicate.raw == (
+        "((t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)) | ((in_flight > 0) & (since_last_completion > 30))"
+        " | (errors >= 10) | (t >= 600)"
+    )
+    assert [(rule.name, rule.hold, rule.predicate.boundary) for rule in stage.stop_rules] == [
+        ("ttft_slo_breach", 3, 600.0),
+        ("stall_detected", 1, 600.0),
+        ("error_limit", 1, 600.0),
+    ]
+    assert stage.stop_rules[2].predicate.measured_symbols == {"errors"}
+
+
+# Without duration the earliest entry that holds on time alone is the deadline: 't >= 120' (named cap) and
+# '(t >= 300) | (errors >= 3)' give 120, and the measured-only 'errors >= 5' is compiled against it.
+def test_standard_load_stage_stop_conditions_deadline_from_entries() -> None:
+    stage = StandardLoadStage(
+        rate=10,
+        stop_conditions=[
+            NamedStopCondition(name="slow_errors", condition="(t >= 300) | (errors >= 3)"),
+            NamedStopCondition(name="cap", condition="t >= 120"),
+            NamedStopCondition(name="error_limit", condition="errors >= 5"),
+        ],
+    )
+    assert stage.effective_duration == 120.0
+    assert [rule.predicate.boundary for rule in stage.stop_rules] == [120.0, 120.0, 120.0]
+
+
+# A duration shorter than every entry's own time bound is the deadline: duration 60 with an entry holding by
+# 't >= 300' ends at 60.
+def test_standard_load_stage_stop_conditions_duration_is_the_ceiling() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="late", condition="(t >= 300) | (errors >= 3)")]
+    )
+    assert stage.effective_duration == 60.0
+
+
+# stop_conditions with only measured-only entries and no duration has no deadline, and the error says so.
+def test_standard_load_stage_stop_conditions_need_a_deadline() -> None:
+    with pytest.raises(ValueError, match="stop_conditions needs a deadline"):
+        StandardLoadStage(rate=10, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 10")])
+
+
+# Two entries named 'errors' are rejected: the name is what the stage records as the stop reason.
+def test_standard_load_stage_stop_conditions_unique_names() -> None:
+    with pytest.raises(ValueError, match=r"names must be unique within a stage; repeated: \['errors'\]"):
+        StandardLoadStage(
+            rate=10,
+            duration=60,
+            stop_conditions=[
+                NamedStopCondition(name="errors", condition="errors >= 10"),
+                NamedStopCondition(name="errors", condition="errors >= 20"),
+            ],
+        )
+
+
+# An entry named after a stop reason the run reports for a stage no entry ended ('duration', 'stop_condition',
+# 'failed', 'timed_out', 'interrupted') is rejected, each with its own name in the error.
+@pytest.mark.parametrize("name", ["duration", "stop_condition", "failed", "timed_out", "interrupted"])
+def test_standard_load_stage_stop_conditions_reserve_stop_reasons(name: str) -> None:
+    with pytest.raises(ValueError, match=f"cannot use the name '{name}'"):
+        StandardLoadStage(rate=10, duration=60, stop_conditions=[NamedStopCondition(name=name, condition="errors >= 10")])
+
+
+# stop_condition 't >= 60' together with a stop_conditions entry is rejected.
+def test_standard_load_stage_stop_conditions_exclude_stop_condition() -> None:
+    with pytest.raises(ValueError, match="stop_condition and stop_conditions cannot both be set"):
+        StandardLoadStage(
+            rate=10,
+            stop_condition="t >= 60",
+            stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 10")],
+        )
+
+
+# An empty stop_conditions list is rejected by its length bound.
+def test_standard_load_stage_stop_conditions_not_empty() -> None:
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        StandardLoadStage(rate=10, duration=60, stop_conditions=[])
+
+
+# 'errors >>= 3' under the name 'typo' fails to parse, and the error names it stop_conditions[typo].
+def test_standard_load_stage_stop_conditions_parse_error_names_the_entry() -> None:
+    with pytest.raises(ValueError, match=r"Could not parse stop_conditions\[typo\]"):
+        StandardLoadStage(rate=1, duration=5, stop_conditions=[NamedStopCondition(name="typo", condition="errors >>= 3")])
+
+
+# 'errors >= 5) & (t >= 10' under duration 60 is unbalanced. Wrapping it as
+# '(errors >= 5) & (t >= 10) | (t >= 60.0)' would parse, so the error must name the user's text and not the wrap.
+def test_standard_load_stage_stop_conditions_unbalanced_parentheses_rejected() -> None:
+    with pytest.raises(ValueError, match=r"Could not parse stop_conditions\[error_limit\] 'errors >= 5\) & \(t >= 10'") as exc:
+        StandardLoadStage(
+            rate=10,
+            duration=60,
+            stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5) & (t >= 10")],
+        )
+    assert "t >= 60" not in str(exc.value)
+
+
+# 'errors >= 5) | (t >= 10' beside 't >= 60' must fail on the user's text. Swallowing the parse error would take
+# the deadline from the sibling (60) and drop the 10.
+def test_standard_load_stage_stop_conditions_unbalanced_entry_is_not_repaired_by_a_sibling() -> None:
+    with pytest.raises(ValueError, match=r"stop_conditions\[broken\]") as exc:
+        StandardLoadStage(
+            rate=10,
+            stop_conditions=[
+                NamedStopCondition(name="broken", condition="errors >= 5) | (t >= 10"),
+                NamedStopCondition(name="cap", condition="t >= 60"),
+            ],
+        )
+    assert "60.0" not in str(exc.value)
+
+
+# Without duration, a syntax error on a later entry is that entry's error. It must not be hidden behind the
+# first entry's missing-deadline message.
+def test_standard_load_stage_stop_conditions_later_syntax_error_is_not_hidden() -> None:
+    with pytest.raises(ValueError, match=r"Could not parse stop_conditions\[typo\]") as exc:
+        StandardLoadStage(
+            rate=10,
+            stop_conditions=[
+                NamedStopCondition(name="error_limit", condition="errors >= 10"),
+                NamedStopCondition(name="typo", condition="errors >>= 3"),
+            ],
+        )
+    assert "needs a deadline" not in str(exc.value)
+
+
+# A name is a Prometheus reason label: a letter or digit, then letters, digits, '_', '.' or '-'.
+# Whitespace, padding and a leading punctuation mark are rejected.
+@pytest.mark.parametrize("name", ["   ", "\n", " duration ", "error_limit ", " duration", "-bad", "has space"])
+def test_named_stop_condition_rejects_names_that_are_not_label_safe(name: str) -> None:
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        NamedStopCondition(name=name, condition="errors >= 1")
+
+
+# 'ttft_slo_breach', 'error.limit', 'a-b_c' and '1rule' match the name pattern.
+@pytest.mark.parametrize("name", ["ttft_slo_breach", "error.limit", "a-b_c", "1rule"])
+def test_named_stop_condition_accepts_label_safe_names(name: str) -> None:
+    assert NamedStopCondition(name=name, condition="t >= 1").name == name
+
+
+# 'avg_over_sent(ttft, 10, 30) > 1' reads 30 requests of a stage that sends 5 by its 5s deadline; the error names
+# the entry stop_conditions[slow].
+def test_standard_load_stage_stop_conditions_sent_bound_names_the_entry() -> None:
+    with pytest.raises(ValueError, match=r"stop_conditions\[slow\] term 'avg_over_sent\(ttft, 10, 30\)'"):
+        StandardLoadStage(
+            rate=1, duration=5, stop_conditions=[NamedStopCondition(name="slow", condition="avg_over_sent(ttft, 10, 30) > 1")]
+        )
+
+
+# A single stop_condition is one rule named 'stop_condition' with its hold, on the stage's own predicate.
+def test_standard_load_stage_single_stop_condition_is_one_rule() -> None:
+    stage = StandardLoadStage(rate=10, stop_condition=StopConditionConfig(condition="(t >= 60) | (errors >= 1)", hold=2))
+    assert [(rule.name, rule.hold, rule.predicate) for rule in stage.stop_rules] == [("stop_condition", 2, stage.predicate)]
 
 
 # --- ConcurrentLoadStage -------------------------------------------------
@@ -494,6 +665,52 @@ def test_duration_assignment_after_construction_rebuilds_predicate() -> None:
     assert stage.effective_duration == 90.0
 
 
+# stop_rules is cached on the stage and keyed by duration and the entries. Input: duration 60 with one entry
+# 'errors >= 5' named error_limit, read once, then read again unchanged. Expected: the same cached list both times.
+def test_stop_rules_reread_without_change_reuses_the_cache() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    assert stage.stop_rules is stage.stop_rules
+
+
+# The same stage with duration assigned 90 after stop_rules was read (pydantic does not re-run validators on
+# assignment). Expected: the rules are rebuilt, so the entry's deadline moves from 60 to 90.
+def test_stop_rules_duration_assignment_rebuilds_the_rules() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    first = stage.stop_rules
+    assert first[0].predicate.boundary == 60.0
+    stage.duration = 90
+    rules = stage.stop_rules
+    assert rules is not first
+    assert rules[0].predicate.boundary == 90.0
+
+
+# The same stage with stop_conditions replaced by one entry 'errors >= 1' named any_error after stop_rules was
+# read. Expected: the rules are rebuilt and name the new entry.
+def test_stop_rules_stop_conditions_assignment_rebuilds_the_rules() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    assert [rule.name for rule in stage.stop_rules] == ["error_limit"]
+    stage.stop_conditions = [NamedStopCondition(name="any_error", condition="errors >= 1")]
+    assert [rule.name for rule in stage.stop_rules] == ["any_error"]
+
+
+# The same stage with its entry's hold changed in place from 1 to 3 after stop_rules was read. Expected: the
+# rules are rebuilt with hold 3, since the cache key holds each entry's hold, not the list object.
+def test_stop_rules_hold_change_in_place_rebuilds_the_rules() -> None:
+    stage = StandardLoadStage(
+        rate=10, duration=60, stop_conditions=[NamedStopCondition(name="error_limit", condition="errors >= 5")]
+    )
+    assert [rule.hold for rule in stage.stop_rules] == [1]
+    assert stage.stop_conditions is not None
+    stage.stop_conditions[0].hold = 3
+    assert [rule.hold for rule in stage.stop_rules] == [3]
+
+
 # 't >= 60.5' is allowed even though duration must be an int; effective_duration is 60.5.
 def test_standard_load_stage_stop_condition_fractional_boundary() -> None:
     assert StandardLoadStage(rate=10, stop_condition="t >= 60.5").effective_duration == 60.5
@@ -539,6 +756,13 @@ def test_trace_replay_rejects_stop_condition() -> None:
     with pytest.raises(ValidationError, match="Stage 0: stop_condition has no effect under TRACE_REPLAY"):
         LoadConfig(type=LoadType.TRACE_REPLAY, stages=[StandardLoadStage(rate=1, stop_condition="t >= 60")])
     LoadConfig(type=LoadType.TRACE_REPLAY, stages=[StandardLoadStage(rate=1, duration=30)])
+
+
+# stop_conditions is rejected under TRACE_REPLAY the same way, naming the field.
+def test_trace_replay_rejects_stop_conditions() -> None:
+    stage = StandardLoadStage(rate=1, duration=30, stop_conditions=[NamedStopCondition(name="cap", condition="t >= 60")])
+    with pytest.raises(ValidationError, match="Stage 0: stop_conditions has no effect under TRACE_REPLAY"):
+        LoadConfig(type=LoadType.TRACE_REPLAY, stages=[stage])
 
 
 # Same reasoning for rate: under TRACE_REPLAY a rate expression would be accepted and ignored. Input: a

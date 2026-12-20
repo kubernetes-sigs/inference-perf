@@ -14,6 +14,7 @@
 
 import collections
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, cast
 
 import pytest
@@ -67,6 +68,27 @@ def test_generic_theme_is_valid() -> None:
 def test_load_unknown_theme_raises() -> None:
     with pytest.raises(ValueError):
         load_theme("nonexistent_theme_xyz")
+
+
+_THEMES_DIR = Path(__file__).resolve().parents[3] / "inference_perf" / "assets" / "synthetic_themes"
+
+
+# Each bundled theme, loaded where a text read without an encoding falls back to cp1252, as it does on
+# most Windows hosts. Expects the theme's strings as the UTF-8 file holds them: an em dash, not "\u00e2\u20ac\u201d".
+@pytest.mark.parametrize("theme_name", ["code_change_task", "db2_latency_incident", "research_rag"])
+def test_load_theme_decodes_utf8_regardless_of_locale(theme_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    read_text = Path.read_text
+
+    def cp1252_default_read_text(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        return read_text(path, encoding=encoding or "cp1252", errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", cp1252_default_read_text)
+
+    theme = load_theme(theme_name)
+
+    expected = Theme.model_validate_json((_THEMES_DIR / f"{theme_name}.json").read_bytes())
+    assert theme.intro_doc_templates == expected.intro_doc_templates
+    assert any("\u2014" in template for template in theme.intro_doc_templates)
 
 
 def test_config_requires_the_four_required_fields() -> None:

@@ -276,3 +276,56 @@ The summary and the stage reports give the `lines`, `tokens` and `line_failures`
 
 The distributions have the percentiles of `report.request_lifecycle.percentiles`, and `line_failures` keeps up to
 `report.request_lifecycle.max_error_messages` messages per label, as the request reports do.
+
+## Prometheus time-series export
+
+With a Prometheus metrics client configured, enable `report.prometheus.raw_time_series`
+to write `server_prometheus_time_series.json` alongside any summary or stage reports.
+It holds one entry per labeled stream the engine declares: the metric labels, the Unix
+evaluation timestamps in seconds, and Prometheus sample strings, unrounded. Use
+`raw_time_series_interval` to set the range-query step in seconds; it defaults to the
+configured scrape interval. Prometheus applies its usual lookback and point limits, so
+raise the step for a long run if the server rejects the query. Queries are sent with
+HTTP POST to avoid server and proxy URL limits. Both sources use the same query
+window, which extends beyond the load window. Prometheus evaluates at fixed steps
+from the start, so a scrape after the last evaluation point is not captured even
+if it falls within the query window. A smaller step reduces this uncaptured tail.
+
+To also write `runner_prometheus_time_series.json`, start the runner's
+`observability.metrics` endpoint, have Prometheus scrape it, and identify this runner's
+target with `runtime_metric_filters`. Use matchers that pick out one runner: a shared
+job name with several concurrent runs mixes their streams. Without
+`runtime_metric_filters`, only the model-server series are exported.
+
+```yaml
+observability:
+  metrics:
+    port: 9464
+report:
+  prometheus:
+    raw_time_series: true
+    raw_time_series_interval: 15
+    runtime_metric_filters:
+      - 'job="inference-perf"'
+      - 'instance="bench-runner:9464"'
+```
+
+Classic histograms are exported through their `_bucket`, `_count` and `_sum` series;
+native histograms are not collected. The runner export can also include `*_created`
+series for histograms and counters. A successful query with no matches writes `[]`.
+A failed query writes no artifact for that source and logs the HTTP status and
+Prometheus' own error text, so a rejected query is never reported as a measured zero.
+
+`raw_time_series_interval` and `runtime_metric_filters` are only read when
+`raw_time_series` is on. They stay accepted otherwise, so a config file can keep them
+while a CLI flag such as `--report.prometheus.raw_time_series false` turns the export
+off for one run. The configuration logs a warning that the settings have no effect.
+
+Each BR v0.2 stage partial includes the server series that map to a
+`results.observability.components[].time_series` field and have samples inside that
+stage's window. A field is filled only when exactly one stream matches it and that
+stream has samples in the stage, so the partial never presents one replica's value as
+the stage's. Ambiguous streams and unmapped fields stay in the raw artifact, which the
+component links to through `raw_data_path` when all output backends share one filename
+prefix. The link is relative to the storage `path`, so a prefix such as `sub/` is part
+of the link, even if the stage partial is itself written under `sub/`.
