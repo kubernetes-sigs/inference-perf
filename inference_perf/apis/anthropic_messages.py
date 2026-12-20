@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from aiohttp import ClientResponse
@@ -30,6 +30,19 @@ from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 
 ANTHROPIC_VERSION = "2023-06-01"
+
+
+def anthropic_prompt_tokens(server_usage: Mapping[str, object] | None) -> int | None:
+    """Whole prompt size from a Messages API ``usage`` dict, or None when it has no ``input_tokens``.
+
+    ``input_tokens`` leaves out the tokens read from and written to the prompt cache, which are
+    reported in their own fields, so the three are added up.
+    """
+    uncached = server_usage.get("input_tokens") if server_usage else None
+    if server_usage is None or not isinstance(uncached, (int, float)):
+        return None
+    cache_counts = (server_usage.get("cache_read_input_tokens"), server_usage.get("cache_creation_input_tokens"))
+    return int(uncached) + sum(int(count) for count in cache_counts if isinstance(count, (int, float)))
 
 
 def _content_text(content: str | list[dict[str, Any]] | None) -> str:
@@ -361,14 +374,12 @@ class AnthropicMessagesAPIData(InferenceAPIData):
         if config.streaming:
             parsed, output_message = await parse_anthropic_stream_response(response)
             output_text, server_usage = parsed.output_text, parsed.server_usage
-            input_tokens = (server_usage or {}).get("input_tokens")
+            input_tokens = anthropic_prompt_tokens(server_usage)
             output_len = count_anthropic_output_tokens(tokenizer, output_text, parsed.reasoning_text)
             output_len += count_tool_tokens(tokenizer, [*parsed.tool_names, *parsed.tool_arguments])
             return InferenceInfo(
                 request_metrics=RequestMetrics(
-                    text=Text(
-                        input_tokens=int(input_tokens) if input_tokens is not None else self._count_prompt_tokens(tokenizer)
-                    )
+                    text=Text(input_tokens=input_tokens if input_tokens is not None else self._count_prompt_tokens(tokenizer))
                 ),
                 response_metrics=StreamedResponseMetrics(
                     response_chunks=parsed.response_chunks,
@@ -393,7 +404,7 @@ class AnthropicMessagesAPIData(InferenceAPIData):
             raise InBandError(error_payload)
         usage = data.get("usage") or {}
         output_text, output_message = parse_anthropic_content(data.get("content"))
-        input_tokens = usage.get("input_tokens")
+        input_tokens = anthropic_prompt_tokens(usage)
         output_len = count_anthropic_output_tokens(tokenizer, output_text, parse_anthropic_thinking(data.get("content")))
         output_len += count_tool_tokens(tokenizer, message_tool_texts(output_message))
         extra_info: dict[str, Any] = {
@@ -403,7 +414,7 @@ class AnthropicMessagesAPIData(InferenceAPIData):
         }
         return InferenceInfo(
             request_metrics=RequestMetrics(
-                text=Text(input_tokens=int(input_tokens) if input_tokens is not None else self._count_prompt_tokens(tokenizer))
+                text=Text(input_tokens=input_tokens if input_tokens is not None else self._count_prompt_tokens(tokenizer))
             ),
             response_metrics=UnaryResponseMetrics(
                 output_tokens=output_len, server_usage=usage or None, finish_reason=finish_reason_of(data)

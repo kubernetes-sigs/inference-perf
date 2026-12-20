@@ -243,6 +243,15 @@ then a module docstring describing what is under test:
   `pdm run update:runtime-metrics`.
 - Never skip the CLA — Kubernetes projects require a signed [CLA](https://git.k8s.io/community/CLA.md).
 
+## AI Contribution Policy
+
+This repository follows the [Kubernetes AI guidance for pull requests](https://www.kubernetes.dev/docs/guide/pull-requests/#ai-guidance):
+
+- **Disclose AI usage** in the PR or issue description when AI tools helped prepare it (for example, `"This PR was written in part with the assistance of generative AI."`).
+- **No AI authorship trailers.** Do not list AI tools as co-authors or add `assisted-by`, `co-developed`, or similar commit trailers.
+- **Do not click "Commit suggestion" on CodeRabbit comments.** That adds `@coderabbitai` as a co-author, which fails the CNCF EasyCLA check and violates the trailer rule above. Apply accepted suggestions locally in your own commit instead.
+- **Stay responsible for the change.** Do not open large AI-generated PRs or AI-generated commit messages, verify changes before requesting review, and respond to review comments yourself rather than relying solely on generated replies.
+
 ## Contribution Flow (summary of CONTRIBUTING.md)
 
 1. Fork; for a first contribution pick a **`good-first-issue`**.

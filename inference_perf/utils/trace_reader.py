@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import takewhile
-from typing import Iterator, Optional, List, TextIO, Tuple
+from typing import Optional, List, TextIO, Tuple
 from pathlib import Path
 import csv
 import gzip
@@ -26,31 +26,8 @@ import time
 logger = logging.getLogger(__name__)
 
 
-class TraceEntry:
-    """Represents a single trace entry with timing and token information."""
-
-    def __init__(
-        self,
-        timestamp: float,
-        input_tokens: int,
-        output_tokens: int,
-        prompt: Optional[str] = None,
-        completion: Optional[str] = None,
-    ):
-        self.timestamp = timestamp
-        self.input_tokens = input_tokens
-        self.output_tokens = output_tokens
-        self.prompt = prompt
-        self.completion = completion
-
-
 class TraceReader(ABC):
-    """Abstract base class for streaming trace readers."""
-
-    @abstractmethod
-    def stream_token_entries(self, file_path: Path) -> Iterator[Tuple[int, int]]:
-        """Stream trace entries one by one"""
-        raise NotImplementedError
+    """Abstract base class for trace readers."""
 
     @abstractmethod
     def load_traces(self, file_path: Path) -> List[Tuple[float, int, int]]:
@@ -91,21 +68,6 @@ class AzurePublicDatasetReader(TraceReader):
         after = time.time()
         logger.info(f"Time taken to load traces: {after - before} seconds")
         return traces
-
-    def stream_token_entries(self, file_path: Path) -> Iterator[Tuple[int, int]]:
-        """Stream entries from AzurePublicDataset format"""
-        start_line = 1
-        with open(file_path, "r", encoding="utf-8") as f:
-            if self.has_header(file_path):
-                start_line = 2
-                next(f)
-            for line_num, line in enumerate(f, start_line):
-                try:
-                    if line.strip():  # Skip empty lines
-                        entry_data = line.split(",")
-                        yield int(entry_data[1].strip()), int(entry_data[2].strip())
-                except Exception as e:
-                    logger.warning(f"Error processing line {line_num}: {e}")
 
     def parse_timestamp(self, timestamp: str) -> float:
         """Parse timestamp from string to float."""
@@ -217,8 +179,3 @@ class MooncakeTraceReader(TraceReader):
             return []
         start = min(row.timestamp_ms for row in rows)
         return [((row.timestamp_ms - start) / 1000, row.input_length, row.output_length) for row in rows]
-
-    def stream_token_entries(self, file_path: Path) -> Iterator[Tuple[int, int]]:
-        """(input length, output length) per row, in file order."""
-        for row in self.load_rows(file_path):
-            yield row.input_length, row.output_length

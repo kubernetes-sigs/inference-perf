@@ -30,6 +30,7 @@ from inference_perf.observability.metrics import (
     PrometheusMetricsServer,
     build_metrics,
 )
+from inference_perf.observability.metrics.registry import exposition_sample_names
 from inference_perf.payloads import RequestMetrics, Text
 
 
@@ -234,3 +235,30 @@ def test_specs_are_alpha_by_default() -> None:
 def test_every_level_states_its_promise() -> None:
     for level in MetricStability:
         assert level.promise.strip().endswith(".")
+
+
+# --- exposition sample names ---------------------------------------------------
+
+
+# Histograms have four sample names, counters with or without _total have two,
+# and gauges have one. Each returned name must appear in a real scrape.
+def test_exposition_sample_names_cover_every_metric_type() -> None:
+    specs = (
+        MetricSpec(name="test_hist_seconds", documentation="d", metric_type=Histogram, buckets=(1.0,)),
+        MetricSpec(name="test_count", documentation="d", metric_type=Counter),
+        MetricSpec(name="test_events_total", documentation="d", metric_type=Counter),
+        MetricSpec(name="test_gauge", documentation="d", metric_type=Gauge),
+    )
+    body = _exposition(build_metrics(Config(), specs=specs))
+    assert exposition_sample_names(specs[0]) == (
+        "test_hist_seconds_bucket",
+        "test_hist_seconds_count",
+        "test_hist_seconds_sum",
+        "test_hist_seconds_created",
+    )
+    assert exposition_sample_names(specs[1]) == ("test_count_total", "test_count_created")
+    assert exposition_sample_names(specs[2]) == ("test_events_total", "test_events_created")
+    assert exposition_sample_names(specs[3]) == ("test_gauge",)
+    for spec in specs:
+        for name in exposition_sample_names(spec):
+            assert name in body

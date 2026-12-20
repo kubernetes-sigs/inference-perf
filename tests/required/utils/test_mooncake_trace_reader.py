@@ -95,12 +95,6 @@ def test_reads_a_zstd_trace(tmp_path: Path) -> None:
     assert [row.input_length for row in MooncakeTraceReader().load_rows(trace)] == [6955, 6472, 100]
 
 
-# stream_token_entries over the three rows. Expects (input_length, output_length) per row.
-def test_stream_token_entries_yields_the_lengths(tmp_path: Path) -> None:
-    entries = list(MooncakeTraceReader().stream_token_entries(_write(tmp_path / "trace.jsonl", ROWS)))
-    assert entries == [(6955, 52), (6472, 26), (100, 1)]
-
-
 GOOD: Dict[str, object] = {"timestamp": 0, "input_length": 1024, "output_length": 8, "hash_ids": [1, 2]}
 
 

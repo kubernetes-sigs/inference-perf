@@ -140,7 +140,10 @@ class DataConfig(StrictBaseModel):
     type: DataGenType = Field(default=DataGenType.Mock, description="Dataset or generator used to produce prompts.")
 
     path: Optional[str] = Field(
-        default=None, description="Path to the downloaded ShareGPT dataset. Only used by the 'shareGPT' type."
+        default=None,
+        description="Path to a local dataset: a .json file or a directory of .json files. Only used by the 'shareGPT',"
+        " 'cnn_dailymail', 'billsum_conversations' and 'infinity_instruct' types. Required for"
+        " 'billsum_conversations' and 'infinity_instruct'.",
     )
     load_timeout: Optional[float] = Field(
         default=300.0,

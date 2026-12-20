@@ -67,8 +67,10 @@ branch instead of `main`. Push tags from git rather than publishing in the GitHu
 - `build-and-publish` builds the changelog from labelled PRs since the previous tag and creates
   the GitHub Release.
 - `python-package` verifies `pyproject.toml` matches the tag, builds the package, and uploads it to PyPI.
-- `docker` builds a multi-arch image for `linux/amd64` and `linux/arm64` and
-  tags it `vX.Y.Z` (and `latest` for the newest stable release).
+- `docker` builds `linux/amd64` and `linux/arm64` images natively on their
+  respective runners and pushes each architecture by digest.
+- `docker-manifest` merges the per-architecture digests into the `vX.Y.Z` and
+  `latest` manifest lists.
 - `helm-chart` packages `deploy/inference-perf` and pushes it to
   `oci://quay.io/inference-perf/charts/inference-perf`.
 

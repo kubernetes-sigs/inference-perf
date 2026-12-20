@@ -27,15 +27,21 @@ from inference_perf.utils.request_queue import RequestQueue
 
 # A CONSTANT-load LoadGenerator with num_workers workers (4 by default) over a MagicMock datagen with no trace
 # and no pinned workers. No worker process is started.
-def _make_load_generator(num_workers: int = 4) -> LoadGenerator:
+def _make_load_generator(
+    num_workers: int = 4,
+    worker_max_concurrency: int = 10,
+    preferred_worker_ids: Optional[List[int]] = None,
+) -> LoadGenerator:
     datagen = MagicMock(spec=DataGenerator)
     datagen.trace = None
     # Unpinned, so routing wraps preferred_worker_id over every worker.
     datagen.is_preferred_worker_requested.return_value = False
+    if preferred_worker_ids is not None:
+        datagen.get_data.return_value = _mock_requests(preferred_worker_ids)
     load_config = LoadConfig(
         type=LoadType.CONSTANT,
         num_workers=num_workers,
-        worker_max_concurrency=10,
+        worker_max_concurrency=worker_max_concurrency,
         stages=[StandardLoadStage(rate=1, duration=1)],
         base_seed=42,
     )
@@ -93,8 +99,9 @@ class TestRunStageDispatch(unittest.IsolatedAsyncioTestCase):
                 concurrency_level=concurrency_level,
             )
 
-    # Stage 5 at rate=5 for duration=2 over 10 unpinned requests. Expects 10 puts on channel -1, each tagged stage 5,
-    # with strictly increasing dispatch times, and the stage COMPLETED.
+    # Stage 5 at rate=5 for duration=2 over 10 unpinned bounded requests. Expects 10 puts on
+    # channel -1 (shared queue), each tagged stage 5, with strictly increasing dispatch times,
+    # and the stage COMPLETED.
     async def test_enqueues_rate_times_duration_requests_with_increasing_times(self) -> None:
         self.load_generator.datagen.get_data.return_value = _mock_requests([-1] * 10)  # type: ignore[attr-defined]
         await self._run_stage(num_requests=10, stage_id=5, rate=5, duration=2)
@@ -103,12 +110,22 @@ class TestRunStageDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(puts), 10)
         for item, channel in puts:
             self.assertEqual(item.stage_id, 5)
-            self.assertEqual(channel, -1, "unaffined requests keep the broadcast channel id")
+            self.assertEqual(channel, -1, "unaffined bounded requests stay on the shared queue channel (-1)")
         times = [item.request_time for item, _ in puts]
         self.assertTrue(
             all(b > a for a, b in zip(times, times[1:], strict=False)), "dispatch times must be strictly increasing"
         )
         self.assertEqual(self.load_generator.stage_runtime_info[5].status.name, "COMPLETED")
+
+    # Open-loop (worker_max_concurrency=0) with 4 workers and 10 unpinned requests.
+    # Expects round-robin assignment across channels 0..3.
+    async def test_unbounded_rate_stage_shards_unaffined_requests_round_robin(self) -> None:
+        self.load_generator = _make_load_generator(num_workers=4, worker_max_concurrency=0, preferred_worker_ids=[-1] * 10)
+        self.request_queue.num_channels = 4
+        await self._run_stage(num_requests=10, stage_id=0, rate=5, duration=2)
+
+        channels = [channel for _, channel in self._put_calls()]
+        self.assertEqual(channels, [i % 4 for i in range(10)])
 
     # 6 requests preferring workers 0-5 with 4 workers. Expects channels [0, 1, 2, 3, 0, 1].
     async def test_affinity_remaps_preferred_worker_onto_num_workers(self) -> None:

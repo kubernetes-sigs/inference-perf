@@ -20,10 +20,11 @@ merging overrides, timestamp substitution, and the whole-config validators
 defined on ``Config`` itself.
 """
 
+import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 import yaml
@@ -64,6 +65,31 @@ def test_read_config_empty_yaml_uses_defaults() -> None:
         assert config == Config()
     finally:
         os.remove(tmp_path)
+
+
+def test_read_config_decodes_utf8_regardless_of_locale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A UTF-8 config loads the same on a host whose locale encoding is not UTF-8.
+
+    Text-mode ``open()`` without ``encoding=`` decodes with the locale encoding, which is
+    cp1252 on most Windows hosts. The default ``open`` is swapped for one that falls back to
+    cp1252, as Windows does, so the test checks this on every platform.
+    """
+    import builtins
+
+    import inference_perf.config.config as config_module
+
+    def cp1252_default_open(file: str, mode: str = "r", encoding: str | None = None) -> IO[str]:
+        return builtins.open(file, mode, encoding=encoding or "cp1252")
+
+    monkeypatch.setattr(config_module, "open", cp1252_default_open, raising=False)
+
+    # "\u00e9" decodes to mojibake under cp1252; the CJK bytes include 0x81, which cp1252 cannot decode.
+    config_path = tmp_path / "config.yml"
+    config_path.write_text('api:\n  headers:\n    X-Team: "caf\u00e9 \u6771\u4eac"\n', encoding="utf-8")
+
+    config = read_config(str(config_path))
+
+    assert config.api.headers == {"X-Team": "caf\u00e9 \u6771\u4eac"}
 
 
 def test_read_config_no_file_returns_defaults() -> None:
@@ -111,6 +137,30 @@ def test_read_config_cli_overrides_win() -> None:
         assert config.data.type == DataGenType.Mock
     finally:
         os.remove(tmp_path)
+
+
+# A constant stage with a named stop condition and two concurrent stages: the config echoed at startup
+# loads with yaml.safe_load, and its load.stages are the stages' fields, e.g. {"rate": 4.0, "duration": 30, ...}.
+@pytest.mark.parametrize(
+    "load",
+    [
+        {
+            "type": "constant",
+            "stages": [{"rate": 4, "duration": 30, "stop_conditions": [{"name": "enough", "condition": "completed >= 6"}]}],
+        },
+        {
+            "type": "concurrent",
+            "stages": [{"num_requests": 8, "concurrency_level": 1}, {"num_requests": 4, "concurrency_level": 4}],
+        },
+    ],
+)
+def test_read_config_echoes_stages_as_plain_yaml(load: dict[str, object], caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="inference_perf.config.config"):
+        config = read_config(cli_overrides={"data": {"type": "mock"}, "load": load})
+
+    echoed = caplog.text.split("Benchmarking with the following config:\n\n", 1)[1]
+    assert "!!python" not in echoed
+    assert yaml.safe_load(echoed)["load"]["stages"] == [stage.model_dump(mode="json") for stage in config.load.stages]
 
 
 def test_read_config_timestamp_substitution() -> None:

@@ -257,7 +257,7 @@ def make_session_metrics() -> List[SessionLifecycleMetric]:
             num_events=2,
             num_events_completed=2,
         ),
-        # One event short of their full run: `enrich_metrics` is what turns
+        # One event short of their full run: `_enrich_sessions` is what turns
         # that into success=False, so these two count as failed and not as
         # merely incomplete.
         SessionLifecycleMetric(
@@ -287,8 +287,7 @@ def _reports_with_sessions() -> Dict[str, Any]:
     """Drive the real ``generate_reports`` for a session workload.
 
     Returns every emitted report keyed by name. The session collector is a real
-    one, so ``_enrich_sessions`` runs the same ``enrich_metrics`` aggregation a
-    production run does.
+    one, so ``_enrich_sessions`` runs the same aggregation a production run does.
     """
     stage_metrics = make_session_stage_metrics()
     all_metrics = [m for metrics in stage_metrics.values() for m in metrics]
