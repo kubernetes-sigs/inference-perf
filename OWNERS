@@ -1,0 +1,9 @@
+# See the OWNERS docs at https://go.k8s.io/owners
+
+approvers:
+- inference-perf-approvers
+- inference-perf-maintainers
+- wg-serving-leads
+
+reviewers:
+- inference-perf-reviewers

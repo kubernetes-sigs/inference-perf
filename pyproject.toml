@@ -1,0 +1,288 @@
+[project]
+name = "inference-perf"
+version = "0.7.1"
+description = "A GenAI inference performance benchmarking tool."
+authors = []
+dependencies = [
+    "aiohttp>=3.11.11",
+    "pydantic>=2.10.6",
+    "numpy>=2.2.2",
+    "datasets>=3.3.2",
+    "transformers==5.22.1",
+    "jinja2>=3.1.0",
+    "google-cloud-storage>=3.1.0",
+    "pyyaml>=6.0.2",
+    "boto3>=1.39.0",
+    "uvloop>=0.21.0; sys_platform != 'win32'",
+    "tqdm>=4.67.1",
+    "aiofiles>=25.1.0",
+    "tiktoken>=0.12.0",
+    "rich>=13.0.0",
+    "av>=13.0.0",
+    "pillow>=10.0.0",
+    "prometheus-client>=0.20.0",
+    "llmd-benchmark-report<0.3,>=0.2.1",
+    "sympy>=1.13.0,<1.15",
+    "backports.zstd>=1.0.0; python_version < '3.14'",
+    "ijson>=3.4.0",
+]
+requires-python = ">=3.12"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+
+[project.scripts]
+inference-perf = "inference_perf:main_cli"
+inference-perf-convert = "inference_perf.tools.convert:main_cli"
+
+[project.optional-dependencies]
+analysis = [
+    "matplotlib>=3.9.0",
+]
+dev = [
+    "mypy>=1.14.1",
+    "ruff>=0.9.4",
+    "pre-commit>=4.1.0",
+    "pytest>=8.3.4",
+    "ipykernel>=6.29.5",
+    "typing-extensions>=4.15.0",
+    "hypothesis>=6.146.0",
+    "pytest-asyncio>=1.3.0",
+    "pytest-picked",
+    "pytest-timeout>=2.3.0",
+    "types-PyYAML>=6.0.0",
+]
+otel = [
+    "opentelemetry-api>=1.30.0",
+    "opentelemetry-sdk>=1.30.0",
+    "opentelemetry-instrumentation>=0.51b0",
+    "opentelemetry-instrumentation-aiohttp-client>=0.51b0",
+    "opentelemetry-semantic-conventions-ai>=0.5.0",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.30.0",
+]
+[dependency-groups]
+lint = [
+    "mypy>=1.14.1",
+    "ruff>=0.9.4",
+    "pre-commit>=4.1.0",
+]
+test = [
+    "pytest>=8.3.4",
+    "hypothesis>=6.146.0",
+    "pytest-asyncio>=1.2.0",
+    "ipykernel>=6.29.5",
+    "pytest-cov>=7.0.0",
+    "pytest-xdist>=3.6.0",
+    "pytest-timeout>=2.3.0",
+]
+types = [
+    "types-PyYAML>=6.0.12.20241230",
+    "types-requests>=2.32.0.20250328",
+    "types-tqdm>=4.67.0.20250809",
+    "types-jmespath>=1.0.2.20250809",
+]
+# Pinned exactly: mutation operators change between releases, which would
+# move survivor counts on main and PRs alike and trip the ratchet.
+mutation = [
+    "mutmut==3.8.0",
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.pdm]
+distribution = true
+
+[tool.pdm.scripts]
+# Every script must set `help` so `pdm run --list` doubles as the dev-command
+# reference; tests/test_pdm_scripts.py enforces this.
+format = {cmd = "ruff format", help = "Format code with ruff"}
+"check:format" = {cmd = "ruff format --check", help = "Verify code is formatted, without changing any file"}
+"check:license" = {cmd = ["python", "-c", '''
+import os
+import subprocess
+import sys
+
+paths = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py"]).split(b"\0")
+files = [os.fsdecode(path) for path in paths if path]
+if not files:
+    sys.exit("No tracked Python files found.")
+sys.exit(subprocess.run([sys.executable, "scripts/check_license.py", *files]).returncode)
+'''], help = "Verify license headers in all tracked Python files"}
+lint = {cmd = "ruff check", help = "Lint code with ruff"}
+type-check = {cmd = "mypy --strict ./inference_perf ./tests ./e2e/known_bad.py ./scripts/check_type_escapes.py", help = "Strict mypy over inference_perf, tests, the e2e known-bad helper and the type-escape ratchet"}
+"check:type-escapes" = {cmd = "python scripts/check_type_escapes.py", help = "Verify the totals of Any, cast(, type: ignore and mypy overrides did not rise vs main"}
+"check:cli-flags" = {cmd = "python scripts/sync_cli_flags_doc.py --check", help = "Verify docs/cli_flags.md is in sync with the CLI"}
+"update:cli-flags" = {cmd = "python scripts/sync_cli_flags_doc.py", help = "Regenerate docs/cli_flags.md from the CLI"}
+"check:runtime-metrics" = {cmd = "python scripts/sync_runtime_metrics_doc.py --check", help = "Verify every exported runtime metric is documented and the doc is in sync with the registry"}
+"update:runtime-metrics" = {cmd = "python scripts/sync_runtime_metrics_doc.py", help = "Regenerate the runtime metrics doc from the registry"}
+check = {composite = ["check:format", "lint"], help = "Fast check: format (verify only) + lint"}
+validate = {composite = ["check:format", "check:license", "lint", "type-check", "check:type-escapes", "check:cli-flags", "check:runtime-metrics"], help = "Full check: format (verify only), license headers, lint, type-check, type-escape ratchet, cli-flags and runtime-metrics doc sync"}
+setup = {shell = "pdm install && pre-commit install --config .pre-push-config.yaml && pre-commit install --config .pre-push-config.yaml --hook-type pre-push", help = "Install dependencies and git hooks"}
+
+"test" = {cmd = "pytest tests", help = "Run unit tests"}
+"test:picked" = {cmd = "pytest --picked", help = "Run tests in files changed since the last commit"}
+# Rewrites the validation-corpus goldens with current validator output; review
+# the git diff afterwards. See tests/reportgen/validation/corpus/README.md.
+"update:goldens" = {cmd = "pytest tests/reportgen/validation/test_corpus.py --update-goldens -s -q", help = "Rewrite the validation-corpus goldens from current validator output"}
+"test:e2e" = {cmd = "pytest e2e tests/optional -n auto --dist loadgroup {args}", help = "Run e2e and optional tests"}
+# The live-oracle slice: every e2e test that needs a real vLLM server
+# (start one with e2e/vllm_cpu_server.sh). Selection is by naming
+# convention, so a new e2e/tests/test_vllm_*.py joins the slice with no
+# edits here or in CI. Serial on purpose: the modules share one server.
+"test:e2e:live" = {shell = "pytest e2e/tests/test_vllm_*.py {args}", help = "Run the e2e live-oracle slice against a running vLLM server"}
+# The multimodal acceptance slice: real vLLM CPU servers with a
+# vision-language and a speech model (see e2e/vllm_multimodal_releases.txt
+# and the module docstring for how to start them). Also part of the live
+# slice above, where it runs the text-only case and skips the rest.
+"test:e2e:multimodal" = {shell = "pytest e2e/tests/test_vllm_cpu_multimodal.py {args}", help = "Run the e2e multimodal slice against running vLLM CPU servers"}
+"test:e2e:docker" = {cmd = "pdm run docker:e2e-test:run", help = "Run e2e tests inside Docker"}
+
+"check:cov" = {cmd = "python scripts/check_coverage_regression.py", help = "Check unit-test coverage for regressions"}
+"check:mutation" = {cmd = "python scripts/check_mutation_regression.py", help = "Mutation ratchet over the functions changed since the base branch"}
+"test:mutation" = {cmd = "python scripts/check_mutation_regression.py --all", help = "Mutation-test the whole package and list survivors per module (takes hours)"}
+
+"docker:e2e-test:build".cmd = "docker buildx b -f Dockerfile.e2e-test {args:-t inference-perf-e2e-test} ."
+"docker:e2e-test:build".help = "Build the e2e-test Docker image"
+"docker:e2e-test:run".shell = "rm result && pdm run docker:e2e-test:build --iidfile result && docker run --rm -it $(< result)"
+"docker:e2e-test:run".help = "Build and run the e2e-test Docker image"
+
+[tool.ruff]
+# The GitHub editor is 127 chars wide
+line-length = 127
+indent-width = 4
+
+[tool.ruff.lint]
+# Enable Pyflakes (`F`) and a subset of the pycodestyle (`E`)  codes by default.
+# On top of the defaults (`E4`, E7`, `E9`, and `F`), enable flake8-bugbear (`B`)
+# Unlike Flake8, Ruff doesn't enable pycodestyle warnings (`W`) or
+# McCabe complexity (`C901`) by default.
+select = ["E4", "E7", "E9", "F", "B", "TID251"]
+ignore = []
+
+# Allow fix for all enabled rules (when `--fix`) is provided.
+fixable = ["ALL"]
+unfixable = []
+
+# Progress bars must be built from exported metrics, not from local counts, so
+# that the bar and the metric can never disagree. observability/progress.py is
+# the one module that renders them; everywhere else asks it for a declared
+# BarSpec. Banning the module here is what keeps that true without relying on
+# a reviewer noticing a second import.
+#
+# Every metric the /metrics endpoint exposes has to be declared as a MetricSpec,
+# because docs/runtime_metrics.md is generated from those specs and
+# `pdm run check:runtime-metrics` compares it against the real exposition. A
+# metric constructed straight from prometheus_client would be exported with no
+# row in that doc, so the constructors are banned. The places that legitimately
+# name them mark the import with an inline `# noqa: TID251`: registry.py, which
+# instantiates specs, the sets/ modules, which declare a spec's metric_type,
+# and the tests that build throwaway metrics to exercise the registry itself.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"rich.progress".msg = "Import ProgressBars from inference_perf.observability.progress instead: every bar must read exported metrics (see that module's docstring)."
+"prometheus_client.Counter".msg = "Declare a MetricSpec in inference_perf/observability/metrics/sets/ instead: every exported metric must be documented in docs/runtime_metrics.md, which is generated from the specs."
+"prometheus_client.Gauge".msg = "Declare a MetricSpec in inference_perf/observability/metrics/sets/ instead: every exported metric must be documented in docs/runtime_metrics.md, which is generated from the specs."
+"prometheus_client.Histogram".msg = "Declare a MetricSpec in inference_perf/observability/metrics/sets/ instead: every exported metric must be documented in docs/runtime_metrics.md, which is generated from the specs."
+"prometheus_client.Summary".msg = "Declare a MetricSpec in inference_perf/observability/metrics/sets/ instead: every exported metric must be documented in docs/runtime_metrics.md, which is generated from the specs."
+"prometheus_client.Info".msg = "Declare a MetricSpec in inference_perf/observability/metrics/sets/ instead: every exported metric must be documented in docs/runtime_metrics.md, which is generated from the specs."
+"prometheus_client.Enum".msg = "Declare a MetricSpec in inference_perf/observability/metrics/sets/ instead: every exported metric must be documented in docs/runtime_metrics.md, which is generated from the specs."
+"prometheus_client.REGISTRY".msg = "Serve the CollectorRegistry from build_metrics instead: metrics on the global default registry belong to no run and appear in no doc."
+
+[tool.ruff.format]
+# Like Black, use double quotes for strings.
+quote-style = "double"
+
+# Like Black, indent with spaces, rather than tabs.
+indent-style = "space"
+
+# Like Black, respect magic trailing commas.
+skip-magic-trailing-comma = false
+
+# Like Black, automatically detect the appropriate line ending.
+line-ending = "auto"
+
+# Enable auto-formatting of code examples in docstrings. Markdown,
+# reStructuredText code/literal blocks and doctests are all supported.
+#
+# This is currently disabled by default, but it is planned for this
+# to be opt-out in the future.
+docstring-code-format = false
+
+# Set the line length limit used when formatting code snippets in
+# docstrings.
+#
+# This only has an effect when the `docstring-code-format` setting is
+# enabled.
+docstring-code-line-length = "dynamic"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+log_cli = true
+log_cli_level = "INFO"
+testpaths = ["."]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["inference_perf*", "deploy*"]
+
+[tool.setuptools.package-data]
+inference_perf = ["assets/*.txt", "assets/synthetic_themes/*.json"]
+
+[tool.mypy]
+plugins = ["pydantic.mypy"]
+# a bare `type: ignore` hides every error on its line, including ones added later
+enable_error_code = ["ignore-without-code"]
+
+[[tool.mypy.overrides]]
+module = [
+    "datasets.*",
+    "ijson.*",
+    "matplotlib.*",
+    "boto3.*",
+    "botocore.*",
+    "opentelemetry.*",
+    "google.cloud.*",
+    "PIL.*",
+    "sympy.*",
+]
+ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["inference_perf"]
+omit = ["tests/*", "**/__init__.py", "scripts/*", "scripts/**/*"]
+# Trace both subprocesses (e.g. multiprocessing Workers in load_generator.py)
+# and threads (dataset/tokenizer loaders, run_in_executor queue drains, trace
+# prefetchers). Setting concurrency=["multiprocessing"] alone drops coverage.py's
+# default thread tracer, leaving threaded code reported as 0% covered even when
+# tests execute it. pytest-cov owns data-file handling here (it already passes
+# data_suffix=True and combines the per-process files), so parallel=true is not
+# set. sigterm=true is deliberately not set either: it installs a SIGTERM
+# handler in every Worker, which makes Process.terminate() asynchronous and lets
+# the load generator fall through to SIGKILL, hanging harness.shutdown() in
+# Condition.notify. Data from a worker killed at the force deadline is lost
+# after SIGKILL regardless.
+concurrency = ["multiprocessing", "thread"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.coverage.xml]
+output = "coverage.xml"
+
+# Shared by every mutmut run. scripts/check_mutation_regression.py adds the
+# per-PR scope (only_mutate and the test selection) on top of this table.
+[tool.mutmut]
+source_paths = ["inference_perf"]
+# Log calls and exception messages are text no test should have to pin.
+do_not_mutate_patterns = ["logger\\.", "raise \\w+\\("]
+# Stalls mutant generation for over 10 minutes (#872).
+do_not_mutate = ["inference_perf/datagen/synthetic_agentic/synthetic_agentic_datagen.py"]
+pytest_add_cli_args = ["-p", "no:cacheprovider", "-o", "log_cli=false", "-q"]
+process_isolation = "forkserver"
+# Repo files the unit tests read at runtime, outside tests/.
+also_copy = [".github", "conftest.py", "examples", "workload-catalog", "docs", "scripts", "config.yml", "config-weka.yaml", "e2e", "tools", "deploy"]

@@ -1,0 +1,250 @@
+name: Release Processing
+on:
+  push:
+    tags:
+      - 'v*.*.*'  # Matches semantic versioning tags like v1.0.0
+permissions:
+  contents: write
+  pull-requests: read
+
+# explicit bash runs every step with -eo pipefail, so a pipe can't swallow a
+# failure. tests/test_check_workflow_shell.py holds every workflow to it.
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE_NAME: quay.io/inference-perf/inference-perf
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        fetch-depth: 0  # Get full history for changelog
+
+    - name: Set env variable for tag name
+      run: echo "RELEASE_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+
+    - name: Set image name
+      run: echo "IMAGE_NAME=quay.io/inference-perf/inference-perf" >> $GITHUB_ENV
+
+    - name: Generate changelog
+      id: github_release
+      uses: mikepenz/release-changelog-builder-action@162edb95b1a57c11bf799b62984a91983395c738 # v3
+      with:
+        configuration: ".github/changelog-config.json"
+        ignorePreReleases: false
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+      with:
+        name: ${{ env.RELEASE_VERSION }}
+        body: |
+          # ${{ env.RELEASE_VERSION }}
+
+          ## What's Changed
+          ${{ steps.github_release.outputs.changelog }}
+
+          ## Docker Image
+
+          `${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }}`
+
+          ## Python Package
+
+          `pip install inference-perf==${{ env.RELEASE_VERSION }}`
+
+          ## Helm Chart
+
+          `helm install inference-perf oci://quay.io/inference-perf/charts/inference-perf`
+
+          ## Contributors
+
+          ${{ steps.github_release.outputs.contributors }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  python-package:
+    needs: build-and-publish  # Run after the release is created
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.13']
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@0ae58361cdfd39e2950bed97a1e26aa20c3d8955 # v4
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade build twine
+
+      - name: Update version in pyproject.toml
+        run: |
+          # Extract version from tag (remove 'v' prefix)
+          VERSION=${GITHUB_REF#refs/tags/v}
+          echo "Updating version to: $VERSION"
+          # Use sed to update the version in pyproject.toml
+          sed -i 's/version = ".*"/version = "'$VERSION'"/' pyproject.toml
+
+      - name: Build package
+        run: python -m build
+
+      - name: Publish package to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: python -m twine upload dist/*.whl dist/*.tar.gz
+
+  docker:
+    needs: build-and-publish  # Run after the release is created
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG_VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login to Quay.io
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Debug image configuration
+        run: |
+          echo "=== Docker Build Configuration ==="
+          echo "Tag version: ${{ env.TAG_VERSION }}"
+          echo "Image name: ${{ env.IMAGE_NAME }}"
+          echo "Architecture: ${{ matrix.arch }}"
+          echo "Full tags: ${{ env.IMAGE_NAME }}:${{ env.TAG_VERSION }}, ${{ env.IMAGE_NAME }}:latest"
+          echo "================================"
+
+      - name: Build and push ${{ matrix.arch }} image by digest
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: .
+          # Native build per runner: arm64 is not emulated under QEMU, which
+          # makes the dependency install step much faster.
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.title=inference-perf
+            org.opencontainers.image.description=GenAI inference performance benchmarking tool
+            org.opencontainers.image.version=${{ env.TAG_VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+          # Tag runs can only read caches from their own tag or the default
+          # branch. Reuse main's change cache instead of writing a
+          # release-specific scope that a later tag can never read.
+          cache-from: type=gha,scope=change-${{ matrix.arch }}
+
+      - name: Export digest
+        shell: bash
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          test -n "$digest"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-manifest:
+    needs: docker
+    runs-on: ubuntu-latest
+    env:
+      TAG_VERSION: ${{ github.ref_name }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login to Quay.io
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Create multi-arch manifest
+        shell: bash
+        run: |
+          digests=()
+          for digest in /tmp/digests/*; do
+            digests+=("${IMAGE_NAME}@sha256:$(basename "$digest")")
+          done
+
+          docker buildx imagetools create \
+            -t "${IMAGE_NAME}:${TAG_VERSION}" \
+            -t "${IMAGE_NAME}:latest" \
+            "${digests[@]}"
+
+      - name: Inspect multi-arch manifest
+        shell: bash
+        run: |
+          docker buildx imagetools inspect "${IMAGE_NAME}:${TAG_VERSION}"
+          docker buildx imagetools inspect "${IMAGE_NAME}:latest"
+
+  helm-chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a # v4
+
+      - name: Package Helm Chart
+        shell: bash
+        run: |
+          mkdir -p helm-releases
+          # Remove 'v' prefix from version
+          CHART_VERSION=${GITHUB_REF#refs/tags/v}
+          helm package deploy/inference-perf -d helm-releases --version $CHART_VERSION --app-version ${{ github.ref_name }}
+
+      - name: Push Helm chart to OCI registry
+        run: |
+          # Login to Quay.io Helm registry
+          echo "${{ secrets.QUAY_PASSWORD }}" | helm registry login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
+
+          OCI_BASE_URL="oci://quay.io/inference-perf/charts"
+          OCI_CHART_REPO="oci://quay.io/inference-perf/charts/inference-perf"
+          CHART_VERSION=${GITHUB_REF#refs/tags/v} # Remove 'v' prefix from version
+
+          echo "Pushing Helm chart ${CHART_VERSION} to ${OCI_BASE_URL}"
+          helm push helm-releases/inference-perf-${CHART_VERSION}.tgz ${OCI_BASE_URL}
+
+          echo "Tagging Helm chart ${CHART_VERSION} as latest..."
+          helm registry copy "${OCI_CHART_REPO}:${CHART_VERSION}" "${OCI_CHART_REPO}:latest"

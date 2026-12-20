@@ -1,0 +1,96 @@
+# inference-perf/values.yaml
+job:
+  image:
+    repository: quay.io/inference-perf/inference-perf
+    tag: "" # Defaults to .Chart.AppVersion
+  nodeSelector: {}
+  serviceAccountName: ""
+  # Example resources:
+  # resources:
+  #   requests:
+  #     cpu: "1"
+  #     memory: "4Gi"
+  #   limits:
+  #     cpu: "2"
+  #     memory: "8Gi"
+  resources: {}
+
+logLevel: INFO
+
+# Scraping of inference-perf's own runtime metrics (stage state, request
+# counts, latencies). The endpoint runs when config.observability.metrics is
+# set, as it is below with port 9464. These values only decide how Prometheus
+# finds it, and render nothing while it is off. See docs/runtime_metrics.md.
+metrics:
+  # Scrape interval for the PodMonitor and PodMonitoring below. A Job's pod
+  # stops serving when the run ends, so keep this short relative to the run.
+  interval: 15s
+  # prometheus.io/* pod annotations, for Prometheus setups that discover
+  # pods by annotation. Off while a monitor below is on, so a cluster that
+  # scrapes both ways does not collect the pod twice.
+  annotations: true
+  # PodMonitor for the Prometheus Operator. Requires the monitoring.coreos.com CRDs.
+  podMonitor:
+    enabled: false
+    # Extra labels, e.g. the release label your Prometheus selects PodMonitors by.
+    labels: {}
+  # PodMonitoring for Google Cloud Managed Service for Prometheus on GKE.
+  podMonitoring:
+    enabled: false
+    # Extra labels on the PodMonitoring.
+    labels: {}
+
+# A GCS bucket path that points to the dataset file.
+# The file will be copied from this path to the local file system
+# at /gcsDataset/gcs-dataset.json for use during the run.
+# NOTE: For this dataset to be used, config.data.path must also be explicitly set to /gcsDataset/gcs-dataset.json.
+# Format: bucket-name/folder/to/dataset/file
+gcsPath: ""
+
+# An S3 bucket path that points to the dataset file.
+# The file will be copied from this path to the local file system
+# at /s3Dataset/s3-dataset.json for use during the run.
+# NOTE: For this dataset to be used, config.data.path must also be explicitly set to /s3Dataset/s3-dataset.json.
+# Format: bucket-name/folder/to/dataset/file
+s3Path: ""
+
+# Optional Token configuration for Hugging Face authentication.
+# hfSecret: Configures a pre-existing Kubernetes Secret.
+# hfToken: Creates a new kubernetes secret with the specified token.
+# If both specified, 'hfSecret' takes precedence over 'hfToken'.
+token:
+  hfSecret:
+    name: "" # The name of the existing Secret (e.g., 'my-hf-secret').
+    key: ""  # The key within the Secret that holds the token value (e.g., 'token' or 'hf-token').
+  hfToken: ""
+
+config:
+  load:
+    type: constant
+    stages:
+    - rate: 1
+      duration: 30
+  api:
+    type: completion
+  server:
+    type: vllm
+    base_url: http://0.0.0.0:8000
+    ignore_eos: true
+  data:
+    type: shareGPT
+  metrics:
+    type: prometheus
+    prometheus:
+      url: http://localhost:9090
+      scrape_interval: 15
+  report:
+    request_lifecycle:
+      summary: true
+      per_stage: true
+      per_request: false
+    prometheus:
+      summary: true
+      per_stage: false
+  observability:
+    metrics:
+      port: 9464  # serves runtime metrics on the pod IP for scraping

@@ -1,0 +1,27 @@
+# See the OWNERS docs: https://git.k8s.io/community/contributors/guide/owners.md
+# This file should be kept in sync with k/org.
+
+aliases:
+  inference-perf-maintainers:
+  - achandrasekar
+  - wangchen615
+  - SachinVarghese
+  - jjk-g
+  - lenadankin
+  - Bslabe123
+
+  inference-perf-approvers:
+  - alonh
+
+  inference-perf-reviewers:
+  - Bslabe123
+  - alonh
+  - yangligt2
+  - kaushikmitr
+  - rishabhsinha17
+
+  wg-serving-leads:
+  - ArangoGutierrez
+  - Jeffwan
+  - SergeyKanzhelev
+  - terrytangyuan

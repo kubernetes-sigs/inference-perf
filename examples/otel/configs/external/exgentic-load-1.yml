@@ -1,0 +1,51 @@
+api:
+  type: chat
+  streaming: false
+
+data:
+  type: otel_trace_replay
+  otel_trace_replay:
+    hf_dataset_path: "Exgentic/agent-llm-traces"
+      # Optional: Provide HF dataset details in a nested way.
+      #path: "Exgentic/agent-llm-traces"
+      #revision: "v1"     # Optional: git revision (branch, tag, or commit hash)
+      #split: "train"       # Optional: dataset split (default: "train" if not specified)
+
+    # Optional: Filter traces by criteria (applied to all data sources)
+    #filter: "lambda x: x.get('max_tokens', 0) < 40960 and len(x.get('spans', [])) < 20"
+
+
+    # Model configuration
+    use_static_model: true
+    static_model_name: "HuggingFaceTB/SmolLM2-135M-Instruct"
+    # max_wait_ms: 100 # Defaults to 15,000 ms. Uncomment to cap the maximum wait time between session events.
+                       # The wait time is based on the duration observed in the original trace, such as
+                       # the time spent executing a tool between LLM calls.
+    include_errors: false
+    skip_invalid_files: true
+
+load:
+  type: trace_session_replay
+  stages:
+    - concurrent_sessions: 10 # number of concurrent sessions to replay in this stage
+      num_sessions: 300 # Total number of sessions to replay in this stage, out of the 1,781 available
+                        # in the dataset. To replay more than 1,781 sessions, use duplicate_sessions_target
+                        # to duplicate existing sessions until the desired target is reached.
+  worker_max_concurrency: 8000
+  base_seed: 42
+
+server:
+  type: vllm
+  base_url: "http://localhost:8000"
+  model_name: "HuggingFaceTB/SmolLM2-135M-Instruct"
+
+storage:
+  local_storage:
+    path: "reports-otel-exgentic-load-1"
+
+report:
+  request_lifecycle:
+    summary: true
+    per_stage: true
+    per_request: false
+  
