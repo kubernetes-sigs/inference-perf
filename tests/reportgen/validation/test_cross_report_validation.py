@@ -84,6 +84,76 @@ def test_more_stage_reports_than_configured_stages_is_a_global_error() -> None:
     assert any(f.check == "cross_report.configured_stages" for f in result.global_findings.errors)
 
 
+# The two-stage report set, with config.yaml's load section replaced by `load`.
+def _with_load(load: Dict[str, object]) -> List[ReportFile]:
+    return [
+        ReportFile(name="config", file_type="yaml", contents={"load": load}) if r.get_filename() == "config.yaml" else r
+        for r in make_report_set()
+    ]
+
+
+# A sweep run with 2 workers: config.yaml has load.stages [] and load.sweep.num_stages 2, and both stages
+# have reports. The sweep declares those two stages: no error and no warning at all.
+def test_sweep_stages_match_num_stages() -> None:
+    sweep = {"type": "linear", "num_stages": 2, "stage_duration": 2}
+
+    result = _validate(_with_load({"type": "constant", "stages": [], "sweep": sweep, "num_workers": 2}))
+
+    assert not result.all_errors(), [f.message for f in result.all_errors()]
+    assert not result.all_warnings(), [f.message for f in result.all_warnings()]
+
+
+# The same sweep with num_stages 1: the report for stage 1 is undeclared, a configured_stages error.
+def test_sweep_with_fewer_num_stages_than_reports_is_an_error() -> None:
+    sweep = {"type": "linear", "num_stages": 1, "stage_duration": 2}
+
+    result = _validate(_with_load({"type": "constant", "stages": [], "sweep": sweep, "num_workers": 2}))
+
+    assert [f.message for f in result.global_findings.errors if f.check == "cross_report.configured_stages"] == [
+        "per-stage report(s) for stage(s) [1] but the config declares only 1 stage(s)"
+    ]
+
+
+# The same sweep with num_stages 3: stage 2 has no report, a configured_stages warning.
+def test_sweep_with_more_num_stages_than_reports_is_a_warning() -> None:
+    sweep = {"type": "linear", "num_stages": 3, "stage_duration": 2}
+
+    result = _validate(_with_load({"type": "constant", "stages": [], "sweep": sweep, "num_workers": 2}))
+
+    assert [f.message for f in result.global_findings.warnings if f.check == "cross_report.configured_stages"] == [
+        "config declares 3 stage(s) but stage(s) [2] emitted no lifecycle report"
+    ]
+
+
+# A sweep block without num_stages: there is no count to compare, so no error and no warning at all.
+def test_sweep_without_num_stages_is_not_checked() -> None:
+    sweep = {"type": "linear", "stage_duration": 2}
+
+    result = _validate(_with_load({"type": "constant", "stages": [], "sweep": sweep, "num_workers": 2}))
+
+    assert not result.all_errors(), [f.message for f in result.all_errors()]
+    assert not result.all_warnings(), [f.message for f in result.all_warnings()]
+
+
+# A sweep block with load.num_workers 0, where the run does not sweep and runs load.stages: the empty
+# load.stages declares no stage, so the two stage reports are undeclared.
+def test_sweep_with_no_workers_is_checked_against_stages() -> None:
+    sweep = {"type": "linear", "num_stages": 2, "stage_duration": 2}
+
+    result = _validate(_with_load({"type": "constant", "stages": [], "sweep": sweep, "num_workers": 0}))
+
+    assert [f.message for f in result.global_findings.errors if f.check == "cross_report.configured_stages"] == [
+        "per-stage report(s) for stage(s) [0, 1] but the config declares only 0 stage(s)"
+    ]
+
+
+# The same empty load.stages without a sweep block still reports the two stage reports as undeclared.
+def test_stage_reports_without_sweep_or_stages_are_undeclared() -> None:
+    result = _validate(_with_load({"type": "constant", "stages": [], "sweep": None}))
+
+    assert any(f.check == "cross_report.configured_stages" for f in result.global_findings.errors)
+
+
 def test_fewer_stage_reports_than_configured_stages_is_a_warning() -> None:
     reports = [r for r in make_report_set(with_br_partials=False) if r.get_filename() != "stage_1_lifecycle_metrics.json"]
 
