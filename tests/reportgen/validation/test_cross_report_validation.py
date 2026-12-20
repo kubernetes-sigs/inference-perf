@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
-from typing import List
+from typing import Dict, List
+
+import pytest
 
 from inference_perf.reportgen.cross_report.validation import CrossReportValidator
 from inference_perf.reportgen.validation import ValidationReport, run_validators
@@ -94,6 +96,52 @@ def test_decreasing_stage_rate_is_a_warning() -> None:
     contents["load_summary"]["requested_rate"] = 2.0  # stage 1 keeps the helpers' rate of 1.0
 
     result = _validate(reports)
+    assert any(f.check == "cross_report.stage_rates" for f in result.global_findings.warnings)
+
+
+# The two-stage report set with requested_rate 8.0 then 4.0, and config.yaml's load section replaced by `load`.
+def _decreasing_rates_with_load(load: Dict[str, object]) -> List[ReportFile]:
+    reports, contents = tampered(make_report_set(), STAGE_0_FILE)
+    contents["load_summary"]["requested_rate"] = 8.0
+    reports, contents = tampered(reports, "stage_1_lifecycle_metrics.json")
+    contents["load_summary"]["requested_rate"] = 4.0
+    return [
+        ReportFile(name="config", file_type="yaml", contents={"load": load}) if r.get_filename() == "config.yaml" else r
+        for r in reports
+    ]
+
+
+# requested_rate 8.0 then 4.0 under a load type with no configured request rate: concurrent (the stages'
+# num_requests 8 and 4), trace_session_replay (an optional session_rate), trace_replay and batch. No warning.
+@pytest.mark.parametrize(
+    "load",
+    [
+        {
+            "type": "concurrent",
+            "stages": [{"num_requests": 8, "concurrency_level": 1}, {"num_requests": 4, "concurrency_level": 4}],
+        },
+        {
+            "type": "trace_session_replay",
+            "stages": [{"concurrent_sessions": 2, "session_rate": 8}, {"concurrent_sessions": 2}],
+        },
+        {"type": "trace_replay", "stages": [{"rate": 8, "duration": 5}, {"rate": 4, "duration": 5}]},
+        {"type": "batch", "stages": [{}, {}]},
+    ],
+    ids=["concurrent", "trace_session_replay", "trace_replay", "batch"],
+)
+def test_load_types_without_a_request_rate_skip_the_rate_ordering_check(load: Dict[str, object]) -> None:
+    result = _validate(_decreasing_rates_with_load(load))
+
+    assert not any(f.check == "cross_report.stage_rates" for f in result.global_findings.warnings)
+
+
+# The same requested_rate 8.0 then 4.0 under constant and poisson is a ramp down: it warns.
+@pytest.mark.parametrize("load_type", ["constant", "poisson"])
+def test_rate_load_types_with_a_decreasing_rate_warn(load_type: str) -> None:
+    load: Dict[str, object] = {"type": load_type, "stages": [{"rate": 8, "duration": 5}, {"rate": 4, "duration": 5}]}
+
+    result = _validate(_decreasing_rates_with_load(load))
+
     assert any(f.check == "cross_report.stage_rates" for f in result.global_findings.warnings)
 
 
