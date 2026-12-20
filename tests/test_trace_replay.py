@@ -242,3 +242,37 @@ class TestAzureTimestampPrecision:
             ("2023-01-01 00:00:00.123456789", 123456),
         ]:
             assert reader.parse_timestamp(timestamp) == base.replace(microsecond=microseconds).timestamp()
+
+
+class TestAzureTraceCaching:
+    @staticmethod
+    def _write_trace(path: Path, rows: int) -> Path:
+        lines = ["TIMESTAMP,ContextTokens,GeneratedTokens"]
+        for i in range(rows):
+            lines.append(f"2023-01-01 00:00:0{i}.000000,{100 + i},{50 + i}")
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+    def test_load_traces_parses_the_file_once(self, tmp_path: Path) -> None:
+        """Every stage of a run asks for the same file, so only the first parses it."""
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        trace = self._write_trace(tmp_path / "trace.csv", rows=3)
+        reader = AzurePublicDatasetReader()
+        first = reader.load_traces(trace)
+        # A second parse would have to read the file, which is gone by then.
+        trace.unlink()
+        second = reader.load_traces(trace)
+        assert second is first
+        assert len(second) == 3
+
+    def test_load_traces_parses_a_different_file(self, tmp_path: Path) -> None:
+        """A reader handed another trace file replays that file, not the cached one."""
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        first_trace = self._write_trace(tmp_path / "first.csv", rows=3)
+        second_trace = self._write_trace(tmp_path / "second.csv", rows=5)
+        reader = AzurePublicDatasetReader()
+        assert len(reader.load_traces(first_trace)) == 3
+        assert len(reader.load_traces(second_trace)) == 5
+        assert len(reader.load_traces(first_trace)) == 3
