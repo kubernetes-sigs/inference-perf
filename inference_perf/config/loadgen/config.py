@@ -747,6 +747,14 @@ def _check_worker_max_concurrency(load_type: LoadType, worker_max_concurrency: i
         )
 
 
+def _check_hard_stop(load_type: LoadType, hard_stop: bool) -> None:
+    """Reject hard_stop for load types other than constant and poisson."""
+    if hard_stop and load_type not in (LoadType.CONSTANT, LoadType.POISSON):
+        raise ValueError(
+            f"hard_stop is not supported for the {load_type.value.upper()} load type; it applies to constant and poisson loads"
+        )
+
+
 class LoadConfig(StrictBaseModel):
     type: LoadType = Field(default=LoadType.CONSTANT, description="Load pattern used to schedule requests.")
     interval: float = Field(default=1.0, description="Seconds to wait between stages.")
@@ -803,6 +811,20 @@ class LoadConfig(StrictBaseModel):
             "is already dropping connections. Ignored when request_retries is 0."
         ),
     )
+    hard_stop: bool = Field(
+        default=False,
+        description=(
+            "End every constant and poisson stage at its planned end (start + duration, or "
+            "effective_duration when stop_condition/stop_conditions is set) instead of waiting "
+            "for all of its requests to finish. At that moment—or immediately when a measured "
+            "stop_condition/stop_conditions fires early—nothing more is sent, every request "
+            "still in flight is cancelled at once (stage_teardown_grace_seconds is not applied), "
+            "and each cancelled request is reported under cancelled (error type "
+            "StageTeardownCancelled), beside successes and failures: it is listed in the "
+            "per-request output and kept out of latency statistics. Only valid for constant "
+            "and poisson loads."
+        ),
+    )
     stage_teardown_grace_seconds: float = Field(
         default=120.0,
         ge=0,
@@ -841,6 +863,7 @@ class LoadConfig(StrictBaseModel):
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
 
         _check_worker_max_concurrency(self.type, self.worker_max_concurrency)
+        _check_hard_stop(self.type, self.hard_stop)
 
         # Validate stage types match load type
         _check_stage_types(self.type, self.stages)
