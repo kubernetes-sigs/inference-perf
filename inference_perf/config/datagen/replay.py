@@ -531,6 +531,16 @@ class TraceLabTraceReplayConfig(SessionReplayConfig):
             "trace_idle_gap_cap_seconds: every inter-round gap is set to zero."
         ),
     )
+    use_recorded_prefix_tokens: bool = Field(
+        False,
+        description=(
+            "Reuse exactly the recorded prefix_tokens of the previous round's prompt, as "
+            "TraceLab's own runner does and as inference-perf did before this setting. "
+            "By default a round whose input did not shrink, sent after the same model's previous "
+            "output, reuses that whole prompt, since prefix_tokens is the provider's prompt-cache "
+            "read and drops after a cache miss."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_trace_sources(self) -> "TraceLabTraceReplayConfig":

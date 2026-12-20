@@ -11,10 +11,16 @@ Dataset + paper: https://tracelab.cs.washington.edu / https://arxiv.org/abs/2606
 > Note: the public TraceLab trace is sanitized — raw prompts, completions, and tool payloads are removed.
 > Each round's prompt is reconstructed as a single user message holding the whole prompt: a leading run
 > of the previous round's prompt is reused and the rest is fresh synthetic text, sized so the message
-> tokenizes to exactly `input_tokens_total`. The reused run is the whole previous prompt when the input did
-> not shrink, and the recorded `prefix_tokens` after a compaction (the input shrank): `prefix_tokens` is the
-> recording provider's prompt-cache read, which a provider cache miss lowers below what the conversation
-> shared. Expected outputs are sized to the recorded `output_tokens`, and a round that recorded zero
+> tokenizes to exactly `input_tokens_total`. The reused run comes from the same model's previous prompt: all
+> of it when the input did not shrink and the round was sent at or after that prompt's last output (a round
+> with no output event ends when it was sent), else the recorded `prefix_tokens`. So a compacted round (the
+> input shrank), an overlapping request, the first round of a model (for example a side call), and rounds
+> without timestamps keep the recorded value, and a side call does not break the main conversation's chain.
+> `prefix_tokens` is the recording provider's prompt-cache read, which a provider cache miss lowers below
+> what the conversation shared. The rule assumes a round whose input did not shrink only appended, so a round
+> that rewrote earlier content without shrinking shares more than the recorded conversation did.
+> `use_recorded_prefix_tokens: true` reuses the recorded `prefix_tokens` of the previous round, whatever its
+> model, in every round, as TraceLab's own runner does; set it to reproduce results from before this rule. Expected outputs are sized to the recorded `output_tokens`, and a round that recorded zero
 > output tokens falls back to `default_max_tokens`. Inter-round spacing comes from `timing_events`
 > timestamps when present, else the round's tool latency.
 >
@@ -126,6 +132,9 @@ data:
     # max_wait_ms: 60000 # Runtime clamp on a single wait; default follows the cap
     # ignore_trace_delays: true # Run rounds back-to-back; overrides the gap cap
     #   and sets every inter-round gap to zero
+    # use_recorded_prefix_tokens: true # Reuse exactly the recorded prefix_tokens,
+    #   as TraceLab's own runner does (default: the whole previous prompt when
+    #   the input did not shrink)
 
 report:
   request_lifecycle:
