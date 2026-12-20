@@ -22,6 +22,7 @@ class APIType(Enum):
     Completion = "completion"
     Chat = "chat"
     AnthropicMessages = "anthropic_messages"
+    Responses = "responses"
     Embeddings = "embeddings"
     Rerank = "rerank"
     SGLangGenerate = "sglang_generate"
@@ -151,7 +152,7 @@ class APIConfig(StrictBaseModel):
     type: APIType = Field(
         default=APIType.Completion,
         description=(
-            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, "
+            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), "
             "embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs."
         ),
@@ -222,6 +223,9 @@ class APIConfig(StrictBaseModel):
         # Ollama's /api routes take structured output as a top-level format field, not as response_format.
         if self.type in (APIType.OllamaGenerate, APIType.OllamaChat) and self.response_format is not None:
             raise ValueError(f"response_format is not supported for the {self.type.value} API")
+        # /v1/responses takes structured output as text.format, which is not mapped yet.
+        if self.type == APIType.Responses and self.response_format is not None:
+            raise ValueError("response_format is not supported for the responses API")
         if self.return_token_ids:
             if self.type not in (APIType.Chat, APIType.Completion):
                 raise ValueError(f"return_token_ids is not supported for the {self.type.value} API")

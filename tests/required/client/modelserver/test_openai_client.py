@@ -16,7 +16,7 @@ import logging
 import random
 import ssl
 from types import SimpleNamespace
-from typing import FrozenSet, Sequence
+from typing import FrozenSet, Iterator, Sequence
 
 from aiohttp.client_reqrep import ConnectionKey
 import pytest
@@ -203,6 +203,54 @@ async def test_otel_records_output_from_sse_response(mock_client: MagicMock, moc
     response_info = call_kwargs["response_info"]
     assert response_info["output_text"] == "Hello world"
     assert response_info["finish_reason"] == "length"
+
+
+# A Responses request with tracing on -> the span is a "responses" operation and its output text is the
+# text process_response kept, since Responses events carry no chat choices to read it from.
+@pytest.mark.asyncio
+async def test_otel_records_responses_operation_and_output(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    from contextlib import contextmanager
+
+    mock_client.api_config.streaming = True
+    mock_client.api_config.type = APIType.Responses
+    mock_client.api_key = None
+    mock_client.model_name = "test-model"
+    mock_client.max_completion_tokens = 30
+    mock_client.ignore_eos = True
+    mock_client.otel.enabled = True
+    trace_kwargs: dict[str, object] = {}
+
+    @contextmanager
+    def fake_trace(**kwargs: object) -> Iterator[MagicMock]:
+        trace_kwargs.update(kwargs)
+        yield MagicMock()
+
+    mock_client.otel.trace_llm_request = fake_trace
+    mock_data.session_id = None
+    mock_data.otel_context = None
+    mock_data.messages = None
+    mock_data.prompt = None
+    mock_data.process_response = AsyncMock(
+        return_value=InferenceInfo(
+            request_metrics=RequestMetrics(text=Text(input_tokens=5)),
+            response_metrics=StreamedResponseMetrics(output_tokens=2, finish_reason="completed"),
+            extra_info={"raw_response": 'data: {"type": "response.completed"}\n\n', "output_text": "Hello world"},
+        )
+    )
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_post_ctx = MagicMock()
+    mock_post_ctx.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_post_ctx.__aexit__ = AsyncMock(return_value=None)
+    session = openAIModelServerClientSession(mock_client)
+    session.session = MagicMock()
+    session.session.post.return_value = mock_post_ctx
+
+    await session.process_request(mock_data, stage_id=1, scheduled_time=0.0)
+
+    assert trace_kwargs["operation_name"] == "responses"
+    response_info = mock_client.otel.record_response_metrics.call_args[1]["response_info"]
+    assert response_info["output_text"] == "Hello world"
 
 
 @pytest.mark.asyncio
