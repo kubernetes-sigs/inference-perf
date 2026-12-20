@@ -184,8 +184,9 @@ class StandardLoadStage(LoadStage):
             "terms such as 'quantile_over_time(0.99, ttft[30s])' or 'avg_over_last(error, 100)', e.g. 't >= 60' "
             "or '(t >= 600) | (quantile_over_time(0.99, ttft[30s]) > 2)'. Series use short names (ttft, not "
             "time_to_first_token); see docs/expressions.md. It must end the stage on time alone, so a measured "
-            "term can only end it earlier. A string holds once, the object form sets hold. Exactly one of "
-            "duration or stop_condition is required."
+            "term can only end it earlier. A string holds once, the object form sets hold. "
+            "Exactly one of duration or stop_condition is required (or stop_conditions, with or without "
+            "duration)."
         ),
     )
     stop_conditions: Optional[List[NamedStopCondition]] = Field(

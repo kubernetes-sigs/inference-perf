@@ -1310,6 +1310,24 @@ def metric_from_per_request_entry(entry: Mapping[str, object]) -> RequestLifecyc
     return RequestLifecycleMetric.model_validate(fields)
 
 
+def _with_stage_stop(contents: object, stage_info: Optional[StageRuntimeInfo]) -> object:
+    """A stage's request report with why the stage ended in front of it.
+
+    ``stop_reason`` is what ended the stage, as ``inference_perf_stage_stops_total`` counts it; it is
+    left out when nothing the stage was configured with ended it. ``met_at`` and ``values_when_met``
+    are added only when a stop condition held.
+    """
+    if stage_info is None or not isinstance(contents, dict):
+        return contents
+    stop: dict[str, object] = {}
+    if stage_info.stop_reason is not None:
+        stop["stop_reason"] = stage_info.stop_reason
+    if stage_info.stop_condition_met_at is not None:
+        stop["met_at"] = stage_info.stop_condition_met_at
+        stop["values_when_met"] = dict(stage_info.stop_condition_values_when_met)
+    return {**stop, **contents}
+
+
 class ReportGenerator:
     def __init__(
         self,
@@ -1432,6 +1450,7 @@ class ReportGenerator:
                             max_error_messages=max_error_messages,
                         ).model_dump(),
                     )
+                    report_file.contents = _with_stage_stop(report_file.contents, runtime_parameters.stages.get(stage_id))
                 else:
                     report_file = ReportFile(
                         name=f"stage_{stage_id}_lifecycle_metrics",
@@ -1445,6 +1464,7 @@ class ReportGenerator:
                             max_error_messages=max_error_messages,
                         ).model_dump(),
                     )
+                    report_file.contents = _with_stage_stop(report_file.contents, runtime_parameters.stages.get(stage_id))
                 lifecycle_reports.append(report_file)
 
         if report_config.request_lifecycle.per_request:
@@ -2035,6 +2055,13 @@ class ReportGenerator:
                         "concurrent_sessions": stage_info.concurrency_level,
                         "session_rate": stage_info.rate if stage_info.rate > 0 else None,
                     }
+
+                    # Only a stage that a stop condition, its duration or an abnormal end ended has one.
+                    if stage_info.stop_reason is not None:
+                        stage_metadata["stop_reason"] = stage_info.stop_reason
+                    if stage_info.stop_condition_met_at is not None:
+                        stage_metadata["met_at"] = stage_info.stop_condition_met_at
+                        stage_metadata["values_when_met"] = dict(stage_info.stop_condition_values_when_met)
 
                     # Insert stage_metadata as first key
                     stage_summary = {"stage_metadata": stage_metadata, **stage_summary}

@@ -8,6 +8,7 @@ By default, reports are saved in a directory named `reports-YYYYMMDD-HHMMSS/`. T
 
 - **`summary_lifecycle_metrics.json`**: Aggregated metrics for the entire benchmark run.
 - **`stage_N_lifecycle_metrics.json`**: Metrics for a specific load stage (where N is the stage index).
+  A stage that a stop condition, its duration or an abnormal end ended starts this file with `stop_reason`, the same reason `inference_perf_stage_stops_total` counts it under: the name of the `stop_conditions` entry that held, `stop_condition` for a single `stop_condition`, `duration`, or `failed`, `timed_out` or `interrupted`. When a stop condition held, `met_at` (the stage second it held at) and `values_when_met` (the value of each term it read) follow it. See [stop conditions](config.md).
 - **`per_request_lifecycle_metrics.json`**: Raw data for every single request, including timestamps and token counts.
 - **`config.yaml`**: A copy of the configuration used for the run, with credentials redacted (see [Credentials](config.md#credentials)).
 
