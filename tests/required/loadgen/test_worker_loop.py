@@ -47,6 +47,21 @@ def _make_data() -> CompletionAPIData:
     return CompletionAPIData(prompt="hello", max_tokens=5)
 
 
+# Measures event-loop responsiveness every `interval` seconds until `stop` is set,
+# returning (tick_count, max_inter_tick_gap_seconds) to detect blocking stalls on the loop.
+async def _measure_loop_gaps(stop: asyncio.Event, interval: float = 0.02) -> Tuple[int, float]:
+    ticks = 0
+    max_gap = 0.0
+    prev = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        now = time.perf_counter()
+        max_gap = max(max_gap, now - prev)
+        prev = now
+        ticks += 1
+    return ticks, max_gap
+
+
 class _ProbeClient:
     """Client double that records calls and observed in-flight concurrency."""
 
@@ -392,8 +407,8 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result, f"_sleep_until_due should return False when {guard} triggers")
 
     # Lazy request payload building runs off the event loop on datagen_executor,
-    # so building a slow lazy request does not block an already-scheduled task
-    # from dispatching at its due time (both unbounded max_concurrency=0 and bounded).
+    # so building a slow lazy request (0.4 s) neither stalls the event loop (max inter-tick
+    # gap stays < 0.2 s) nor delays an already-scheduled task in either unbounded (0) or bounded (4) mode.
     async def test_unbounded_builds_lazy_requests_off_the_event_loop(self) -> None:
         for max_concurrency in (0, 4):
             with self.subTest(max_concurrency=max_concurrency):
@@ -404,20 +419,29 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
                 worker = self._make_worker(client, max_concurrency=max_concurrency)
                 self.request_phase.set()
                 now = time.perf_counter()
-                # Under max_concurrency=0, the worker sleeps until request A is due before pulling
-                # request B, so schedule A at now + 0.05 (so B starts building while A is in flight
-                # or due) and verify A is not delayed by B's 0.4 s build; under bounded (4), A at
-                # now + 0.3 is already scheduled when B starts building immediately.
                 t_a = now + (0.05 if max_concurrency == 0 else 0.3)
                 t_b = now + (0.15 if max_concurrency == 0 else 0.5)
                 self.request_queue.put(RequestQueueData(0, _make_data(), t_a, None), 0)
                 self.request_queue.put(RequestQueueData(0, LazyLoadInferenceAPIData(data_index=0), t_b, None), 0)
 
-                task = asyncio.get_event_loop().create_task(worker.loop())
-                await self._wait_until(lambda: self.finished_counter.value == 2)
-                await self._end_stage(task)
+                stop_ticker = asyncio.Event()
+                ticker_task = asyncio.get_event_loop().create_task(_measure_loop_gaps(stop_ticker))
+                try:
+                    task = asyncio.get_event_loop().create_task(worker.loop())
+                    await self._wait_until(lambda: self.finished_counter.value == 2)
+                    await self._end_stage(task)
+                finally:
+                    stop_ticker.set()
+                    ticks, max_gap = await ticker_task
 
                 self.assertEqual(len(client.calls), 2)
+                self.assertGreaterEqual(ticks, 5)
+                self.assertLess(
+                    max_gap,
+                    0.2,
+                    f"event loop stalled for {max_gap * 1000:.0f} ms during 400 ms lazy build "
+                    f"(max_concurrency={max_concurrency})",
+                )
                 first_delay = client.sent[0] - client.calls[0][2]
                 self.assertLess(first_delay, 0.08, f"request A was sent {first_delay * 1000:.0f} ms late")
 
@@ -483,10 +507,9 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.finished_counter.value, 1)
 
     # In-process mode (num_workers=0) offloads slow stateless LazyLoadDataMixin
-    # payload building off the event loop so concurrent tasks still progress while
-    # the next lazy request is being built.
+    # payload building (0.3 s) off the event loop so the max inter-tick gap stays < 0.18 s.
     async def test_in_process_stage_offloads_slow_lazy_datagen_off_event_loop(self) -> None:
-        datagen = _InProcessSlowLazyGenerator(build_seconds=0.25)
+        datagen = _InProcessSlowLazyGenerator(build_seconds=0.3)
         load_config = LoadConfig(
             type=LoadType.CONSTANT,
             num_workers=0,
@@ -500,27 +523,21 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
         probe = _TimingProbeClient()
         client = MagicMock(spec=ModelServerClient)
         client.process_request = AsyncMock(side_effect=probe.process_request)
-        ticks = 0
         stop_ticker = asyncio.Event()
-
-        # Counts event-loop ticks every 20 ms while the stage runs.
-        async def _ticker() -> None:
-            nonlocal ticks
-            while not stop_ticker.is_set():
-                ticks += 1
-                await asyncio.sleep(0.02)
-
-        ticker_task = asyncio.get_event_loop().create_task(_ticker())
+        ticker_task = asyncio.get_event_loop().create_task(_measure_loop_gaps(stop_ticker))
         try:
             await lg.run(client)
         finally:
             stop_ticker.set()
-            await ticker_task
+            ticks, max_gap = await ticker_task
 
         self.assertEqual(len(probe.calls), 2)
-        # If the 250 ms build blocked the event loop, ticks during that window would stall;
-        # over ~1 s with 20 ms ticks we expect plenty of ticks (>10).
-        self.assertGreater(ticks, 10, f"event loop stalled during lazy build (ticks={ticks})")
+        self.assertGreaterEqual(ticks, 5)
+        self.assertLess(
+            max_gap,
+            0.18,
+            f"event loop stalled for {max_gap * 1000:.0f} ms during 300 ms in-process lazy build",
+        )
 
     # 2 requests that wait, receive a first token and then finish. Expects streaming 0 while both wait,
     # 2 once each has a first token (reported twice, counted once), and 0 again once they finish.
