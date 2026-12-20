@@ -33,7 +33,14 @@ Replay model:
   Gemma/Llama tokenizers), and the expected output is sized to the recorded
   ``output_tokens``.
 - Prompt text is built in token space: each round keeps the token ids it sent,
-  and the next round reuses the leading ``prefix_tokens`` of them verbatim.
+  and the next round of the same model reuses a leading run of them verbatim:
+  the whole previous prompt when the input did not shrink and the round was
+  submitted at or after that prompt's last output, else the recorded
+  ``prefix_tokens`` (see ``_reused_prefix_tokens``). A side call to another
+  model or an overlapping request therefore keeps its recorded value, and does
+  not break the main conversation's chain. ``use_recorded_prefix_tokens``
+  reuses the recorded ``prefix_tokens`` of the previous round in every round,
+  whatever its model.
   Encoding/decoding that shared run happens without adding special tokens, so
   a BOS-adding tokenizer cannot shift every later token by one position per
   round and destroy server-side prefix-cache block alignment. The recorded
@@ -140,6 +147,23 @@ class TraceLabRound(BaseModel):
     output_tokens: int
     tools: List[TraceLabToolCall] = Field(default_factory=list)
     timing_events: List[TraceLabTimingEvent] = Field(default_factory=list)
+
+
+def _reused_prefix_tokens(recorded_prefix: int, input_tokens: int, prev_input_tokens: Optional[int]) -> int:
+    """Leading tokens of the previous round's prompt that this round repeats.
+
+    ``prefix_tokens`` is the recording provider's prompt-cache read, so a provider
+    miss (TTL lapse, eviction) records less than the conversation shared, down to 0.
+    A round whose input did not shrink still starts with the whole previous prompt;
+    after a compaction (the input shrank) the recorded value is the only bound.
+    ``prev_input_tokens`` is None when the round does not continue a previous
+    prompt: the first round of its model, a round submitted before that model's
+    previous output, or one without timestamps. ai-dynamo/aiperf#1791 proposes
+    the same rule.
+    """
+    if prev_input_tokens is None or input_tokens < prev_input_tokens:
+        return recorded_prefix
+    return max(recorded_prefix, prev_input_tokens)
 
 
 def _parse_ts(ts: Optional[str]) -> Optional[float]:
@@ -786,12 +810,19 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
         # reuses a leading run of them (``prefix_tokens``) and drops the rest
         # (compaction). Keeping ids instead of re-encoding text avoids the
         # per-round BOS that used to shift every later token by one position.
+        # use_recorded_prefix_tokens reads this chain.
         prev_ids: List[int] = []
+        # Per recorded model: the ids of its last prompt, that prompt's recorded
+        # size, and when its response ended. Sessions interleave side calls to
+        # other models, and provider prompt caches are per model, so by default
+        # a round continues its own model's previous prompt.
+        chains: Dict[Optional[str], Tuple[List[int], int, Optional[float]]] = {}
         t_ms = 0
 
         for i, rnd in enumerate(rounds):
             in_tokens = max(int(rnd.input_tokens_total or 0), 0)
             out_tokens = max(int(rnd.output_tokens or 0), 0)
+            recorded_prefix = int(rnd.prefix_tokens or 0)
 
             # Spacing before this round: the recorded think time from
             # timing_events when present, else the previous round's tool
@@ -802,11 +833,21 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
                     gap = self._tool_latency_ms(rounds[i - 1])
                 t_ms += gap if cap_ms is None else min(gap, cap_ms)
 
+            submitted, responded = _round_time_bounds(rnd)
+            if self.tracelab_config.use_recorded_prefix_tokens:
+                base_ids, prefix_tokens = prev_ids, recorded_prefix
+            else:
+                base_ids, chain_in_tokens, chain_end = chains.get(rnd.model, ([], None, None))
+                # Growth means appended content only when this round was sent
+                # after the same model's previous response ended.
+                follows = chain_end is not None and submitted is not None and submitted >= chain_end
+                prefix_tokens = _reused_prefix_tokens(recorded_prefix, in_tokens, chain_in_tokens if follows else None)
+
             prompt_text, prompt_ids, shared = self._build_prompt(
                 session_id=session_id,
                 round_index=i,
-                prev_ids=prev_ids,
-                prefix_tokens=int(rnd.prefix_tokens or 0),
+                prev_ids=base_ids,
+                prefix_tokens=prefix_tokens,
                 target_total=in_tokens,
             )
             if not prompt_text:
@@ -852,6 +893,7 @@ class TraceLabTraceReplayDataGenerator(ReplayGraphSessionGeneratorBase):
             )
 
             prev_ids = prompt_ids
+            chains[rnd.model] = (prompt_ids, in_tokens, responded)
 
         return calls
 

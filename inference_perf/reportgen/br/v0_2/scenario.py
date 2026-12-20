@@ -77,7 +77,7 @@ _SOURCES = {
 
 # The API types whose requests carry ignore_eos (at the top level or in sampling_params). The others generate no
 # tokens or have no such option, so a configured output length is a cap there, not the length generated.
-_IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.SGLangGenerate})
+_IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate})
 
 _SHAPES = {
     DistributionType.NORMAL: Shape.GAUSSIAN,
