@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import logging
+import sys
 from argparse import ArgumentParser
 
 import yaml
@@ -83,6 +84,7 @@ from inference_perf.circuit_breaker import feed_breakers, init_circuit_breakers
 from inference_perf.observability.metrics import PrometheusMetricsServer, RunContext, build_metrics
 from inference_perf.observability.metrics.prometheus import linger_until
 from inference_perf.reportgen import ReportGenerator
+from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
 from inference_perf.utils import CustomTokenizer, ReportFile, add_global_args, add_pydantic_args, unflatten_dict
 from inference_perf.utils.cli_summary import extract_stage_id, print_summary_table
 from inference_perf.observability.logging import setup_logging
@@ -207,7 +209,7 @@ def main_cli() -> None:
             # Before the charts: grouping needs neither matplotlib nor the per-stage reports.
             if args.analyze_group_by_labels:
                 analyze_label_slices(args.analyze, args.analyze_group_by_labels)
-            analyze_reports(
+            analyzed = analyze_reports(
                 args.analyze,
                 args.unified_analysis_dir,
                 labels=args.analyze_labels,
@@ -216,6 +218,11 @@ def main_cli() -> None:
             )
         except AnalysisOptionError as e:
             parser.error(str(e))
+        # analyze_reports logged why it stopped. Exit 1, so a script that runs --analyze sees it.
+        # With --analyze-group-by-labels the grouping succeeded, and it needs neither matplotlib
+        # nor the per-stage reports, so the command exits 0 as before.
+        if not analyzed and not args.analyze_group_by_labels:
+            sys.exit(1)
         return
     if args.analyze_group_by_labels:
         parser.error("--analyze-group-by-labels needs --analyze with the report directories to group.")
@@ -642,7 +649,11 @@ def main_cli() -> None:
             try:
                 stage_id = report.name.removeprefix("inference-perf.partial.stage_")
                 print(f"=== START_PARTIAL_BR_V0_2_STAGE_{stage_id} ===")
-                print(yaml.safe_dump(report.contents, sort_keys=False, default_flow_style=False))
+                logged = without_inline_time_series(report.contents)
+                if logged is not report.contents:
+                    # Unbounded, and the file and raw artifact already carry it.
+                    print("# results.observability.components[].time_series omitted from this log")
+                print(yaml.safe_dump(logged, sort_keys=False, default_flow_style=False))
                 print(f"=== END_PARTIAL_BR_V0_2_STAGE_{stage_id} ===")
             except Exception:
                 pass

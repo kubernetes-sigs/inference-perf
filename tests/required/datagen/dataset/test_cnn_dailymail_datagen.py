@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for CNNDailyMailDataGenerator loading, filtering, and emission."""
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -80,7 +81,7 @@ def test_init_rejects_non_json_file(tmp_path: Path) -> None:
         CNNDailyMailDataGenerator(APIConfig(type=APIType.Completion), DataConfig(path=str(bad_file)), _WhitespaceTokenizer())
 
 
-# Passing a directory loads only its .json files and exposes IO-distribution capability flags.
+# Passing a directory loads only its .json file paths and exposes IO-distribution capability flags.
 def test_open_dataset_from_directory_filters_json_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     (tmp_path / "shard1.json").write_text("[]", encoding="utf-8")
     (tmp_path / "shard2.json").write_text("[]", encoding="utf-8")
@@ -97,9 +98,27 @@ def test_open_dataset_from_directory_filters_json_files(monkeypatch: pytest.Monk
     monkeypatch.setattr(cnn_dailymail_datagen, "load_dataset", fake_load)
     gen = CNNDailyMailDataGenerator(APIConfig(type=APIType.Completion), DataConfig(path=str(tmp_path)), _WhitespaceTokenizer())
 
-    assert captured == {"kind": "json", "data_files": ["shard1.json", "shard2.json"], "streaming": True, "split": "train"}
+    assert captured == {
+        "kind": "json",
+        "data_files": [str(tmp_path / "shard1.json"), str(tmp_path / "shard2.json")],
+        "streaming": True,
+        "split": "train",
+    }
     assert gen.is_io_distribution_supported() is True
     assert gen.is_shared_prefix_supported() is False
+
+
+# A directory outside the working directory, holding one two-row rows.json, is read with the real load_dataset:
+# the first row primes the iterator, so the first request carries "second article".
+def test_open_dataset_reads_directory_outside_cwd(tmp_path: Path) -> None:
+    rows = [{"article": "first article", "highlights": "one"}, {"article": "second article", "highlights": "two"}]
+    (tmp_path / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
+    gen = CNNDailyMailDataGenerator(APIConfig(type=APIType.Completion), DataConfig(path=str(tmp_path)), _WhitespaceTokenizer())
+
+    item = next(gen.get_data())
+
+    assert isinstance(item, CompletionAPIData)
+    assert item.prompt == "second article"
 
 
 # Omitting path loads the default abisee/cnn_dailymail 3.0.0 streaming train split through load_dataset_with_deadline.

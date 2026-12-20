@@ -21,6 +21,7 @@ from inference_perf.utils.cli_summary import (
     print_session_summary_tables,
     print_error_summary_table,
 )
+from inference_perf.reportgen.base import summarize, summarize_prompt_token_usage
 from inference_perf.utils.report_file import ReportFile
 
 
@@ -494,3 +495,103 @@ class TestSummaryExtraColumns(unittest.TestCase):
         self.assertEqual(list(table.columns[3].cells), ["[green]2 (1)[/]", "[yellow]3 (0)[/]", "[green]0 (0)[/]"])
         self.assertEqual(list(table.columns[4].cells), ["[red]1[/]", "[green]0[/]", "[green]0[/]"])
         self.assertEqual(list(table.columns[5].cells), ["[green]0[/]", "[red]2[/]", "[green]0[/]"])
+
+
+# Kept out of the classes above so the ratchet does not treat them as edited.
+
+
+class TestSummaryStatisticsTheReportDoesNotCarry(unittest.TestCase):
+    # Request latency, TTFT, ITL, TPOT and normalized TPOT of 0.5 s and 0.7 s summarized with
+    # report.request_lifecycle.percentiles [95, 99]: the report has a mean of 0.6 s and no median or p90.
+    # Expects 600.0 in each Mean column and a dash, not 0.0, in each Med and P90 column.
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_latency_median_and_p90_are_dashes_when_the_percentiles_were_not_computed(
+        self, mock_console_print: MagicMock
+    ) -> None:
+        latency = summarize([0.5, 0.7], [95.0, 99.0])
+        report = ReportFile(
+            name="stage_0_lifecycle_metrics",
+            contents={
+                "load_summary": {"requested_rate": 1.0, "achieved_rate": 1.0},
+                "successes": {
+                    "count": 2,
+                    "latency": {
+                        "request_latency": latency,
+                        "time_to_first_token": latency,
+                        "inter_token_latency": latency,
+                        "time_per_output_token": latency,
+                        "normalized_time_per_output_token": latency,
+                    },
+                },
+                "failures": {"count": 0},
+            },
+        )
+
+        print_summary_table([report])
+
+        latency_table = mock_console_print.call_args_list[1].args[0]
+        speed_table = mock_console_print.call_args_list[2].args[0]
+        self.assertEqual(
+            [column.header for column in latency_table.columns][1:4], ["Req Lat Mean", "Req Lat Med", "Req Lat P90"]
+        )
+        self.assertEqual(
+            [list(column.cells)[0] for column in latency_table.columns],
+            ["0", "600.0", "-", "-", "600.0", "-", "-", "600.0", "-", "-"],
+        )
+        self.assertEqual(
+            [list(column.cells)[0] for column in speed_table.columns],
+            ["0", "600.0", "-", "-", "600.0", "-", "-"],
+        )
+
+    # Prompt and output lengths of 10 and 30 tokens summarized with percentiles [95, 99]: mean 20, no median or p90.
+    # Expects 20.0 in the Mean columns and a dash in the Med and P90 columns, for the client and server output counts too.
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_token_length_median_and_p90_are_dashes_when_the_percentiles_were_not_computed(
+        self, mock_console_print: MagicMock
+    ) -> None:
+        lengths = summarize([10.0, 30.0], [95.0, 99.0])
+        assert lengths is not None
+        report = ReportFile(
+            name="stage_0_lifecycle_metrics",
+            contents={
+                "load_summary": {"requested_rate": 1.0, "achieved_rate": 1.0},
+                "successes": {
+                    "count": 2,
+                    "prompt_tokens": {"total": 40.0, "cached": 0.0, "uncached": 40.0, **lengths},
+                    "output_len": lengths,
+                    "output_tokens": lengths,
+                },
+                "failures": {"count": 0},
+            },
+        )
+
+        print_summary_table([report])
+
+        token_table = mock_console_print.call_args_list[3].args[0]
+        self.assertEqual(
+            [list(column.cells)[0] for column in token_table.columns],
+            ["0", "20.0", "-", "-", "20.0", "-", "-", "20.0", "-", "-"],
+        )
+
+    # A stage where every request failed: reportgen writes prompt_tokens with its totals
+    # (total, cached and uncached all 0.0) and no mean, median or p90, and output_len as None.
+    # Expects a dash in the three Prompt columns, the same as the three output columns, not 0.0.
+    @patch("inference_perf.utils.cli_summary.Console.print")
+    def test_prompt_columns_are_dashes_for_a_stage_with_no_successes(self, mock_console_print: MagicMock) -> None:
+        report = ReportFile(
+            name="stage_0_lifecycle_metrics",
+            contents={
+                "load_summary": {"requested_rate": 1.0, "achieved_rate": 1.0},
+                "successes": {
+                    "count": 0,
+                    "prompt_tokens": summarize_prompt_token_usage([], [50.0, 90.0]),
+                    "output_len": None,
+                },
+                "failures": {"count": 2},
+            },
+        )
+
+        print_summary_table([report])
+
+        token_table = mock_console_print.call_args_list[3].args[0]
+        self.assertEqual([list(column.cells)[0] for column in token_table.columns], ["0", "-", "-", "-", "-", "-", "-"])

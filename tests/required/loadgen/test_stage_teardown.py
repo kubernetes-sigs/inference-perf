@@ -258,9 +258,6 @@ class StubSessionGenerator(SessionGenerator):
     def get_session_info(self, session_index: int) -> dict[str, Any]:
         raise NotImplementedError
 
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        raise NotImplementedError
-
     def get_session_events(self, session_index: int) -> List[Any]:
         raise NotImplementedError
 

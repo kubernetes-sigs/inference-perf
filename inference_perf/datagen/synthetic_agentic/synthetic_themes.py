@@ -347,7 +347,8 @@ def load_theme(name: str) -> Theme:
     path = _ASSETS / f"{name}.json"
     if not path.exists():
         raise ValueError(f"Unknown synthetic theme {name!r} (looked in {_ASSETS})")
-    data = json.loads(path.read_text())
+    # The bundled themes are UTF-8. Without encoding=, read_text() uses the locale encoding (cp1252 on most Windows hosts).
+    data = json.loads(path.read_text(encoding="utf-8"))
     return _validate(Theme(**data))
 
 

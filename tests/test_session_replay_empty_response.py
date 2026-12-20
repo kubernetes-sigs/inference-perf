@@ -16,10 +16,11 @@
 
 """A replayed chat turn whose 200 body is not a completion fails the turn (#1076).
 
-SessionChatCompletionAPIData.process_response raises EmptyResponseError, as
-ChatCompletionAPIData does, when a body or stream has no generated text, no
-tool call and no usage. The turn then fails, instead of the session going on
-with "" as the assistant's reply.
+SessionChatCompletionAPIData.process_response does what ChatCompletionAPIData
+does: a unary body without the completion shape fails ChatCompletionResponse
+validation, and a body or stream with no generated text, no valid tool call and
+no usage raises EmptyResponseError. The turn then fails, instead of the session
+going on with "" as the assistant's reply.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from typing import AsyncGenerator, Dict, List
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from inference_perf.apis.chat import ChatMessage
 from inference_perf.apis.response_errors import EmptyResponseError
@@ -44,7 +46,7 @@ TOOL_CALL = {"id": "c1", "type": "function", "function": {"name": "get_weather",
 
 def _tokenizer() -> MagicMock:
     tokenizer = MagicMock()
-    tokenizer.count_tokens = lambda text, **kw: max(1, len((text or "").split()))
+    tokenizer.count_tokens = MagicMock(side_effect=lambda text, **kw: max(1, len((text or "").split())))
     return tokenizer
 
 
@@ -89,9 +91,34 @@ def _api_data(registry: EventOutputRegistry) -> SessionChatCompletionAPIData:
 @pytest.mark.asyncio
 async def test_unary_empty_body_fails_the_turn() -> None:
     registry = EventOutputRegistry()
+    tokenizer = _tokenizer()
 
     with pytest.raises(EmptyResponseError):
-        await _api_data(registry).process_response(_unary({}), _config(streaming=False), _tokenizer())
+        await _api_data(registry).process_response(_unary({}), _config(streaming=False), tokenizer)
+
+    assert registry.get_output_by_event_id(EVENT_ID) is None
+    # The prompt is not tokenized for a body that is not a completion.
+    tokenizer.count_tokens.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unary_choice_without_a_message_fails_the_turn() -> None:
+    registry = EventOutputRegistry()
+    body: Dict[str, object] = {"choices": [{"index": 0}], "usage": {"prompt_tokens": 3}}
+
+    with pytest.raises(ValidationError):
+        await _api_data(registry).process_response(_unary(body), _config(streaming=False), _tokenizer())
+
+    assert registry.get_output_by_event_id(EVENT_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_unary_malformed_tool_call_without_usage_fails_the_turn() -> None:
+    registry = EventOutputRegistry()
+    body: Dict[str, object] = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": ["get_weather"]}}]}
+
+    with pytest.raises(EmptyResponseError):
+        await _api_data(registry).process_response(_unary(body), _config(streaming=False), _tokenizer())
 
     assert registry.get_output_by_event_id(EVENT_ID) is None
 
@@ -100,10 +127,11 @@ async def test_unary_empty_body_fails_the_turn() -> None:
 async def test_empty_stream_fails_the_turn() -> None:
     registry = EventOutputRegistry()
 
-    with pytest.raises(EmptyResponseError):
+    with pytest.raises(EmptyResponseError) as exc_info:
         await _api_data(registry).process_response(_stream([]), _config(streaming=True), _tokenizer())
 
     assert registry.get_output_by_event_id(EVENT_ID) is None
+    assert exc_info.value.raw_content == "data: [DONE]\n\n"
 
 
 @pytest.mark.asyncio
