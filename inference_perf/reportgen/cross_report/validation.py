@@ -185,7 +185,17 @@ class CrossReportValidator(ReportSetValidator):
         warning. Rates are only ordered while they are all numeric; if any
         stage carries a future non-numeric rate type, the check skips rather
         than guess an ordering.
+
+        Only ``constant`` and ``poisson`` runs, or a config without ``load.type``
+        (the default ``constant``), are checked, as in ``_rate_stage_ids`` and the
+        BR0.2 ``build_load``. Other load types have no configured request rate:
+        a ``concurrent`` stage's ``requested_rate`` holds its ``num_requests``, a
+        ``trace_session_replay`` stage's holds its optional ``session_rate``
+        (sessions/s, ``0.0`` when unset), and a ``trace_replay`` trace sets its own pace.
         """
+        load_type = get_path(reports.contents(CONFIG_FILENAME), "load", "type")
+        if load_type is not None and load_type not in ("constant", "poisson"):
+            return []
         ordered: List[tuple[int, float]] = []
         sent_nothing: set[int] = set()
         for stage_id, contents in sorted(reports.stage_lifecycle_files().items()):

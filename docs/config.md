@@ -570,7 +570,8 @@ reports, because a batch gives its lines no timings of their own.
   uploads and downloads included. Unset, aiohttp's default of 5 minutes per call applies, so raise it for
   large files.
 - The Batch API calls are made from the main process, so `num_workers` and `worker_max_concurrency` do not
-  apply. `sweep`, `lora_traffic_split` and `traffic_classes` are not supported.
+  apply (though `worker_max_concurrency: 0` is rejected for `batch`). `sweep`, `lora_traffic_split` and
+  `traffic_classes` are not supported.
 - A job that fails, for example on a refused call or a dropped connection, fails its stage, and the other
   jobs and stages go on. Polls are not retried, so one failed poll ends its job. Each batch's id is logged
   when it is created, so a batch left running can be found on the server.

@@ -24,7 +24,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 import yaml
@@ -65,6 +65,31 @@ def test_read_config_empty_yaml_uses_defaults() -> None:
         assert config == Config()
     finally:
         os.remove(tmp_path)
+
+
+def test_read_config_decodes_utf8_regardless_of_locale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A UTF-8 config loads the same on a host whose locale encoding is not UTF-8.
+
+    Text-mode ``open()`` without ``encoding=`` decodes with the locale encoding, which is
+    cp1252 on most Windows hosts. The default ``open`` is swapped for one that falls back to
+    cp1252, as Windows does, so the test checks this on every platform.
+    """
+    import builtins
+
+    import inference_perf.config.config as config_module
+
+    def cp1252_default_open(file: str, mode: str = "r", encoding: str | None = None) -> IO[str]:
+        return builtins.open(file, mode, encoding=encoding or "cp1252")
+
+    monkeypatch.setattr(config_module, "open", cp1252_default_open, raising=False)
+
+    # "\u00e9" decodes to mojibake under cp1252; the CJK bytes include 0x81, which cp1252 cannot decode.
+    config_path = tmp_path / "config.yml"
+    config_path.write_text('api:\n  headers:\n    X-Team: "caf\u00e9 \u6771\u4eac"\n', encoding="utf-8")
+
+    config = read_config(str(config_path))
+
+    assert config.api.headers == {"X-Team": "caf\u00e9 \u6771\u4eac"}
 
 
 def test_read_config_no_file_returns_defaults() -> None:
