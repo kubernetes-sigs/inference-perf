@@ -226,7 +226,8 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--data.multimodal.audio.insertion_point.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
 | `--data.multimodal.audio.durations` | JSON | Duration or list of weighted durations for generated audio clips. |
 | `--data.trace.file` | str | Path to the trace file to replay. |
-| `--data.trace.format` | Enum (AzurePublicDataset) | Format of the trace file. |
+| `--data.trace.format` | Enum (AzurePublicDataset, Mooncake) | Format of the trace file. |
+| `--data.trace.block_size` | int | Tokens per prefix block, one block per entry of a row's hash_ids. Only data.trace with the Mooncake format reads it: load.trace takes only the send times. |
 | `--data.otel_trace_replay.use_static_model` | boolean | Use a single static model for all requests |
 | `--data.otel_trace_replay.static_model_name` | str | Static model name (required if use_static_model=True) |
 | `--data.otel_trace_replay.model_mapping` | JSON | Map recorded model names to target models |
@@ -512,7 +513,8 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--load.worker_max_concurrency` | int | Maximum concurrent in-flight requests per worker. Set to 0 for unlimited concurrency (open-loop dispatch) on constant, poisson, and trace_replay loads; ignored for concurrent loads (which size concurrency per stage), and not valid for trace_session_replay or batch loads. |
 | `--load.worker_max_tcp_connections` | int | Maximum TCP connections per worker. |
 | `--load.trace.file` | str | Path to the trace file to replay. |
-| `--load.trace.format` | Enum (AzurePublicDataset) | Format of the trace file. |
+| `--load.trace.format` | Enum (AzurePublicDataset, Mooncake) | Format of the trace file. |
+| `--load.trace.block_size` | int | Tokens per prefix block, one block per entry of a row's hash_ids. Only data.trace with the Mooncake format reads it: load.trace takes only the send times. |
 | `--load.circuit_breakers` | JSON | Names of configured circuit breakers to enable for the run. |
 | `--load.request_timeout` | float | Per-request timeout in seconds. |
 | `--load.request_retries` | int | How many extra attempts to make when a request fails before response headers were obtained -- a connection refused, reset, or dropped from the pool. Faults raised once a response was established are never retried, since re-sending could mix or discard token-level measurements; neither are timeouts or TLS configuration errors, which fail identically on every attempt. A failed attempt can still have reached the server, so a retry is cheap for the client but not free for the endpoint. Defaults to 0, preserving the historical behavior of failing on the first fault. request_timeout applies per attempt, so worst-case wall time per request becomes (1 + request_retries) * request_timeout plus backoff. |
