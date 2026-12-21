@@ -27,6 +27,7 @@ from inference_perf.apis import (
     OllamaChatAPIData,
     OllamaGenerateAPIData,
     RerankAPIData,
+    ResponsesAPIData,
     SGLangGenerateAPIData,
 )
 from inference_perf.config import (
@@ -427,3 +428,38 @@ def test_synthetic_datagen_ollama_chat() -> None:
     assert len(data.messages) == 1 and data.messages[0].role == "user"
     assert isinstance(data.messages[0].content, str) and tokenizer.count_tokens(data.messages[0].content) == 15
     assert data.max_tokens == 7
+
+
+# api.type responses with five synthetic prompts -> get_data() yields lazy requests
+# that materialize into /v1/responses payloads with the sampled output budget.
+async def test_synthetic_datagen_responses_yields_responses_data() -> None:
+    api_config = APIConfig(type=APIType.Responses)
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+
+    assert APIType.Responses in generator.get_supported_apis()
+
+    for i, lazy_data in enumerate(islice(generator.get_data(), 5)):
+        assert isinstance(lazy_data, LazyLoadInferenceAPIData)
+        data = generator.load_lazy_data(lazy_data)
+
+        assert isinstance(data, ResponsesAPIData)
+        assert isinstance(data.messages[0].content, str)
+        assert tokenizer.count_tokens(data.messages[0].content) == generator.input_lengths[i]
+
+        body = await data.to_request_body(
+            effective_model_name="m",
+            max_tokens=999,
+            ignore_eos=False,
+            streaming=False,
+        )
+        assert body["input"] == [{"type": "message", "role": "user", "content": data.messages[0].content}]
+        assert body["max_output_tokens"] == generator.output_lengths[i]
+        assert body["store"] is False
+
+    assert generator._materialized_count == 5

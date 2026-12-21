@@ -21,6 +21,7 @@ from inference_perf.apis import (
     OllamaChatAPIData,
     OllamaGenerateAPIData,
     RerankAPIData,
+    ResponsesAPIData,
     SGLangGenerateAPIData,
 )
 from inference_perf.config import (
@@ -77,6 +78,16 @@ def test_mock_datagen_rerank_document_count_and_options() -> None:
     assert data.query == "mock query 1"
     assert data.documents == ["mock document 1-0", "mock document 1-1", "mock document 1-2"]
     assert data.top_n == 2
+
+
+# api.type responses -> the first request is a /v1/responses request with one user message, "mock prompt 1".
+def test_mock_datagen_responses() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.Responses), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, ResponsesAPIData)
+    assert [(m.role, m.content) for m in data.messages] == [("user", "mock prompt 1")]
 
 
 # api.type sglang_generate -> the first request is a /generate request with prompt "1 2 3 1".

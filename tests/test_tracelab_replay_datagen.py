@@ -21,7 +21,7 @@ import random
 import tarfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Union
+from typing import Dict, Iterator, List, Optional, Union
 from unittest.mock import MagicMock
 
 import pytest
@@ -1382,3 +1382,118 @@ def test_tracelab_does_not_mutate_global_random_state(tmp_path: Path) -> None:
 
     second = _make_gen([trace_file])
     assert [s.source_id for s in first.sessions if s is not None] == [s.source_id for s in second.sessions if s is not None]
+
+
+# prefix_tokens is the recording provider's prompt-cache read, so a provider miss lowers it below what
+# the conversation shared (#1167). A round whose input did not shrink reuses the whole previous prompt;
+# a compacted round keeps the recorded value; the first round has nothing to reuse.
+@pytest.mark.parametrize(
+    ("recorded", "input_tokens", "prev_input", "expected"),
+    [
+        (200, 260, 200, 200),  # full cache read
+        (0, 260, 200, 200),  # provider miss
+        (150, 260, 200, 200),  # partial miss
+        (200, 200, 200, 200),  # same size
+        (0, 200, 200, 200),  # provider miss, same size
+        (120, 150, 260, 120),  # compaction: the input shrank
+        (0, 100, None, 0),  # first round
+    ],
+)
+def test_tracelab_reused_prefix_rule(recorded: int, input_tokens: int, prev_input: Optional[int], expected: int) -> None:
+    from inference_perf.datagen.replay.tracelab_trace_replay_datagen import _reused_prefix_tokens
+
+    assert _reused_prefix_tokens(recorded, input_tokens, prev_input) == expected
+
+
+# A provider miss (prefix_tokens 0 on a round whose input grew) still starts the prompt with the previous
+# prompt's ids, as the recorded conversation did; before the fix it shared nothing (#1167).
+# use_recorded_prefix_tokens keeps the recorded 0, so that round shares nothing.
+@pytest.mark.parametrize("use_recorded", [False, True])
+def test_tracelab_provider_miss_reuses_previous_prompt(tmp_path: Path, use_recorded: bool) -> None:
+    tarball = Path(__file__).resolve().parents[1] / "e2e" / "testdata" / "models" / "google_gemma-3-270m.tar.gz"
+    model_dir = tmp_path / "gemma"
+    with tarfile.open(tarball) as tar:
+        tar.extractall(model_dir, filter="data")
+    tokenizer = CustomTokenizer(CustomTokenizerConfig(pretrained_model_name_or_path=str(model_dir)))
+    raw = tokenizer.get_tokenizer()
+
+    rows = [
+        _row("s", 0, 200, 20, timing_events=_turn(0, 1)),
+        _row("s", 1, 260, 20, prefix_tokens=0, timing_events=_turn(2, 3)),
+    ]
+    trace_file = _write_jsonl(tmp_path / "trace.jsonl", rows)
+    api_cfg = APIConfig(type=APIType.Chat, streaming=False)
+    data_cfg = DataConfig(type=DataGenType.TraceLabTraceReplay)
+    data_cfg.tracelab_trace_replay = TraceLabTraceReplayConfig(
+        trace_files=[str(trace_file)], use_recorded_prefix_tokens=use_recorded
+    )
+    gen = TraceLabTraceReplayDataGenerator(api_config=api_cfg, config=data_cfg, tokenizer=tokenizer)
+
+    (session,) = [s for s in gen.sessions if s is not None]
+    events = sorted(session.graph.events.values(), key=lambda e: e.t_start_ms)
+    prompts = ["".join(m.get("content", "") if isinstance(m, dict) else m.text for m in e.call.messages) for e in events]
+    ids = [raw.encode(prompt, add_special_tokens=False) for prompt in prompts]
+    assert [len(raw.encode(prompt, add_special_tokens=True)) for prompt in prompts] == [200, 260]
+    # The recorded totals include the <bos>, so round 0 carries 199 content tokens, all reused.
+    assert (ids[1][:199] == ids[0]) is not use_recorded
+
+
+# Content token ids of each round's prompt, in round order, built with the gemma-3-270m tokenizer from e2e/testdata.
+def _round_content_ids(tmp_path: Path, rows: List[TraceLabRow], use_recorded: bool = False) -> List[List[int]]:
+    tarball = Path(__file__).resolve().parents[1] / "e2e" / "testdata" / "models" / "google_gemma-3-270m.tar.gz"
+    model_dir = tmp_path / "gemma"
+    with tarfile.open(tarball) as tar:
+        tar.extractall(model_dir, filter="data")
+    tokenizer = CustomTokenizer(CustomTokenizerConfig(pretrained_model_name_or_path=str(model_dir)))
+    raw = tokenizer.get_tokenizer()
+    trace_file = _write_jsonl(tmp_path / "trace.jsonl", rows)
+    data_cfg = DataConfig(type=DataGenType.TraceLabTraceReplay)
+    data_cfg.tracelab_trace_replay = TraceLabTraceReplayConfig(
+        trace_files=[str(trace_file)], use_recorded_prefix_tokens=use_recorded
+    )
+    gen = TraceLabTraceReplayDataGenerator(
+        api_config=APIConfig(type=APIType.Chat, streaming=False), config=data_cfg, tokenizer=tokenizer
+    )
+    (session,) = [s for s in gen.sessions if s is not None]
+    events = sorted(session.graph.events.values(), key=lambda e: int(e.call.call_id.split("_")[1]))
+    prompts = ["".join(m.get("content", "") if isinstance(m, dict) else m.text for m in e.call.messages) for e in events]
+    return [raw.encode(prompt, add_special_tokens=False) for prompt in prompts]
+
+
+# main -> side call to another model -> main, every round a provider miss (prefix_tokens 0). The larger side call
+# keeps its recorded 0 instead of claiming the main prompt, and the next main round continues the main prompt, not
+# the side call's (ai-dynamo/aiperf#1791). use_recorded_prefix_tokens keeps one chain and the recorded 0s.
+@pytest.mark.parametrize("use_recorded", [False, True])
+def test_tracelab_side_call_to_another_model_keeps_the_main_chain(tmp_path: Path, use_recorded: bool) -> None:
+    rows = [
+        _row("s", 0, 200, 20, model="main", timing_events=_turn(0, 1)),
+        _row("s", 1, 300, 20, model="side", prefix_tokens=0, timing_events=_turn(2, 3)),
+        _row("s", 2, 400, 20, model="main", prefix_tokens=0, timing_events=_turn(4, 5)),
+    ]
+    ids = _round_content_ids(tmp_path, rows, use_recorded)
+    assert ids[1][:199] != ids[0]
+    assert (ids[2][:199] == ids[0]) is not use_recorded
+    assert ids[2][:299] != ids[1]
+
+
+# A round that grew still keeps its recorded prefix_tokens when it was sent before the previous response ended
+# (an overlapping request) or when either round has no timestamps. A round with no output event ends at its
+# submission, so the next round that grew continues it.
+@pytest.mark.parametrize(
+    ("first_events", "second_events", "reused"),
+    [
+        (_turn(0, 10), _turn(5, 12), False),  # sent before the previous output
+        (_turn(0, 1), _turn(1, 2), True),  # sent when the previous output ended
+        ([{"event_type": "user_message", "timestamp": _ts(0)}], _turn(1, 2), True),  # previous round has no output
+        ([], [], False),  # no timestamps
+    ],
+)
+def test_tracelab_growth_reuse_needs_the_round_to_follow_the_previous_output(
+    tmp_path: Path, first_events: List[Dict[str, str]], second_events: List[Dict[str, str]], reused: bool
+) -> None:
+    rows = [
+        _row("s", 0, 200, 20, timing_events=first_events),
+        _row("s", 1, 260, 20, prefix_tokens=0, timing_events=second_events),
+    ]
+    ids = _round_content_ids(tmp_path, rows)
+    assert (ids[1][:199] == ids[0]) is reused

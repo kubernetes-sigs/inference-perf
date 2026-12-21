@@ -12,7 +12,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
 | `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, embeddings, rerank, vLLM's /generative_scoring, SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs. |
+| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, vLLM's /generative_scoring, SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs. |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
@@ -108,7 +108,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--data.shared_prefix.output_distribution.type` | Enum (normal, skew_normal, lognormal, uniform, poisson, fixed) | Shape of the distribution to sample values from. |
 | `--data.shared_prefix.output_distribution.variance` | float | Variance of the distribution. Exclusive with 'std_dev'. |
 | `--data.shared_prefix.output_distribution.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
-| `--data.shared_prefix.enable_multi_turn_chat` | boolean | Send each group's prompts as consecutive turns of one chat conversation. Requires api.type completion. |
+| `--data.shared_prefix.enable_multi_turn_chat` | boolean | Send each group's prompts as consecutive turns of one chat conversation. Requires api.type completion or vllm_generate. |
 | `--data.shared_prefix.multimodal.image.count` | string | Number of media items to generate per request: a Distribution, or an expression string like 'Poisson(2)'. At least 0. |
 | `--data.shared_prefix.multimodal.image.count.min` | int | Smallest value the distribution can produce; samples below are clamped. |
 | `--data.shared_prefix.multimodal.image.count.max` | int | Largest value the distribution can produce; samples above are clamped. |
@@ -228,7 +228,8 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--data.multimodal.audio.insertion_point.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
 | `--data.multimodal.audio.durations` | JSON | Duration or list of weighted durations for generated audio clips. |
 | `--data.trace.file` | str | Path to the trace file to replay. |
-| `--data.trace.format` | Enum (AzurePublicDataset) | Format of the trace file. |
+| `--data.trace.format` | Enum (AzurePublicDataset, Mooncake) | Format of the trace file. |
+| `--data.trace.block_size` | int | Tokens per prefix block, one block per entry of a row's hash_ids. Only data.trace with the Mooncake format reads it: load.trace takes only the send times. |
 | `--data.otel_trace_replay.use_static_model` | boolean | Use a single static model for all requests |
 | `--data.otel_trace_replay.static_model_name` | str | Static model name (required if use_static_model=True) |
 | `--data.otel_trace_replay.model_mapping` | JSON | Map recorded model names to target models |
@@ -317,6 +318,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--data.tracelab_trace_replay.num_dataset_entries` | int | Max number of sessions to load, applied to every source (local files and HuggingFace). Reading stops once this many sessions pass the filter, so a small benchmark does not materialize the full corpus. |
 | `--data.tracelab_trace_replay.trace_idle_gap_cap_seconds` | float | Cap idle timing gaps between rounds in seconds. Null or <= 0 disables the cap, which replays the recorded think time verbatim (useful for KV-cache TTL/eviction benchmarks). The runtime clamps every event wait to max_wait_ms, so when max_wait_ms is left unset it is raised to match this cap. |
 | `--data.tracelab_trace_replay.ignore_trace_delays` | boolean | Ignore delays from original trace and run back-to-back. Overrides trace_idle_gap_cap_seconds: every inter-round gap is set to zero. |
+| `--data.tracelab_trace_replay.use_recorded_prefix_tokens` | boolean | Reuse exactly the recorded prefix_tokens of the previous round's prompt, as TraceLab's own runner does and as inference-perf did before this setting. By default a round whose input did not shrink, sent after the same model's previous output, reuses that whole prompt, since prefix_tokens is the provider's prompt-cache read and drops after a cache miss. |
 | `--data.conversation_replay.seed` | int | Random seed for deterministic generation |
 | `--data.conversation_replay.num_conversations` | int | Number of conversation blueprints to generate |
 | `--data.conversation_replay.shared_system_prompt_len` | int | Fixed shared system prompt length in tokens |
@@ -514,11 +516,13 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--load.worker_max_concurrency` | int | Maximum concurrent in-flight requests per worker. Set to 0 for unlimited concurrency (open-loop dispatch) on constant, poisson, and trace_replay loads; ignored for concurrent loads (which size concurrency per stage), and not valid for trace_session_replay or batch loads. |
 | `--load.worker_max_tcp_connections` | int | Maximum TCP connections per worker. |
 | `--load.trace.file` | str | Path to the trace file to replay. |
-| `--load.trace.format` | Enum (AzurePublicDataset) | Format of the trace file. |
+| `--load.trace.format` | Enum (AzurePublicDataset, Mooncake) | Format of the trace file. |
+| `--load.trace.block_size` | int | Tokens per prefix block, one block per entry of a row's hash_ids. Only data.trace with the Mooncake format reads it: load.trace takes only the send times. |
 | `--load.circuit_breakers` | JSON | Names of configured circuit breakers to enable for the run. |
 | `--load.request_timeout` | float | Per-request timeout in seconds. |
 | `--load.request_retries` | int | How many extra attempts to make when a request fails before response headers were obtained -- a connection refused, reset, or dropped from the pool. Faults raised once a response was established are never retried, since re-sending could mix or discard token-level measurements; neither are timeouts or TLS configuration errors, which fail identically on every attempt. A failed attempt can still have reached the server, so a retry is cheap for the client but not free for the endpoint. Defaults to 0, preserving the historical behavior of failing on the first fault. request_timeout applies per attempt, so worst-case wall time per request becomes (1 + request_retries) * request_timeout plus backoff. |
 | `--load.request_retry_backoff_sec` | float | Base delay before the first retry, in seconds. Each further retry doubles it and adds jitter, so attempts do not resynchronize into bursts against a server that is already dropping connections. Ignored when request_retries is 0. |
+| `--load.hard_stop` | boolean | End every constant and poisson stage at its planned end (start + duration, or effective_duration when stop_condition/stop_conditions is set) instead of waiting for all of its requests to finish. At that moment—or immediately when a measured stop_condition/stop_conditions fires early—nothing more is sent, every request still in flight is cancelled at once (stage_teardown_grace_seconds is not applied), and each cancelled request is reported under cancelled (error type StageTeardownCancelled), beside successes and failures: it is listed in the per-request output and kept out of latency statistics. Only valid for constant and poisson loads. |
 | `--load.stage_teardown_grace_seconds` | float | How long to let in-flight requests finish after a stage ends or times out, before they are cancelled. Teardown is bounded: once the grace (plus a fixed margin) expires, remaining work is force-cancelled and unresponsive workers are terminated and respawned, so report generation always runs. Set to 0 to cancel in-flight requests immediately at stage end. A request cancelled this way is reported under cancelled, beside successes and failures, with error type StageTeardownCancelled: it is the stage's deadline, not a request_timeout failure (TimeoutError), and it counts as neither a success nor a failure. The teardown window is excluded from the stage's reported end_time and metrics windows; it is reported separately as teardown_duration. |
 | `--load.lora_traffic_split` | JSON | Traffic split across LoRA adapters. Splits must sum to 1.0. |
 | `--load.traffic_classes` | JSON | Weighted traffic classes sampled per request to attach correlated HTTP headers and metric labels. Sampled deterministically from load.base_seed. |
