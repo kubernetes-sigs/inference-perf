@@ -34,6 +34,7 @@ import signal
 import sys
 import time
 from contextlib import suppress
+from multiprocessing.synchronize import Event as SyncEvent
 from typing import Any, Generator, List, Optional, Tuple
 
 import pytest
@@ -73,20 +74,26 @@ class _TestClientBase(ModelServerClient):
         raise NotImplementedError("not used in teardown tests")
 
 
-class CompletingSlowClient(_TestClientBase):
-    """Requests take a fixed time, longer than the stage timeout but shorter
-    than the teardown grace: they should complete during teardown. A completion
-    line is appended only when the request actually ran to the end, so a
-    teardown that cancels instead of waiting is detected."""
+class GatedCompletionClient(_TestClientBase):
+    """Hold requests after dispatch until the test starts stage teardown."""
 
-    def __init__(self, completion_log: str) -> None:
+    # Inputs: paths/events shared with the parent test. Output: a client that signals once two requests have started.
+    def __init__(self, completion_log: str, all_started: SyncEvent, release: SyncEvent) -> None:
         super().__init__()
         self.completion_log = completion_log
+        self.all_started = all_started
+        self.release = release
+        self.started = 0
 
+    # Each request signals entry before waiting; after release, it records a completion marker.
     async def process_request(
         self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
     ) -> None:
-        await asyncio.sleep(2.0)
+        self.started += 1
+        if self.started == 2:
+            self.all_started.set()
+        while not self.release.is_set():
+            await asyncio.sleep(0.01)
         with open(self.completion_log, "a") as f:
             f.write("completed\n")
 
@@ -162,7 +169,7 @@ class WedgedSyncClient(_TestClientBase):
 class DieOnceClient(_TestClientBase):
     """The first request ever dispatched kills the worker process abruptly
     (simulating an OOM kill). Requests served by the respawned worker behave
-    like CompletingSlowClient."""
+    like slow requests that record completion."""
 
     def __init__(self, death_marker: str, completion_log: str) -> None:
         super().__init__()
@@ -657,28 +664,46 @@ async def test_session_failure_while_waiting_for_permit_skips_request(tmp_path: 
         harness.shutdown()
 
 
-async def test_grace_lets_inflight_requests_complete(tmp_path: object) -> None:
-    """Requests in flight at stage timeout finish during the teardown grace
-    (proven by completion markers written at request end, which cancellation
-    would skip); teardown returns at completion, far below the grace bound."""
+# Two requests enter the client before the stage times out and remain blocked until teardown starts.
+# Expects both to complete during the grace, with no dropped work or worker replacement.
+async def test_grace_lets_inflight_requests_complete(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
     completion_log = os.path.join(str(tmp_path), "completions.log")
-    harness = _Harness(CompletingSlowClient(completion_log), teardown_grace_seconds=15.0)
+    all_started = MP_CONTEXT.Event()
+    release = MP_CONTEXT.Event()
+    harness = _Harness(GatedCompletionClient(completion_log, all_started, release), teardown_grace_seconds=15.0)
+
+    def fixed_timer(_rate: float, _duration: float) -> LoadTimer:
+        return FixedScheduleTimer((0.0, 0.0))
+
+    monkeypatch.setattr(harness.loadgen, "get_timer", fixed_timer)
+    stage_task: Optional[asyncio.Task[float]] = None
     try:
         pids_before = harness.worker_pids()
-        elapsed = await harness.run_stage(0, timeout=1.0)
+        stage_task = asyncio.create_task(harness.run_stage(0, timeout=3.0))
+        assert await asyncio.to_thread(all_started.wait, 10.0), "both requests did not enter the client"
 
-        # Lower bound: requests dispatch at >= 1s and take 2s, so a teardown
-        # that really waits cannot return before ~3s. Upper bound: it must
-        # return at completion (~4s), not at grace + margin (30s).
-        assert 3.0 <= elapsed < 12.0, f"teardown window violated: {elapsed:.1f}s"
+        deadline = time.monotonic() + 10.0
+        while (not harness.cancel_signal.is_set() or harness.request_phase.is_set()) and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert harness.cancel_signal.is_set(), "stage teardown did not publish cancellation"
+        assert not harness.request_phase.is_set(), "stage teardown did not stop dispatch"
+        assert not stage_task.done(), "teardown returned without waiting for in-flight requests"
+
+        release.set()
+        await asyncio.wait_for(stage_task, timeout=12.0)
+
         assert harness.loadgen.stage_runtime_info[0].status.name == "TIMED_OUT"
-        # Both requests (rate*duration = 2) ran to completion during the grace.
         assert _line_count(completion_log) == 2
         assert harness.finished_counter.value == 2
         assert harness.loadgen.stage_runtime_info[0].dropped_requests == 0
         assert harness.worker_pids() == pids_before, "worker should not be respawned"
         assert harness.loadgen.workers[0].is_alive()
     finally:
+        release.set()
+        if stage_task is not None and not stage_task.done():
+            stage_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stage_task
         harness.shutdown()
 
 
