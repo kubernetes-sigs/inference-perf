@@ -187,6 +187,9 @@ WORKER_EXIT_LOG_AFTER_SEC = 1.0
 _WIND_DOWN_REAP_SECONDS = 10.0
 _TEARDOWN_MARGIN_SECONDS = 15.0
 _FORCE_REAP_SECONDS = 20.0
+# How long the main process waits at the stage boundary before it logs, once, that it is still waiting.
+# The worker-side progress line is at DEBUG, so without this an INFO log shows nothing until the grace expires.
+_TEARDOWN_LOG_AFTER_SECONDS = 1.0
 
 # Longest single sleep of a worker waiting for a request's scheduled time in
 # unbounded (worker_max_concurrency == 0) mode, so it notices the end of a
@@ -1946,8 +1949,10 @@ class LoadGenerator:
         request_phase.clear()
 
         if self.workers:
-            grace_deadline = time.perf_counter() + self.teardown_grace_seconds + _TEARDOWN_MARGIN_SECONDS
+            teardown_start = time.perf_counter()
+            grace_deadline = teardown_start + self.teardown_grace_seconds + _TEARDOWN_MARGIN_SECONDS
             force_deadline: Optional[float] = None
+            logged_wait = False
             while True:
                 pending = [
                     w
@@ -1967,6 +1972,14 @@ class LoadGenerator:
                     if self._force_stop_signal is not None:
                         self._force_stop_signal.set()
                     force_deadline = now + _FORCE_REAP_SECONDS
+                elif force_deadline is None and not logged_wait and now - teardown_start >= _TEARDOWN_LOG_AFTER_SECONDS:
+                    logger.info(
+                        "Stage %d: waiting for %d worker(s) to finish in-flight requests; forcing cancellation in %.0fs",
+                        stage_id,
+                        len(pending),
+                        grace_deadline - now,
+                    )
+                    logged_wait = True
                 elif force_deadline is not None and now >= force_deadline:
                     for worker in pending:
                         logger.error("Stage %d: terminating worker %d stuck in teardown", stage_id, worker.id)
