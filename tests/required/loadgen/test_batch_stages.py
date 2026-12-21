@@ -285,6 +285,49 @@ async def test_a_batch_that_does_not_complete_fails_its_stage() -> None:
     assert loadgen.stage_runtime_info[1].status == StageStatus.COMPLETED
 
 
+# Stage 0's only job ends expired and stage 1's completes: stage 0 reports the stop reason 'failed' when it ends,
+# and stage 1, which has no time window to run to, reports none.
+async def test_a_failed_batch_stage_reports_failed_as_its_stop_reason() -> None:
+    recorder = _JobRecorder()
+
+    async def expire(job: _Job) -> BatchJobResult:
+        return _result(job.batch_input, "expired")
+
+    recorder.answer = {"s0-b0.jsonl": expire}
+    reasons: list[Optional[str]] = []
+    observer = MagicMock()
+    observer.on_stage_end.side_effect = lambda context: reasons.append(context.stop_reason())
+    loadgen = _load_generator(
+        [BatchLoadStage(batches=[BatchJobConfig(batch_size=1)]), BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])]
+    )
+    loadgen.stage_observer = observer
+
+    await _run(loadgen, recorder)
+
+    assert reasons == ["failed", None]
+
+
+# An interrupt while stage 0's job waits (as in test_an_interrupt_stops_the_wait_and_the_run) makes stage 0 report
+# the stop reason 'interrupted' when it ends.
+async def test_an_interrupted_batch_stage_reports_interrupted_as_its_stop_reason() -> None:
+    recorder = _JobRecorder()
+    reasons: list[Optional[str]] = []
+    observer = MagicMock()
+    observer.on_stage_end.side_effect = lambda context: reasons.append(context.stop_reason())
+    loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
+    loadgen.stage_observer = observer
+
+    async def interrupted(job: _Job) -> BatchJobResult:
+        loadgen.interrupt_sig = True
+        return _result(job.batch_input, "in_progress")
+
+    recorder.answer = {"s0-b0.jsonl": interrupted}
+
+    await _run(loadgen, recorder)
+
+    assert reasons == ["interrupted"]
+
+
 # The error pydantic raises when a 2xx reply is not a batch object, such as a proxy's HTML page.
 def _not_a_batch_error() -> ValidationError:
     try:

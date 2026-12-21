@@ -155,8 +155,10 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
-          cache-from: type=gha,scope=release-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
+          # Tag runs can only read caches from their own tag or the default
+          # branch. Reuse main's change cache instead of writing a
+          # release-specific scope that a later tag can never read.
+          cache-from: type=gha,scope=change-${{ matrix.arch }}
 
       - name: Export digest
         shell: bash

@@ -135,30 +135,44 @@ class CrossReportValidator(ReportSetValidator):
         return []
 
     def _check_configured_stages(self, reports: ReportSet) -> List[Finding]:
-        """Emitted stage reports must correspond to stages the config declares."""
+        """Emitted stage reports must correspond to stages the config declares.
+
+        A run with ``load.sweep`` and worker processes generates ``load.sweep.num_stages``
+        stages at run time, and leaves ``load.stages`` empty, so that is the count it
+        declares. Without a valid ``num_stages`` the check is skipped. With
+        ``load.num_workers: 0`` the run does not sweep and runs ``load.stages``.
+        """
         config = reports.contents(CONFIG_FILENAME)
-        stages = get_path(config, "load", "stages") if isinstance(config, dict) else None
-        if not isinstance(stages, list):
-            return []
+        sweep = get_path(config, "load", "sweep")
+        if isinstance(sweep, dict) and get_path(config, "load", "num_workers") != 0:
+            num_stages = sweep.get("num_stages")
+            if not isinstance(num_stages, int) or isinstance(num_stages, bool) or num_stages < 0:
+                return []
+            declared = num_stages
+        else:
+            stages = get_path(config, "load", "stages")
+            if not isinstance(stages, list):
+                return []
+            declared = len(stages)
         stage_ids = sorted(reports.stage_lifecycle_files())
         if not stage_ids:
             return []
 
         findings: List[Finding] = []
-        extra = [stage_id for stage_id in stage_ids if stage_id >= len(stages)]
+        extra = [stage_id for stage_id in stage_ids if stage_id >= declared]
         if extra:
             findings.append(
                 _global_error(
                     f"{self.name}.configured_stages",
-                    f"per-stage report(s) for stage(s) {extra} but the config declares only {len(stages)} stage(s)",
+                    f"per-stage report(s) for stage(s) {extra} but the config declares only {declared} stage(s)",
                 )
             )
-        absent = sorted(set(range(len(stages))) - set(stage_ids))
+        absent = sorted(set(range(declared)) - set(stage_ids))
         if absent:
             findings.append(
                 _global_warning(
                     f"{self.name}.configured_stages",
-                    f"config declares {len(stages)} stage(s) but stage(s) {absent} emitted no lifecycle report",
+                    f"config declares {declared} stage(s) but stage(s) {absent} emitted no lifecycle report",
                 )
             )
         return findings
@@ -171,7 +185,17 @@ class CrossReportValidator(ReportSetValidator):
         warning. Rates are only ordered while they are all numeric; if any
         stage carries a future non-numeric rate type, the check skips rather
         than guess an ordering.
+
+        Only ``constant`` and ``poisson`` runs, or a config without ``load.type``
+        (the default ``constant``), are checked, as in ``_rate_stage_ids`` and the
+        BR0.2 ``build_load``. Other load types have no configured request rate:
+        a ``concurrent`` stage's ``requested_rate`` holds its ``num_requests``, a
+        ``trace_session_replay`` stage's holds its optional ``session_rate``
+        (sessions/s, ``0.0`` when unset), and a ``trace_replay`` trace sets its own pace.
         """
+        load_type = get_path(reports.contents(CONFIG_FILENAME), "load", "type")
+        if load_type is not None and load_type not in ("constant", "poisson"):
+            return []
         ordered: List[tuple[int, float]] = []
         sent_nothing: set[int] = set()
         for stage_id, contents in sorted(reports.stage_lifecycle_files().items()):

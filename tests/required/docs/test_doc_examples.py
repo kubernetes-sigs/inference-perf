@@ -30,6 +30,7 @@ checks off. A config doc that adds a checked table registers its header here.
 
 import math
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple, Type
 
@@ -262,8 +263,30 @@ def test_table_example_holds(doc: str, header: Tuple[str, ...], row: Row) -> Non
     CHECKS[header](row)
 
 
+# Test id per checked YAML block: doc, top-level key and the block's number among that doc's blocks with that key,
+# e.g. 'config.md-load-3' for the third 'load:' block in config.md. A block without one 'load' or 'data' key gets
+# 'invalid' and fails in the test. The ids hold no newline, so a collected node ID can be passed back to pytest.
+def _yaml_case_ids(cases: List[Tuple[str, str]]) -> List[str]:
+    ids: List[str] = []
+    seen: Counter[Tuple[str, str]] = Counter()
+    for doc, block in cases:
+        try:
+            parsed = yaml.safe_load(block)
+        except yaml.YAMLError:
+            parsed = None
+        key = next(iter(parsed)) if isinstance(parsed, dict) and len(parsed) == 1 else "invalid"
+        key = key if key in MODELS else "invalid"
+        seen[(doc, key)] += 1
+        ids.append(f"{doc}-{key}-{seen[(doc, key)]}")
+    return ids
+
+
 # Each checked YAML block has one top-level key, 'load' or 'data', and loads through that model.
-@pytest.mark.parametrize(("doc", "block"), _yaml_cases() or [("none", "")], ids=lambda v: str(v)[:40])
+@pytest.mark.parametrize(
+    ("doc", "block"),
+    _yaml_cases() or [("none", "")],
+    ids=_yaml_case_ids(_yaml_cases()) or ["none"],
+)
 def test_checked_yaml_example_loads(doc: str, block: str) -> None:
     if doc == "none":
         pytest.skip("no checked YAML examples yet")

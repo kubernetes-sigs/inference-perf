@@ -17,7 +17,13 @@ from itertools import islice
 import numpy as np
 import pytest
 
-from inference_perf.apis import ChatCompletionAPIData, CompletionAPIData, LazyLoadInferenceAPIData, VLLMGenerateAPIData
+from inference_perf.apis import (
+    ChatCompletionAPIData,
+    CompletionAPIData,
+    LazyLoadInferenceAPIData,
+    ResponsesAPIData,
+    VLLMGenerateAPIData,
+)
 from inference_perf.config import APIConfig, APIType, DataConfig, Distribution, DataGenType, DistributionType
 from inference_perf.datagen.synthetic.random_datagen import RandomDataGenerator
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -353,4 +359,52 @@ def test_random_datagen_use_chat_template_rejects_vllm_generate_api() -> None:
     )
 
     with pytest.raises(ValueError, match="not supported with api.type: vllm_generate"):
+        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())
+
+
+# api.type responses with five random prompts -> get_data() yields lazy requests that
+# materialize into /v1/responses payloads with one user message item.
+async def test_random_datagen_responses_yields_responses_data() -> None:
+    api_config = APIConfig(type=APIType.Responses, streaming=True)
+    data_config = DataConfig(
+        type=DataGenType.Random,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = RandomDataGenerator(api_config, data_config, tokenizer)
+
+    assert APIType.Responses in generator.get_supported_apis()
+
+    for i, lazy_data in enumerate(islice(generator.get_data(), 5)):
+        assert isinstance(lazy_data, LazyLoadInferenceAPIData)
+        data = generator.load_lazy_data(lazy_data)
+
+        assert isinstance(data, ResponsesAPIData)
+        assert data.get_route() == "/v1/responses"
+        assert isinstance(data.messages[0].content, str)
+        assert tokenizer.count_tokens(data.messages[0].content) == generator.input_lengths[i]
+
+        body = await data.to_request_body(
+            effective_model_name="m",
+            max_tokens=999,
+            ignore_eos=False,
+            streaming=True,
+        )
+        assert body["input"] == [{"type": "message", "role": "user", "content": data.messages[0].content}]
+        assert body["max_output_tokens"] == generator.output_lengths[i]
+
+
+# api.type responses plus data.use_chat_template=true -> construction fails, as for chat:
+# the server applies its chat template to the input items.
+def test_random_datagen_use_chat_template_rejects_responses_api() -> None:
+    api_config = APIConfig(type=APIType.Responses, streaming=True)
+    data_config = DataConfig(
+        type=DataGenType.Random,
+        use_chat_template=True,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+    )
+
+    with pytest.raises(ValueError, match="cannot be combined with api.type: responses"):
         RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())

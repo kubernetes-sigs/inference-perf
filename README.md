@@ -51,7 +51,7 @@ See [docs/design.md](./docs/design.md) for a detailed walkthrough of each compon
 
 ### 🔌 Engine & Protocol Agnostic
 - Verified support for **vLLM**, **SGLang**, **TGI**, and **Ollama** (plus Mock), with Prometheus / Google Managed Prometheus server-side metrics for vLLM, SGLang, and TGI.
-- Supports OpenAI Completion, Chat, Embeddings, Rerank, Audio Transcription/Translation, and Batch APIs, Anthropic Messages, vLLM native `/inference/v1/generate` (token IDs), SGLang native `/generate`, Ollama native `/api/generate` & `/api/chat`, structured outputs, async HTTP 202 polling, and any OpenAI-compatible serving stack (e.g., llm-d, Dynamo, Gateway API Inference Extension).
+- Supports OpenAI Completion, Chat, Responses (stateless), Embeddings, Rerank, Audio Transcription/Translation, and Batch APIs, Anthropic Messages, vLLM native `/inference/v1/generate` (token IDs), SGLang native `/generate`, Ollama native `/api/generate` & `/api/chat`, structured outputs, async HTTP 202 polling, and any OpenAI-compatible serving stack (e.g., llm-d, Dynamo, Gateway API Inference Extension).
 
 ---
 
@@ -121,6 +121,7 @@ Explore detailed documentation for specific topics:
 | **E2E Tests** | Contributor guide to the end-to-end test tier: running and extending it. | [e2e_tests.md](./docs/e2e_tests.md) |
 | **Mutation Testing** | Contributor guide to the advisory mutation ratchet: what it checks and what each failure means. | [mutation_testing.md](./docs/mutation_testing.md) |
 | **Versioning & Stability** | Release cadence, SemVer rules, and 1.x stability contract. | [versioning.md](./docs/versioning.md) |
+| **Supported versions** | Python, Kubernetes, and container image platforms covered for 1.x. | [versioning.md](./docs/versioning.md#supported-versions) |
 
 ---
 

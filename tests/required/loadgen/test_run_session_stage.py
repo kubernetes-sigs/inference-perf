@@ -68,9 +68,6 @@ class FakeSessionGenerator(SessionGenerator):
     def get_session_info(self, session_index: int) -> Dict[str, Any]:
         return {"session_id": self._session_ids[session_index]}
 
-    def get_session_event_indices(self, session_index: int) -> List[int]:
-        return list(range(self.events_per_session))
-
     def is_session_buildable(self, session_index: int) -> bool:
         return session_index not in self.unbuildable
 

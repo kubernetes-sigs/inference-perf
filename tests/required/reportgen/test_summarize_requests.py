@@ -19,6 +19,7 @@ from inference_perf.reportgen.base import (
     ReportGenerator,
     compute_request_latency_metrics,
     series_values,
+    extract_cached_prompt_tokens,
     summarize_prompt_token_usage,
     summarize_requests,
 )
@@ -631,6 +632,27 @@ def test_enrich_sessions_sums_cached_tokens_across_requests() -> None:
     assert session.total_cacheable_input_tokens == 99  # server prompt_tokens: 20 + 40 + 39
 
 
+# Two Anthropic Messages requests, with prompts of 223 tokens (192 read from the cache) and 100 tokens
+# (0 read, 60 written to it). Expects each request's cached count over its whole prompt, not over
+# input_tokens, and 192 cached of 323 prompt tokens in the request summary.
+def test_anthropic_cache_usage_is_reported() -> None:
+    partly_cached = {"input_tokens": 31, "cache_read_input_tokens": 192, "cache_creation_input_tokens": 0}
+    cold = {"input_tokens": 40, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 60}
+
+    summary = summarize_prompt_token_usage(
+        [_cached_request("s1", 223, partly_cached), _cached_request("s1", 100, cold)], DEFAULT_PERCENTILES
+    )
+
+    assert extract_cached_prompt_tokens(partly_cached) == (192, 223)
+    assert extract_cached_prompt_tokens(cold) == (0, 100)
+    assert (summary["total"], summary["cached"], summary["uncached"]) == (323, 192, 131)
+
+
+# An Anthropic usage with no cache fields. Expects no cache information rather than a 0% hit rate.
+def test_anthropic_usage_without_cache_fields_reports_no_cache_info() -> None:
+    assert extract_cached_prompt_tokens({"input_tokens": 31, "output_tokens": 5}) is None
+
+
 def test_enrich_sessions_cached_none_without_server_usage() -> None:
     """No request reporting server usage leaves total_cached_tokens as None (not 0)."""
     requests = [_cached_request("s1", 10, None), _cached_request("s1", 10, None)]
@@ -697,6 +719,21 @@ def test_enrich_sessions_cache_matches_stage_level_prompt_token_usage() -> None:
     summary = ReportGenerator.summarize_sessions(None, [session], [], DEFAULT_PERCENTILES)  # type: ignore[arg-type]
 
     assert summary["kv_cache_hit_percent"] == pytest.approx(100.0 * stage["cached"] / stage["total"])
+
+
+# The Responses API reports the prompt as input_tokens and the cache read as
+# input_tokens_details.cached_tokens: 100 and 64 -> 64 cached and 36 uncached, as the same
+# request over chat reports from prompt_tokens and prompt_tokens_details.
+def test_responses_usage_reports_cached_prompt_tokens() -> None:
+    usage = {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 64}, "output_tokens": 8}
+    requests = [_cached_request("s1", 100, usage)]
+
+    from inference_perf.reportgen.base import extract_cached_prompt_tokens
+
+    stage = summarize_prompt_token_usage(requests, DEFAULT_PERCENTILES)
+
+    assert (stage["cached"], stage["uncached"]) == (64.0, 36.0)
+    assert extract_cached_prompt_tokens(usage) == (64, 100)
 
 
 def test_enrich_sessions_cache_clamps_cached_above_prompt_tokens() -> None:
@@ -1330,3 +1367,43 @@ def test_per_request_entry_round_trips_max_tokens_and_ignore_eos() -> None:
     bare_entry = build_per_request_lifecycle_entry(without_budget, PerRequestFieldsConfig())
     assert "max_tokens" not in bare_entry
     assert "ignore_eos" not in bare_entry
+
+
+# Responses output_text and reasoning_text deltas (the delta is a string) -> one token time
+# per chunk, so TTFT, TPOT and ITL come out of the report instead of None.
+def test_correct_streamed_response_metrics_responses_calculates_ttft_tpot_itl() -> None:
+    from unittest.mock import MagicMock
+    from inference_perf.reportgen.base import compute_request_latency_metrics, correct_streamed_response_metrics
+
+    info = InferenceInfo(
+        request_metrics=RequestMetrics(text=Text(input_tokens=5)),
+        response_metrics=StreamedResponseMetrics(
+            output_tokens=3,
+            output_token_times=[],
+            reasoning_chunks=['{"type": "response.reasoning_text.delta", "item_id": "rs_1", "delta": "think"}'],
+            reasoning_chunk_times=[1.0],
+            response_chunks=[
+                '{"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hello"}',
+                '{"type": "response.output_text.delta", "item_id": "msg_1", "delta": " world"}',
+            ],
+            chunk_times=[2.0, 3.5],
+            server_usage={"output_tokens": 3},
+        ),
+    )
+    metric = RequestLifecycleMetric(
+        scheduled_time=0.0, start_time=0.5, end_time=4.0, request_data="req", info=info, error=None
+    )
+
+    tokenizer = MagicMock()
+    tokenizer.count_tokens = MagicMock(return_value=1)
+
+    assert correct_streamed_response_metrics(metric, tokenizer) is False
+
+    assert isinstance(info.response_metrics, StreamedResponseMetrics)
+    assert info.response_metrics.output_token_times == [1.0, 2.0, 3.5]
+
+    metrics = compute_request_latency_metrics(metric)
+    assert metrics["time_to_first_token"] == pytest.approx(0.5)  # 1.0 - 0.5, reasoning included (#559)
+    assert metrics["time_to_first_output_token"] == pytest.approx(1.5)  # 2.0 - 0.5
+    assert metrics["time_per_output_token"] == pytest.approx(1.25)  # (3.5 - 1.0) / (3 - 1)
+    assert metrics["inter_token_latency"] == pytest.approx(1.25)  # mean of 2.0 - 1.0 and 3.5 - 2.0

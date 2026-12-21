@@ -15,7 +15,7 @@ Inference Perf generates load at the specified request rate based on a multi-pro
 Choose the right machine to run inference-perf on. The maximum concurrency you can get from the benchmarking tool and the ability to hit the desired QPS relies on the machine on which you are running on. Especially the number of CPUs / cores and the clock speed help with the concurrency. 
 
 **For rate-based load types (`constant`, `poisson`):**
-Maximum concurrency you can reach is bounded by `num_workers * worker_max_concurrency`. You can only have as many in-flight requests. Our recommendation is to not change `num_workers` since it is automatically set by inference-perf to `min(CPU affinity, cgroup CPU quota when present, host CPUs)` and change `worker_max_concurrency` when needed. It is set to `100` by default. But more powerful CPUs can handle up to 1000. Note that a fractional CPU quota (e.g. `limits.cpu: "500m"`) yields `num_workers=1`, which lowers the `num_workers * worker_max_concurrency` ceiling; the resolved value and its source are logged at debug level on startup, and the effective config is printed on startup.
+Maximum concurrency you can reach is bounded by `num_workers * worker_max_concurrency` unless `worker_max_concurrency: 0` is set to lift the ceiling (open-loop dispatch). You can only have as many in-flight requests. Our recommendation is to not change `num_workers` since it is automatically set by inference-perf to `min(CPU affinity, cgroup CPU quota when present, host CPUs)` and change `worker_max_concurrency` when needed. It is set to `100` by default. But more powerful CPUs can handle up to 1000. Note that a fractional CPU quota (e.g. `limits.cpu: "500m"`) yields `num_workers=1`, which lowers the `num_workers * worker_max_concurrency` ceiling; the resolved value and its source are logged at debug level on startup, and the effective config is printed on startup.
 
 **For concurrent load type (`concurrent`):**
 The tool automatically manages worker allocation based on your specified `concurrency_level`. The `worker_max_concurrency` setting is ignored for concurrent load types, as workers are dynamically allocated to achieve the exact concurrency specified. When the data generator pins requests to workers (`shared_prefix` with `enable_multi_turn_chat`, `conversation_replay`), `concurrency_level` is split across only the workers those pins can reach, so a run with a single pinned group still delivers the full `concurrency_level`.
@@ -79,6 +79,71 @@ load:
   `data.conversation_replay.num_conversations`
 - `rate` and `duration` are not allowed and will cause validation errors
 - `sweep` configuration is incompatible with concurrent load type
+
+### Benchmark an overloaded server: open loop
+
+By default a worker takes one of its `worker_max_concurrency` permits *before*
+it waits for a request's scheduled time and holds it until the request finishes.
+Once `num_workers * worker_max_concurrency` requests are outstanding, later
+sends go out late: the load becomes closed-loop and the server is offered only
+what it can absorb.
+
+With `worker_max_concurrency: 0`, `constant`, `poisson`, and `trace_replay`
+requests are sent at their scheduled times however many are in flight. Size the
+connection pool for it (`worker_max_tcp_connections: 0` means no limit);
+otherwise sends wait for a free connection after they are timestamped, which
+shows up as latency rather than as schedule delay.
+
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 50
+    duration: 120
+  worker_max_concurrency: 0
+  worker_max_tcp_connections: 0
+```
+
+Check `load_summary.schedule_delay` (send time minus scheduled time) and
+`load_summary.achieved_rate` in each stage report: under open-loop dispatch the
+delay stays in the milliseconds and the achieved rate matches the requested one,
+however slow the server is.
+
+For unbounded rate-based runs (and affinity-pinning data generators), each
+worker owns its own request channel (round-robin sharded across workers). For
+stateless lazy data generators (such as `random`, which builds a prompt that
+tokenizes to the requested length), each worker builds payloads on a dedicated
+thread so a long prompt being built does not hold back a request that is
+already due. Building still costs client CPU: a long random prompt takes on the
+order of 100 ms of one core, so with long prompts the rate one worker can
+sustain is limited, and a rate above `num_workers` times that limit shows up as
+a growing schedule delay. Give the load generator enough workers, and cores for
+them, for the highest rate in the sweep.
+
+### Ending rate stages at their planned end: hard stop
+
+By default a `constant` or `poisson` stage lasts until every scheduled request
+has finished, and `stage_teardown_grace_seconds` applies when a stage ends early
+(e.g., on a timeout, circuit breaker, or `stop_condition`/`stop_conditions`).
+With `hard_stop: true`, a stage ends at its planned end (`start + duration`, or
+`effective_duration` when `stop_condition`/`stop_conditions` is set), or
+immediately when a measured `stop_condition`/`stop_conditions` fires early:
+nothing more is sent and every request still in flight is cancelled at once with
+no teardown grace. Cancelled requests are reported under `cancelled` with error
+type `StageTeardownCancelled` (and in `requests.incomplete` of the benchmark
+report) and are kept out of latency statistics and the throughput window.
+
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 50
+    duration: 120
+  hard_stop: true
+```
+
+With `hard_stop`, workers check for the end of a stage at least every 20 ms, so
+requests in flight at the end are cancelled within about 20 ms of the deadline.
 
 ### Run with specific concurrency instead of QPS (Legacy approach)
 
@@ -204,7 +269,7 @@ lora_traffic_split:
 
 Trace replay allows you to reproduce real-world production traffic patterns in your benchmarks. This is valuable for testing how your inference server performs under realistic load patterns, including request bursts, idle periods, and varying token distributions.
 
-We currently support the [AzurePublicDataset](https://github.com/Azure/AzurePublicDataset/blob/master/data/AzureLLMInferenceTrace_conv.csv) trace format, which contains timestamped request logs with input and output token counts.
+Two trace formats are supported: [AzurePublicDataset](https://github.com/Azure/AzurePublicDataset/blob/master/data/AzureLLMInferenceTrace_conv.csv), timestamped request logs with input and output token counts, and [Mooncake](https://github.com/kvcache-ai/Mooncake/tree/main/FAST25-release), which also records the prefix blocks requests share (see [Mooncake Traces](#mooncake-traces)).
 
 #### How Trace Replay Works
 
@@ -249,6 +314,48 @@ For example:
 ```
 
 The trace reader normalizes timestamps to start from 0, so only the relative timing between requests matters.
+
+#### Mooncake Traces
+
+Mooncake's FAST'25 traces hold one JSON object per line, in a `.jsonl` file or compressed as `.jsonl.gz` or `.jsonl.zst`:
+
+```json
+{"timestamp": 27482, "input_length": 6955, "output_length": 52, "hash_ids": [46, 47, 48]}
+```
+
+`timestamp` is the arrival time in milliseconds and the lengths are token counts. `hash_ids` are the ids of the prompt's blocks of `block_size` tokens (512 in Mooncake's traces), numbered across the whole trace: requests with equal leading ids share that prefix. A line with a missing field, a boolean or negative count, an `output_length` of 0 (it is sent as `max_tokens`, where 0 means the client's default of 30), a hash id that is not an integer, or more hash ids than `ceil(input_length / block_size)` fails the load, naming the line.
+
+Name the format on both sides, as for AzurePublicDataset. `block_size` goes under `data.trace` only: `load.trace` takes just the send times.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: trace_replay
+  trace:
+    file: ./traces/conversation_trace.jsonl
+    format: Mooncake
+```
+
+<!-- checked-example -->
+```yaml
+data:
+  type: random
+  trace:
+    file: ./traces/conversation_trace.jsonl
+    format: Mooncake
+    block_size: 512
+```
+
+Under `trace_replay` the earliest timestamp is sent at t = 0 and every request at its offset from it. With `data.trace` alone, a `constant` or `poisson` stage sends each row once, in file order; a `constant` stage needs `rate * duration` of at least the number of rows.
+
+A Mooncake trace records no text, so the prompts are built from `data.corpus_file_path`, by default the Shakespeare text in `inference_perf/assets`:
+
+- Each hash id is a fixed run of `block_size` tokens, picked from `load.base_seed` and the id alone, so requests with equal leading hash ids send equal leading tokens, from any worker.
+- Blocks start and end on word boundaries, so the tokenizer does not merge tokens across them. The first block is shorter by the special tokens the tokenizer adds (a BOS), so block k is prompt tokens `[k * block_size, (k + 1) * block_size)`.
+- Tokens past the named blocks are picked from `load.base_seed` and the line, so they differ between requests.
+- The prompt, or the chat user message, tokenizes to `input_length`, counted with the BOS as `data.type: random` counts it, and `max_tokens` is `output_length`.
+
+The same `load.base_seed` sends the same prompts, so a second run against a server that keeps its prefix cache starts warm. Change the seed or restart the server between runs.
 
 ## Troubleshooting
 

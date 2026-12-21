@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|pooling|vllm_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|pooling|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -44,6 +44,8 @@ api:
   clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
   return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
 ```  
+
+`type: responses` sends each request to `/v1/responses` with the whole conversation as `input` and `store: false`, so the server keeps no state between requests (stateless mode). Streamed text comes from `response.output_text.delta` events and reasoning from `response.reasoning_text.delta`; usage and the finish reason come from the terminal `response.completed` or `response.incomplete` event (`max_output_tokens` when the output budget ran out). It works with the `random`, `synthetic`, `shareGPT` and `mock` data generators, on the `vllm` and `mock` server types. `response_format` is not supported for it.
 
 Tool parameter schemas (from trace replay or agentic datagen) are sent to the server unchanged by default. Some servers reject valid JSON Schema that they do not support. For example, vLLM with the xgrammar backend and llm-d-inference-sim reject `default`, `title`, numeric/array constraints, `anyOf`/`oneOf`, object-valued `additionalProperties` and `type: object` without `properties`. Set `clean_tool_schemas: true` to rewrite each schema into a subset these servers accept. This applies to `chat` (`tools[].function.parameters`) and `anthropic_messages` (`tools[].input_schema`). The rewrite changes the prompt the server tokenizes, so enable it only when the server rejects the recorded schemas. This also means the token count emitted from the server is different from the client-side tokenization.
 
@@ -81,7 +83,7 @@ With `type: ollama_generate` or `type: ollama_chat`, requests go to Ollama's nat
 
 With `type: audio_transcription` or `type: audio_translation`, requests upload a WAV clip as `multipart/form-data` (`file` and `model` fields) to `/v1/audio/transcriptions` or `/v1/audio/translations` and parse the JSON `{"text": ...}` reply. `streaming` and `response_format` are not supported in v1. It works with the `vllm`, `sglang` and `mock` server types and with `data.type: synthetic` (using `data.multimodal.audio.durations`, no `input_distribution` or `output_distribution` required) or `data.type: mock`. Synthetic audio clips are silent 16 kHz mono PCM WAVs, so benchmarking real ASR decoding requires a future speech-file input loader. See `examples/audio/`.
 
-With `type: vllm_generate`, requests go to vLLM's `/inference/v1/generate` route, which takes the prompt as `token_ids` and returns the generated `token_ids`, so no text is tokenized on either side. The output length and `ignore_eos` go in `sampling_params` (`max_tokens`, `ignore_eos`), with `detokenize: false`, since the response carries ids only. Output tokens are the returned ids, counted. A response whose `usage` counts completion tokens but that returns no ids fails with `TokenIdsMissingError`. A streamed response gets one token time per returned id, as with `return_token_ids` (see [token ids from the server](metrics.md#token-ids-from-the-server)). Prompt tokens are the server's `usage.prompt_tokens`, or the number of ids sent when the response carries no `usage`. vLLM serves the route when started with `--enable-scale-out` or `--tokens-only`. `response_format`, `return_token_ids` and `data.use_chat_template` are not supported. It works with the `vllm` and `mock` server types and the `random` data generator, which sends the ids it draws as the prompt, with no BOS or chat template added. The route rejects an empty `token_ids` list, so `random` refuses to start when any input length is 0. No text is encoded or decoded per request, but a tokenizer is still loaded at startup: `random` draws the ids from its vocabulary, leaving out its special tokens, and the `vllm` server type loads one from `tokenizer.pretrained_model_name_or_path`, or else from the served model name. With the `mock` server type, or a served model name the tokenizer cannot load under (an alias), set `tokenizer.pretrained_model_name_or_path`. `data.type: mock` is not supported: it has no tokenizer, so it could only send fixed ids, which can be outside the served model's vocabulary.
+With `type: vllm_generate`, requests go to vLLM's `/inference/v1/generate` route, which takes the prompt as `token_ids` and returns the generated `token_ids`, so no text is tokenized on either side. The output length and `ignore_eos` go in `sampling_params` (`max_tokens`, `ignore_eos`), with `detokenize: false`, since the response carries ids only. Output tokens are the returned ids, counted. A response whose `usage` counts completion tokens but that returns no ids fails with `TokenIdsMissingError`. A streamed response gets one token time per returned id, as with `return_token_ids` (see [token ids from the server](metrics.md#token-ids-from-the-server)). Prompt tokens are the server's `usage.prompt_tokens`, or the number of ids sent when the response carries no `usage`. vLLM serves the route when started with `--enable-scale-out` or `--tokens-only`. `response_format`, `return_token_ids` and `data.use_chat_template` are not supported. It works with the `vllm` and `mock` server types and the `random` and `shared_prefix` data generators, which send the ids they draw as the prompt, with no BOS or chat template added: `shared_prefix` sends a group's prefix ids, then the question's ids, and keeps multi-turn sessions in ids (see below). Its `multimodal` block is not supported with this type. The route rejects an empty `token_ids` list, so `random` refuses to start when any input length is 0. No text is encoded or decoded per request, but a tokenizer is still loaded at startup: both generators draw the ids from its vocabulary, leaving out its special tokens, and the `vllm` server type loads one from `tokenizer.pretrained_model_name_or_path`, or else from the served model name. With the `mock` server type, or a served model name the tokenizer cannot load under (an alias), set `tokenizer.pretrained_model_name_or_path`. `data.type: mock` is not supported: it has no tokenizer, so it could only send fixed ids, which can be outside the served model's vocabulary.
 
 For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
 
@@ -107,7 +109,7 @@ Configures the test data generation methodology:
 ```yaml
 data:
   type: mock|shareGPT|synthetic|random|shared_prefix|cnn_dailymail|billsum_conversations|infinity_instruct|otel_trace_replay|visionarena # Data generation type
-  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # For shareGPT type, path where dataset to be used is present. Path needs to be set for cnn_dailymail, billsum_conversations and infinity_instruct as well
+  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # Local dataset: a .json file or a directory of .json files. Optional for shareGPT and cnn_dailymail, required for billsum_conversations and infinity_instruct
   load_timeout: 300.0                                  # Dataset loading deadline (seconds); null disables
   input_distribution:                                 # For synthetic/random types
     min: 10                                           # Minimum prompt length (tokens)
@@ -174,6 +176,8 @@ that release the GIL, such as network and file I/O.
 **Note:** For `otel_trace_replay` type, see the [OpenTelemetry Trace Replay](#opentelemetry-trace-replay) section for complete configuration details.
 
 With `enable_multi_turn_chat`, a shared-prefix `output_len` must leave room for a prompt within `max_model_len`. An expression needs a finite upper bound for that check (see [Value ranges](./expressions.md#value-ranges)): `floor(Min(Max(Normal(50, 10), 1), 99))` fits a 300-token context, `floor(Max(Normal(50, 10), 1))`, unbounded above, is rejected.
+
+With `api.type: vllm_generate`, a session is kept in token ids. A turn sends the session's ids so far, then its own question ids; when it completes, its own ids and the ids the server generated join the session. So turn N+1 sends exactly the ids turn N sent, then the ids generated for turn N, then its own: the server reads again exactly the ids it read and generated on turn N, with nothing decoded and re-tokenized in between. When a turn's ids and its `max_tokens` do not fit `max_model_len`, the oldest turns leave the session; the shared prefix and the turn's own ids are not cut. A turn that fails leaves the session as it was.
 
 <!-- checked-example -->
 ```yaml
@@ -411,7 +415,26 @@ load:
 
 The last example is useful for catching misconfigurations such as wrong credentials early; when running against a cold-starting server with `server.wait_for: reachable` or `none`, guard it with a warmup window (for example `(t >= 60) & (avg_over_last(error, 20) >= 1)`) so startup 503s do not abort the stage.
 
-A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
+A stage ended this way is COMPLETED. The load generator logs the stage second the condition held at and the value of each term it read, and records `stop_condition_met_at` on `StageRuntimeInfo`, with `stop_condition_met_by` set to `stop_condition`. Under multiprocess load generation, requests still queued after that point are reported as dropped.
+
+Several criteria in one `|` expression share one `hold`, and the log does not say which of them fired. `stop_conditions` takes a list of named conditions instead, each with its own `hold`, in place of `stop_condition`. `duration` is then optional and is the stage's ceiling. Without it, at least one entry must hold on time alone (e.g. `t >= 600`), and the earliest such time is the deadline. An entry over measured terms alone, such as `errors >= 10`, is valid, since the deadline ends the stage anyway. Every entry is evaluated on every evaluation. The first to hold on `hold` consecutive evaluations ends the stage; on the same evaluation the earlier entry in the list wins. Its name is logged and recorded as `stop_condition_met_by`. Names must be unique within a stage, and each is a letter or digit followed by letters, digits, `_`, `.` or `-`. `duration`, `stop_condition`, `failed`, `timed_out` and `interrupted` are reserved: `inference_perf_stage_stops_total` counts each stage that ends under a `reason` label, which is the entry's name, `stop_condition` for a single `stop_condition`, `duration` for a stage that runs to its deadline, or the lowercase status of a stage that ends abnormally. A deadline that comes from a time-only entry, such as `name: cap` with `condition: "t >= 120"`, still records `reason="duration"`, not that entry's name.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: constant
+  stages:
+  - rate: 40
+    duration: 600                     # the ceiling
+    stop_conditions:
+    - name: ttft_slo_breach
+      condition: "(t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)"
+      hold: 3                         # debounce the windowed quantile
+    - name: stall_detected
+      condition: "(in_flight > 0) & (since_last_completion > 30)"
+    - name: error_limit
+      condition: "errors >= 10"
+```
 
 A `trace_session_replay` stage takes `stop_condition` too, in place of `duration` or `num_sessions`. At most one of the three is set. Reaching the condition stops admitting sessions and ends the stage COMPLETED, and sessions still running are recorded as truncated, the same as at a `duration` deadline. `_over_sent` windows are rejected on these stages, since a session's events are sent as the requests they wait on finish, not in the order they are queued.
 
@@ -553,7 +576,8 @@ reports, because a batch gives its lines no timings of their own.
   uploads and downloads included. Unset, aiohttp's default of 5 minutes per call applies, so raise it for
   large files.
 - The Batch API calls are made from the main process, so `num_workers` and `worker_max_concurrency` do not
-  apply. `sweep`, `lora_traffic_split` and `traffic_classes` are not supported.
+  apply (though `worker_max_concurrency: 0` is rejected for `batch`). `sweep`, `lora_traffic_split` and
+  `traffic_classes` are not supported.
 - A job that fails, for example on a refused call or a dropped connection, fails its stage, and the other
   jobs and stages go on. Polls are not retried, so one failed poll ends its job. Each batch's id is logged
   when it is created, so a batch left running can be found on the server.
@@ -715,7 +739,19 @@ report:
   prometheus:
     summary: true             # Include Prometheus metrics summary
     per_stage: false          # Disable Prometheus stage breakdown
+    raw_time_series: false    # Export the run's series as server_/runner_prometheus_time_series.json
+    raw_time_series_interval: null # Range-query step in seconds; null uses metrics.prometheus.scrape_interval
+    runtime_metric_filters: null # Non-empty list of PromQL matchers for the runner's target; null exports only server series
 ```
+
+`raw_time_series` is off by default, so existing reports are unchanged and no
+range queries are sent. Turning it on exports the model server's series, and the
+runner's own series when `runtime_metric_filters` picks out its scrape target;
+see [reports.md](reports.md#prometheus-time-series-export) for the artifacts,
+the BR v0.2 fields they feed, and the classic-histogram scope. The interval and
+filters stay valid while the export is off, so a CLI flag such as
+`--report.prometheus.raw_time_series false` can turn it off for one run; a
+warning says they have no effect.
 
 For metrics-only per-request reports, disable the raw fields and enable
 `computed_metrics` instead — this removes the multi-GB raw payloads while
@@ -940,7 +976,7 @@ tokenizer:
   pretrained_model_name_or_path: ./models/SmolLM2-135M-Instruct
 data:
   type: shareGPT
-  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # path to the downloaded shareGPT dataset
+  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json # path to the downloaded shareGPT dataset (a .json file or a directory of .json files)
 metrics:
   type: prometheus
   prometheus:

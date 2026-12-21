@@ -27,6 +27,8 @@ alongside the native reports. Each file is a valid BR0.2 document on its
 own (required schema fields are populated; optional sections are absent)
 and can be consumed directly or merged with other partials. The emitted
 `version` is `0.2.1`, the current point release of the BR0.2 schema family.
+The stdout copy omits inline Prometheus time-series points; the saved YAML
+retains them.
 
 ## What inference-perf fills
 
@@ -92,9 +94,10 @@ describe the recorded sessions only.
 The block is omitted entirely for a stage that ran no sessions, so partials from
 non-session workloads are unchanged.
 
-With `report.prometheus.per_stage` on, `results.observability.components` holds
-one entry for the model server, labelled with the server type (`vllm`,
-`sglang`, `tgi`), built from the stage's Prometheus summary:
+`results.observability.components` gets an entry labelled with the model-server
+type (such as `vllm`, `sglang`, or `tgi`) when a stage has a Prometheus aggregate,
+inline time series, or a raw artifact link. With `report.prometheus.per_stage`
+on, the component's `aggregate` is built from the stage's Prometheus summary:
 
 | Field | Units | Statistics | From |
 |---|---|---|---|
@@ -106,6 +109,29 @@ one entry for the model server, labelled with the server type (`vllm`,
 
 A metric the server does not expose, or whose query returned nothing, is left
 out, as is `cache_hit_rate` for a stage with no cache queries.
+
+`report.prometheus.raw_time_series` can add either of the following to that
+component even if `per_stage` is off:
+
+- `time_series` holds, for each field it can fill (`kv_cache_usage`,
+  `num_requests_running`, `num_requests_waiting`, `num_preemptions`,
+  `prefix_cache_queries`, `prefix_cache_hits`,
+  `external_prefix_cache_queries`, `external_prefix_cache_hits`), the samples
+  of exactly one matching stream inside the stage's `run.time` window. A field
+  with no matching stream, with several replicas at once, or with no samples in
+  the stage is left out; those streams stay in the raw artifact. The five
+  counter-backed fields (`num_preemptions` and the four prefix-cache fields)
+  hold raw cumulative, process-lifetime totals, not the stage-scoped counts
+  in `aggregate`.
+- `raw_data_path` points at `server_prometheus_time_series.json` when the
+  export succeeds, even if the file contains `[]`, and all configured storage
+  backends use the same filename prefix. Resolve it from the storage `path`,
+  not from the directory containing the partial: for example, prefix `sub/`
+  gives `sub/server_prometheus_time_series.json`. If the prefixes differ,
+  the link is left out.
+
+See [reports.md](reports.md#prometheus-time-series-export) for the artifacts
+themselves.
 
 `results.observability.drop_rate` is the percent of the stage's requests that
 were generated but never dispatched because the stage ended first: dropped over
@@ -133,10 +159,10 @@ the stage itself:
 | Field | From |
 |---|---|
 | `tool`, `tool_version` | `inference-perf` and its installed version (`unknown` when it is not installed) |
-| `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus, `unknown` for `mock` |
+| `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus (including `random` with a `Mooncake` trace, whose prompts are corpus text), `unknown` for `mock` |
 | `stage` | the stage index |
 | `input_seq_len` | `data.input_distribution` for `synthetic`, and for `random` without a trace; otherwise the mean input length of the stage's successful requests, as `other`. A `synthetic` request with several inputs (an `embeddings` batch, a `rerank` query and its documents) also reports that mean, since its length is a sum of draws |
-| `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `sglang_generate`) and a server type other than `ollama` |
+| `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `responses`, `sglang_generate`) and a server type other than `ollama` |
 | `prefix` | `shared_prefix`: the system prompt length, the groups and the prompts per group, one prefix per group |
 | `multi_turn` | `conversation_replay`, with `max_turns` from `turns_per_conversation`, and `shared_prefix` with `enable_multi_turn_chat`, without `max_turns`: each prompt is its own session, and its turns follow the stage's request count. The other data types with sessions (`synthetic_agentic`, `billsum_conversations`, session trace replay) do not report it yet |
 | `rate_qps`, `concurrency` | the stage's rate for `constant` and `poisson` (left out at rate 0: the schema needs a positive rate), its concurrency level for `concurrent`; neither for the trace load types or `batch` |

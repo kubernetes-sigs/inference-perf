@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import ast
+import json
 import unittest
 from typing import Any
 
@@ -100,7 +100,7 @@ class TestWorkerRNGUniqueness(unittest.IsolatedAsyncioTestCase):
         metrics = collector.get_metrics()
         self.assertEqual(len(metrics), num_requests, f"Expected {num_requests} completed requests")
 
-        prompts = [ast.literal_eval(m.request_data)["prompt"] for m in metrics]
+        prompts = [json.loads(m.request_data)["prompt"] for m in metrics]
         self.assertEqual(
             len(set(prompts)),
             num_requests,
@@ -139,7 +139,7 @@ class TestWorkerRNGUniqueness(unittest.IsolatedAsyncioTestCase):
         metrics = collector.get_metrics()
         self.assertEqual(len(metrics), num_requests, f"Expected {num_requests} completed requests")
 
-        prompts = [ast.literal_eval(m.request_data)["prompt"] for m in metrics]
+        prompts = [json.loads(m.request_data)["prompt"] for m in metrics]
         self.assertEqual(
             len(set(prompts)),
             num_requests,
@@ -183,7 +183,7 @@ class TestWorkerRNGUniqueness(unittest.IsolatedAsyncioTestCase):
 
             metrics = collector.get_metrics()
             self.assertEqual(len(metrics), num_requests)
-            payloads = [ast.literal_eval(m.request_data) for m in metrics]
+            payloads = [json.loads(m.request_data) for m in metrics]
             prompts = [p["prompt"] for p in payloads]
             self.assertEqual(len(set(prompts)), num_requests)
             for payload in payloads:

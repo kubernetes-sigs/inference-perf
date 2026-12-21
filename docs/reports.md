@@ -109,7 +109,7 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
 
 - **`load_summary`**: Details about the requested vs achieved load.
 - **`successes`**: Metrics for successful requests. Three fields describe whether those requests ran to the output length they asked for:
-  - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`). `length` and `max_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
+  - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`; Responses `status`, or `incomplete_details.reason` for an incomplete response). `length`, `max_tokens` and `max_output_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
   - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.
   - `ignore_eos_shortfalls`: how many of those shortfalls came from requests whose wire payload carried `ignore_eos: true` (Anthropic and Ollama requests never send `ignore_eos`, and replay turns that override `ignore_eos: false` per request are excluded). When this count is non-zero, `validation.json` emits a `summary.output_shortfalls` (and per-stage `per_stage.output_shortfalls`) warning and logs it, flagging that the server stopped early, ignored `ignore_eos`, or hit a context cap. Each per-request entry also records `max_tokens` and `ignore_eos` when carried by the request body, alongside `info.response_metrics.finish_reason`.
 - **`failures`**: Metrics for failed requests, including the per-label error breakdown. A request fails on a non-200 status, on a transport error, or on a 200 whose body is not a completion: a body or stream frame carrying a top-level `error` (label `inbanderror`, `error_msg` is the JSON of that body or frame), a unary body whose `choices` or `usage` is not shaped like a completion's (label `validationerror`, for example a choice with no `message` or `text`), or one with neither completion content nor `usage` (label `emptyresponseerror`). The body is kept as `response` in the per-request report in every case.
@@ -276,3 +276,56 @@ The summary and the stage reports give the `lines`, `tokens` and `line_failures`
 
 The distributions have the percentiles of `report.request_lifecycle.percentiles`, and `line_failures` keeps up to
 `report.request_lifecycle.max_error_messages` messages per label, as the request reports do.
+
+## Prometheus time-series export
+
+With a Prometheus metrics client configured, enable `report.prometheus.raw_time_series`
+to write `server_prometheus_time_series.json` alongside any summary or stage reports.
+It holds one entry per labeled stream the engine declares: the metric labels, the Unix
+evaluation timestamps in seconds, and Prometheus sample strings, unrounded. Use
+`raw_time_series_interval` to set the range-query step in seconds; it defaults to the
+configured scrape interval. Prometheus applies its usual lookback and point limits, so
+raise the step for a long run if the server rejects the query. Queries are sent with
+HTTP POST to avoid server and proxy URL limits. Both sources use the same query
+window, which extends beyond the load window. Prometheus evaluates at fixed steps
+from the start, so a scrape after the last evaluation point is not captured even
+if it falls within the query window. A smaller step reduces this uncaptured tail.
+
+To also write `runner_prometheus_time_series.json`, start the runner's
+`observability.metrics` endpoint, have Prometheus scrape it, and identify this runner's
+target with `runtime_metric_filters`. Use matchers that pick out one runner: a shared
+job name with several concurrent runs mixes their streams. Without
+`runtime_metric_filters`, only the model-server series are exported.
+
+```yaml
+observability:
+  metrics:
+    port: 9464
+report:
+  prometheus:
+    raw_time_series: true
+    raw_time_series_interval: 15
+    runtime_metric_filters:
+      - 'job="inference-perf"'
+      - 'instance="bench-runner:9464"'
+```
+
+Classic histograms are exported through their `_bucket`, `_count` and `_sum` series;
+native histograms are not collected. The runner export can also include `*_created`
+series for histograms and counters. A successful query with no matches writes `[]`.
+A failed query writes no artifact for that source and logs the HTTP status and
+Prometheus' own error text, so a rejected query is never reported as a measured zero.
+
+`raw_time_series_interval` and `runtime_metric_filters` are only read when
+`raw_time_series` is on. They stay accepted otherwise, so a config file can keep them
+while a CLI flag such as `--report.prometheus.raw_time_series false` turns the export
+off for one run. The configuration logs a warning that the settings have no effect.
+
+Each BR v0.2 stage partial includes the server series that map to a
+`results.observability.components[].time_series` field and have samples inside that
+stage's window. A field is filled only when exactly one stream matches it and that
+stream has samples in the stage, so the partial never presents one replica's value as
+the stage's. Ambiguous streams and unmapped fields stay in the raw artifact, which the
+component links to through `raw_data_path` when all output backends share one filename
+prefix. The link is relative to the storage `path`, so a prefix such as `sub/` is part
+of the link, even if the stage partial is itself written under `sub/`.

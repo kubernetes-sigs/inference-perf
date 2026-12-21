@@ -13,11 +13,11 @@
 # limitations under the License.
 import logging
 import asyncio
-from typing import Optional
+from typing import List, Optional, Sequence
 from pydantic import ConfigDict, Field, PrivateAttr
 
 from aiohttp import ClientResponse
-from inference_perf.apis import CompletionAPIData, InferenceInfo
+from inference_perf.apis import CompletionAPIData, InferenceInfo, VLLMGenerateAPIData
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig
@@ -377,6 +377,120 @@ class UserSessionCompletionAPIData(CompletionAPIData):
         lora_adapter: Optional[str] = None,
     ) -> Optional[InferenceInfo]:
         # no response returned, use context from the last round
+        inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
+        self.update_inference_info(inference_info)
+        self._end_turn()
+        return inference_info
+
+
+class LocalTokenIdUserSession(LocalUserSession):
+    """A session kept in token ids, for vLLM's /inference/v1/generate (#649).
+
+    The conversation is the prefix's ids, then each finished turn's own ids followed by the ids the server
+    generated for it. Nothing is decoded or re-tokenized, so a turn's prompt starts with exactly the ids the
+    server read and generated on the turns before it.
+    """
+
+    def __init__(self, user_session_id: str, prefix_ids: Sequence[int] = (), max_model_len: Optional[int] = None) -> None:
+        super().__init__(user_session_id, max_model_len=max_model_len)
+        self.prefix_ids: List[int] = list(prefix_ids)
+        # One entry per finished turn: its own ids as sent, then the ids generated for it.
+        self.turn_ids: List[List[int]] = []
+
+    @classmethod
+    def get_instance(cls, user_session_id: str) -> "LocalTokenIdUserSession":
+        session = cls._instances.get(user_session_id)
+        if not isinstance(session, LocalTokenIdUserSession):
+            # Not primed, as after a stage cleared the registry: start with no prefix, as a text session does.
+            session = LocalTokenIdUserSession(user_session_id)
+            cls._instances[user_session_id] = session
+        return session
+
+
+class UserSessionVLLMGenerateAPIData(VLLMGenerateAPIData):
+    """One turn of a token-id session on vLLM's /inference/v1/generate.
+
+    ``token_ids`` holds the turn's own ids until the request is built, then the whole prompt: the session's ids so
+    far, then the turn's own. So turn N+1 sends exactly the ids turn N sent, then the ids generated for turn N,
+    then its own.
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    user_session_id: str = Field(exclude=True)
+    target_round: int
+    # The session whose turn this request holds, as on UserSessionCompletionAPIData.
+    _held_session: Optional[LocalTokenIdUserSession] = PrivateAttr(default=None)
+    # Where the turn's own ids start in the prompt sent.
+    _turn_start: int = PrivateAttr(default=0)
+
+    @property
+    def user_session(self) -> LocalTokenIdUserSession:
+        return LocalTokenIdUserSession.get_instance(self.user_session_id)
+
+    def _end_turn(self, generated: Optional[List[int]] = None) -> None:
+        """Give the session's turn back. With ``generated``, the turn's own ids and these join the conversation.
+
+        Does nothing unless this request holds the turn, so a request ends its turn once.
+        """
+        session = self._held_session
+        if session is None:
+            return
+        self._held_session = None
+        if generated is not None:
+            session.turn_ids.append(self.token_ids[self._turn_start :] + generated)
+        session.release_turn()
+
+    def on_request_finished(self) -> None:
+        # Still holding the turn here means cancelled in flight or never completed: the conversation stays as it was.
+        self._end_turn()
+
+    async def to_request_body(
+        self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
+    ) -> RequestBody:
+        session = self.user_session
+        await session.get_context(self.target_round)
+        self._held_session = session
+        if session.max_model_len is not None:
+            # The server counts these ids, so the prompt may use all of max_model_len that the request's max_tokens
+            # leaves. The oldest turns go first. The prefix and the turn's own ids are not cut: if they alone do not
+            # fit, the request goes as it is and the server refuses it.
+            budget = session.max_model_len - (self.max_tokens or max_tokens)
+            while (
+                session.turn_ids and len(session.prefix_ids) + sum(map(len, session.turn_ids)) + len(self.token_ids) > budget
+            ):
+                session.turn_ids.pop(0)
+        context = session.prefix_ids + [token_id for turn in session.turn_ids for token_id in turn]
+        self._turn_start = len(context)
+        self.token_ids = context + self.token_ids
+        return await super().to_request_body(effective_model_name, max_tokens, ignore_eos, streaming)
+
+    def update_inference_info(self, inference_info: InferenceInfo) -> None:
+        inference_info.extra_info["user_session"] = self.user_session_id
+        session = self._held_session or self.user_session
+        inference_info.extra_info["chat_round"] = session._current_round
+
+    async def process_response(
+        self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
+    ) -> InferenceInfo:
+        inference_info = await super().process_response(response, config, tokenizer, lora_adapter)
+        self.update_inference_info(inference_info)
+        self._end_turn(self.model_response_ids)
+        return inference_info
+
+    def on_completion(self, info: InferenceInfo) -> None:
+        # The mock client completes a request without a response: the turn ends with no generated ids.
+        self.update_inference_info(info)
+        self._end_turn([])
+
+    async def process_failure(
+        self,
+        response: Optional[ClientResponse],
+        config: APIConfig,
+        tokenizer: Optional[CustomTokenizer],
+        exception: Exception,
+        lora_adapter: Optional[str] = None,
+    ) -> Optional[InferenceInfo]:
+        # No response: the conversation stays as it was, as on UserSessionCompletionAPIData.
         inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
         self.update_inference_info(inference_info)
         self._end_turn()

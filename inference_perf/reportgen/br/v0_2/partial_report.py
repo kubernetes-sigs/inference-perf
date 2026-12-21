@@ -43,7 +43,7 @@ from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 from .adapter import build_results
 from .scenario import build_load
-from .schema import VERSION, Run, RunTime, Scenario
+from .schema import VERSION, Run, RunTime, Scenario, TimeSeriesResourceMetrics
 
 
 def generate_run_uid(stage_id: int) -> str:
@@ -77,6 +77,8 @@ def build_partial_report(
     dropped_requests: int | None = None,
     config: Config | None = None,
     stage_info: StageRuntimeInfo | None = None,
+    server_time_series: Mapping[str, TimeSeriesResourceMetrics] | None = None,
+    server_raw_paths: Mapping[str, str] | None = None,
 ) -> Dict[str, Any]:
     """Build the inference-perf partial of a BR0.2 report for one stage.
 
@@ -112,6 +114,11 @@ def build_partial_report(
     ``server_metrics`` maps a component label to the stage's Prometheus
     summary and fills ``results.observability.components``.
 
+    ``server_time_series`` and ``server_raw_paths`` extend that component with
+    the stage's Prometheus samples and the raw artifact path relative to the
+    storage root. A component is emitted when its aggregate, time series, or
+    raw artifact path is present.
+
     ``dropped_requests`` is the stage's exact count of requests never
     dispatched and fills ``results.observability.drop_rate``.
 
@@ -128,6 +135,8 @@ def build_partial_report(
         sessions_not_completed=sessions_not_completed,
         server_metrics=server_metrics,
         dropped_requests=dropped_requests,
+        server_time_series=server_time_series,
+        server_raw_paths=server_raw_paths,
     )
     load = build_load(config, stage_info, results) if config is not None and stage_info is not None else None
     scenario = (
@@ -140,6 +149,36 @@ def build_partial_report(
         **scenario,
         "results": results.model_dump(mode="json", by_alias=True, exclude_none=True),
     }
+
+
+def without_inline_time_series(partial: dict[str, object]) -> dict[str, object]:
+    """Drop component ``time_series`` fields for stdout without changing the saved report.
+
+    Return the original object when there is nothing to drop.
+    """
+    results = partial.get("results")
+    if not isinstance(results, dict):
+        return partial
+    observability = results.get("observability")
+    if not isinstance(observability, dict):
+        return partial
+    components = observability.get("components")
+    if not isinstance(components, list) or not any(isinstance(c, dict) and "time_series" in c for c in components):
+        return partial
+    logged_components = []
+    for component in components:
+        if isinstance(component, dict) and "time_series" in component:
+            component = {key: value for key, value in component.items() if key != "time_series"}
+            if set(component) == {"component_label"}:
+                continue
+        logged_components.append(component)
+    logged_observability = {key: value for key, value in observability.items() if key != "components"}
+    if logged_components:
+        logged_observability["components"] = logged_components
+    logged_results = {key: value for key, value in results.items() if key != "observability"}
+    if logged_observability:
+        logged_results["observability"] = logged_observability
+    return {**partial, "results": logged_results}
 
 
 def _build_run_time(stage_start: float | None, stage_end: float | None) -> RunTime | None:

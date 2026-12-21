@@ -30,6 +30,7 @@ from inference_perf.apis import (
     OllamaGenerateAPIData,
     PoolingAPIData,
     RerankAPIData,
+    ResponsesAPIData,
     SGLangGenerateAPIData,
 )
 from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
@@ -115,6 +116,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         return [
             APIType.Completion,
             APIType.Chat,
+            APIType.Responses,
             APIType.Embeddings,
             APIType.Rerank,
             APIType.SGLangGenerate,
@@ -201,6 +203,14 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return ChatCompletionAPIData(
+                messages=[ChatMessage(role="user", content=prompt_text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
+        elif self.api_config.type == APIType.Responses:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return ResponsesAPIData(
                 messages=[ChatMessage(role="user", content=prompt_text)],
                 max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )

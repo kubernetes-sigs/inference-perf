@@ -28,15 +28,16 @@ import multiprocessing as mp
 import threading
 import time
 import unittest
-from typing import Any, Awaitable, List, Optional, Tuple, cast
+from typing import Any, Awaitable, Callable, Generator, List, Optional, Tuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from inference_perf.apis import CompletionAPIData, InferenceAPIData, LazyLoadInferenceAPIData
 from inference_perf.apis.request_phase import notify_first_token
 from inference_perf.client.modelserver import ModelServerClient
-from inference_perf.datagen import DataGenerator
+from inference_perf.config import APIType, LoadConfig, LoadType, StandardLoadStage
+from inference_perf.datagen import DataGenerator, LazyLoadDataMixin
 from inference_perf.loadgen import load_generator
-from inference_perf.loadgen.load_generator import RequestQueueData, RequestSlots, Worker
+from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, RequestSlots, Worker
 from inference_perf.utils.request_queue import RequestQueue
 
 
@@ -44,6 +45,21 @@ from inference_perf.utils.request_queue import RequestQueue
 # so a MagicMock would not survive the trip.
 def _make_data() -> CompletionAPIData:
     return CompletionAPIData(prompt="hello", max_tokens=5)
+
+
+# Measures event-loop responsiveness every `interval` seconds until `stop` is set,
+# returning (tick_count, max_inter_tick_gap_seconds) to detect blocking stalls on the loop.
+async def _measure_loop_gaps(stop: asyncio.Event, interval: float = 0.02) -> Tuple[int, float]:
+    ticks = 0
+    max_gap = 0.0
+    prev = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(interval)
+        now = time.perf_counter()
+        max_gap = max(max_gap, now - prev)
+        prev = now
+        ticks += 1
+    return ticks, max_gap
 
 
 class _ProbeClient:
@@ -66,6 +82,61 @@ class _ProbeClient:
                 await asyncio.sleep(self.latency)
         finally:
             self.active -= 1
+
+
+class _TimingProbeClient(_ProbeClient):
+    """_ProbeClient that also records when each request reached the client."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: List[float] = []
+
+    async def process_request(
+        self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
+    ) -> None:
+        self.sent.append(time.perf_counter())
+        await super().process_request(data, stage_id, scheduled_time, lora_adapter)
+
+
+class _SlowLazyGenerator(LazyLoadDataMixin):
+    """Lazy-load generator whose payloads take build_seconds of blocking work."""
+
+    def __init__(self, build_seconds: float) -> None:
+        self.build_seconds = build_seconds
+
+    def is_preferred_worker_requested(self) -> bool:
+        return False
+
+    def load_lazy_data(self, data: LazyLoadInferenceAPIData) -> InferenceAPIData:
+        time.sleep(self.build_seconds)
+        return _make_data()
+
+
+class _InProcessSlowLazyGenerator(DataGenerator, LazyLoadDataMixin):
+    """DataGenerator + LazyLoadDataMixin yielding two items: fast eager then slow lazy."""
+
+    def __init__(self, build_seconds: float) -> None:
+        self.build_seconds = build_seconds
+
+    def is_preferred_worker_requested(self) -> bool:
+        return False
+
+    def get_supported_apis(self) -> List[APIType]:
+        return []
+
+    def is_io_distribution_supported(self) -> bool:
+        return False
+
+    def is_shared_prefix_supported(self) -> bool:
+        return False
+
+    def get_data(self) -> Generator[InferenceAPIData, None, None]:
+        yield _make_data()
+        yield LazyLoadInferenceAPIData(data_index=0)
+
+    def load_lazy_data(self, data: LazyLoadInferenceAPIData) -> InferenceAPIData:
+        time.sleep(self.build_seconds)
+        return _make_data()
 
 
 class _StreamingClient:
@@ -272,6 +343,201 @@ class TestWorkerLoop(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(client.calls), 6)
         self.assertLessEqual(client.max_active, 2)
+
+    # The same 6 requests (all due now, 0.3 s each) with max_concurrency=0
+    # (unlimited / open-loop): no permit is taken, so all 6 are in flight at once.
+    async def test_unbounded_concurrency_ignores_the_permit(self) -> None:
+        client = _ProbeClient(latency=0.3)
+        worker = self._make_worker(client, max_concurrency=0)
+        self.request_phase.set()
+        self._put(6)
+
+        task = asyncio.get_event_loop().create_task(worker.loop())
+        await self._wait_until(lambda: self.finished_counter.value == 6)
+        await self._end_stage(task)
+
+        self.assertEqual(len(client.calls), 6)
+        self.assertEqual(client.max_active, 6)
+
+    # Unbounded mode (max_concurrency=0) with per-worker channels: requests due
+    # 0.2 s, 0.5 s, and 0.8 s from now. The worker materializes one request at a
+    # time, sleeps until its due time, and dispatches on schedule (verified via
+    # actual send timestamps on _TimingProbeClient, not scheduled_time).
+    async def test_unbounded_dispatches_on_schedule_with_bounded_prefetch(self) -> None:
+        client = _TimingProbeClient()
+        worker = self._make_worker(client, max_concurrency=0)
+        self.request_phase.set()
+        now = time.perf_counter()
+        dues = (now + 0.2, now + 0.5, now + 0.8)
+        for due in dues:
+            self.request_queue.put(RequestQueueData(0, _make_data(), due, None), 0)
+
+        task = asyncio.get_event_loop().create_task(worker.loop())
+        await asyncio.sleep(0.1)
+        self.assertFalse(self.channel.empty(), "later requests should stay queued until earlier ones are due")
+        await self._wait_until(lambda: self.finished_counter.value == 3)
+        await self._end_stage(task)
+
+        self.assertEqual(len(client.sent), 3)
+        for sent_at, due in zip(client.sent, dues, strict=True):
+            self.assertGreaterEqual(sent_at, due - 0.01)
+            self.assertLess(sent_at - due, 0.1, f"request dispatched {(sent_at - due) * 1000:.0f} ms late")
+
+    # Exercise all three early-exit guards in _sleep_until_due independently:
+    # clearing request_phase, setting cancel_signal, and setting stop_signal
+    # must each wake a worker parked on a far-future request promptly.
+    async def test_sleep_until_due_early_exit_guards(self) -> None:
+        for guard in ("request_phase", "cancel_signal", "stop_signal"):
+            with self.subTest(guard=guard):
+                self.request_phase.set()
+                self.cancel_signal.clear()
+                self.stop_signal.clear()
+                worker = self._make_worker(_ProbeClient(), max_concurrency=0)
+                far_future = time.perf_counter() + 60.0
+                sleep_task = asyncio.get_event_loop().create_task(worker._sleep_until_due(far_future))
+                await asyncio.sleep(0.02)
+                self.assertFalse(sleep_task.done())
+                if guard == "request_phase":
+                    self.request_phase.clear()
+                elif guard == "cancel_signal":
+                    self.cancel_signal.set()
+                else:
+                    self.stop_signal.set()
+                result = await asyncio.wait_for(sleep_task, timeout=1.0)
+                self.assertFalse(result, f"_sleep_until_due should return False when {guard} triggers")
+
+    # Lazy request payload building runs off the event loop on datagen_executor,
+    # so building a slow lazy request (0.4 s) neither stalls the event loop (max inter-tick
+    # gap stays < 0.2 s) nor delays an already-scheduled task in either unbounded (0) or bounded (4) mode.
+    async def test_unbounded_builds_lazy_requests_off_the_event_loop(self) -> None:
+        for max_concurrency in (0, 4):
+            with self.subTest(max_concurrency=max_concurrency):
+                self.setUp()
+                client = _TimingProbeClient()
+                slow = _SlowLazyGenerator(build_seconds=0.4)
+                self.datagen = MagicMock(spec=_SlowLazyGenerator, wraps=slow)
+                worker = self._make_worker(client, max_concurrency=max_concurrency)
+                self.request_phase.set()
+                now = time.perf_counter()
+                t_a = now + (0.05 if max_concurrency == 0 else 0.3)
+                t_b = now + (0.15 if max_concurrency == 0 else 0.5)
+                self.request_queue.put(RequestQueueData(0, _make_data(), t_a, None), 0)
+                self.request_queue.put(RequestQueueData(0, LazyLoadInferenceAPIData(data_index=0), t_b, None), 0)
+
+                stop_ticker = asyncio.Event()
+                ticker_task = asyncio.get_event_loop().create_task(_measure_loop_gaps(stop_ticker))
+                try:
+                    task = asyncio.get_event_loop().create_task(worker.loop())
+                    await self._wait_until(lambda: self.finished_counter.value == 2)
+                    await self._end_stage(task)
+                finally:
+                    stop_ticker.set()
+                    ticks, max_gap = await ticker_task
+
+                self.assertEqual(len(client.calls), 2)
+                self.assertGreaterEqual(ticks, 5)
+                self.assertLess(
+                    max_gap,
+                    0.2,
+                    f"event loop stalled for {max_gap * 1000:.0f} ms during 400 ms lazy build "
+                    f"(max_concurrency={max_concurrency})",
+                )
+                first_delay = client.sent[0] - client.calls[0][2]
+                self.assertLess(first_delay, 0.08, f"request A was sent {first_delay * 1000:.0f} ms late")
+
+    # CONCURRENT load with max_concurrency=0 (saved config.yaml) and a non-None
+    # shared_max_concurrency must stay bounded by shared_max_concurrency, not open-loop.
+    async def test_concurrent_load_with_zero_max_concurrency_stays_bounded(self) -> None:
+        shared = mp.Value("i", 1)
+        client = _ProbeClient(latency=0.05)
+        worker = self._make_worker(client, max_concurrency=0, shared_max_concurrency=shared)
+        self.request_phase.set()
+        self._put(4)
+
+        task = asyncio.get_event_loop().create_task(worker.loop())
+        await self._wait_until(lambda: self.finished_counter.value == 4)
+        await self._end_stage(task)
+
+        self.assertEqual(len(client.calls), 4)
+        self.assertEqual(client.max_active, 1)
+
+    # Unbounded Worker.loop() waiting in _sleep_until_due on a far-future request
+    # finalizes the request and increments skipped/finished counters when the stage
+    # ends via request_phase.clear() or cancel_signal.set().
+    async def test_unbounded_far_future_request_aborted_on_stage_end_finalizes_and_counts(self) -> None:
+        for trigger in ("request_phase", "cancel_signal"):
+            with self.subTest(trigger=trigger):
+                self.setUp()
+                client = _ProbeClient()
+                worker = self._make_worker(client, max_concurrency=0)
+                self.request_phase.set()
+                data = _make_data()
+                finalized = False
+
+                # Tracks that on_request_finished() runs when _sleep_until_due aborts.
+                def _on_finished() -> None:
+                    nonlocal finalized
+                    finalized = True
+
+                self.request_queue.put(RequestQueueData(0, data, time.perf_counter() + 60.0, None), 0)
+
+                entered = asyncio.Event()
+                real_sleep_until_due = worker._sleep_until_due
+
+                # Signals once the worker is parked inside _sleep_until_due.
+                async def _spy_sleep(
+                    when: float,
+                    _entered: asyncio.Event = entered,
+                    _real: Callable[[float], Awaitable[bool]] = real_sleep_until_due,
+                ) -> bool:
+                    _entered.set()
+                    return await _real(when)
+
+                with (
+                    patch.object(worker, "_sleep_until_due", side_effect=_spy_sleep),
+                    patch.object(CompletionAPIData, "on_request_finished", side_effect=_on_finished),
+                ):
+                    task = asyncio.get_event_loop().create_task(worker.loop())
+                    await asyncio.wait_for(entered.wait(), timeout=5.0)
+                    await self._end_stage(task, cancel=(trigger == "cancel_signal"))
+
+                self.assertTrue(finalized, f"on_request_finished not called on {trigger}")
+                self.assertEqual(client.calls, [])
+                self.assertEqual(self.skipped_counter.value, 1)
+                self.assertEqual(self.finished_counter.value, 1)
+
+    # In-process mode (num_workers=0) offloads slow stateless LazyLoadDataMixin
+    # payload building (0.3 s) off the event loop so the max inter-tick gap stays < 0.18 s.
+    async def test_in_process_stage_offloads_slow_lazy_datagen_off_event_loop(self) -> None:
+        datagen = _InProcessSlowLazyGenerator(build_seconds=0.3)
+        load_config = LoadConfig(
+            type=LoadType.CONSTANT,
+            num_workers=0,
+            worker_max_concurrency=0,
+            stages=[StandardLoadStage(rate=2, duration=1)],
+            base_seed=42,
+        )
+        with patch("inference_perf.loadgen.load_generator.get_circuit_breaker"):
+            lg = LoadGenerator(datagen, load_config)
+
+        probe = _TimingProbeClient()
+        client = MagicMock(spec=ModelServerClient)
+        client.process_request = AsyncMock(side_effect=probe.process_request)
+        stop_ticker = asyncio.Event()
+        ticker_task = asyncio.get_event_loop().create_task(_measure_loop_gaps(stop_ticker))
+        try:
+            await lg.run(client)
+        finally:
+            stop_ticker.set()
+            ticks, max_gap = await ticker_task
+
+        self.assertEqual(len(probe.calls), 2)
+        self.assertGreaterEqual(ticks, 5)
+        self.assertLess(
+            max_gap,
+            0.18,
+            f"event loop stalled for {max_gap * 1000:.0f} ms during 300 ms in-process lazy build",
+        )
 
     # 2 requests that wait, receive a first token and then finish. Expects streaming 0 while both wait,
     # 2 once each has a first token (reported twice, counted once), and 0 again once they finish.
