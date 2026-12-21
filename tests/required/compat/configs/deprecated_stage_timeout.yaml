@@ -1,0 +1,16 @@
+# load.stages[].timeout, the deprecated spelling of max_stage_duration. It keeps loading for all of 1.x.
+data:
+  type: otel_trace_replay
+  otel_trace_replay:
+    trace_directory: traces/
+load:
+  type: trace_session_replay
+  stages:
+  - concurrent_sessions: 4
+    timeout: 600
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: my-model
+  base_url: http://0.0.0.0:8000

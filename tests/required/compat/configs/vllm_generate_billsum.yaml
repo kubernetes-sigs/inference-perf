@@ -1,0 +1,17 @@
+# api.type vllm_generate (token IDs) on the billsum_conversations dataset.
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000
+tokenizer:
+  pretrained_model_name_or_path: Qwen/Qwen3-8B
+api:
+  type: vllm_generate
+  streaming: true
+data:
+  type: billsum_conversations
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

@@ -1,0 +1,24 @@
+# data.type shared_prefix with the options docs/config.md documents, multi-turn on.
+data:
+  type: shared_prefix
+  shared_prefix:
+    num_unique_system_prompts: 10
+    num_users_per_system_prompt: 10
+    system_prompt_len: 100
+    question_len: 50
+    output_len: 50
+    max_model_len: 225000
+    enable_multi_turn_chat: true
+    question_distribution: {min: 10, max: 1024, mean: 50, std_dev: 5}
+    output_distribution: {min: 10, max: 1024, mean: 50, std_dev: 5}
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000

@@ -1,0 +1,17 @@
+# server.type sglang with SGLang's native /generate.
+server:
+  type: sglang
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:30000
+api:
+  type: sglang_generate
+  streaming: true
+data:
+  type: random
+  input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+  output_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

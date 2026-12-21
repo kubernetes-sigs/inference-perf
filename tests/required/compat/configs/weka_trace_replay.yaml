@@ -1,0 +1,23 @@
+# data.type weka_trace_replay (docs/weka_trace_replay.md).
+data:
+  type: weka_trace_replay
+  weka_trace_replay:
+    hf_dataset_path: semianalysisai/cc-traces-weka-with-subagents-060826-256k
+    num_dataset_entries: 500
+    use_static_model: true
+    static_model_name: mock-model
+    default_block_size: 64
+    skip_invalid_files: true
+    separate_subagent_session_ids: true
+load:
+  type: trace_session_replay
+  stages:
+  - concurrent_sessions: 8
+    num_sessions: 100
+api:
+  type: chat
+  streaming: true
+server:
+  type: vllm
+  model_name: mock-model
+  base_url: http://0.0.0.0:8000

@@ -1,0 +1,34 @@
+# data.type otel_trace_replay on load.type trace_session_replay (docs/config.md "OpenTelemetry Trace Replay").
+data:
+  type: otel_trace_replay
+  otel_trace_replay:
+    trace_directory: traces/
+    use_static_model: true
+    static_model_name: my-model
+    default_max_tokens: 1000
+    replay_request_params: [reasoning_effort]
+    include_errors: false
+    skip_invalid_files: true
+    bad_tool_call_handling: none
+    truncated_output_handling: none
+    disable_output_substitution: false
+load:
+  type: trace_session_replay
+  stages:
+  - concurrent_sessions: 4
+    num_sessions: 20
+    session_rate: 2.0
+  - concurrent_sessions: 16
+    duration: 1800
+    max_stage_duration: 2100
+  - concurrent_sessions: 16
+    stop_condition: "(t >= 1800) | (errors >= 10)"
+  num_workers: 4
+  worker_max_concurrency: 10
+api:
+  type: chat
+  streaming: true
+server:
+  type: vllm
+  model_name: my-model
+  base_url: http://0.0.0.0:8000

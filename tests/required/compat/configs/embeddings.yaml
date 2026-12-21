@@ -1,0 +1,19 @@
+# api.type embeddings (docs/config.md "API Configuration").
+api:
+  type: embeddings
+  embeddings:
+    batch_size: 16
+    dimensions: 512
+    encoding_format: float
+server:
+  type: vllm
+  model_name: BAAI/bge-small-en-v1.5
+  base_url: http://0.0.0.0:8000
+data:
+  type: random
+  input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

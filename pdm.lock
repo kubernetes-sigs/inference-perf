@@ -1881,7 +1881,7 @@ files = [
 
 [[package]]
 name = "llmd-benchmark-report"
-version = "0.2.1"
+version = "0.2.2"
 requires_python = ">=3.11"
 summary = "Benchmark Report: a standard data format for LLM inference benchmark runs (schemas, validators, and converters)"
 groups = ["default"]
@@ -1891,8 +1891,8 @@ dependencies = [
     "pydantic>=2.0",
 ]
 files = [
-    {file = "llmd_benchmark_report-0.2.1-py3-none-any.whl", hash = "sha256:8690b8432e4872cd928edc6755d82ee95096d52064b80afc3bb35c2afdbf657e"},
-    {file = "llmd_benchmark_report-0.2.1.tar.gz", hash = "sha256:d0b70bbc4f417f900e4e3becfd310dcb58a9db0b21fbf617d764841190ad8fd9"},
+    {file = "llmd_benchmark_report-0.2.2-py3-none-any.whl", hash = "sha256:47245e3f30030eeb436af1a9cb6c5ab3208512cc36a2d70f97ab259baf047af8"},
+    {file = "llmd_benchmark_report-0.2.2.tar.gz", hash = "sha256:463579769ed3e6622053fe95b5e9e5f2c2f593b3668477e6d4de375cae4568fb"},
 ]
 
 [[package]]

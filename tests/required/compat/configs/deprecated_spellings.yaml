@@ -1,0 +1,24 @@
+# Older spellings 1.0 accepts beside their replacements: num_groups and num_prompts_per_group
+# (num_unique_system_prompts, num_users_per_system_prompt) and metrics.type default (no metrics section).
+# They keep loading for all of 1.x (docs/versioning.md "Deprecations").
+data:
+  type: shared_prefix
+  shared_prefix:
+    num_groups: 2
+    num_prompts_per_group: 4
+    system_prompt_len: 100
+    question_len: 50
+    output_len: 50
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30
+metrics:
+  type: default
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000

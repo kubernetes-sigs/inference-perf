@@ -1,0 +1,18 @@
+# load.type concurrent (docs/conversation_replay.md).
+load:
+  type: concurrent
+  stages:
+  - num_requests: 2000
+    concurrency_level: 5
+  - num_requests: 2000
+    concurrency_level: 10
+api:
+  type: completion
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000
+data:
+  type: random
+  input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+  output_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}

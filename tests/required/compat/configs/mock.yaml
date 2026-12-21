@@ -1,0 +1,16 @@
+# server.type mock and data.type mock: a run that needs no server, dataset or tokenizer.
+# The CLI tests in this directory run it end to end.
+server:
+  type: mock
+  model_name: mock-model
+  base_url: http://127.0.0.1:9
+api:
+  type: completion
+data:
+  type: mock
+load:
+  type: constant
+  num_workers: 0
+  stages:
+  - rate: 5
+    duration: 1
