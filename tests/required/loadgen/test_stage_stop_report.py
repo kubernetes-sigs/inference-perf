@@ -19,6 +19,8 @@ on StageRuntimeInfo with the readings of the stop condition that held. The
 stage's report writes them as stop_reason, met_at and values_when_met.
 """
 
+import json
+import math
 import pathlib
 from typing import Dict, Optional, Tuple, Union
 from unittest.mock import Mock
@@ -52,7 +54,7 @@ from inference_perf.metrics.session_collector import SessionMetricsCollector
 from inference_perf.metrics.request_collector.local import LocalRequestMetricCollector
 from inference_perf.metrics.request_collector.multiprocess import MultiprocessRequestMetricCollector
 from inference_perf.payloads import RequestMetrics, Text
-from inference_perf.reportgen.base import ReportGenerator
+from inference_perf.reportgen.base import ReportGenerator, _with_stage_stop
 
 from test_stage_reporting import _InstantSessionGenerator, _StuckSessionGenerator
 
@@ -377,3 +379,85 @@ async def test_summary_report_has_no_stop_fields() -> None:
     )
     reports = {r.name: r.get_contents() for r in await generator.generate_reports(ReportConfig(), runtime)}
     assert _stop_fields(reports["summary_lifecycle_metrics"]) == {}
+
+
+# Rejects the NaN, Infinity and -Infinity tokens that json.dumps writes for non-finite floats, as jq and
+# JSON.parse do.
+def _reject_constant(token: str) -> object:
+    raise ValueError(f"not valid JSON: {token}")
+
+
+# The JSON text of a report, parsed back strictly: a bare NaN token fails the parse.
+def _strict_json(report: object) -> object:
+    return json.loads(json.dumps(report), parse_constant=_reject_constant)
+
+
+# In process at rate 50 with every request timing out, under duration 10: '(errors >= 5) | (avg_over_last(ttft, 100) > 2)'
+# named mixed holds on errors at 5 failures, while avg_over_last(ttft, 100) has seen fewer than 100 and reads NaN.
+# The report keeps errors 5.0 and writes the missing reading as null, and its JSON parses strictly.
+@pytest.mark.timeout(60)
+async def test_reading_without_data_is_written_as_null() -> None:
+    stage = StandardLoadStage(
+        rate=50,
+        duration=10,
+        stop_conditions=[NamedStopCondition(name="mixed", condition="(errors >= 5) | (avg_over_last(ttft, 100) > 2)")],
+    )
+    load_config = LoadConfig(type=LoadType.CONSTANT, stages=[stage], num_workers=0, worker_max_concurrency=4)
+    loadgen, collector = await _run(load_config, _mock_datagen(), timeout=0.001)
+    info = loadgen.stage_runtime_info[0]
+    assert info.stop_reason == "mixed"
+    assert math.isnan(info.stop_condition_values_when_met["avg_over_last(ttft, 100)"])
+    report = (await _reports(loadgen, collector, load_config))["stage_0_lifecycle_metrics"]
+    assert report["values_when_met"] == {"avg_over_last(ttft, 100)": None, "errors": 5.0}
+    _strict_json(report)
+
+
+# A stage whose stop condition held with avg_over_last(ttft, 100) still NaN and errors 5.0: its request report
+# writes the NaN reading as null and keeps 5.0.
+async def test_stage_report_writes_a_nan_reading_as_null() -> None:
+    info = _stage_info(
+        stop_reason="mixed",
+        stop_condition_met_at=0.08,
+        stop_condition_met_by="mixed",
+        stop_condition_values_when_met={"avg_over_last(ttft, 100)": math.nan, "errors": 5.0},
+    )
+    report = await _stage_report(info)
+    assert report["values_when_met"] == {"avg_over_last(ttft, 100)": None, "errors": 5.0}
+    _strict_json(report)
+
+
+# A session stage whose stop condition held at stage second 1.5 with quantile 2.4: its session report's
+# stage_metadata carries stop_reason, met_at 1.5 and values_when_met.
+async def test_session_stage_report_carries_met_at_and_values_when_met() -> None:
+    info = _stage_info(
+        stop_reason="stop_condition",
+        stop_condition_met_at=1.5,
+        stop_condition_met_by="stop_condition",
+        stop_condition_values_when_met={"quantile_over_time(0.99, ttft[30s])": 2.4},
+    )
+    metadata = await _session_stage_metadata(info)
+    assert metadata["stop_reason"] == "stop_condition"
+    assert metadata["met_at"] == 1.5
+    assert metadata["values_when_met"] == {"quantile_over_time(0.99, ttft[30s])": 2.4}
+
+
+# The same session stage with an infinite reading: its session report's stage_metadata writes it as null.
+async def test_session_stage_report_writes_a_non_finite_reading_as_null() -> None:
+    info = _stage_info(
+        stop_reason="stop_condition",
+        stop_condition_met_at=1.5,
+        stop_condition_met_by="stop_condition",
+        stop_condition_values_when_met={"avg_over_last(ttft, 100)": math.inf, "errors": 5.0},
+    )
+    metadata = await _session_stage_metadata(info)
+    assert metadata["values_when_met"] == {"avg_over_last(ttft, 100)": None, "errors": 5.0}
+    _strict_json(metadata)
+
+
+# A stage report whose stage has no runtime info, or whose contents are a list rather than a dict, is returned
+# unchanged: [1] stays [1].
+def test_stage_stop_leaves_a_report_without_stage_info_alone() -> None:
+    contents: Dict[str, object] = {"benchmark_time_seconds": 3.0}
+    assert _with_stage_stop(contents, None) is contents
+    info = _stage_info(stop_reason="duration")
+    assert _with_stage_stop([1], info) == [1]
