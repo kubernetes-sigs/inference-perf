@@ -51,6 +51,7 @@ from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
     graph_to_dict,
     print_graph,
     visualize_graph,
+    write_stdout_as_utf8,
 )
 from inference_perf.datagen.replay.replay_graph_types import ReplayGraph
 from inference_perf.datagen.synthetic_agentic.synthetic_agentic_datagen import build_graph_for_session
@@ -312,6 +313,7 @@ def main() -> None:
         help="If provided, is the path to the graph structure to be displayed in https://viz-js.com/",
     )
     args = ap.parse_args()
+    write_stdout_as_utf8()
 
     config = read_config(args.config)
     if config.data.type != DataGenType.SyntheticAgentic or config.data.synthetic_agentic is None:
