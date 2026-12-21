@@ -40,10 +40,12 @@ from inference_perf.config import (
     ConcurrentLoadStage,
     LoadStage,
     SweepConfig,
+    TraceFormat,
     read_config,
 )
 from inference_perf.datagen import (
     MockDataGenerator,
+    MooncakeTraceDataGenerator,
     HFShareGPTDataGenerator,
     SyntheticDataGenerator,
     MultimodalDataGenerator,
@@ -522,6 +524,8 @@ def main_cli() -> None:
                 datagen = SyntheticDataGenerator(
                     config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count
                 )
+        elif config.data.type == DataGenType.Random and config.data.trace and config.data.trace.format == TraceFormat.MOONCAKE:
+            datagen = MooncakeTraceDataGenerator(config.api, config.data, tokenizer, seed=config.load.base_seed)
         elif config.data.type == DataGenType.Random:
             datagen = RandomDataGenerator(
                 config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count

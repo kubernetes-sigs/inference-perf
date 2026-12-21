@@ -26,6 +26,7 @@ UNCAPPED_WAIT_MS = 2**31 - 1
 
 class TraceFormat(Enum):
     AZURE_PUBLIC_DATASET = "AzurePublicDataset"
+    MOONCAKE = "Mooncake"
 
 
 class BadToolCallHandling(str, Enum):
@@ -129,6 +130,12 @@ class ToolChoiceMode(str, Enum):
 class TraceConfig(StrictBaseModel):
     file: str = Field(description="Path to the trace file to replay.")
     format: TraceFormat = Field(default=TraceFormat.AZURE_PUBLIC_DATASET, description="Format of the trace file.")
+    block_size: int = Field(
+        default=512,
+        gt=0,
+        description="Tokens per prefix block, one block per entry of a row's hash_ids. Only data.trace with the Mooncake"
+        " format reads it: load.trace takes only the send times.",
+    )
 
 
 class ConversationReplayConfig(StrictBaseModel):
@@ -529,6 +536,16 @@ class TraceLabTraceReplayConfig(SessionReplayConfig):
         description=(
             "Ignore delays from original trace and run back-to-back. Overrides "
             "trace_idle_gap_cap_seconds: every inter-round gap is set to zero."
+        ),
+    )
+    use_recorded_prefix_tokens: bool = Field(
+        False,
+        description=(
+            "Reuse exactly the recorded prefix_tokens of the previous round's prompt, as "
+            "TraceLab's own runner does and as inference-perf did before this setting. "
+            "By default a round whose input did not shrink, sent after the same model's previous "
+            "output, reuses that whole prompt, since prefix_tokens is the provider's prompt-cache "
+            "read and drops after a cache miss."
         ),
     )
 

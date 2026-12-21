@@ -17,6 +17,7 @@ from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageSta
 from inference_perf.datagen.base import BaseGenerator
 from inference_perf.utils.numeric.rate_schedule import RateSchedule
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+from inference_perf.utils.trace_reader import MooncakeTraceReader, TraceReader
 from inference_perf.utils.request_queue import RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
@@ -74,7 +75,21 @@ else:
     # Runtime usage will still require Python 3.11+.
     TaskGroup = object
 
-from typing import Awaitable, Callable, List, Sequence, Tuple, Optional, NamedTuple, Protocol, Union, Set, Dict, cast
+from typing import (
+    Awaitable,
+    Callable,
+    Collection,
+    List,
+    Sequence,
+    Tuple,
+    Optional,
+    NamedTuple,
+    Protocol,
+    Union,
+    Set,
+    Dict,
+    cast,
+)
 from types import FrameType
 import ctypes
 from itertools import accumulate, islice
@@ -177,6 +192,12 @@ _FORCE_REAP_SECONDS = 20.0
 # unbounded (worker_max_concurrency == 0) mode, so it notices the end of a
 # stage promptly even when requests are far apart.
 _OPEN_LOOP_POLL_SECONDS = 0.05
+
+# Longest single wait of a worker for a concurrency permit or due time when the
+# stage has no teardown grace (load.hard_stop): requests in flight at the stage
+# end are cancelled when the worker notices the end, so it must notice within
+# this bound rather than the usual 0.5 s / 0.05 s.
+_NO_GRACE_POLL_SECONDS = 0.02
 
 # ConstantLoadTimer scales its gaps to sum to the stage duration, so its last request is scheduled at the stage end
 # up to float rounding. A request scheduled within this many seconds past the end still belongs to the stage.
@@ -513,7 +534,7 @@ class Worker(PreloadedForkServerProcess):
         tasks = []
         event_loop = get_event_loop()
         item = None
-        timeout = 0.5
+        timeout = _NO_GRACE_POLL_SECONDS if self.teardown_grace_seconds <= 0 else 0.5
         # Build each request's payload (e.g. tokenizing a long random prompt) on
         # a dedicated thread so CPU work does not block the event loop and delay
         # requests already due. Tokenizers release the GIL, and a single thread
@@ -802,13 +823,14 @@ class Worker(PreloadedForkServerProcess):
 
     async def _sleep_until_due(self, when: float) -> bool:
         """Sleep until perf_counter() reaches `when`, returning False if the stage ends early."""
+        poll = _NO_GRACE_POLL_SECONDS if self.teardown_grace_seconds <= 0 else _OPEN_LOOP_POLL_SECONDS
         while self.request_phase.is_set() and not self.cancel_signal.is_set() and not self.stop_signal.is_set():
             remaining = when - time.perf_counter()
             if remaining <= 0:
                 return True
             # Round up to whole milliseconds so uvloop's millisecond-resolution timer
             # wheel does not wake immediately and busy-spin on sub-0.5 ms remainders.
-            await sleep(min(math.ceil(remaining * 1000.0) / 1000.0, _OPEN_LOOP_POLL_SECONDS))
+            await sleep(min(math.ceil(remaining * 1000.0) / 1000.0, poll))
         return False
 
     async def _wind_down_stage(self, tasks: List["Task[None]"], draining: Event) -> None:
@@ -999,7 +1021,10 @@ class LoadGenerator:
         self.preprocess_error: Optional[str] = None
         self.interrupt_sig = False
         self.session_metrics_collector = session_metrics_collector
-        self.teardown_grace_seconds = load_config.stage_teardown_grace_seconds
+        # A hard stop ends a stage at its planned end and cancels whatever is still in
+        # flight immediately (reported as cancelled), so no teardown grace applies.
+        self.hard_stop = load_config.hard_stop
+        self.teardown_grace_seconds = 0.0 if self.hard_stop else load_config.stage_teardown_grace_seconds
         # Set by mp_run; broadcast to workers when the teardown grace expires
         # so they cancel whatever is still in flight.
         self._force_stop_signal: Optional[SyncEvent] = None
@@ -1035,8 +1060,12 @@ class LoadGenerator:
             if self.trace is None:
                 raise ValueError("Trace file is required for trace replay load generator")
 
+            self.trace_reader: TraceReader
             if self.trace.format == TraceFormat.AZURE_PUBLIC_DATASET:
                 self.trace_reader = AzurePublicDatasetReader()
+            elif self.trace.format == TraceFormat.MOONCAKE:
+                # The load side takes only the send times, so data.trace.block_size alone sizes the hash_ids blocks.
+                self.trace_reader = MooncakeTraceReader(block_size=None)
             else:
                 raise ValueError(f"Unsupported trace format: {self.trace.format}")
         self.lora_adapters: Optional[List[str]] = None
@@ -2051,7 +2080,14 @@ class LoadGenerator:
         progress_ctx: Optional[ProgressBars] = None,
         report_stage: bool = True,
         stop_monitor: Optional[StopConditionMonitor] = None,
+        stop_at_deadline: bool = False,
     ) -> None:
+        """Run one constant/poisson/trace_replay/concurrent stage on the worker pool.
+
+        stop_at_deadline, when True, stops the stage at start + duration as COMPLETED
+        even if requests are still pending (load.hard_stop), unlike timeout, which
+        reports TIMED_OUT.
+        """
         logger.info("Stage %d - run started", stage_id)
 
         if timeout is not None and cancel_signal is None:
@@ -2151,6 +2187,7 @@ class LoadGenerator:
             if progress_ctx:
                 stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
 
+            deadline = start_time + duration if stop_at_deadline else None
             while finished_requests_counter.value < num_requests or (
                 idle_until is not None and time.perf_counter() < idle_until
             ):
@@ -2177,10 +2214,17 @@ class LoadGenerator:
                         logger.error("A worker process died unexpectedly and left no exit status behind!")
                     stage_status = StageStatus.FAILED  # Trigger cleanup
                     break
-                if idle_until is not None and time.perf_counter() < idle_until:
-                    await sleep(min(1.0, idle_until - time.perf_counter()))
-                else:
-                    await sleep(1)
+                if deadline is not None and time.perf_counter() >= deadline:
+                    logger.info(f"Stage {stage_id} reached its planned end after {duration:0.2f}s")
+                    break
+                # Poll once a second, but wake exactly at idle_until or a hard_stop deadline.
+                next_sleep = 1.0
+                now = time.perf_counter()
+                if idle_until is not None and now < idle_until:
+                    next_sleep = min(next_sleep, idle_until - now)
+                if deadline is not None:
+                    next_sleep = min(next_sleep, max(0.0, deadline - now))
+                await sleep(next_sleep)
                 if progress_ctx:
                     progress_ctx.refresh()
         finally:
@@ -2541,6 +2585,7 @@ class LoadGenerator:
                             concurrency_level=concurrency_level,
                             progress_ctx=progress,
                             stop_monitor=self._stop_monitor_for(stage_id, stage),
+                            stop_at_deadline=self.hard_stop,
                         ),
                     )
                 else:
@@ -2619,12 +2664,14 @@ class LoadGenerator:
         stop_monitor: Optional[StopConditionMonitor],
         stop_event: Optional[Event],
         progress: ProgressBars,
+        tasks: Optional[Collection["Task[None]"]] = None,
     ) -> tuple[Optional[StageStatus], bool]:
         """Wait until ``deadline`` in process, exiting early on signal, open breaker, or stop condition.
 
-        Returns ``(early_status, stopped)`` where ``stopped`` is True when the stage
-        should exit early and ``early_status`` is the status override (or None when
-        a measured stop condition ended the stage as COMPLETED).
+        When ``tasks`` is provided, also returns ``(None, False)`` as soon as every task
+        has finished. Returns ``(early_status, stopped)`` where ``stopped`` is True when
+        the stage should exit early and ``early_status`` is the status override (or None
+        when a measured stop condition ended the stage as COMPLETED).
         """
         while time.perf_counter() < deadline:
             if self.interrupt_sig:
@@ -2635,18 +2682,21 @@ class LoadGenerator:
                 return StageStatus.FAILED, True
             if self._stop_condition_held(stage_id, stop_monitor):
                 return None, True
+            if tasks is not None and all(t.done() for t in tasks):
+                return None, False
             progress.refresh()
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
-            timeout = min(math.ceil(remaining * 1000.0) / 1000.0, TICK_SECONDS)
+            poll = min(0.05, TICK_SECONDS) if tasks is not None else TICK_SECONDS
+            timeout = min(math.ceil(remaining * 1000.0) / 1000.0, poll)
             if stop_event is not None:
                 try:
                     await wait_for(stop_event.wait(), timeout=timeout)
                 except (AsyncioTimeoutError, TimeoutError):
                     pass
             else:
-                await sleep(min(TICK_SECONDS, remaining))
+                await sleep(min(poll, remaining))
         if self._stop_condition_held(stage_id, stop_monitor):
             return None, True
         return None, False
@@ -2708,12 +2758,24 @@ class LoadGenerator:
                     dispatch_end_perf = time.perf_counter()
             else:
                 stopped_early = False
+                in_flight: Optional[Set["Task[None]"]] = set() if self.hard_stop else None
                 datagen_executor: Optional[ThreadPoolExecutor] = (
                     ThreadPoolExecutor(max_workers=1, thread_name_prefix="datagen-inproc")
                     if _should_offload_datagen(self.datagen)
                     else None
                 )
                 event_loop = get_event_loop()
+
+                # Wrapper creates process_request() lazily on first step so cancelling a
+                # freshly created task at hard_stop never leaks an unawaited coroutine.
+                async def _send_request(
+                    req: InferenceAPIData,
+                    sid: int,
+                    t_idx: float,
+                    lora: Optional[str],
+                ) -> None:
+                    await self._track_in_flight(client.process_request(req, sid, t_idx, lora))
+
                 try:
                     async with TaskGroup() as tg:
                         time_generator = timer.start_timer(start_time)
@@ -2754,6 +2816,10 @@ class LoadGenerator:
                                         break
                                 else:
                                     await _wait_until(time_index)
+                                if self.hard_stop and time.perf_counter() >= end_time:
+                                    if request_data is not None:
+                                        request_data.on_request_finished()
+                                    break
                                 if request_data is None:
                                     request_data = LazyLoadDataMixin.get_request(self.datagen, data)
                                 request_data = _apply_traffic_class(
@@ -2763,30 +2829,39 @@ class LoadGenerator:
                                 lora_adapter = self._get_lora_adapter()
                                 if stop_monitor is not None:
                                     stop_monitor.dispatched(time_index)
-                                tg.create_task(
-                                    self._track_in_flight(
-                                        client.process_request(request_data, stage_id, time_index, lora_adapter)
-                                    )
-                                )
+                                task = tg.create_task(_send_request(request_data, stage_id, time_index, lora_adapter))
+                                if in_flight is not None:
+                                    in_flight.add(task)
+                                    task.add_done_callback(in_flight.discard)
                                 continue
                             else:
                                 break
-                        # Hold the rest of the dispatch window for expression stages
-                        # whose final send precedes end_time (e.g., a cooldown to 0).
-                        if not stopped_early and self.load_type != LoadType.TRACE_REPLAY and stage.rate_schedule.is_expression:
+                        # Hold the rest of the dispatch window for expression stages whose final
+                        # send precedes end_time (e.g., a cooldown to 0), and for hard_stop stages
+                        # so stop_monitor and circuit_breakers stay active while waiting to end_time
+                        # (exiting immediately if all in-flight tasks finish first).
+                        hold_window = self.load_type != LoadType.TRACE_REPLAY and stage.rate_schedule.is_expression
+                        if not stopped_early and (hold_window or self.hard_stop):
                             early_status, stopped = await self._wait_in_process_until(
-                                stage_id, end_time, stop_monitor, stop_event, progress
+                                stage_id,
+                                end_time,
+                                stop_monitor,
+                                stop_event,
+                                progress,
+                                tasks=None if hold_window else in_flight,
                             )
                             if early_status is not None:
                                 stage_status = early_status
                             if stopped:
                                 stopped_early = True
-                        # Dispatch is over. Detached before the TaskGroup drains the requests still in flight, so a
-                        # result that lands during the drain cannot make the condition hold after the stage ended
+                        # Dispatch is over. Detached before the TaskGroup drains or cancels in-flight requests, so a
+                        # result that lands during teardown cannot make the condition hold after the stage ended
                         # for another reason, such as a signal or an open circuit breaker.
                         self._stop_monitor = None
                         if stopped_early:
                             dispatch_end_perf = time.perf_counter()
+                        if in_flight is not None:
+                            self._cancel_in_flight(in_flight)
                 finally:
                     if datagen_executor is not None:
                         datagen_executor.shutdown(wait=False, cancel_futures=True)
@@ -2815,6 +2890,17 @@ class LoadGenerator:
             stop_condition_met_at=met_at,
             stop_condition_met_by=met_by,
         )
+
+    def _cancel_in_flight(self, tasks: Collection["Task[None]"]) -> None:
+        """Hard stop for the in-process path: cancel every request still in flight.
+
+        Cancelled requests record themselves as cancelled (see process_request).
+        """
+        pending = [t for t in tasks if not t.done()]
+        if pending:
+            logger.info(f"Hard stop: cancelling {len(pending)} in-flight request(s)")
+            for task in pending:
+                task.cancel()
 
     async def run_batch_stages(self, client: ModelServerClient) -> None:
         """Run load.type batch: each stage's jobs go to the OpenAI Batch API together, and the stages run in order."""

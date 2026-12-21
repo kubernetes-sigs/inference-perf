@@ -428,6 +428,11 @@ async def test_sweep_stages_deliver_the_rates_it_reports_generating():
             f"{SWEEP_STAGE_DURATION}s plans {planned[stage_id]}"
         )
 
+    # config.yaml has load.stages [] and load.sweep.num_stages SWEEP_NUM_STAGES, the stages the sweep ran: no finding (#1252).
+    validation = result.reports["validation.json"]["global"]
+    assert validation["warnings"] == [], validation["warnings"]
+    assert validation["errors"] == [], validation["errors"]
+
 
 # concurrency_level 8 and 5 across 2 workers, 12 rounds each. Pins the
 # reported concurrency field to the configured value, in-flight never above

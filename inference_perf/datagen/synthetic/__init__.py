@@ -15,6 +15,7 @@
 random/synthetic token streams, shared-prefix, multimodal, and mock."""
 
 from .mock_datagen import MockDataGenerator
+from .mooncake_datagen import MooncakeTraceDataGenerator
 from .multimodal_datagen import MultimodalDataGenerator
 from .random_datagen import RandomDataGenerator
 from .shared_prefix_datagen import SharedPrefixDataGenerator
@@ -22,6 +23,7 @@ from .synthetic_datagen import SyntheticDataGenerator
 
 __all__ = [
     "MockDataGenerator",
+    "MooncakeTraceDataGenerator",
     "MultimodalDataGenerator",
     "RandomDataGenerator",
     "SharedPrefixDataGenerator",
