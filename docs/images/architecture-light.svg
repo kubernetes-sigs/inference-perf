@@ -1,0 +1,379 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1380 844" width="1380" height="844" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">inference-perf System Architecture</title>
+  <desc id="arch-desc">End-to-end architecture of inference-perf showing CLI and configuration, workload sources, the core benchmarking engine (DataGen, LoadGen worker pool, API and model server clients, metrics collector and control loop, ReportGen and validation), target inference endpoints, Prometheus and OpenTelemetry observability, report storage backends, and post-run analysis.</desc>
+  <defs>
+    <marker id="arrow-solid" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#334155"/>
+    </marker>
+    <marker id="arrow-dashed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-feedback" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrow-obs" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-endpoint" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#be185d"/>
+    </marker>
+    <filter id="card-shadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+  <rect x="6" y="6" width="1368" height="832" rx="16" ry="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="32" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="800" letter-spacing="-0.3" fill="#0f172a">inference-perf Architecture</text>
+  <text x="32" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Engine-agnostic, production-scale GenAI inference benchmarking, observability &amp; analysis</text>
+  <rect x="922" y="18" width="390" height="40" rx="10" ry="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <line x1="940" y1="38" x2="970" y2="38" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <text x="978" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Data / Request</text>
+  <line x1="1078" y1="38" x2="1108" y2="38" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrow-feedback)"/>
+  <text x="1116" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Control</text>
+  <line x1="1178" y1="38" x2="1208" y2="38" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrow-obs)"/>
+  <text x="1216" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Telemetry</text>
+  <g filter="url(#card-shadow)">
+    <rect x="32" y="78" width="984" height="52" rx="10" ry="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+    <text x="48" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#3730a3">CLI &amp; Configuration</text>
+    <text x="48" y="117" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">inference-perf / config</text>
+    <rect x="218.0" y="92.0" width="132.2" height="24" rx="6" ry="6" fill="#ffffff" stroke="#6366f1" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="284.1" y="107.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#3730a3">YAML + CLI Overrides</text>
+    <rect x="358.2" y="92.0" width="120.8" height="24" rx="6" ry="6" fill="#ffffff" stroke="#6366f1" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="418.6" y="107.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#3730a3">Pydantic v2 Schema</text>
+    <rect x="487.1" y="92.0" width="235.1" height="24" rx="6" ry="6" fill="#ffffff" stroke="#6366f1" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="604.6" y="107.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#3730a3">inference-perf-convert (vLLM / AIPerf)</text>
+    <rect x="730.1" y="92.0" width="132.2" height="24" rx="6" ry="6" fill="#ffffff" stroke="#6366f1" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="796.2" y="107.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#3730a3">Goodput SLOs &amp; SymPy</text>
+    <rect x="870.4" y="92.0" width="75.1" height="24" rx="6" ry="6" fill="#ffffff" stroke="#6366f1" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="907.9" y="107.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#3730a3">Base Seeds</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <rect x="1084" y="78" width="228" height="52" rx="10" ry="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.3"/>
+    <text x="1098" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">wg-serving Standard</text>
+    <text x="1098" y="117" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.4" fill="#64748b">Apples-to-apples across stacks</text>
+  </g>
+  <rect x="276" y="158" width="740" height="488" rx="14" ry="14" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.6"/>
+  <rect x="292" y="170" width="212" height="24" rx="6" ry="6" fill="#0f172a"/>
+  <text x="398" y="186" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">inference-perf Core Engine</text>
+  <text x="516" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#64748b">Multi-process async execution (forkserver / spawn + uvloop)</text>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-32-158-214-268">
+      <rect x="32" y="158" width="214" height="268" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="32" y="158" width="214" height="268" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="32" y="158" width="214" height="42" fill="#f0fdfa" clip-path="url(#clip-32-158-214-268)"/>
+    <line x1="32" y1="200" x2="246" y2="200" stroke="#0d9488" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="32" y="158" width="214" height="268" rx="10" ry="10" fill="none" stroke="#0d9488" stroke-width="1.5"/>
+    <text x="46" y="176" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#115e59">Workload Sources</text>
+    <text x="46" y="191" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">Datasets, traces &amp; specs</text>
+    <circle cx="47" cy="213.2" r="2.3" fill="#0d9488"/>
+    <text x="56" y="217" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Text Datasets</text>
+    <text x="56" y="230.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">ShareGPT, CNN/DM, Billsum</text>
+    <circle cx="47" cy="247.0" r="2.3" fill="#0d9488"/>
+    <text x="56" y="250.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Instruct &amp; Vision</text>
+    <text x="56" y="264.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Infinity Instruct, VisionArena</text>
+    <circle cx="47" cy="280.8" r="2.3" fill="#0d9488"/>
+    <text x="56" y="284.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Recorded Traces</text>
+    <text x="56" y="298.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Azure, OTel, Weka, TraceLab</text>
+    <circle cx="47" cy="314.6" r="2.3" fill="#0d9488"/>
+    <text x="56" y="318.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Trace &amp; Data Stores</text>
+    <text x="56" y="332.20000000000005" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Local files, HF Hub, S3, zstd</text>
+    <circle cx="47" cy="348.40000000000003" r="2.3" fill="#0d9488"/>
+    <text x="56" y="352.20000000000005" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Synthetic &amp; Agentic</text>
+    <text x="56" y="366.00000000000006" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Distributions, SymPy, media</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-32-456-214-190">
+      <rect x="32" y="456" width="214" height="190" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="32" y="456" width="214" height="190" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="32" y="456" width="214" height="42" fill="#f1f5f9" clip-path="url(#clip-32-456-214-190)"/>
+    <line x1="32" y1="498" x2="246" y2="498" stroke="#64748b" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="32" y="456" width="214" height="190" rx="10" ry="10" fill="none" stroke="#64748b" stroke-width="1.5"/>
+    <text x="46" y="474" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#334155">Deployment Modes</text>
+    <text x="46" y="489" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">deploy/ &amp; packaging</text>
+    <circle cx="47" cy="511.2" r="2.3" fill="#64748b"/>
+    <text x="56" y="515" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Local CLI / PyPI</text>
+    <text x="56" y="528.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">pip install inference-perf</text>
+    <circle cx="47" cy="545.0" r="2.3" fill="#64748b"/>
+    <text x="56" y="548.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Container Image</text>
+    <text x="56" y="562.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">quay.io/inference-perf</text>
+    <circle cx="47" cy="578.8" r="2.3" fill="#64748b"/>
+    <text x="56" y="582.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Kubernetes &amp; Helm</text>
+    <text x="56" y="596.3999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Job, ConfigMap, Secrets</text>
+    <circle cx="47" cy="612.5999999999999" r="2.3" fill="#64748b"/>
+    <text x="56" y="616.3999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Scrape Manifests</text>
+    <text x="56" y="630.1999999999998" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">PodMonitor &amp; PodMonitoring</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-294-200-220-208">
+      <rect x="294" y="200" width="220" height="208" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="294" y="200" width="220" height="208" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="294" y="200" width="220" height="42" fill="#eff6ff" clip-path="url(#clip-294-200-220-208)"/>
+    <line x1="294" y1="242" x2="514" y2="242" stroke="#2563eb" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="294" y="200" width="220" height="208" rx="10" ry="10" fill="none" stroke="#2563eb" stroke-width="1.5"/>
+    <circle cx="315" cy="221.0" r="9.5" fill="#2563eb"/>
+    <text x="315" y="224.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">1</text>
+    <text x="331" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#1e40af">DataGen &amp; Tokenizer</text>
+    <text x="331" y="233" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">datagen/ · mediagen/</text>
+    <circle cx="309" cy="255.2" r="2.3" fill="#2563eb"/>
+    <text x="318" y="259" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Dataset &amp; Random</text>
+    <text x="318" y="272.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Length filters &amp; chat templates</text>
+    <circle cx="309" cy="289.0" r="2.3" fill="#2563eb"/>
+    <text x="318" y="292.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Shared Prefix</text>
+    <text x="318" y="306.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Multi-turn &amp; prefix caching</text>
+    <circle cx="309" cy="322.8" r="2.3" fill="#2563eb"/>
+    <text x="318" y="326.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Multimodal Media</text>
+    <text x="318" y="340.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Image, video &amp; audio payloads</text>
+    <circle cx="309" cy="356.6" r="2.3" fill="#2563eb"/>
+    <text x="318" y="360.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Agentic DAG Replay</text>
+    <text x="318" y="374.20000000000005" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">OTel, Weka, TraceLab, Synth.</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-536-200-220-208">
+      <rect x="536" y="200" width="220" height="208" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="536" y="200" width="220" height="208" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="536" y="200" width="220" height="42" fill="#eff6ff" clip-path="url(#clip-536-200-220-208)"/>
+    <line x1="536" y1="242" x2="756" y2="242" stroke="#2563eb" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="536" y="200" width="220" height="208" rx="10" ry="10" fill="none" stroke="#2563eb" stroke-width="1.5"/>
+    <circle cx="557" cy="221.0" r="9.5" fill="#2563eb"/>
+    <text x="557" y="224.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">2</text>
+    <text x="573" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#1e40af">LoadGen &amp; Workers</text>
+    <text x="573" y="233" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">loadgen/ · forkserver</text>
+    <circle cx="551" cy="255.2" r="2.3" fill="#2563eb"/>
+    <text x="560" y="259" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Rate &amp; Concurrency</text>
+    <text x="560" y="272.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Constant (exprs), Poisson, Conc.</text>
+    <circle cx="551" cy="289.0" r="2.3" fill="#2563eb"/>
+    <text x="560" y="292.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Session &amp; Batch</text>
+    <text x="560" y="306.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">DAG deps &amp; OpenAI Batch API</text>
+    <circle cx="551" cy="322.8" r="2.3" fill="#2563eb"/>
+    <text x="560" y="326.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Stages &amp; Sweeps</text>
+    <text x="560" y="340.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Linear/geom saturation sweeps</text>
+    <circle cx="551" cy="356.6" r="2.3" fill="#2563eb"/>
+    <text x="560" y="360.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Traffic Shaping</text>
+    <text x="560" y="374.20000000000005" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Weighted classes &amp; LoRA splits</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-778-200-220-208">
+      <rect x="778" y="200" width="220" height="208" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="778" y="200" width="220" height="208" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="778" y="200" width="220" height="42" fill="#eff6ff" clip-path="url(#clip-778-200-220-208)"/>
+    <line x1="778" y1="242" x2="998" y2="242" stroke="#2563eb" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="778" y="200" width="220" height="208" rx="10" ry="10" fill="none" stroke="#2563eb" stroke-width="1.5"/>
+    <circle cx="799" cy="221.0" r="9.5" fill="#2563eb"/>
+    <text x="799" y="224.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">3</text>
+    <text x="815" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#1e40af">API &amp; Server Clients</text>
+    <text x="815" y="233" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">apis/ · client/modelserver/</text>
+    <circle cx="793" cy="255.2" r="2.3" fill="#2563eb"/>
+    <text x="802" y="259" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">OpenAI &amp; Anthropic</text>
+    <text x="802" y="272.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Chat, Completion, Audio, Messages</text>
+    <circle cx="793" cy="289.0" r="2.3" fill="#2563eb"/>
+    <text x="802" y="292.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Specialty &amp; Native</text>
+    <text x="802" y="306.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Embed, Rerank, vLLM/SGLang/Ollama</text>
+    <circle cx="793" cy="322.8" r="2.3" fill="#2563eb"/>
+    <text x="802" y="326.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Wire Protocols</text>
+    <text x="802" y="340.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">SSE stream, Async 202, Batch</text>
+    <circle cx="793" cy="356.6" r="2.3" fill="#2563eb"/>
+    <text x="802" y="360.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Resilience &amp; Hdrs</text>
+    <text x="802" y="374.20000000000005" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Retries, mTLS, SLO/session hdrs</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-294-464-322-166">
+      <rect x="294" y="464" width="322" height="166" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="294" y="464" width="322" height="166" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="294" y="464" width="322" height="42" fill="#f5f3ff" clip-path="url(#clip-294-464-322-166)"/>
+    <line x1="294" y1="506" x2="616" y2="506" stroke="#7c3aed" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="294" y="464" width="322" height="166" rx="10" ry="10" fill="none" stroke="#7c3aed" stroke-width="1.5"/>
+    <circle cx="315" cy="485.0" r="9.5" fill="#7c3aed"/>
+    <text x="315" y="488.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">5</text>
+    <text x="331" y="482" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#5b21b6">ReportGen &amp; Validation</text>
+    <text x="331" y="497" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">reportgen/ · br/v0_2/</text>
+    <circle cx="309" cy="519.2" r="2.3" fill="#7c3aed"/>
+    <text x="318" y="523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Lifecycle, Session &amp; Batch</text>
+    <text x="318" y="536.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Summary, Stage, Request, Adapter, Batch</text>
+    <circle cx="309" cy="553.0" r="2.3" fill="#7c3aed"/>
+    <text x="318" y="556.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Goodput &amp; BR0.2 Partials</text>
+    <text x="318" y="570.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">SLO compliance &amp; llmd-benchmark YAML</text>
+    <circle cx="309" cy="586.8" r="2.3" fill="#7c3aed"/>
+    <text x="318" y="590.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Automated Validation</text>
+    <text x="318" y="604.3999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Token accounting, shortfalls &amp; schema checks</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-656-464-342-166">
+      <rect x="656" y="464" width="342" height="166" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="656" y="464" width="342" height="166" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="656" y="464" width="342" height="42" fill="#f5f3ff" clip-path="url(#clip-656-464-342-166)"/>
+    <line x1="656" y1="506" x2="998" y2="506" stroke="#7c3aed" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="656" y="464" width="342" height="166" rx="10" ry="10" fill="none" stroke="#7c3aed" stroke-width="1.5"/>
+    <circle cx="677" cy="485.0" r="9.5" fill="#7c3aed"/>
+    <text x="677" y="488.8" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">4</text>
+    <text x="693" y="482" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#5b21b6">Metrics, Control &amp; Telemetry</text>
+    <text x="693" y="497" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">metrics/ · circuit_breaker/ · observability/</text>
+    <circle cx="671" cy="519.2" r="2.3" fill="#7c3aed"/>
+    <text x="680" y="523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Request &amp; Session Collectors</text>
+    <text x="680" y="536.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Local / Multiprocess IPC + token timelines</text>
+    <circle cx="671" cy="553.0" r="2.3" fill="#7c3aed"/>
+    <text x="680" y="556.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Adaptive Control Observers</text>
+    <text x="680" y="570.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Circuit breakers &amp; stop_condition monitor</text>
+    <circle cx="671" cy="586.8" r="2.3" fill="#7c3aed"/>
+    <text x="680" y="590.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Runtime Observability Hub</text>
+    <text x="680" y="604.3999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Prometheus /metrics (w/ linger) &amp; progress</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-1084-158-228-250">
+      <rect x="1084" y="158" width="228" height="250" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="1084" y="158" width="228" height="250" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="1084" y="158" width="228" height="42" fill="#fdf2f8" clip-path="url(#clip-1084-158-228-250)"/>
+    <line x1="1084" y1="200" x2="1312" y2="200" stroke="#db2777" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="1084" y="158" width="228" height="250" rx="10" ry="10" fill="none" stroke="#db2777" stroke-width="1.5"/>
+    <text x="1098" y="176" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#9d174d">Inference Endpoint</text>
+    <text x="1098" y="191" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">System under test</text>
+    <circle cx="1099" cy="213.2" r="2.3" fill="#db2777"/>
+    <text x="1108" y="217" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Model Servers</text>
+    <text x="1108" y="230.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">vLLM, SGLang, TGI, Ollama, Mock</text>
+    <circle cx="1099" cy="247.0" r="2.3" fill="#db2777"/>
+    <text x="1108" y="250.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Serving Stacks</text>
+    <text x="1108" y="264.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">llm-d, Dynamo, K8s GAIE</text>
+    <circle cx="1099" cy="280.8" r="2.3" fill="#db2777"/>
+    <text x="1108" y="284.6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Inference APIs</text>
+    <text x="1108" y="298.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">OpenAI, Anthropic, Native, Batch</text>
+    <circle cx="1099" cy="314.6" r="2.3" fill="#db2777"/>
+    <text x="1108" y="318.40000000000003" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Accelerator Fleet</text>
+    <text x="1108" y="332.20000000000005" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">GPU / TPU behind gateway</text>
+    <circle cx="1099" cy="348.40000000000003" r="2.3" fill="#db2777"/>
+    <text x="1108" y="352.20000000000005" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Server Telemetry</text>
+    <text x="1108" y="366.00000000000006" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Exposes engine /metrics</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-1084-450-228-88">
+      <rect x="1084" y="450" width="228" height="88" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="1084" y="450" width="228" height="88" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="1084" y="450" width="228" height="30" fill="#fffbeb" clip-path="url(#clip-1084-450-228-88)"/>
+    <line x1="1084" y1="480" x2="1312" y2="480" stroke="#d97706" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="1084" y="450" width="228" height="88" rx="10" ry="10" fill="none" stroke="#d97706" stroke-width="1.5"/>
+    <text x="1098" y="469.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#92400e">OpenTelemetry (OTLP)</text>
+    <circle cx="1099" cy="493.2" r="2.3" fill="#d97706"/>
+    <text x="1108" y="497" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Jaeger, Tempo &amp; Collectors</text>
+    <text x="1108" y="510.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">GenAI spans (req / session / stage)</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-1084-554-228-92">
+      <rect x="1084" y="554" width="228" height="92" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="1084" y="554" width="228" height="92" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="1084" y="554" width="228" height="30" fill="#fffbeb" clip-path="url(#clip-1084-554-228-92)"/>
+    <line x1="1084" y1="584" x2="1312" y2="584" stroke="#d97706" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="1084" y="554" width="228" height="92" rx="10" ry="10" fill="none" stroke="#d97706" stroke-width="1.5"/>
+    <text x="1098" y="573.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#92400e">Prometheus / GMP</text>
+    <circle cx="1099" cy="597.2" r="2.3" fill="#d97706"/>
+    <text x="1108" y="601" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Server &amp; Runtime Metrics</text>
+    <text x="1108" y="614.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">KV cache, queue, preemptions, SLIs</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-32-694-442-124">
+      <rect x="32" y="694" width="442" height="124" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="32" y="694" width="442" height="124" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="32" y="694" width="442" height="38" fill="#ecfdf5" clip-path="url(#clip-32-694-442-124)"/>
+    <line x1="32" y1="732" x2="474" y2="732" stroke="#059669" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="32" y="694" width="442" height="124" rx="10" ry="10" fill="none" stroke="#059669" stroke-width="1.5"/>
+    <text x="46" y="712" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#065f46">Benchmark Reports &amp; CLI Summary</text>
+    <text x="46" y="727" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">JSON · BR0.2 YAML · Rich table</text>
+    <circle cx="47" cy="745.2" r="2.3" fill="#059669"/>
+    <text x="56" y="749" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Native JSON + Validation</text>
+    <text x="56" y="762.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">TTFT, TTFO, TPOT, ITL, NTPOT, throughput, errors</text>
+    <circle cx="47" cy="779.0" r="2.3" fill="#059669"/>
+    <text x="56" y="782.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">BR0.2 Partials &amp; Config</text>
+    <text x="56" y="796.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Composable per-stage YAML + redacted config.yaml</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-514-694-344-124">
+      <rect x="514" y="694" width="344" height="124" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="514" y="694" width="344" height="124" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="514" y="694" width="344" height="38" fill="#ecfdf5" clip-path="url(#clip-514-694-344-124)"/>
+    <line x1="514" y1="732" x2="858" y2="732" stroke="#059669" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="514" y="694" width="344" height="124" rx="10" ry="10" fill="none" stroke="#059669" stroke-width="1.5"/>
+    <text x="528" y="712" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#065f46">Storage Backends</text>
+    <text x="528" y="727" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">client/filestorage/</text>
+    <circle cx="529" cy="745.2" r="2.3" fill="#059669"/>
+    <text x="538" y="749" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Local Filesystem</text>
+    <text x="538" y="762.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Timestamped report directories</text>
+    <circle cx="529" cy="779.0" r="2.3" fill="#059669"/>
+    <text x="538" y="782.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Cloud Object Storage</text>
+    <text x="538" y="796.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Google Cloud Storage (GCS) &amp; Amazon S3</text>
+  </g>
+  <g filter="url(#card-shadow)">
+    <clipPath id="clip-898-694-414-124">
+      <rect x="898" y="694" width="414" height="124" rx="10" ry="10"/>
+    </clipPath>
+    <rect x="898" y="694" width="414" height="124" rx="10" ry="10" fill="#ffffff"/>
+    <rect x="898" y="694" width="414" height="38" fill="#ecfdf5" clip-path="url(#clip-898-694-414-124)"/>
+    <line x1="898" y1="732" x2="1312" y2="732" stroke="#059669" stroke-opacity="0.30" stroke-width="1"/>
+    <rect x="898" y="694" width="414" height="124" rx="10" ry="10" fill="none" stroke="#059669" stroke-width="1.5"/>
+    <text x="912" y="712" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#065f46">Post-Run Analysis (--analyze)</text>
+    <text x="912" y="727" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#64748b">inference_perf/analysis/</text>
+    <circle cx="913" cy="745.2" r="2.3" fill="#059669"/>
+    <text x="922" y="749" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Multi-Run Charts</text>
+    <text x="922" y="762.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">Latency, Throughput &amp; Goodput vs QPS; Pareto curves</text>
+    <circle cx="913" cy="779.0" r="2.3" fill="#059669"/>
+    <text x="922" y="782.8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Request Label Slicing</text>
+    <text x="922" y="796.5999999999999" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" fill="#64748b">--analyze-group-by-labels → label_slices.json</text>
+  </g>
+  <line x1="646" y1="130" x2="646" y2="156" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="4.5 3" marker-end="url(#arrow-feedback)"/>
+  <line x1="246" y1="304" x2="292" y2="304" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <line x1="514" y1="304" x2="534" y2="304" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <line x1="756" y1="304" x2="776" y2="304" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <line x1="998" y1="268" x2="1082" y2="268" stroke="#be185d" stroke-width="2" marker-end="url(#arrow-endpoint)"/>
+  <g>
+    <rect x="1010.2" y="239.0" width="61.6" height="20" rx="10" ry="10" fill="#ffffff" stroke="#db2777" stroke-width="1"/>
+    <text x="1041.0" y="252.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#9d174d">Requests</text>
+  </g>
+  <line x1="1084" y1="316" x2="1000" y2="316" stroke="#be185d" stroke-width="2" marker-end="url(#arrow-endpoint)"/>
+  <g>
+    <rect x="1004.5" y="325.0" width="73.0" height="20" rx="10" ry="10" fill="#ffffff" stroke="#db2777" stroke-width="1"/>
+    <text x="1041.0" y="338.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#9d174d">SSE / JSON</text>
+  </g>
+  <line x1="888" y1="408" x2="888" y2="462" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <g>
+    <rect x="831.5" y="424.0" width="112.9" height="20" rx="10" ry="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="888.0" y="437.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#334155">Lifecycle metrics</text>
+  </g>
+  <line x1="706" y1="464" x2="706" y2="410" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrow-feedback)"/>
+  <g>
+    <rect x="655.2" y="427.0" width="101.5" height="20" rx="10" ry="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1"/>
+    <text x="706.0" y="440.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#5b21b6">Breakers / stop</text>
+  </g>
+  <line x1="656" y1="547" x2="618" y2="547" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <path d="M 998 378 L 1034 378 Q 1042 378 1042 386 L 1042 486 Q 1042 494 1050 494 L 1082 494" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrow-obs)"/>
+  <g>
+    <rect x="1024.8" y="428.0" width="34.3" height="20" rx="10" ry="10" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+    <text x="1042.0" y="441.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="600" fill="#92400e">OTLP</text>
+  </g>
+  <line x1="998" y1="600" x2="1082" y2="600" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrow-obs)"/>
+  <g>
+    <rect x="1012.7" y="571.0" width="56.7" height="20" rx="10" ry="10" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+    <text x="1041.0" y="584.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="600" fill="#92400e">/metrics</text>
+  </g>
+  <path d="M 1312 364 L 1326 364 Q 1334 364 1334 372 L 1334 592 Q 1334 600 1326 600 L 1314 600" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrow-obs)"/>
+  <text x="1352" y="482" text-anchor="middle" transform="rotate(-90 1352 482)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#92400e">Scrapes server /metrics</text>
+  <path d="M 1198 646 L 1198 660 Q 1198 668 1190 668 L 552 668 Q 544 668 544 660 L 544 632" fill="none" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrow-obs)"/>
+  <g>
+    <rect x="804.1" y="658.0" width="135.7" height="20" rx="10" ry="10" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+    <text x="872.0" y="671.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#92400e">PromQL server metrics</text>
+  </g>
+  <line x1="384" y1="630" x2="384" y2="692" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <g>
+    <rect x="341.8" y="651.0" width="84.4" height="20" rx="10" ry="10" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+    <text x="384.0" y="664.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#065f46">Emit reports</text>
+  </g>
+  <line x1="474" y1="756" x2="512" y2="756" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <line x1="858" y1="756" x2="896" y2="756" stroke="#334155" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <line x1="246" y1="551" x2="274" y2="551" stroke="#64748b" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-dashed)"/>
+</svg>

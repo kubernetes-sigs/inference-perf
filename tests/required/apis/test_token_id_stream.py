@@ -15,14 +15,14 @@
 
 import json
 from typing import AsyncGenerator, Optional
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from inference_perf.apis.base import StreamedResponseMetrics
 from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
 from inference_perf.apis.completion import CompletionAPIData
-from inference_perf.apis.streaming_parser import chunk_token_id_count, parse_sse_stream
+from inference_perf.apis.streaming_parser import _SSEStreamParser, chunk_token_id_count, parse_sse_stream
 from inference_perf.config import APIConfig, APIType
 from inference_perf.datagen.replay.replay_graph_session_datagen import (
     EventOutputRegistry,
@@ -83,6 +83,24 @@ def test_chunk_token_id_count_ignores_what_is_not_a_list_of_ids() -> None:
     assert chunk_token_id_count({"choices": ["nope"]}) == 0
     assert chunk_token_id_count({"choices": [{"token_ids": None}]}) == 0
     assert chunk_token_id_count({"choices": ["nope", {"token_ids": None}, {"token_ids": [7]}]}) == 1
+
+
+# Prompt metadata and an empty token list leave the request waiting. A generated
+# token with no visible text moves it to streaming, and a later token does not
+# repeat the transition.
+def test_parser_notifies_first_token_for_id_only_chunk() -> None:
+    parser = _SSEStreamParser(chat_content)
+    prompt = {**chat_chunk({"role": "assistant"}, []), "prompt_token_ids": [1, 2]}
+    with patch("inference_perf.apis.streaming_parser.notify_first_token") as first_token:
+        parser.process_data_payload(json.dumps(prompt).encode(), 1.0)
+        first_token.assert_not_called()
+
+        parser.process_data_payload(json.dumps(chat_chunk({}, [11])).encode(), 2.0)
+        assert parser.token_id_times == [2.0]
+        first_token.assert_called_once_with()
+
+        parser.process_data_payload(json.dumps(chat_chunk({"content": "Hello"}, [12])).encode(), 3.0)
+        first_token.assert_called_once_with()
 
 
 # Four chunks: an empty delta with 1 id, "Hello" with 2 ids, " world" with 1 id,

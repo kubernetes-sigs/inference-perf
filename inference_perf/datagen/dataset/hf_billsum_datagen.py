@@ -55,7 +55,7 @@ class BillsumConversationsDataGenerator(DataGenerator):
         if os.path.isfile(self.config.path) and self.config.path.endswith(".json"):
             self.billsum_dataset = iter(load_dataset("json", data_files=self.config.path, streaming=True, split="train"))
         elif os.path.isdir(self.config.path):
-            json_files = [f for f in os.listdir(self.config.path) if f.endswith(".json")]
+            json_files = [os.path.join(self.config.path, f) for f in os.listdir(self.config.path) if f.endswith(".json")]
             self.billsum_dataset = iter(load_dataset("json", data_files=json_files, streaming=True, split="train"))
         else:
             raise ValueError(f"Invalid dataset path: {self.config.path}")

@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
+from typing import TextIO
+
 import pytest
 from pathlib import Path
 from inference_perf.analysis.analyze import (
@@ -214,3 +217,114 @@ async def test_analyze_reports(tmp_path: Path, mock_report_data: ResponsesSummar
     assert _extract_throughput_metric(mock_report_data.successes["throughput"], "output_tokens_per_sec") == 64.23350089997027
     assert _extract_throughput_metric(mock_report_data.successes["throughput"], "total_tokens_per_sec") == 271.83536208261364
     assert _extract_throughput_metric(mock_report_data.successes["throughput"], "requests_per_sec") == 1.0171575756131475
+
+
+# Writes one stage report per stage id into a new directory, plus a validation.json whose
+# "reports" lists exactly the given filenames. Every stage report holds the same mock data,
+# so only the selection decides which ones the analyzer reads.
+def _write_stage_reports(report_dir: Path, mock_report_data: ResponsesSummary, stages: list[int], listed: list[str]) -> None:
+    report_dir.mkdir()
+    for stage in stages:
+        (report_dir / f"stage_{stage}_lifecycle_metrics.json").write_text(mock_report_data.model_dump_json(), encoding="utf-8")
+    reports: dict[str, dict[str, list[str]]] = {name: {"warnings": [], "errors": []} for name in listed}
+    (report_dir / "validation.json").write_text(
+        json.dumps({"global": {"warnings": [], "errors": []}, "reports": reports}), encoding="utf-8"
+    )
+
+
+# Runs analyze_reports over one directory and returns the stage report filenames it opened, sorted.
+# json.load is wrapped, so the list holds the files the analyzer actually read, not the ones on disk.
+def _analyzed_stage_files(monkeypatch: pytest.MonkeyPatch, report_dir: Path) -> list[str]:
+    opened: list[str] = []
+    real_load = json.load
+
+    def recording_load(fp: TextIO) -> object:
+        opened.append(Path(fp.name).name)
+        return real_load(fp)
+
+    monkeypatch.setattr("inference_perf.analysis.analyze.json.load", recording_load)
+    analyze_reports([report_dir.as_posix()])
+    return sorted(name for name in opened if name.startswith("stage_"))
+
+
+# A two-stage run, then a one-stage run into the same path: stage 1 is a leftover the
+# manifest does not list, so only stage 0 is analyzed.
+def test_analyze_skips_stage_files_left_over_from_an_earlier_run(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report_dir = tmp_path / "reports"
+    _write_stage_reports(
+        report_dir, mock_report_data, [0, 1], ["summary_lifecycle_metrics.json", "stage_0_lifecycle_metrics.json"]
+    )
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == ["stage_0_lifecycle_metrics.json"]
+
+
+# A manifest that lists both stage files: both are analyzed.
+def test_analyze_reads_every_stage_file_the_run_listed(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report_dir = tmp_path / "reports"
+    listed = ["stage_0_lifecycle_metrics.json", "stage_1_lifecycle_metrics.json"]
+    _write_stage_reports(report_dir, mock_report_data, [0, 1], listed)
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == listed
+
+
+# A run from before v0.7.0 wrote no manifest: every stage file in the directory is analyzed.
+def test_analyze_reads_all_stage_files_without_validation_json(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report_dir = tmp_path / "reports"
+    _write_stage_reports(report_dir, mock_report_data, [0, 1], [])
+    (report_dir / "validation.json").unlink()
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == [
+        "stage_0_lifecycle_metrics.json",
+        "stage_1_lifecycle_metrics.json",
+    ]
+
+
+# A readable manifest that lists no stage file, as a rerun with per_stage off writes into a reused
+# directory: no stage report is read, and the caller reports that it found none instead of plotting
+# the previous run's stages.
+def test_analyze_reads_no_stage_file_when_the_run_listed_none(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    report_dir = tmp_path / "reports"
+    _write_stage_reports(report_dir, mock_report_data, [0, 1], ["summary_lifecycle_metrics.json"])
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == []
+    assert "No stage lifecycle metrics files found" in caplog.text
+
+
+# A manifest whose "reports" is null or a list cannot say which files the run wrote, so it counts as
+# unusable and every stage file is read rather than the analysis failing with a traceback.
+@pytest.mark.parametrize("reports", [None, [{"warnings": [], "errors": []}]])
+def test_analyze_reads_every_stage_file_when_reports_is_not_a_mapping(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch, reports: object
+) -> None:
+    report_dir = tmp_path / "reports"
+    _write_stage_reports(report_dir, mock_report_data, [0, 1], [])
+    (report_dir / "validation.json").write_text(
+        json.dumps({"global": {"warnings": [], "errors": []}, "reports": reports}), encoding="utf-8"
+    )
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == [
+        "stage_0_lifecycle_metrics.json",
+        "stage_1_lifecycle_metrics.json",
+    ]
+
+
+# The warning states the one fact the reader has, that the file is not listed in validation.json. It
+# does not call the file older than the manifest, which the reader cannot know.
+def test_analyze_warns_about_the_files_the_manifest_does_not_list(
+    tmp_path: Path, mock_report_data: ResponsesSummary, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    report_dir = tmp_path / "reports"
+    _write_stage_reports(report_dir, mock_report_data, [0, 1], ["stage_0_lifecycle_metrics.json"])
+
+    assert _analyzed_stage_files(monkeypatch, report_dir) == ["stage_0_lifecycle_metrics.json"]
+    assert "Skipping stage_1_lifecycle_metrics.json" in caplog.text
+    assert "validation.json does not list them" in caplog.text
+    assert "earlier run" not in caplog.text

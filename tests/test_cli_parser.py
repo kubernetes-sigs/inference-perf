@@ -14,11 +14,14 @@
 import argparse
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from pydantic import BaseModel, Field
 
 from inference_perf import main
 from inference_perf.config import Config
+from inference_perf.utils import ReportFile
 from inference_perf.utils.cli_parser import add_global_args, add_pydantic_args
 
 
@@ -321,3 +324,52 @@ def test_cli_overrides_over_yaml_expressions_and_numeric_strings(tmp_path: Path)
     assert cfg_num.data.multimodal is not None and cfg_num.data.multimodal.image is not None
     assert cfg_num.data.multimodal.image.insertion_point == "0.5"
     assert sample_insertion_point(cfg_num.data.multimodal.image.insertion_point, np.random.default_rng(0)) == 0.5
+
+
+# A run that reports stage 0's requests, its sessions and its batches prints one stage block, with the request report:
+# a harness that reads the block between "=== START_STAGE_0 ===" and "=== END_STAGE_0 ===" finds the report it knows.
+def test_main_cli_prints_the_request_report_of_a_stage(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], quiet_main: None
+) -> None:
+    names = ["stage_0_lifecycle_metrics", "stage_0_session_lifecycle_metrics", "stage_0_batch_lifecycle_metrics"]
+    runner = Mock()
+    runner.generate_reports.return_value = [ReportFile(name=name, contents={"report": name}) for name in names]
+    monkeypatch.setattr(main, "InferencePerfRunner", Mock(return_value=runner))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["inference-perf", "--server.type", "mock", "--server.base_url", "http://localhost:8000", "--data.type", "mock"]
+        + ["--load.num_workers", "0", "--load.stages", '[{"rate": 1, "duration": 1}]'],
+    )
+
+    main.main_cli()
+
+    stdout = capsys.readouterr().out
+    assert stdout.count("=== START_STAGE_0 ===") == 1
+    assert '=== START_STAGE_0 ===\n{\n  "report": "stage_0_lifecycle_metrics"\n}\n=== END_STAGE_0 ===' in stdout
+
+
+# The full CLI parser (global flags + every Config field) renders `--help` text without raising.
+# A field description with a literal "%" (e.g. "~20-40% of its size") used to crash argparse with
+# "TypeError: %o format: an integer is required, not dict".
+def test_full_parser_help_renders() -> None:
+    parser = argparse.ArgumentParser()
+    add_global_args(parser)
+    add_pydantic_args(parser, Config)
+
+    help_text = parser.format_help()
+
+    assert "--data.synthetic_agentic.context_compaction.target_tokens" in help_text
+    assert "~20-40% of its size" in " ".join(help_text.split())
+
+
+# A "%" in a field description shows up once in --help and once in the generated docs row.
+def test_percent_in_description_is_escaped_for_help_only() -> None:
+    class PercentModel(BaseModel):
+        share: int = Field(default=1, description="Keep 50% of the window")
+
+    parser = argparse.ArgumentParser()
+    docs = add_pydantic_args(parser, PercentModel)
+
+    assert "Keep 50% of the window" in parser.format_help()
+    assert docs == ["| `--share` | int | Keep 50% of the window |"]

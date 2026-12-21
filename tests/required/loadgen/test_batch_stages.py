@@ -26,13 +26,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
 from pydantic import ValidationError
+from yarl import URL
 
 from inference_perf.apis import CompletionAPIData, InferenceAPIData
 from inference_perf.client.batch.client import BatchAPIError
-from inference_perf.client.batch.job import BatchJobResult
 from inference_perf.client.batch.jsonl import BatchInput, build_batch_input
-from inference_perf.client.batch.models import Batch, BatchError, BatchErrors
+from inference_perf.client.batch.models import Batch, BatchError, BatchErrors, BatchJobResult
 from inference_perf.client.modelserver import MockModelServerClient
 from inference_perf.client.modelserver.openai_client import openAIModelServerClient
 from inference_perf.client.server_metrics.base import StageStatus
@@ -282,6 +283,49 @@ async def test_a_batch_that_does_not_complete_fails_its_stage() -> None:
     assert [job.filename for job in recorder.jobs] == ["s0-b0.jsonl", "s0-b1.jsonl", "s1-b0.jsonl"]
     assert loadgen.stage_runtime_info[0].status == StageStatus.FAILED
     assert loadgen.stage_runtime_info[1].status == StageStatus.COMPLETED
+
+
+# Stage 0's only job ends expired and stage 1's completes: stage 0 reports the stop reason 'failed' when it ends,
+# and stage 1, which has no time window to run to, reports none.
+async def test_a_failed_batch_stage_reports_failed_as_its_stop_reason() -> None:
+    recorder = _JobRecorder()
+
+    async def expire(job: _Job) -> BatchJobResult:
+        return _result(job.batch_input, "expired")
+
+    recorder.answer = {"s0-b0.jsonl": expire}
+    reasons: list[Optional[str]] = []
+    observer = MagicMock()
+    observer.on_stage_end.side_effect = lambda context: reasons.append(context.stop_reason())
+    loadgen = _load_generator(
+        [BatchLoadStage(batches=[BatchJobConfig(batch_size=1)]), BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])]
+    )
+    loadgen.stage_observer = observer
+
+    await _run(loadgen, recorder)
+
+    assert reasons == ["failed", None]
+
+
+# An interrupt while stage 0's job waits (as in test_an_interrupt_stops_the_wait_and_the_run) makes stage 0 report
+# the stop reason 'interrupted' when it ends.
+async def test_an_interrupted_batch_stage_reports_interrupted_as_its_stop_reason() -> None:
+    recorder = _JobRecorder()
+    reasons: list[Optional[str]] = []
+    observer = MagicMock()
+    observer.on_stage_end.side_effect = lambda context: reasons.append(context.stop_reason())
+    loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
+    loadgen.stage_observer = observer
+
+    async def interrupted(job: _Job) -> BatchJobResult:
+        loadgen.interrupt_sig = True
+        return _result(job.batch_input, "in_progress")
+
+    recorder.answer = {"s0-b0.jsonl": interrupted}
+
+    await _run(loadgen, recorder)
+
+    assert reasons == ["interrupted"]
 
 
 # The error pydantic raises when a 2xx reply is not a batch object, such as a proxy's HTML page.
@@ -590,7 +634,7 @@ async def _outcome_level(failed: int, unanswered: int, caplog: pytest.LogCapture
 
 
 # A completed batch of 2 lines with 1 failed line, or with 1 line the output never answered, is reported at
-# WARNING: until a batch report exists that line is the run's only record of the lines that did not succeed.
+# WARNING, so the lines that did not succeed show in the log too.
 @pytest.mark.parametrize("failed, unanswered", [(1, 0), (0, 1)])
 async def test_a_batch_with_lines_that_did_not_succeed_is_a_warning(
     failed: int, unanswered: int, caplog: pytest.LogCaptureFixture
@@ -601,3 +645,72 @@ async def test_a_batch_with_lines_that_did_not_succeed_is_a_warning(
 # A completed batch of 2 lines that both succeeded is reported at INFO.
 async def test_a_batch_whose_lines_all_succeeded_is_info(caplog: pytest.LogCaptureFixture) -> None:
     assert await _outcome_level(0, 0, caplog) == logging.INFO
+
+
+# Stage 0 holds a 30m job of 2 records whose batch completes and a 24h job of 1 record whose create call is refused.
+# The stage's runtime info records both, the first with its result and the second with its error's type and message.
+# Stage 1's only job is recorded with stage 1.
+async def test_each_stage_records_its_jobs() -> None:
+    recorder = _JobRecorder()
+
+    async def refuse(job: _Job) -> BatchJobResult:
+        raise BatchAPIError("POST /v1/batches returned 500")
+
+    recorder.answer = {"s0-b1.jsonl": refuse}
+    loadgen = _load_generator(
+        [
+            BatchLoadStage(batches=[BatchJobConfig(batch_size=2, completion_window="30m"), BatchJobConfig(batch_size=1)]),
+            BatchLoadStage(batches=[BatchJobConfig(batch_size=1)]),
+        ]
+    )
+
+    await _run(loadgen, recorder)
+
+    first, second = loadgen.stage_runtime_info[0].batches
+    assert (first.completion_window, first.lines, first.error) == ("30m", 2, None)
+    assert first.result is not None and first.result.batch is not None and first.result.batch.id == "batch-s0-b0-0"
+    assert (second.completion_window, second.lines, second.result) == ("24h", 1, None)
+    assert second.error is not None
+    assert (second.error.error_type, second.error.error_msg) == ("BatchAPIError", "POST /v1/batches returned 500")
+    (third,) = loadgen.stage_runtime_info[1].batches
+    assert third.result is not None and third.result.batch is not None and third.result.batch.id == "batch-s1-b0-0"
+
+
+# A job stopped before it created its batch is recorded with its result, which has no batch, and no error.
+async def test_a_job_stopped_before_its_batch_is_created_is_recorded() -> None:
+    loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
+    stopped = BatchJobResult(
+        batch=None, status_first_seen={}, submitted_at=0, finished_at=1, lines=1, succeeded=0, failed=0, unanswered=1
+    )
+
+    async def stopped_while_uploading(job: _Job) -> BatchJobResult:
+        loadgen.interrupt_sig = True
+        return stopped
+
+    recorder = _JobRecorder()
+    recorder.answer = {"s0-b0.jsonl": stopped_while_uploading}
+
+    await _run(loadgen, recorder)
+
+    (record,) = loadgen.stage_runtime_info[0].batches
+    assert (record.result, record.error) == (stopped, None)
+
+
+# A call fails with an error that holds the request it answers, API key header included. The record the reports are
+# built from keeps the error's type and message, without the key.
+async def test_the_api_key_of_a_failed_call_is_not_recorded() -> None:
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer sk-secret"}))
+    url = URL("http://gateway/v1/files")
+
+    async def redirect_loop(job: _Job) -> BatchJobResult:
+        raise aiohttp.TooManyRedirects(aiohttp.RequestInfo(url, "POST", headers, url), (), status=302, message="Found")
+
+    recorder = _JobRecorder()
+    recorder.answer = {"s0-b0.jsonl": redirect_loop}
+    loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
+
+    await _run(loadgen, recorder)
+
+    (record,) = loadgen.stage_runtime_info[0].batches
+    assert record.error is not None and record.error.error_type == "TooManyRedirects"
+    assert "http://gateway/v1/files" in record.error.error_msg and "sk-secret" not in record.error.error_msg

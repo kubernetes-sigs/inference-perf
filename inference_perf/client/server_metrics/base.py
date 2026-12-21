@@ -16,6 +16,7 @@ from enum import Enum, auto
 from typing import Optional
 from pydantic import BaseModel, Field
 
+from inference_perf.client.batch.models import BatchJobRecord
 from inference_perf.client.modelserver.metrics import (
     BaseMetrics,
     HistogramResult,
@@ -57,6 +58,9 @@ class StageRuntimeInfo(BaseModel):
     # Stage seconds at which a stop condition over measured terms held and ended
     # the stage before its deadline; None when the stage ran to the deadline.
     stop_condition_met_at: Optional[float] = None
+    # The stop condition that held at stop_condition_met_at: a stop_conditions entry's
+    # name, or "stop_condition" for a stage with a single one. None when none held.
+    stop_condition_met_by: Optional[str] = None
     # Session-replay stages only: sessions still active (dispatched but not finished) or
     # pending (never dispatched) when the stage ended.
     sessions_not_completed_active: int = 0
@@ -65,6 +69,8 @@ class StageRuntimeInfo(BaseModel):
     # session count. Compare against end_time - start_time to see whether the stage ran
     # the full window or stopped early because the corpus ran out.
     duration: Optional[float] = None
+    # Batch stages only: the stage's batch jobs, in the order the stage lists them.
+    batches: list[BatchJobRecord] = []
 
 
 class PerfRuntimeParameters:

@@ -15,6 +15,7 @@ from typing import Generator, List, Optional
 
 import numpy as np
 
+from inference_perf.apis.audio import AudioTranscriptionAPIData, AudioTranslationAPIData
 from inference_perf.apis.base import InferenceAPIData, LazyLoadInferenceAPIData
 from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
 from inference_perf.payloads import (
@@ -65,6 +66,15 @@ class MultimodalDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.multimodal_config = config.multimodal
         self.rng: np.random.Generator = np.random.default_rng(seed)
+        self._is_audio_api = api_config.type in (APIType.AudioTranscription, APIType.AudioTranslation)
+
+        if self._is_audio_api:
+            if self.multimodal_config.audio is None:
+                raise ValueError("multimodal.audio config is required for audio endpoints")
+            if self.multimodal_config.image is not None or self.multimodal_config.video is not None:
+                raise ValueError("multimodal.image and multimodal.video are not supported for audio endpoints")
+            self.vocab_size = 0
+            return
 
         if self.tokenizer is None:
             raise ValueError("Tokenizer is required for MultimodalDataGenerator")
@@ -74,7 +84,7 @@ class MultimodalDataGenerator(DataGenerator, LazyLoadDataMixin):
         # than the compressible "word word word" placeholder used before).
         hf_tokenizer = self.tokenizer.get_tokenizer()
         if hasattr(hf_tokenizer, "vocab_size") and hf_tokenizer.vocab_size:
-            self.vocab_size: int = int(hf_tokenizer.vocab_size)
+            self.vocab_size = int(hf_tokenizer.vocab_size)
         elif hasattr(hf_tokenizer, "get_vocab") and callable(hf_tokenizer.get_vocab):
             self.vocab_size = len(hf_tokenizer.get_vocab())
         else:
@@ -89,7 +99,7 @@ class MultimodalDataGenerator(DataGenerator, LazyLoadDataMixin):
             raise ValueError(f"Tokenizer vocabulary size must be positive, got {self.vocab_size}.")
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Chat]
+        return [APIType.Chat, APIType.AudioTranscription, APIType.AudioTranslation]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -169,6 +179,15 @@ class MultimodalDataGenerator(DataGenerator, LazyLoadDataMixin):
         return spec
 
     def load_lazy_data(self, data: LazyLoadInferenceAPIData) -> InferenceAPIData:
+        if self._is_audio_api:
+            aud_cfg = self.multimodal_config.audio
+            if aud_cfg is None:
+                raise ValueError("multimodal.audio config is required for audio endpoints")
+            audio_spec = SyntheticAudioSpec(duration=sample_audio_duration(aud_cfg, self.rng), insertion_point=0.0)
+            if self.api_config.type == APIType.AudioTranslation:
+                return AudioTranslationAPIData(audio=audio_spec)
+            return AudioTranscriptionAPIData(audio=audio_spec)
+
         if self.tokenizer is None:
             raise ValueError("Tokenizer is required for MultimodalDataGenerator")
 

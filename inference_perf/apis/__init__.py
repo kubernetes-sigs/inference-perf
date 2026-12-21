@@ -14,6 +14,7 @@
 from .base import (
     InferenceAPIData,
     InferenceInfo,
+    MultipartFile,
     RequestLifecycleMetric,
     ErrorResponseInfo,
     LazyLoadInferenceAPIData,
@@ -22,6 +23,7 @@ from .base import (
     UnaryResponseMetrics,
     StreamedResponseMetrics,
 )
+from .audio import AudioTranscriptionAPIData, AudioTranslationAPIData
 from .chat import ChatCompletionAPIData, ChatMessage
 from .completion import CompletionAPIData
 from .anthropic_messages import AnthropicMessagesAPIData
@@ -29,14 +31,18 @@ from .embeddings import EmbeddingsAPIData
 from .rerank import RerankAPIData
 from .sglang_generate import SGLangGenerateAPIData
 from .ollama import OllamaChatAPIData, OllamaGenerateAPIData
+from .vllm_generate import VLLMGenerateAPIData
 
 __all__ = [
     "InferenceAPIData",
     "LazyLoadInferenceAPIData",
     "InferenceInfo",
+    "MultipartFile",
     "RequestLifecycleMetric",
     "ErrorResponseInfo",
     "SessionLifecycleMetric",
+    "AudioTranscriptionAPIData",
+    "AudioTranslationAPIData",
     "ChatCompletionAPIData",
     "ChatMessage",
     "CompletionAPIData",
@@ -47,6 +53,7 @@ __all__ = [
     "SGLangGenerateAPIData",
     "OllamaGenerateAPIData",
     "OllamaChatAPIData",
+    "VLLMGenerateAPIData",
     "UnaryResponseMetrics",
     "StreamedResponseMetrics",
 ]

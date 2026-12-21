@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 import numpy as np
 from pydantic import BaseModel, ValidationError, model_serializer
 
-from inference_perf.apis.base import is_stage_teardown_cancelled
+from inference_perf.apis.base import is_stage_teardown_cancelled, parse_error_message
 from inference_perf.apis import (
     RequestLifecycleMetric,
     ResponseMetrics,
@@ -35,6 +35,7 @@ from inference_perf.apis import (
     StreamedResponseMetrics,
     UnaryResponseMetrics,
 )
+from inference_perf.apis.anthropic_messages import anthropic_prompt_tokens
 from inference_perf.apis.chat import reasoning_field
 from inference_perf.apis.ollama import output_text as ollama_output_text, reasoning_text as ollama_reasoning_text
 from inference_perf.apis.response_errors import InBandError
@@ -46,6 +47,7 @@ from inference_perf.client.server_metrics.prometheus_client import PrometheusMet
 from inference_perf.metrics.request_collector import RequestMetricCollector
 from inference_perf.config import (
     Config,
+    LoadType,
     PrometheusMetricsReportConfig,
     ReportConfig,
     SessionLifecycleReportConfig,
@@ -101,24 +103,6 @@ _NON_HTTP_ERROR_LABELS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"timeout|timed.?out", re.I), "Timeout"),
     (re.compile(r"connection.?refused|connect", re.I), "Connection Error"),
 ]
-
-
-def parse_error_message(raw: str) -> str:
-    """Extract the human-readable message from a raw error_msg string.
-
-    error_msg is typically a JSON body like:
-      {"error": {"message": "...", "type": "...", ...}}
-    Returns the inner message string when present, otherwise raw as-is.
-    """
-    try:
-        body = json.loads(raw)
-        if isinstance(body, dict):
-            error = body.get("error") or body
-            if isinstance(error, dict) and "message" in error:
-                return str(error["message"])
-    except (json.JSONDecodeError, TypeError, ValueError):
-        pass
-    return raw
 
 
 def make_concise_label(error_type: str, error_msg: str) -> str:
@@ -268,7 +252,9 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     from a genuine 0% hit rate.
 
     Supports the **nested** layout (OpenAI, vLLM) where ``prompt_tokens`` is the
-    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it.
+    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it, and
+    the **Anthropic** layout where ``cache_read_input_tokens`` is reported next to
+    ``input_tokens``, which leaves it out.
 
     Returns ``None`` when the dict carries no cache field, so "the server never
     reported" stays distinguishable from a genuine 0% rate.
@@ -283,6 +269,9 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     if prompt_tokens_details and prompt_tokens_details.get("cached_tokens") is not None:
         cached = int(safe_float(prompt_tokens_details.get("cached_tokens")))
         prompt = int(safe_float(server_usage.get("prompt_tokens")))
+    elif server_usage.get("cache_read_input_tokens") is not None:
+        cached = int(safe_float(server_usage.get("cache_read_input_tokens")))
+        prompt = anthropic_prompt_tokens(server_usage) or 0
     else:
         return None
 
@@ -335,7 +324,8 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     The per-request value is the server-reported usage.prompt_tokens when the server
     provided it, otherwise the client-side tokenization — resolved once by
     _resolve_prompt_tokens at response-processing time and stored in request_metrics.
-    Also reports the cached/uncached split from usage.prompt_tokens_details when present.
+    Also reports the cached/uncached split from usage.prompt_tokens_details, or from the
+    Anthropic usage.cache_read_input_tokens, when present.
     How many of these requests fell back to the client-side count is counted separately,
     by count_client_fallbacks.
     """
@@ -347,11 +337,14 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
         response_metrics = metric.info.response_metrics
         server_usage = response_metrics.server_usage if response_metrics else None
         prompt_tokens_details = (server_usage.get("prompt_tokens_details") or {}) if server_usage else {}
+        cached_tokens = prompt_tokens_details.get("cached_tokens")
+        if cached_tokens is None and server_usage:
+            cached_tokens = server_usage.get("cache_read_input_tokens")
 
         prompt_tokens_value = safe_float(metric.info.request_metrics.text.input_tokens)
         prompt_tokens_total += prompt_tokens_value
         per_request.append(prompt_tokens_value)
-        prompt_tokens_cached += safe_float(prompt_tokens_details.get("cached_tokens"))
+        prompt_tokens_cached += safe_float(cached_tokens)
 
     result = {
         "total": prompt_tokens_total,
@@ -1000,10 +993,11 @@ def summarize_requests(
     # benchmark_time_seconds and lower every *_per_sec figure compared with the same run had those requests finished
     # before the stage did. Only when every request was cancelled does the window fall back to all of them.
     answered = (all_successful + all_failed) or metrics
-    total_time = max(x.end_time for x in answered) - min(x.start_time for x in answered)
+    # A stage that sent nothing (a zero rate) has no window: both spans are 0.
+    total_time = max(x.end_time for x in answered) - min(x.start_time for x in answered) if answered else 0.0
 
     schedule_deltas = [x.start_time - x.scheduled_time for x in metrics]
-    send_duration = max(x.start_time for x in metrics) - min(x.start_time for x in metrics)
+    send_duration = max(x.start_time for x in metrics) - min(x.start_time for x in metrics) if metrics else 0.0
 
     load_summary: dict[Any, Any] = {
         "count": len(metrics),
@@ -1014,6 +1008,7 @@ def summarize_requests(
         # n sends span n - 1 gaps, so the sustained rate is (n - 1) / send_duration (#821).
         # Guard against zero send_duration to avoid ZeroDivisionError when all
         # requests have identical start times or there is only a single request.
+        # The same guard reports 0.0 for a stage that sent nothing.
         achieved_rate = (len(metrics) - 1) / send_duration if send_duration > 0 else 0.0
         load_summary = {
             "count": len(metrics),
@@ -1352,6 +1347,23 @@ class ReportGenerator:
 
         return CustomTokenizer(self.config.tokenizer)
 
+    def _rate_stage_ids(self, runtime_parameters: PerfRuntimeParameters) -> List[int]:
+        """Stages that report even when they sent nothing, in stage order.
+
+        A stage that sent zero requests is still a stage: its rate was zero,
+        or too low to reach one request, or it ended before its first send.
+        Only CONSTANT and POISSON runs have rate stages; batch, concurrent,
+        trace-replay and session stages are excluded, as is stage -1 (the
+        sweep's probe).
+        """
+        if self.config.load.type not in (LoadType.CONSTANT, LoadType.POISSON):
+            return []
+        return [
+            stage_id
+            for stage_id, info in sorted(runtime_parameters.stages.items())
+            if stage_id >= 0 and info.concurrency_level is None
+        ]
+
     def generate_config_report(self) -> ReportFile:
         """
         Generates a report file containing the config.
@@ -1359,11 +1371,8 @@ class ReportGenerator:
         Credentials are masked: the report bundle is uploaded to object storage and
         passed around, so it carries the shape of the run and not the keys it used.
         """
-        return ReportFile(
-            name="config",
-            file_type="yaml",
-            contents=redact(self.config.model_dump(mode="json", by_alias=True), Config),
-        )
+        contents = redact(self.config.model_dump(mode="json", by_alias=True), Config)
+        return ReportFile(name="config", file_type="yaml", contents=contents)
 
     async def generate_reports(
         self, report_config: ReportConfig, runtime_parameters: PerfRuntimeParameters
@@ -1401,6 +1410,10 @@ class ReportGenerator:
             for metric in request_metrics:
                 if metric.stage_id is not None:
                     stage_buckets[metric.stage_id].append(metric)
+            # No metric names a stage that sent nothing. It still gets a
+            # report, with a count of 0.
+            for stage_id in self._rate_stage_ids(runtime_parameters):
+                stage_buckets.setdefault(stage_id, [])
             for stage_id, metrics in stage_buckets.items():
                 stage_rate = runtime_parameters.stages[stage_id].rate
                 concurrency_level = runtime_parameters.stages[stage_id].concurrency_level
@@ -1523,7 +1536,9 @@ class ReportGenerator:
                 if stage_runtime_info.sessions_not_completed_active or stage_runtime_info.sessions_not_completed_pending:
                     session_stage_ids.add(stage_id)
 
-        if request_metrics or session_stage_ids:
+        # a rate stage that sent nothing gets a partial too: its window, and no results
+        rate_stage_ids = set(self._rate_stage_ids(runtime_parameters))
+        if request_metrics or session_stage_ids or rate_stage_ids:
             # Always emit the inference-perf slice of a BR0.2 report per stage,
             # alongside the native inference-perf reports. Downstream composers
             # (llm-d-benchmark CLI, wrappers, ad-hoc yq merges) layer their
@@ -1539,7 +1554,7 @@ class ReportGenerator:
             # One eid for the whole invocation: run.eid is what lets a
             # composer group the per-stage partials as a single experiment.
             br_run_eid = generate_experiment_eid()
-            for br_stage_id in sorted(set(br_stage_buckets) | session_stage_ids):
+            for br_stage_id in sorted(set(br_stage_buckets) | session_stage_ids | rate_stage_ids):
                 # run.time needs the stage's wall-clock window: the request
                 # timestamps are monotonic and can't be mapped to epoch here.
                 stage_info = runtime_parameters.stages.get(br_stage_id)
@@ -1566,6 +1581,8 @@ class ReportGenerator:
                     ),
                     # A lower bound would read as the stage's drop rate, so only an exact count is used.
                     dropped_requests=stage_info.dropped_requests if stage_info and stage_info.dropped_requests_exact else None,
+                    config=self.config,
+                    stage_info=stage_info,
                 )
                 lifecycle_reports.append(
                     ReportFile(
@@ -1585,6 +1602,14 @@ class ReportGenerator:
                 max_error_messages,
             )
             lifecycle_reports.extend(session_reports)
+
+        # Batch reports (load.type batch only). Imported here rather than at module top: that module imports
+        # summarize from this one.
+        from inference_perf.reportgen.batch.lifecycle import batch_lifecycle_reports
+
+        lifecycle_reports.extend(
+            batch_lifecycle_reports(runtime_parameters.stages, report_config.batch_lifecycle, percentiles, max_error_messages)
+        )
 
         lifecycle_reports.append(self.generate_config_report())
 

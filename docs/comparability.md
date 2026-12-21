@@ -182,18 +182,21 @@ The emitted file starts with a comment block recording the source argv, every as
 every workload-neutral flag dropped. Each break listed above either refuses with a named reason or
 is recorded as an assumption (the warmup window, for one); nothing is translated silently. A
 refusal exits 2 and writes nothing, so a config that looks converted but changes the workload
-cannot come out of it; an argument list the peer itself would reject exits 1. Three AIPerf
-defaults refuse on their own: the default `chat` endpoint (the emitted `data.type: random` serves
-the completions path only, so pass `--endpoint-type completions`), an unset `--osl` (AIPerf then
-sends no `max_tokens`), and an entry pool smaller than the converted request count (prompt reuse;
-AIPerf sizes the pool to an explicit `--request-count`, so this trips on `--num-dataset-entries`
-set low, on a `--benchmark-duration` run past the default pool of 100, or at v0.14.0 on an
-unbounded `--concurrency` run past 50 where the default count `2 * concurrency` passes 100). A comma-separated
+cannot come out of it; an argument list the peer itself would reject exits 1. Two AIPerf
+defaults refuse on their own: an unset `--osl` (AIPerf then sends no `max_tokens`), and an entry
+pool smaller than the converted request count (prompt reuse; AIPerf sizes the pool to an explicit
+`--request-count`, so this trips on `--num-dataset-entries` set low, on a `--benchmark-duration`
+run past the default pool of 100, or at v0.14.0 on an unbounded `--concurrency` run past 50 where
+the default count `2 * concurrency` passes 100). AIPerf's default `chat` endpoint converts to
+`api.type: chat`: both tools send each prompt as one user message, so `--isl` sizes the message
+content and the server's chat template adds the same tokens on both sides.
+`--endpoint-type messages` refuses, since `data.type: random` serves the completions and chat
+paths only. A comma-separated
 value such as `--concurrency 8,16` is an AIPerf parameter sweep, one run per value, and refuses as
-well. Media input flags also refuse: the random completions generator sends only text and
-does not read `data.multimodal`. `--apply-chat-template` refuses because AIPerf compensates
-synthetic lengths for template overhead while sending a bare completions prompt;
-inference-perf's `data.use_chat_template` instead wraps the prompt on the wire. With warmup,
+well. Media input flags also refuse: `data.type: random` sends only text and does not read
+`data.multimodal`. `--apply-chat-template` refuses because AIPerf compensates synthetic lengths
+for template overhead; inference-perf's `data.use_chat_template` instead wraps the completions
+prompt on the wire and cannot be combined with `api.type: chat`. With warmup,
 AIPerf's phases share a sampler, so entries can repeat after warmup even when the pool covers
 the measured request count; warmup prompts carry a prefix.
 

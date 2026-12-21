@@ -65,14 +65,14 @@ therefore keeps both and records which is which.
 
 | Field | Source | Notes |
 | :--- | :--- | :---
-| `prompt_tokens` | server `usage.prompt_tokens`, client tokenization when the server reports none | Resolved per request while the response is processed. Supersedes `prompt_len`. |
-| `prompt_tokens.cached` / `.uncached` | server `usage.prompt_tokens_details` | Absent when the server does not report the detail |
+| `prompt_tokens` | server `usage.prompt_tokens`, client tokenization when the server reports none | Resolved per request while the response is processed. Supersedes `prompt_len`. For `anthropic_messages`, the sum of `usage.input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens` |
+| `prompt_tokens.cached` / `.uncached` | server `usage.prompt_tokens_details`, `usage.cache_read_input_tokens` for `anthropic_messages` | Absent when the server does not report the detail |
 | `output_len` | client | Client re-tokenized text, reasoning, tool names, and tool-call arguments; each channel and each assembled call counted separately, without special tokens |
 | `output_tokens` | server `usage.completion_tokens` / `usage.output_tokens`, client `output_len` when the server reports none | Server-side this is an exact count of decode steps |
 | `client_fallback_requests` | n/a | Per side (`prompt`, `output`), how many successful requests carry a client count because the server reported none. Counts requests, not tokens. Nonzero means that distribution mixes sources |
 | `token_count_mismatches` | n/a | Streamed turns without tool calls whose per-chunk client count differs from server usage |
 | `tool_token_count_mismatches` | n/a | Streamed tool turns whose per-chunk client count differs from server usage by more than both 16 tokens and 25% of the larger count. Exact, with no tolerance, for turns that returned token ids |
-| `requests_with_token_ids` | n/a | How many successful requests returned token ids, so their timeline and mismatch check use the ids. 0 unless `api.return_token_ids` is set and the server supports it |
+| `requests_with_token_ids` | n/a | How many successful requests returned token ids, so their timeline and mismatch check use the ids. 0 unless `api.return_token_ids` is set and the server supports it, or `api.type` is `vllm_generate` with `api.streaming: true` |
 
 Usage keys differ by API: OpenAI-compatible servers report `prompt_tokens` and
 `completion_tokens`, the Anthropic Messages API reports `input_tokens` and `output_tokens`.
@@ -130,6 +130,9 @@ mismatch counters next to it: a zero from requests that returned ids is an exact
 a zero from the rest is agreement within the re-tokenized path's limits. A response without
 ids falls back to re-tokenizing, request by request.
 
+With `api.type: vllm_generate` the response is token ids only, so every streamed response
+takes this path without `api.return_token_ids`, and `output_len` is the number of ids returned.
+
 ---
 
 ## Session-Based KV Cache Hit Rate
@@ -139,7 +142,7 @@ ids falls back to re-tokenizing, request by request.
 | **kv_cache_hit_percent** | `100 × (total cached prompt tokens / total prompt tokens)` | percent (0–100) | Token-weighted cache hit rate across all sessions
 | **kv_cache_hit_per_session_percent** | distribution of `100 × (session cached tokens / session prompt tokens)` | percent (0–100) | Per-session cache hit rate distribution (min/mean/max/percentiles)
 
-Both metrics use the server-reported `prompt_tokens` as the denominator and `prompt_tokens_details.cached_tokens` as the numerator. Sessions where the server does not report cache information are excluded (reported as `None`, not 0%).
+Both metrics use the server-reported `prompt_tokens` as the denominator and `prompt_tokens_details.cached_tokens` as the numerator. For `anthropic_messages` they use the summed prompt size above and `cache_read_input_tokens`. Sessions where the server does not report cache information are excluded (reported as `None`, not 0%).
 
 **Server requirement:** vLLM must be started with `--enable-prompt-tokens-details` for the server to populate `prompt_tokens_details.cached_tokens` in the usage response.
 
