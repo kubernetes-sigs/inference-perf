@@ -233,8 +233,9 @@ def test_an_output_length_is_left_out_unless_it_is_enforced(overrides: Dict[str,
     assert "input_seq_len" in standardized
 
 
-# Chat, Responses and SGLang's native /generate send ignore_eos as completion does: the fixed 256-token output is reported.
-@pytest.mark.parametrize("api", ["chat", "responses", "sglang_generate"])
+# Chat, Responses and the native /generate routes of SGLang and vLLM send ignore_eos as completion does: the fixed
+# 256-token output is reported.
+@pytest.mark.parametrize("api", ["chat", "responses", "sglang_generate", "vllm_generate"])
 def test_an_output_length_is_reported_for_each_api_that_sends_ignore_eos(api: str) -> None:
     standardized = _standardized({"data": _RANDOM, "server": _SERVER, "api": {"type": api}})
 
