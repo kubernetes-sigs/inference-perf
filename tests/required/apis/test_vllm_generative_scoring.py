@@ -27,7 +27,7 @@ OPTIONS = VLLMGenerativeScoringConfig(item_count=3, label_token_ids=[9454, 2753]
 CONFIG = APIConfig(type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=OPTIONS)
 ITEMS = ["Paris is in France.", "Paris is in Texas.", "Paris is a name."]
 
-# vLLM's /generative_scoring body for ITEMS, as VLLMGenerativeScoringResponse serializes it
+# vLLM's /generative_scoring body for ITEMS, as GenerativeScoringResponse serializes it
 # (vllm/entrypoints/generate/generative_scoring/serving.py at vllm-project/vllm acc96673): one
 # {index, object: "score", score} per item, and usage with one completion token per item, the decode
 # step whose next-token probabilities give the scores.
@@ -112,6 +112,18 @@ async def test_response_without_usage_counts_the_prompts_client_side() -> None:
     assert info.input_tokens == 9
     assert isinstance(info.response_metrics, UnaryResponseMetrics)
     assert info.response_metrics.server_usage is None
+
+
+# Usage but no scores -> a response: usage alone is enough, and its prompt tokens are used.
+async def test_response_with_usage_but_no_scores() -> None:
+    data = VLLMGenerativeScoringAPIData.from_query_and_items("Where is Paris?", ITEMS, OPTIONS)
+    body = {"usage": SCORING_BODY["usage"]}
+
+    info = await data.process_response(_unary(body), CONFIG, _tokenizer())
+
+    assert info.input_tokens == 33
+    assert isinstance(info.response_metrics, UnaryResponseMetrics)
+    assert info.response_metrics.server_usage == SCORING_BODY["usage"]
 
 
 # A 200 whose body is vLLM's error object (a label token id outside the vocabulary) -> InBandError. vLLM itself
