@@ -238,7 +238,6 @@ def main_cli() -> None:
     # Distributed coordinator / worker dispatch. Kept lazy so standalone runs
     # never import grpc or initialize gRPC threads before forkserver startup.
     if config.distributed is not None and config.distributed.role != DistributedRole.STANDALONE:
-        import sys
         from typing import Coroutine, TypeVar
 
         _T = TypeVar("_T")
