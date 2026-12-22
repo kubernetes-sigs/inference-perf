@@ -33,6 +33,8 @@ from .rerank import RerankAPIData
 from .sglang_generate import SGLangGenerateAPIData
 from .ollama import OllamaChatAPIData, OllamaGenerateAPIData
 from .vllm_generate import VLLMGenerateAPIData
+from .vllm_generative_scoring import VLLMGenerativeScoringAPIData
+from .tgi_generate import TGIGenerateAPIData
 from .pooling import PoolingAPIData, PoolingResponseMetrics
 
 __all__ = [
@@ -57,6 +59,8 @@ __all__ = [
     "OllamaGenerateAPIData",
     "OllamaChatAPIData",
     "VLLMGenerateAPIData",
+    "VLLMGenerativeScoringAPIData",
+    "TGIGenerateAPIData",
     "PoolingAPIData",
     "PoolingResponseMetrics",
     "UnaryResponseMetrics",

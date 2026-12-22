@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|pooling|vllm_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|tgi_generate|vllm_generative_scoring|pooling|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -75,6 +75,18 @@ api:
     top_n: 5                   # Optional; ask the server to return only the top N results
 ```
 
+With `type: vllm_generative_scoring`, requests go to vLLM's `/generative_scoring` route, which scores a query against a list of items with a generative model: one prompt per item, the query followed by the item, and per item the next-token probability of the first label token id. The response is one score per item and no text, so `streaming` and `response_format` are not supported and TTFT, TPOT and ITL are not reported. vLLM counts each item's decode step as one completion token, and `usage` is reported as sent. NTPOT is not reported while `report.request_lifecycle.use_server_output_tokens` is `false` (the default). With it `true`, the server's count is the output, so NTPOT is the request latency divided by the items scored, and the output token rates, `ntpot` goodput and the BR v0.2 `output_length` count scored items too. The label token ids depend on the model's vocabulary and have no default, so the options are required:
+
+```yaml
+api:
+  type: vllm_generative_scoring
+  vllm_generative_scoring:          # Required with type: vllm_generative_scoring; only valid with it
+    label_token_ids: [9454, 2753]  # Token ids whose probabilities score each item; the score is the first one's
+    item_count: 10             # Items scored against the query per request (default: 10)
+```
+
+With `data.type: synthetic`, `data.input_distribution` is sampled once for the query and once for each item, and each item is sized as vLLM tokenizes it, without special tokens; no `output_distribution` is needed. vLLM runs each item as its own engine request, so its Prometheus metrics count `item_count` requests for each HTTP request. It works with the `vllm` and `mock` server types and the `synthetic` and `mock` data generators.
+
 With `type: pooling`, requests go to vLLM's `/pooling` route with one input each, as `model` and `input`, and the server runs the model's own pooling task. The response's vectors are not kept: each request records how many came back (`vector_count`: one per input for a sequence-level task such as embed or classify, one per input token for a token-level one) and how many values each has (`vector_size`, null for a base64 string or vectors of mixed length) under `info.response_metrics` in `per_request_lifecycle_metrics.json`, which is written only with `report.request_lifecycle.per_request: true` (default `false`); with `server.type: mock` the two fields are not set. Pooling generates no tokens, so `streaming` and `response_format` are not supported and only request latency is reported, no TTFT, TPOT, ITL or NTPOT. It works with the `vllm` and `mock` server types and the `synthetic` and `mock` data generators. `type: pooling` is experimental: `vector_count` and `vector_size` may change until [#1219](https://github.com/kubernetes-sigs/inference-perf/issues/1219) settles the output metrics and encodings for `/pooling`.
 
 With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
@@ -84,6 +96,8 @@ With `type: ollama_generate` or `type: ollama_chat`, requests go to Ollama's nat
 With `type: audio_transcription` or `type: audio_translation`, requests upload a WAV clip as `multipart/form-data` (`file` and `model` fields) to `/v1/audio/transcriptions` or `/v1/audio/translations` and parse the JSON `{"text": ...}` reply. `streaming` and `response_format` are not supported in v1. It works with the `vllm`, `sglang` and `mock` server types and with `data.type: synthetic` (using `data.multimodal.audio.durations`, no `input_distribution` or `output_distribution` required) or `data.type: mock`. Synthetic audio clips are silent 16 kHz mono PCM WAVs, so benchmarking real ASR decoding requires a future speech-file input loader. See `examples/audio/`.
 
 With `type: vllm_generate`, requests go to vLLM's `/inference/v1/generate` route, which takes the prompt as `token_ids` and returns the generated `token_ids`, so no text is tokenized on either side. The output length and `ignore_eos` go in `sampling_params` (`max_tokens`, `ignore_eos`), with `detokenize: false`, since the response carries ids only. Output tokens are the returned ids, counted. A response whose `usage` counts completion tokens but that returns no ids fails with `TokenIdsMissingError`. A streamed response gets one token time per returned id, as with `return_token_ids` (see [token ids from the server](metrics.md#token-ids-from-the-server)). Prompt tokens are the server's `usage.prompt_tokens`, or the number of ids sent when the response carries no `usage`. vLLM serves the route when started with `--enable-scale-out` or `--tokens-only`. `response_format`, `return_token_ids` and `data.use_chat_template` are not supported. It works with the `vllm` and `mock` server types and the `random` and `shared_prefix` data generators, which send the ids they draw as the prompt, with no BOS or chat template added: `shared_prefix` sends a group's prefix ids, then the question's ids, and keeps multi-turn sessions in ids (see below). Its `multimodal` block is not supported with this type. The route rejects an empty `token_ids` list, so `random` refuses to start when any input length is 0. No text is encoded or decoded per request, but a tokenizer is still loaded at startup: both generators draw the ids from its vocabulary, leaving out its special tokens, and the `vllm` server type loads one from `tokenizer.pretrained_model_name_or_path`, or else from the served model name. With the `mock` server type, or a served model name the tokenizer cannot load under (an alias), set `tokenizer.pretrained_model_name_or_path`. `data.type: mock` is not supported: it has no tokenizer, so it could only send fixed ids, which can be outside the served model's vocabulary.
+
+With `type: tgi_generate`, requests go to TGI's native `/generate` route, or `/generate_stream` when streaming, as `inputs` plus `parameters` (`max_new_tokens`, and `details: true` so the response carries the stop reason and token counts), with no `model` field. `type: tgi_generate` is experimental: TGI is in maintenance mode upstream, so the type may change or be removed in any minor release (see [versioning](versioning.md)). TGI has no `ignore_eos`, so a response can end before the requested length, and `server.ignore_eos: true` (the default) logs a warning at startup. A streamed response is one SSE event per generated token, the closing EOS included: each event is one token time for TTFT, TPOT and ITL, and their number is checked against `details.generated_tokens` (see [token ids from the server](metrics.md#token-ids-from-the-server)). The output length is the visible text counted without special tokens, as for `completion`. Prompt tokens come from `details.input_length` on a stream and from the `x-prompt-tokens` header of `/generate`. TGI rejects an empty `inputs`, so `synthetic` refuses to start when any input length is 0. `response_format` and `load.lora_traffic_split` are not supported. It works with the `tgi` and `mock` server types and the `synthetic` and `mock` data generators.
 
 For asynchronous enqueue endpoints that return HTTP `202 Accepted` with a request ID and serve the terminal completion on a status endpoint (for example, the `llm-d` Coordinator async-broker), configure `async_polling` with `streaming: false`:
 
@@ -484,6 +498,53 @@ load:
   or trace. Labels are recorded in `per_request_lifecycle_metrics.json` (`info.labels`) and work directly with
   `--analyze-group-by-labels` (for example `--analyze-group-by-labels tenant`) to slice latency, throughput, and
   per-class SLO attainment / goodput (including headers matched by `api.slo_request_latency_header`).
+
+#### Concurrency Expressions
+
+`concurrency_level` on a concurrent stage takes an integer, or an [expression](expressions.md) of stage time `t` that sets the level over the stage. A level is a whole number, so the expression says how it is rounded: `floor(...)` never runs more requests at once than the line gives, `ceiling(...)` never fewer, and `floor(... + 1/2)` rounds to the nearest. A step function whose steps are whole numbers, such as `Piecewise((8, t < 60), (32, True))`, needs no rounding.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: concurrent
+  stages:
+    - num_requests: 2000
+      concurrency_level: "floor(Min(1 + t/6, 64))"  # 1, one more every 6s, 64 from t=378 on
+```
+
+Checked when the config loads:
+
+- The line under `floor` or `ceiling` is [piecewise linear](expressions.md#piecewise-linear-expressions) in `t`, so every time the level changes is exact. The rounding wraps the whole expression.
+- Without a rounding, every step is a whole number.
+- The level is at least 1 at every `t`.
+- It is bounded above. A concurrent stage runs until `num_requests` finish, so there is no end time to bound `t`. Cap a ramp with `Min(...)`.
+
+| Concurrency level | Start | Peak |
+| --- | --- | --- |
+| `12` | 12 | 12 |
+| `floor(Min(1 + t/6, 64))` | 1 | 64 |
+| `ceiling(Min(0.5 + t/6, 64))` | 1 | 64 |
+| `Piecewise((8, t < 60), (32, True))` | 8 | 32 |
+| `floor(Max(1, Min(t/2, 120 - t/2)))` | 1 | 59 |
+| `4 * (1 + Heaviside(t - 30) + Heaviside(t - 60))` | 4 | 12 |
+| `floor(Min(1 + t, 2.5))` | 1 | 2 |
+| `floor(Min(1 + t, 2.5) + 1/2)` | 1 | 3 |
+
+| Rejected concurrency level | Why |
+| --- | --- |
+| `floor(1 + t)` | Grows without limit. Cap it: `floor(Min(1 + t, 64))`. |
+| `floor(Max(0.5, 10 - t))` | Falls below 1 at `t = 9`. |
+| `Min(1 + t/6, 64)` | Not whole numbers. Say how to round: `floor(Min(1 + t/6, 64))`. |
+| `floor(Min(1 + t**2, 64))` | Not piecewise linear. |
+| `1 + floor(Min(t, 10))` | A rounding inside the expression, not around it. |
+| `Normal(32, 4)` | Random. |
+
+How the level is applied:
+
+- `t = 0` is when the stage's first request is scheduled. A stage can finish before the expression reaches its peak.
+- Raising the level takes effect at once. Lowering it never cancels a request: new requests wait until enough in-flight ones finish, so how fast delivered concurrency follows a fall depends on request latency.
+- The level is split across workers as an integer level is. While the level is below `num_workers`, some workers sit idle. For data generators that pin requests to workers (`conversation_replay`, and `shared_prefix` with `enable_multi_turn_chat: true`), routing and permit distribution are capped at the schedule's minimum level for the whole stage so a mid-stage drop never strands pinned requests on a worker at limit 0; start the schedule at or above `num_workers` to spread a ramp across all workers.
+- In the stage report, a constant concurrency stage records `load_summary.concurrency`, while a varying concurrency stage records `load_summary.peak_concurrency` and `load_summary.concurrency_expression` (and omits `load_summary.concurrency`).
 
 #### Retrying Transport Faults
 

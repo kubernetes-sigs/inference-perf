@@ -22,6 +22,7 @@ from inference_perf.apis import (
     ChatMessage,
     CompletionAPIData,
     EmbeddingsAPIData,
+    VLLMGenerativeScoringAPIData,
     InferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
@@ -29,6 +30,7 @@ from inference_perf.apis import (
     RerankAPIData,
     ResponsesAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.payloads import SyntheticAudioSpec
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -51,6 +53,8 @@ class MockDataGenerator(DataGenerator):
             APIType.OllamaChat,
             APIType.AudioTranscription,
             APIType.AudioTranslation,
+            APIType.VLLMGenerativeScoring,
+            APIType.TGIGenerate,
             APIType.Pooling,
         ]
 
@@ -103,6 +107,17 @@ class MockDataGenerator(DataGenerator):
         elif self.api_config.type == APIType.AudioTranslation:
             while True:
                 yield AudioTranslationAPIData(audio=SyntheticAudioSpec(duration=1.0, insertion_point=0.0))
+        elif self.api_config.type == APIType.VLLMGenerativeScoring:
+            scoring_options = self.api_config.vllm_generative_scoring
+            item_count = scoring_options.item_count if scoring_options else 1
+            while True:
+                i += 1
+                items = [f"mock item {i}-{j}" for j in range(item_count)]
+                yield VLLMGenerativeScoringAPIData.from_query_and_items(f"mock query {i}", items, scoring_options)
+        elif self.api_config.type == APIType.TGIGenerate:
+            while True:
+                i += 1
+                yield TGIGenerateAPIData(prompt=f"1 2 3 {i}")
         elif self.api_config.type == APIType.Pooling:
             while True:
                 i += 1

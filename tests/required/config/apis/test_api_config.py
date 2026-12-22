@@ -13,20 +13,25 @@
 # limitations under the License.
 """Validity rules for ``inference_perf.config.apis``."""
 
+from argparse import ArgumentParser
+
 import pytest
 from pydantic import ValidationError
 
 from inference_perf.config import (
     APIConfig,
     APIType,
+    Config,
     EmbeddingsConfig,
     EmbeddingsEncodingFormat,
+    VLLMGenerativeScoringConfig,
     ModelServerType,
     RerankConfig,
     ResponseFormat,
     ResponseFormatType,
     read_config,
 )
+from inference_perf.utils.cli_parser import add_global_args, add_pydantic_args, unflatten_dict
 
 
 def test_api_config_defaults() -> None:
@@ -130,6 +135,57 @@ def test_rerank_rejects_streaming_set_from_cli() -> None:
         read_config(cli_overrides={"api": {"type": "rerank", "streaming": True}})
 
 
+# api.type vllm_generative_scoring with label token ids [9454] -> accepted, 10 items per request by default.
+def test_generative_scoring_accepted_with_label_token_ids() -> None:
+    cfg = APIConfig(
+        type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=VLLMGenerativeScoringConfig(label_token_ids=[9454])
+    )
+    assert cfg.vllm_generative_scoring is not None
+    assert cfg.vllm_generative_scoring.item_count == 10
+
+
+# api.type vllm_generative_scoring without options -> rejected: the route needs label_token_ids.
+def test_generative_scoring_requires_its_options() -> None:
+    with pytest.raises(ValidationError, match="vllm_generative_scoring.label_token_ids is required"):
+        APIConfig(type=APIType.VLLMGenerativeScoring)
+
+
+# vllm_generative_scoring options with api.type rerank -> rejected.
+def test_generative_scoring_options_only_with_their_type() -> None:
+    with pytest.raises(ValidationError, match="vllm_generative_scoring options are only valid"):
+        APIConfig(type=APIType.Rerank, vllm_generative_scoring=VLLMGenerativeScoringConfig(label_token_ids=[1]))
+
+
+# Empty label token ids, a negative id, or 0 items -> rejected.
+@pytest.mark.parametrize(
+    "options", [{"label_token_ids": []}, {"label_token_ids": [-1]}, {"label_token_ids": [1], "item_count": 0}]
+)
+def test_generative_scoring_options_are_validated(options: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        VLLMGenerativeScoringConfig.model_validate(options)
+
+
+# api.type vllm_generative_scoring with streaming on -> rejected: the response is one body with no generated text.
+def test_generative_scoring_rejects_streaming() -> None:
+    with pytest.raises(ValidationError, match="streaming is not supported for the vllm_generative_scoring API"):
+        APIConfig(
+            type=APIType.VLLMGenerativeScoring,
+            streaming=True,
+            vllm_generative_scoring=VLLMGenerativeScoringConfig(label_token_ids=[1]),
+        )
+
+
+# api.type vllm_generative_scoring and its label token ids from the CLI -> both read.
+def test_generative_scoring_read_from_cli() -> None:
+    cfg = read_config(
+        cli_overrides={
+            "api": {"type": "vllm_generative_scoring", "vllm_generative_scoring": {"label_token_ids": [9454, 2753]}}
+        }
+    )
+    assert cfg.api.vllm_generative_scoring is not None
+    assert cfg.api.vllm_generative_scoring.label_token_ids == [9454, 2753]
+
+
 # api.type pooling, unary -> accepted.
 def test_pooling_api_type_accepted() -> None:
     cfg = APIConfig(type=APIType.Pooling)
@@ -223,6 +279,25 @@ def test_sglang_generate_rejects_response_format() -> None:
 def test_sglang_generate_read_from_cli() -> None:
     cfg = read_config(cli_overrides={"api": {"type": "sglang_generate", "streaming": True}})
     assert cfg.api.type == APIType.SGLangGenerate
+
+
+# tgi_generate with streaming on -> accepted: it streams from /generate_stream.
+def test_tgi_generate_accepts_streaming() -> None:
+    cfg = APIConfig(type=APIType.TGIGenerate, streaming=True)
+    assert cfg.type == APIType.TGIGenerate
+    assert cfg.streaming is True
+
+
+# tgi_generate with a response_format -> rejected: TGI takes structured output as parameters.grammar.
+def test_tgi_generate_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the tgi_generate API"):
+        APIConfig(type=APIType.TGIGenerate, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# api.type tgi_generate from the CLI -> the enum member.
+def test_tgi_generate_read_from_cli() -> None:
+    cfg = read_config(cli_overrides={"api": {"type": "tgi_generate", "streaming": True}})
+    assert cfg.api.type == APIType.TGIGenerate
 
 
 # Streaming chat and streaming completion both accept return_token_ids. It is off by default.
@@ -321,3 +396,44 @@ def test_vllm_generate_read_from_cli() -> None:
     cfg = read_config(cli_overrides={"api": {"type": "vllm_generate", "streaming": True}})
     assert cfg.api.type == APIType.VLLMGenerate
     assert cfg.api.streaming is True
+
+
+# api.type vllm_generative_scoring with a response_format -> rejected, as for embeddings and rerank.
+def test_vllm_generative_scoring_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the vllm_generative_scoring API"):
+        APIConfig(
+            type=APIType.VLLMGenerativeScoring,
+            response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT),
+            vllm_generative_scoring=VLLMGenerativeScoringConfig(label_token_ids=[1]),
+        )
+
+
+# The lower bounds: label token id 0 and 1 item -> accepted.
+def test_vllm_generative_scoring_lower_bounds_are_accepted() -> None:
+    options = VLLMGenerativeScoringConfig(label_token_ids=[0], item_count=1)
+    assert options.label_token_ids == [0]
+    assert options.item_count == 1
+
+
+# argv as main_cli parses it: --api.type and --api.vllm_generative_scoring.label_token_ids '[9454, 2753]' (a JSON flag)
+# and --api.vllm_generative_scoring.item_count 4 -> the type, both ids and 4 items.
+def test_vllm_generative_scoring_read_from_cli_argv() -> None:
+    parser = ArgumentParser()
+    base_args = add_global_args(parser)
+    add_pydantic_args(parser, Config)
+    args = parser.parse_args(
+        [
+            "--api.type",
+            "vllm_generative_scoring",
+            "--api.vllm_generative_scoring.label_token_ids",
+            "[9454, 2753]",
+            "--api.vllm_generative_scoring.item_count",
+            "4",
+        ]
+    )
+    cfg = read_config(args.config_file, unflatten_dict({k: v for k, v in vars(args).items() if k not in base_args}))
+
+    assert cfg.api.type == APIType.VLLMGenerativeScoring
+    assert cfg.api.vllm_generative_scoring is not None
+    assert cfg.api.vllm_generative_scoring.label_token_ids == [9454, 2753]
+    assert cfg.api.vllm_generative_scoring.item_count == 4

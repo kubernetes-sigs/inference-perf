@@ -78,6 +78,7 @@ class vLLMModelServerClient(openAIModelServerClient):
             APIType.AudioTranscription,
             APIType.AudioTranslation,
             APIType.VLLMGenerate,
+            APIType.VLLMGenerativeScoring,
             APIType.Pooling,
         ]
 

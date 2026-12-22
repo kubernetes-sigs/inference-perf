@@ -191,6 +191,8 @@ class MockModelServerClient(ModelServerClient):
             APIType.AudioTranscription,
             APIType.AudioTranslation,
             APIType.VLLMGenerate,
+            APIType.VLLMGenerativeScoring,
+            APIType.TGIGenerate,
             APIType.Pooling,
         ]
 

@@ -202,6 +202,7 @@ BACKEND = Backend(
         APIType.AudioTranscription,
         APIType.AudioTranslation,
         APIType.VLLMGenerate,
+        APIType.VLLMGenerativeScoring,
         APIType.Pooling,
     ],
     expected_metric_filters=[f"model_name='{MODEL}'"],

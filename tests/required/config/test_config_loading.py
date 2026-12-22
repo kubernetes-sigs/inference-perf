@@ -367,6 +367,18 @@ def test_sglang_generate_accepted_without_lora_traffic_split() -> None:
     assert config.load.lora_traffic_split is None
 
 
+# api.type tgi_generate with a LoRA traffic split -> rejected: /generate would serve the base model.
+def test_tgi_generate_rejects_lora_traffic_split() -> None:
+    with pytest.raises(ValueError, match="lora_traffic_split is not supported with api.type 'tgi_generate'"):
+        Config.model_validate({"api": {"type": "tgi_generate"}, "load": _LORA_SPLIT})
+
+
+# api.type tgi_generate with no split -> accepted.
+def test_tgi_generate_accepted_without_lora_traffic_split() -> None:
+    config = Config.model_validate({"api": {"type": "tgi_generate"}})
+    assert config.load.lora_traffic_split is None
+
+
 # --- batch load type -----------------------------------------------------
 
 # One batch stage of one job of 2 records.
@@ -503,6 +515,40 @@ def test_conversation_replay_rejects_concurrency_above_conversation_count() -> N
                 "load": {
                     "type": "concurrent",
                     "stages": [{"num_requests": 10, "concurrency_level": 5}],
+                },
+            }
+        )
+
+
+# Expressions whose peak exceeds num_conversations are rejected with both the expression and its peak named.
+# Inputs: 'floor(Min(1 + t, 6))' vs 4 conversations (peak 6) and 'floor(Max(1, Min(t/2, 120 - t/2)))' vs 50 (peak 59).
+@pytest.mark.parametrize(
+    ("expr", "num_conversations", "expected_pattern"),
+    [
+        (
+            "floor(Min(1 + t, 6))",
+            4,
+            r"concurrency_level \(floor\(Min\(1 \+ t, 6\)\), peak 6\) cannot exceed.*num_conversations \(4\)",
+        ),
+        (
+            "floor(Max(1, Min(t/2, 120 - t/2)))",
+            50,
+            r"concurrency_level \(floor\(Max\(1, Min\(t/2, 120 - t/2\)\)\), peak 59\) cannot exceed.*num_conversations \(50\)",
+        ),
+    ],
+)
+def test_conversation_replay_rejects_an_expression_whose_peak_exceeds_conversation_count(
+    expr: str,
+    num_conversations: int,
+    expected_pattern: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_pattern):
+        Config.model_validate(
+            {
+                "data": {"type": "conversation_replay", "conversation_replay": {"num_conversations": num_conversations}},
+                "load": {
+                    "type": "concurrent",
+                    "stages": [{"num_requests": 10, "concurrency_level": expr}],
                 },
             }
         )
