@@ -418,3 +418,34 @@ def test_percent_in_description_is_escaped_for_help_only() -> None:
 
     assert "Keep 50% of the window" in parser.format_help()
     assert docs == ["| `--share` | int | Keep 50% of the window |"]
+
+
+# Every spelling pydantic reads as a boolean in a YAML config means the same on the command line:
+# `--api.streaming on` gives True and `--api.streaming off` gives False, in any letter case.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(value, True) for value in ("true", "True", "1", "yes", "on", "ON", "y", "t")]
+    + [(value, False) for value in ("false", "False", "0", "no", "off", "OFF", "n", "f")],
+)
+def test_boolean_flag_accepts_config_spellings(value: str, expected: bool) -> None:
+    parser = argparse.ArgumentParser()
+    add_pydantic_args(parser, Config)
+
+    assert vars(parser.parse_args(["--api.streaming", value])) == {"api.streaming": expected}
+
+
+# `--api.streaming ture` (a typo), `enabled`, `2` and an empty value are not booleans: main_cli exits
+# with status 2 and names the flag and the value, instead of running the benchmark with streaming off.
+@pytest.mark.parametrize("value", ["ture", "enabled", "2", ""])
+def test_main_cli_rejects_a_value_that_is_not_boolean(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], quiet_main: None, value: str
+) -> None:
+    # Stops a main_cli that accepts the value before it starts a benchmark.
+    monkeypatch.setattr(main, "read_config", Mock(side_effect=AssertionError("the value was accepted")))
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--api.streaming", value])
+
+    with pytest.raises(SystemExit) as exit_info:
+        main.main_cli()
+
+    assert exit_info.value.code == 2
+    assert f"argument --api.streaming: invalid boolean value: {value!r}" in capsys.readouterr().err
