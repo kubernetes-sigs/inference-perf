@@ -1,4 +1,5 @@
 # inference-perf/templates/job.yaml
+{{- if not (include "inference-perf.distributedEnabled" .) }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -97,4 +98,5 @@ spec:
 {{- if .Values.s3Path}}
         - name: s3-dataset-volume
           emptyDir: {}
+{{- end }}
 {{- end }}

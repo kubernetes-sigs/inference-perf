@@ -264,9 +264,9 @@ def test_load_summary_omits_rate_fields_without_a_stage_rate() -> None:
 
     Only the cross-stage `summary_lifecycle_metrics` report calls `summarize_requests`
     without a `stage_rate`, since stages with different rates have no single requested
-    rate. Per-stage reports always pass one: `StageRuntimeInfo.rate` is a non-optional
-    float, and a trace-replay stage without `session_rate` stores 0.0 there, so it gets
-    the full block with `requested_rate: 0.0`. In the combined report the rate keys are
+    rate. Per-stage reports always pass one (or a request_interval, see below): a
+    trace-replay stage without `session_rate` stores 0.0 there, so it gets the full
+    block with `requested_rate: 0.0`. In the combined report the rate keys are
     missing, so a consumer reading `achieved_rate` unconditionally gets a KeyError rather
     than a wrong number. `schedule_delay` is still reported and still exact.
     """
@@ -277,6 +277,39 @@ def test_load_summary_omits_rate_fields_without_a_stage_rate() -> None:
     assert "achieved_rate" not in load
     assert "send_duration" not in load
     assert "requested_rate" not in load
+
+
+# A stage configured by request_interval "Exponential(10)" with nominal rate 10.0 reports both
+# requested_rate 10.0 and request_interval "Exponential(10)" alongside send_duration and achieved_rate;
+# a numeric request_interval 0.1 stays a float; omitting stage_rate omits requested_rate.
+def test_load_summary_reports_request_interval_alongside_nominal_requested_rate() -> None:
+    with_nominal = _load_summary(
+        _delayed(start_times=[0.0, 1.0, 2.0, 3.0, 4.0], delays=[0.0] * 5),
+        stage_rate=10.0,
+        stage_request_interval="Exponential(10)",
+    )
+    assert with_nominal["count"] == 5
+    assert with_nominal["requested_rate"] == pytest.approx(10.0)
+    assert with_nominal["request_interval"] == "Exponential(10)"
+    assert with_nominal["send_duration"] == pytest.approx(4.0)
+    assert with_nominal["achieved_rate"] == pytest.approx(1.0)
+
+    numeric_gap = _load_summary(
+        _delayed(start_times=[0.0, 1.0, 2.0], delays=[0.0] * 3),
+        stage_rate=10.0,
+        stage_request_interval=0.1,
+    )
+    assert numeric_gap["requested_rate"] == pytest.approx(10.0)
+    assert numeric_gap["request_interval"] == 0.1
+    assert isinstance(numeric_gap["request_interval"], float)
+
+    without_nominal = _load_summary(
+        _delayed(start_times=[0.0, 1.0, 2.0, 3.0, 4.0], delays=[0.0] * 5),
+        stage_request_interval="Exponential(5 + t/10)",
+    )
+    assert without_nominal["request_interval"] == "Exponential(5 + t/10)"
+    assert without_nominal["achieved_rate"] == pytest.approx(1.0)
+    assert "requested_rate" not in without_nominal
 
 
 # One request goes out 0.01s early. Min must be -0.01 (negative, not clamped to zero)

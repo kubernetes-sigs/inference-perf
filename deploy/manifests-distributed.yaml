@@ -1,0 +1,178 @@
+# Opt-in multi-pod distributed load generation manifest (experimental).
+# Uses the same `inference-perf-config` ConfigMap and optional `hf-secret`
+# Secret as deploy/manifests.yaml, with zero shared storage required by default
+# (workers stream closed gzip request-log chunks to the coordinator over gRPC).
+#
+# To change the worker count, update all three places together:
+#   1. Coordinator arg `--distributed.num_workers`
+#   2. Worker Job `spec.completions`
+#   3. Worker Job `spec.parallelism`
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-perf-coordinator
+  labels:
+    app: inference-perf
+    app.kubernetes.io/component: coordinator
+spec:
+  type: ClusterIP
+  selector:
+    app: inference-perf
+    app.kubernetes.io/component: coordinator
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      protocol: TCP
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: inference-perf-coordinator
+  labels:
+    app: inference-perf
+    app.kubernetes.io/component: coordinator
+spec:
+  # Never respawn a failed coordinator; preserve forensic manifest and chunks.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: inference-perf
+        app.kubernetes.io/component: coordinator
+      # 9464 matches --observability.metrics.port in the container args below. Change them together.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
+    spec:
+      restartPolicy: Never
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: inference-perf
+                    app.kubernetes.io/component: worker
+      containers:
+        - name: inference-perf-coordinator
+          image: quay.io/inference-perf/inference-perf:latest
+          imagePullPolicy: Always
+          command: ["inference-perf"]
+          args:
+            - "--config_file"
+            - "/etc/config/config.yml"
+            - "--observability.metrics.port"
+            - "9464"
+            - "--distributed.role"
+            - "coordinator"
+            - "--distributed.coordinator_address"
+            - "0.0.0.0:50051"
+            - "--distributed.num_workers"
+            - "2"
+          ports:
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 3
+          env:
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-secret
+                  key: hf_api_token
+                  optional: true
+          volumeMounts:
+            - name: config-volume
+              mountPath: /etc/config
+              readOnly: true
+      volumes:
+        - name: config-volume
+          configMap:
+            name: inference-perf-config
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: inference-perf-workers
+  labels:
+    app: inference-perf
+    app.kubernetes.io/component: worker
+spec:
+  completionMode: Indexed
+  completions: 2
+  parallelism: 2
+  # Strict validity policy: never restart a dead worker mid-run.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: inference-perf
+        app.kubernetes.io/component: worker
+      # 9464 matches --observability.metrics.port in the container args below. Change them together.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9464"
+        prometheus.io/path: /metrics
+    spec:
+      restartPolicy: Never
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: inference-perf
+              app.kubernetes.io/component: worker
+      containers:
+        - name: inference-perf-worker
+          image: quay.io/inference-perf/inference-perf:latest
+          imagePullPolicy: Always
+          command: ["inference-perf"]
+          args:
+            - "--config_file"
+            - "/etc/config/config.yml"
+            - "--observability.metrics.port"
+            - "9464"
+            - "--distributed.role"
+            - "worker"
+            - "--distributed.coordinator_address"
+            - "inference-perf-coordinator:50051"
+            - "--distributed.worker_id"
+            - "$(POD_NAME)"
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-secret
+                  key: hf_api_token
+                  optional: true
+          volumeMounts:
+            - name: config-volume
+              mountPath: /etc/config
+              readOnly: true
+      volumes:
+        - name: config-volume
+          configMap:
+            name: inference-perf-config

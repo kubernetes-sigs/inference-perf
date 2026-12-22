@@ -305,7 +305,7 @@ def _sweep_loadgen(num_workers: int, saturation_percentile: float = 95, timeout:
 # It logs once after 1 s of real time how far the sampler got, and fails after 10 s naming that progress.
 async def _sweep_stage_rates(
     loadgen: LoadGenerator, slots: "lg_module.RequestSlots", steps: List[Callable[[], None]], tmp_path: object
-) -> List[Union[float, str]]:
+) -> List[Union[float, str, None]]:
     pending = list(steps)
     clock = [100.0]
     sleeps = [0]
