@@ -75,7 +75,7 @@ class _TestClientBase(ModelServerClient):
 
 
 class GatedCompletionClient(_TestClientBase):
-    """Hold requests after dispatch until the test starts stage teardown."""
+    """Hold requests after dispatch until the test releases them."""
 
     # Inputs: paths/events shared with the parent test. Output: a client that signals once two requests have started.
     def __init__(self, completion_log: str, all_started: SyncEvent, release: SyncEvent) -> None:
@@ -358,6 +358,21 @@ class _HeldWindDownWorker(Worker):
         await super()._wind_down_stage(tasks, draining)
 
 
+# A Worker that signals the parent as soon as _wind_down_stage starts, then runs
+# the real grace wait. Defined at module level so the forkserver child unpickles
+# this class; a monkeypatch in the parent never reaches the child.
+class _SignalingWindDownWorker(Worker):
+    wind_down_started: Optional[SyncEvent] = None
+
+    # Input: the in-flight tasks and the worker's draining event. Output: none;
+    # sets wind_down_started, then runs the real wind-down so the test releases
+    # held requests only after the worker has entered _wind_down_stage.
+    async def _wind_down_stage(self, tasks: List[asyncio.Task[None]], draining: asyncio.Event) -> None:
+        if self.wind_down_started is not None:
+            self.wind_down_started.set()
+        await super()._wind_down_stage(tasks, draining)
+
+
 def _line_count(path: str) -> int:
     if not os.path.exists(path):
         return 0
@@ -390,6 +405,7 @@ class _Harness:
         datagen: Optional[MockDataGenerator | SessionGenerator] = None,
         worker_max_concurrency: int = 4,
         hold_wind_down_until: Optional[str] = None,
+        wind_down_started: Optional[SyncEvent] = None,
     ) -> None:
         api_config = APIConfig(type=APIType.Chat)
         self.datagen = (
@@ -422,7 +438,14 @@ class _Harness:
         self.loadgen._stage_boundary_seq = self.stage_boundary_seq
         self.request_phase.set()
 
-        worker = (Worker if hold_wind_down_until is None else _HeldWindDownWorker)(
+        worker_cls: type[Worker]
+        if hold_wind_down_until is not None:
+            worker_cls = _HeldWindDownWorker
+        elif wind_down_started is not None:
+            worker_cls = _SignalingWindDownWorker
+        else:
+            worker_cls = Worker
+        worker = worker_cls(
             0,
             client,
             self.request_queue.get_channel(0),
@@ -444,6 +467,8 @@ class _Harness:
         )
         if isinstance(worker, _HeldWindDownWorker) and hold_wind_down_until is not None:
             worker.allow_wind_down_path = hold_wind_down_until
+        if isinstance(worker, _SignalingWindDownWorker) and wind_down_started is not None:
+            worker.wind_down_started = wind_down_started
         worker.start()
         self._await_worker_ready()
         self.loadgen.workers = [worker]
@@ -664,13 +689,18 @@ async def test_session_failure_while_waiting_for_permit_skips_request(tmp_path: 
         harness.shutdown()
 
 
-# Two requests enter the client before the stage times out and remain blocked until teardown starts.
-# Expects both to complete during the grace, with no dropped work or worker replacement.
+# Two requests enter the client before the stage times out and remain blocked until the worker
+# enters wind-down. Expects both to complete during the grace, with no dropped work or worker replacement.
 async def test_grace_lets_inflight_requests_complete(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
     completion_log = os.path.join(str(tmp_path), "completions.log")
     all_started = MP_CONTEXT.Event()
     release = MP_CONTEXT.Event()
-    harness = _Harness(GatedCompletionClient(completion_log, all_started, release), teardown_grace_seconds=15.0)
+    wind_down_started = MP_CONTEXT.Event()
+    harness = _Harness(
+        GatedCompletionClient(completion_log, all_started, release),
+        teardown_grace_seconds=15.0,
+        wind_down_started=wind_down_started,
+    )
 
     def fixed_timer(_rate: float, _duration: float) -> LoadTimer:
         return FixedScheduleTimer((0.0, 0.0))
@@ -683,10 +713,15 @@ async def test_grace_lets_inflight_requests_complete(tmp_path: object, monkeypat
         assert await asyncio.to_thread(all_started.wait, 10.0), "both requests did not enter the client"
 
         deadline = time.monotonic() + 10.0
-        while (not harness.cancel_signal.is_set() or harness.request_phase.is_set()) and time.monotonic() < deadline:
+        while (
+            (not harness.cancel_signal.is_set() or harness.request_phase.is_set())
+            and not stage_task.done()
+            and time.monotonic() < deadline
+        ):
             await asyncio.sleep(0.01)
         assert harness.cancel_signal.is_set(), "stage teardown did not publish cancellation"
         assert not harness.request_phase.is_set(), "stage teardown did not stop dispatch"
+        assert await asyncio.to_thread(wind_down_started.wait, 10.0), "worker did not enter wind-down"
         assert not stage_task.done(), "teardown returned without waiting for in-flight requests"
 
         release.set()
