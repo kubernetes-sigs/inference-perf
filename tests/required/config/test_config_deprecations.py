@@ -329,7 +329,7 @@ def test_config_file_cli_flag_deprecation(
     assert passthrough_warnings == []
 
     monkeypatch.setattr(main, "setup_logging", lambda level: None)
-    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: None)
+    monkeypatch.setattr(main, "analyze_reports", lambda dirs, analysis_dir=None, **kwargs: True)
 
     monkeypatch.setattr(sys, "argv", ["inference-perf", "--config-file", str(tmp_path / "x.yml"), "--analyze", "run"])
     with caplog.at_level(logging.WARNING, logger="inference_perf.main"):
