@@ -72,6 +72,7 @@ The grouping reads `per_request_lifecycle_metrics.json`, so the run must have `r
 
 - `per_request_fields.info` must stay on. It holds the labels and the token counts.
 - With `per_request_fields.request: false` the request size is reported as `null`.
+- With `per_request_fields.response: false` the response size is reported as `null`, except for embeddings, whose entries carry `response_size_bytes`.
 - With `per_request_fields.response_chunks: false` the time to first output token can be later than the run reported, for a streamed response whose reasoning chunks also carry tool call output. The other metrics are not affected.
 - Percentiles, goodput constraints, `use_server_output_tokens` and `max_error_messages` are read from the `config.yaml` in the report directory. If it is missing, the defaults are used.
 - A request with no value for a listed label is counted under the value `default`. If no request in the run has the label, the command stops with an error that lists the labels the run has.

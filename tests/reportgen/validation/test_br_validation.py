@@ -150,8 +150,12 @@ def media_reports() -> List[ReportFile]:
     stages = make_stage_metrics()
     media = stages[0][0].info.request_metrics
     media.image = Images(count=1, instances=[Image(pixels=100, bytes=10, aspect_ratio=1)])
-    media.video = Videos(count=1, instances=[Video(pixels=200, bytes=20, aspect_ratio=2, frames=4)])
+    media.video = Videos(count=1, instances=[Video(pixels=200, bytes=20, aspect_ratio=2, frames=4, seconds=3)])
     media.audio = Audios(count=1, instances=[Audio(bytes=30, seconds=2)])
+    # The response returns the same media the request sent.
+    returned = stages[0][0].info.response_metrics
+    assert returned is not None
+    returned.image, returned.video, returned.audio = media.image, media.video, media.audio
     stages[1][0].request_data = "a different request size"
     return make_report_set(stages)
 
@@ -160,12 +164,18 @@ def media_reports() -> List[ReportFile]:
     "path",
     [
         ("requests", "request_size", "mean"),
-        *[("throughput", f"{modality}_rate", "mean") for modality in ("image", "video", "audio")],
+        ("requests", "response_size", "mean"),
         *[
-            ("requests", "multimodal", modality, field, "mean")
+            ("throughput", f"{side}{modality}_rate", "mean")
+            for side in ("", "output_")
+            for modality in ("image", "video", "audio")
+        ],
+        *[
+            ("requests", block, modality, field, "mean")
+            for block in ("multimodal", "output_multimodal")
             for modality, fields in (
                 ("image", ("count", "filesize", "pixels", "aspect_ratio")),
-                ("video", ("count", "filesize", "aspect_ratio", "frames")),
+                ("video", ("count", "filesize", "aspect_ratio", "frames", "duration")),
                 ("audio", ("count", "filesize", "duration")),
             )
             for field in fields

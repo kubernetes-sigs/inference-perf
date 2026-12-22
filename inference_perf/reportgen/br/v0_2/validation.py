@@ -64,6 +64,7 @@ _AGREEMENT_PATHS: List[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("requests", "incomplete"), ("cancelled", "count")),
     # Video pixels cannot be compared directly: BR sums frames, native is per-frame.
     (("requests", "request_size", "mean"), ("successes", "request_size_bytes", "mean")),
+    (("requests", "response_size", "mean"), ("successes", "response_size_bytes", "mean")),
     (("throughput", "image_rate", "mean"), ("successes", "throughput", "images_per_sec")),
     (("throughput", "video_rate", "mean"), ("successes", "throughput", "videos_per_sec")),
     (("throughput", "audio_rate", "mean"), ("successes", "throughput", "audios_per_sec")),
@@ -75,6 +76,7 @@ _AGREEMENT_PATHS: List[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("requests", "multimodal", "video", "filesize", "mean"), ("successes", "video", "bytes", "mean")),
     (("requests", "multimodal", "video", "aspect_ratio", "mean"), ("successes", "video", "aspect_ratio", "mean")),
     (("requests", "multimodal", "video", "frames", "mean"), ("successes", "video", "frames", "mean")),
+    (("requests", "multimodal", "video", "duration", "mean"), ("successes", "video", "seconds", "mean")),
     (("requests", "multimodal", "audio", "count", "mean"), ("successes", "audio", "count", "mean")),
     (("requests", "multimodal", "audio", "filesize", "mean"), ("successes", "audio", "bytes", "mean")),
     (("requests", "multimodal", "audio", "duration", "mean"), ("successes", "audio", "seconds", "mean")),
@@ -92,6 +94,17 @@ _AGREEMENT_PATHS: List[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("throughput", "input_token_rate", "mean"), ("successes", "throughput", "input_tokens_per_sec")),
     (("throughput", "output_token_rate", "mean"), ("successes", "throughput", "output_tokens_per_sec")),
     (("throughput", "total_token_rate", "mean"), ("successes", "throughput", "total_tokens_per_sec")),
+]
+# Response media is reported with the fields of request media: output_multimodal against
+# output_<modality>, and output_<modality>_rate against output_<modality>s_per_sec.
+_AGREEMENT_PATHS += [
+    (("requests", "output_multimodal", *br[2:]), ("successes", f"output_{native[1]}", *native[2:]))
+    for br, native in _AGREEMENT_PATHS
+    if br[:2] == ("requests", "multimodal")
+] + [
+    (("throughput", f"output_{br[1]}", "mean"), ("successes", "throughput", f"output_{native[2]}"))
+    for br, native in _AGREEMENT_PATHS
+    if br[0] == "throughput" and br[1] in ("image_rate", "video_rate", "audio_rate")
 ]
 
 
