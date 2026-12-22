@@ -598,12 +598,48 @@ def test_refusals_carry_named_reasons(argv: List[str], reason_fragment: str) -> 
     assert any(reason_fragment in refusal for refusal in conversion.refusals), conversion.refusals
 
 
-@pytest.mark.parametrize("value", ["0", "-5", "nan", "inf"])
+# --goodput time_to_first_token:0.5 is a valid 0.5 ms threshold and converts to 0.0005 s.
+def test_goodput_sub_millisecond_value_converts() -> None:
+    conversion = convert(["--model", "m", "--osl", "64", "--goodput", "time_to_first_token:0.5"])
+    assert conversion.config is not None
+    assert conversion.config.report.goodput is not None
+    assert conversion.config.report.goodput.constraints == {"ttft": 0.0005}
+
+
+# aiperf accepts any number, but GoodputConfig needs a positive, finite threshold:
+# 0, negatives, nan, inf and 1e-322 (which underflows to 0 s) are refused, not a ValidationError.
+@pytest.mark.parametrize("value", ["0", "-5", "-0.5", "-inf", "nan", "inf", "1e-322"])
 def test_goodput_value_goodputconfig_cannot_hold_is_refused(value: str) -> None:
-    # aiperf accepts any number; these used to escape as a pydantic ValidationError.
     conversion = convert(["--model", "m", "--osl", "64", "--goodput", f"time_to_first_token:{value}"])
     assert conversion.config is None
-    assert any("not a positive, finite threshold" in refusal for refusal in conversion.refusals), conversion.refusals
+    assert len(conversion.refusals) == 1, conversion.refusals
+    assert conversion.refusals[0].startswith("--goodput:")
+    assert "not a positive, finite threshold" in conversion.refusals[0]
+
+
+# --goodput time_to_first_token:0 with request_latency:x is a usage error in either
+# order: a refused entry does not stop the loop before the unparsable one is seen.
+@pytest.mark.parametrize(
+    "entries", [["time_to_first_token:0", "request_latency:x"], ["request_latency:x", "time_to_first_token:0"]]
+)
+def test_unparsable_goodput_value_wins_over_refusal_in_any_order(entries: List[str]) -> None:
+    argv = ["--model", "m", "--osl", "64"]
+    for entry in entries:
+        argv += ["--goodput", entry]
+    with pytest.raises(PeerUsageError, match="not a number"):
+        convert(argv)
+
+
+# --goodput time_to_first_token:0, request_latency:nan and
+# output_token_throughput_per_user:100 are all reported, not only the first.
+def test_goodput_refusals_are_collected_for_every_entry() -> None:
+    argv = ["--model", "m", "--osl", "64"]
+    for entry in ["time_to_first_token:0", "request_latency:nan", "output_token_throughput_per_user:100"]:
+        argv += ["--goodput", entry]
+    conversion = convert(argv)
+    assert conversion.config is None
+    assert len(conversion.refusals) == 3, conversion.refusals
+    assert all(refusal.startswith("--goodput:") for refusal in conversion.refusals)
 
 
 # Even fixed 512x512 JPEG images would be ignored by the random completions
