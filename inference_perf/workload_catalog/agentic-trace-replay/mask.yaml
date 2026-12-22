@@ -13,6 +13,7 @@ api:
   response_format: locked
   embeddings: locked
   rerank: locked
+  vllm_generative_scoring: locked
   session_id_header_key: open
   # Stripping tool schemas alters the request payload sent to the server.
   clean_tool_schemas: locked
@@ -80,6 +81,8 @@ load:
   request_retry_backoff_sec: open
   # Cutting off teardown early drops in-flight completions at stage end.
   stage_teardown_grace_seconds: locked
+  # Canceling in-flight requests at stage end cuts completions short.
+  hard_stop: locked
   lora_traffic_split: locked
   traffic_classes: locked
   base_seed: locked
