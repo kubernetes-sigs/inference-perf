@@ -132,6 +132,10 @@ ids falls back to re-tokenizing, request by request.
 
 With `api.type: vllm_generate` the response is token ids only, so every streamed response
 takes this path without `api.return_token_ids`, and `output_len` is the number of ids returned.
+A stream that generates no tokens returns no ids either: it is a success with
+`token_ids_returned` false and is not in `requests_with_token_ids`. A response whose
+`usage.completion_tokens` counts tokens but that returns no ids fails with
+`TokenIdsMissingError`, since as a success it would record zero output tokens.
 
 ---
 

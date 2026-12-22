@@ -154,8 +154,8 @@ def test_a_zero_rate_stage_reports_no_rate(load_type: str) -> None:
     }
 
 
-# Synthetic data draws one length per input. An embeddings batch of 4, or a rerank query with its 10 documents, sends
-# several draws per request, so the input is the mean of the 100 and 300 tokens sent. A batch of 1 keeps the
+# Synthetic data draws one length per input. An embeddings batch of 4, a rerank query with its 10 documents, or a
+# generative scoring query with even 1 item sends several draws per request, so the input is the mean of the 100 and 300 tokens sent. A batch of 1 keeps the
 # configured fixed 64.
 @pytest.mark.parametrize(
     ("api", "expected"),
@@ -163,8 +163,12 @@ def test_a_zero_rate_stage_reports_no_rate(load_type: str) -> None:
         ({"type": "embeddings", "embeddings": {"batch_size": 4}}, {"distribution": "other", "value": 200.0}),
         ({"type": "rerank"}, {"distribution": "other", "value": 200.0}),
         ({"type": "embeddings", "embeddings": {"batch_size": 1}}, {"distribution": "fixed", "value": 64}),
+        (
+            {"type": "vllm_generative_scoring", "vllm_generative_scoring": {"label_token_ids": [1], "item_count": 1}},
+            {"distribution": "other", "value": 200.0},
+        ),
     ],
-    ids=["embeddings batch of 4", "rerank", "embeddings batch of 1"],
+    ids=["embeddings batch of 4", "rerank", "embeddings batch of 1", "generative scoring query and 1 item"],
 )
 def test_a_request_of_several_inputs_reports_the_sent_input_length(api: Dict[str, object], expected: object) -> None:
     data = {"type": "synthetic", "input_distribution": {"type": "fixed", "mean": 64}}

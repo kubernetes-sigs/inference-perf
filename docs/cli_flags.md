@@ -12,7 +12,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
 | `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs. |
+| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, vLLM's /generative_scoring, SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs. |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
@@ -33,6 +33,8 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.rerank.query_field` | str | Request field name carrying the query text. |
 | `--api.rerank.documents_field` | str | Request field name carrying the list of candidate documents. |
 | `--api.rerank.top_n` | int | Optional top_n sent to the server to limit the number of results returned. 0 means all results. |
+| `--api.vllm_generative_scoring.item_count` | int | Number of items scored against the query in each request. |
+| `--api.vllm_generative_scoring.label_token_ids` | JSON | Token ids whose next-token probabilities score each item; the score is the first one's. vLLM requires at least one. |
 | `--api.session_id_header_key` | str | Header used to send the session ID with each request in multi-turn benchmarks. |
 | `--api.clean_tool_schemas` | boolean | Rewrite tool parameter schemas into the subset strict servers accept (e.g. vLLM with xgrammar): drop keys such as 'default' and 'title', collapse anyOf/oneOf, coerce object-valued additionalProperties to false. Changes the prompt; use only when the server rejects the recorded schemas. |
 | `--api.return_token_ids` | boolean | Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. Streaming chat and completion only. A server that does not know the field may reject the request. |

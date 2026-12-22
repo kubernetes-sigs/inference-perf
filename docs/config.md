@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|vllm_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|vllm_generative_scoring|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -74,6 +74,18 @@ api:
     documents_field: documents # Optional request field name for the documents list
     top_n: 5                   # Optional; ask the server to return only the top N results
 ```
+
+With `type: vllm_generative_scoring`, requests go to vLLM's `/generative_scoring` route, which scores a query against a list of items with a generative model: one prompt per item, the query followed by the item, and per item the next-token probability of the first label token id. The response is one score per item and no text, so `streaming` and `response_format` are not supported and TTFT, TPOT and ITL are not reported. vLLM counts each item's decode step as one completion token, and `usage` is reported as sent. NTPOT is not reported while `report.request_lifecycle.use_server_output_tokens` is `false` (the default). With it `true`, the server's count is the output, so NTPOT is the request latency divided by the items scored, and the output token rates, `ntpot` goodput and the BR v0.2 `output_length` count scored items too. The label token ids depend on the model's vocabulary and have no default, so the options are required:
+
+```yaml
+api:
+  type: vllm_generative_scoring
+  vllm_generative_scoring:          # Required with type: vllm_generative_scoring; only valid with it
+    label_token_ids: [9454, 2753]  # Token ids whose probabilities score each item; the score is the first one's
+    item_count: 10             # Items scored against the query per request (default: 10)
+```
+
+With `data.type: synthetic`, `data.input_distribution` is sampled once for the query and once for each item, and each item is sized as vLLM tokenizes it, without special tokens; no `output_distribution` is needed. vLLM runs each item as its own engine request, so its Prometheus metrics count `item_count` requests for each HTTP request. It works with the `vllm` and `mock` server types and the `synthetic` and `mock` data generators.
 
 With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
 
@@ -482,6 +494,53 @@ load:
   or trace. Labels are recorded in `per_request_lifecycle_metrics.json` (`info.labels`) and work directly with
   `--analyze-group-by-labels` (for example `--analyze-group-by-labels tenant`) to slice latency, throughput, and
   per-class SLO attainment / goodput (including headers matched by `api.slo_request_latency_header`).
+
+#### Concurrency Expressions
+
+`concurrency_level` on a concurrent stage takes an integer, or an [expression](expressions.md) of stage time `t` that sets the level over the stage. A level is a whole number, so the expression says how it is rounded: `floor(...)` never runs more requests at once than the line gives, `ceiling(...)` never fewer, and `floor(... + 1/2)` rounds to the nearest. A step function whose steps are whole numbers, such as `Piecewise((8, t < 60), (32, True))`, needs no rounding.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: concurrent
+  stages:
+    - num_requests: 2000
+      concurrency_level: "floor(Min(1 + t/6, 64))"  # 1, one more every 6s, 64 from t=378 on
+```
+
+Checked when the config loads:
+
+- The line under `floor` or `ceiling` is [piecewise linear](expressions.md#piecewise-linear-expressions) in `t`, so every time the level changes is exact. The rounding wraps the whole expression.
+- Without a rounding, every step is a whole number.
+- The level is at least 1 at every `t`.
+- It is bounded above. A concurrent stage runs until `num_requests` finish, so there is no end time to bound `t`. Cap a ramp with `Min(...)`.
+
+| Concurrency level | Start | Peak |
+| --- | --- | --- |
+| `12` | 12 | 12 |
+| `floor(Min(1 + t/6, 64))` | 1 | 64 |
+| `ceiling(Min(0.5 + t/6, 64))` | 1 | 64 |
+| `Piecewise((8, t < 60), (32, True))` | 8 | 32 |
+| `floor(Max(1, Min(t/2, 120 - t/2)))` | 1 | 59 |
+| `4 * (1 + Heaviside(t - 30) + Heaviside(t - 60))` | 4 | 12 |
+| `floor(Min(1 + t, 2.5))` | 1 | 2 |
+| `floor(Min(1 + t, 2.5) + 1/2)` | 1 | 3 |
+
+| Rejected concurrency level | Why |
+| --- | --- |
+| `floor(1 + t)` | Grows without limit. Cap it: `floor(Min(1 + t, 64))`. |
+| `floor(Max(0.5, 10 - t))` | Falls below 1 at `t = 9`. |
+| `Min(1 + t/6, 64)` | Not whole numbers. Say how to round: `floor(Min(1 + t/6, 64))`. |
+| `floor(Min(1 + t**2, 64))` | Not piecewise linear. |
+| `1 + floor(Min(t, 10))` | A rounding inside the expression, not around it. |
+| `Normal(32, 4)` | Random. |
+
+How the level is applied:
+
+- `t = 0` is when the stage's first request is scheduled. A stage can finish before the expression reaches its peak.
+- Raising the level takes effect at once. Lowering it never cancels a request: new requests wait until enough in-flight ones finish, so how fast delivered concurrency follows a fall depends on request latency.
+- The level is split across workers as an integer level is. While the level is below `num_workers`, some workers sit idle. For data generators that pin requests to workers (`conversation_replay`, and `shared_prefix` with `enable_multi_turn_chat: true`), routing and permit distribution are capped at the schedule's minimum level for the whole stage so a mid-stage drop never strands pinned requests on a worker at limit 0; start the schedule at or above `num_workers` to spread a ramp across all workers.
+- In the stage report, a constant concurrency stage records `load_summary.concurrency`, while a varying concurrency stage records `load_summary.peak_concurrency` and `load_summary.concurrency_expression` (and omits `load_summary.concurrency`).
 
 #### Retrying Transport Faults
 

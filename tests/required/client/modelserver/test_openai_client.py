@@ -36,6 +36,7 @@ from inference_perf.apis import (
     ChatMessage,
     EmbeddingsAPIData,
     ErrorResponseInfo,
+    VLLMGenerativeScoringAPIData,
     InferenceInfo,
     RerankAPIData,
     SessionLifecycleMetric,
@@ -454,6 +455,57 @@ async def test_embeddings_request_round_trip(mock_client: MagicMock) -> None:
         "model": "embed-model",
         "usage": {"prompt_tokens": 4, "total_tokens": 4},
     }
+
+
+# A /generative_scoring request scoring two items by label token id 9454 -> POST /generative_scoring with
+# model, query, items and label_token_ids, operation "generative_scoring", 21 prompt tokens from usage.
+@pytest.mark.asyncio
+async def test_generative_scoring_request_round_trip(mock_client: MagicMock) -> None:
+    mock_client.api_config.type = APIType.VLLMGenerativeScoring
+    mock_client.api_config.streaming = False
+    mock_client.api_config.session_id_header_key = None
+    mock_client.api_key = None
+    mock_client.model_name = "score-model"
+    mock_client.max_completion_tokens = 128
+    mock_client.ignore_eos = True
+
+    body = {
+        "id": "generative-scoring-1",
+        "object": "list",
+        "created": 1765200000,
+        "model": "score-model",
+        "data": [{"index": 0, "object": "score", "score": 0.8}, {"index": 1, "object": "score", "score": 0.1}],
+        "usage": {"prompt_tokens": 21, "total_tokens": 23, "completion_tokens": 2},
+    }
+    resp = MagicMock()
+    resp.status = 200
+    resp.headers = {}
+    resp.text = AsyncMock(return_value=json.dumps(body))
+    resp.json = AsyncMock(return_value=body)
+
+    session = openAIModelServerClientSession(mock_client)
+    session.session = MagicMock()
+    mock_post_ctx = MagicMock()
+    mock_post_ctx.__aenter__ = AsyncMock(return_value=resp)
+    mock_post_ctx.__aexit__ = AsyncMock(return_value=None)
+    session.session.post.return_value = mock_post_ctx
+
+    data = VLLMGenerativeScoringAPIData(query="Is Paris in France?", items=["Yes.", "No."], label_token_ids=[9454])
+    await session.process_request(data, stage_id=1, scheduled_time=0.0)
+
+    assert session.session.post.call_args.args[0] == "http://test-uri/generative_scoring"
+    assert json.loads(session.session.post.call_args.kwargs["data"]) == {
+        "model": "score-model",
+        "query": "Is Paris in France?",
+        "items": ["Yes.", "No."],
+        "label_token_ids": [9454],
+    }
+    assert mock_client.otel.trace_llm_request.call_args.kwargs["operation_name"] == "generative_scoring"
+
+    metric = mock_client.metrics_collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert metric.info.request_metrics.text.input_tokens == 21
+    assert metric.info.response_metrics.output_tokens == 0
 
 
 @pytest.mark.asyncio
