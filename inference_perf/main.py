@@ -39,10 +39,12 @@ from inference_perf.config import (
     StandardLoadStage,
     ConcurrentLoadStage,
     LoadStage,
+    TraceFormat,
     read_config,
 )
 from inference_perf.datagen import (
     MockDataGenerator,
+    MooncakeTraceDataGenerator,
     HFShareGPTDataGenerator,
     SyntheticDataGenerator,
     MultimodalDataGenerator,
@@ -469,13 +471,14 @@ def main_cli() -> None:
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'input_distribution' to be configured if no trace config is provided"
                     )
-                # Embeddings and rerank requests generate no output, and audio endpoints
+                # Embeddings, rerank and generative scoring requests generate no output, and audio endpoints
                 # take clip durations from data.multimodal.audio instead of token distributions.
                 if config.data.output_distribution is None and config.api.type not in (
                     APIType.Embeddings,
                     APIType.Rerank,
                     APIType.AudioTranscription,
                     APIType.AudioTranslation,
+                    APIType.VLLMGenerativeScoring,
                 ):
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"
@@ -504,6 +507,8 @@ def main_cli() -> None:
                 datagen = SyntheticDataGenerator(
                     config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count
                 )
+        elif config.data.type == DataGenType.Random and config.data.trace and config.data.trace.format == TraceFormat.MOONCAKE:
+            datagen = MooncakeTraceDataGenerator(config.api, config.data, tokenizer, seed=config.load.base_seed)
         elif config.data.type == DataGenType.Random:
             datagen = RandomDataGenerator(
                 config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count

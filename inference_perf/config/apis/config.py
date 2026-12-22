@@ -12,16 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from inference_perf.config.common import StrictBaseModel
-from pydantic import Field, model_validator
+from pydantic import Field, NonNegativeInt, model_validator
 
 
 class APIType(Enum):
     Completion = "completion"
     Chat = "chat"
     AnthropicMessages = "anthropic_messages"
+    Responses = "responses"
     Embeddings = "embeddings"
     Rerank = "rerank"
     SGLangGenerate = "sglang_generate"
@@ -30,6 +31,7 @@ class APIType(Enum):
     AudioTranscription = "audio_transcription"
     AudioTranslation = "audio_translation"
     VLLMGenerate = "vllm_generate"
+    VLLMGenerativeScoring = "vllm_generative_scoring"
     TGIGenerate = "tgi_generate"
 
 
@@ -113,6 +115,16 @@ class RerankConfig(StrictBaseModel):
         return self
 
 
+class VLLMGenerativeScoringConfig(StrictBaseModel):
+    """Request options for vLLM's generative scoring API (type 'vllm_generative_scoring')."""
+
+    item_count: int = Field(default=10, ge=1, description="Number of items scored against the query in each request.")
+    label_token_ids: List[NonNegativeInt] = Field(
+        min_length=1,
+        description="Token ids whose next-token probabilities score each item; the score is the first one's. vLLM requires at least one.",
+    )
+
+
 class AsyncPollingConfig(StrictBaseModel):
     """Experimental polling options for asynchronous 202-Accepted enqueue endpoints."""
 
@@ -142,7 +154,7 @@ class AsyncPollingConfig(StrictBaseModel):
 
 # API types that return a single JSON body with no generated text, and so can
 # neither stream nor constrain output to a schema.
-_NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank)
+_NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank, APIType.VLLMGenerativeScoring)
 # Audio multipart endpoints: non-streaming in v1, and OpenAI's audio
 # response_format is a format string rather than a JSON-schema object.
 _AUDIO_API_TYPES = (APIType.AudioTranscription, APIType.AudioTranslation)
@@ -152,9 +164,10 @@ class APIConfig(StrictBaseModel):
     type: APIType = Field(
         default=APIType.Completion,
         description=(
-            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, "
-            "embeddings, rerank, SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
-            "audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, "
+            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), "
+            "embeddings, rerank, vLLM's /generative_scoring, SGLang's native /generate, "
+            "Ollama's native /api/generate or /api/chat, audio transcription or audio translation, "
+            "vLLM's /inference/v1/generate with token IDs, "
             "or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream)."
         ),
     )
@@ -189,6 +202,10 @@ class APIConfig(StrictBaseModel):
     )
     rerank: Optional[RerankConfig] = Field(
         default=None, description="Rerank request options. Only valid when type is 'rerank'."
+    )
+    vllm_generative_scoring: Optional[VLLMGenerativeScoringConfig] = Field(
+        default=None,
+        description="Generative scoring request options. Required when type is 'vllm_generative_scoring' and only valid then.",
     )
     session_id_header_key: Optional[str] = Field(
         default=None, description="Header used to send the session ID with each request in multi-turn benchmarks."
@@ -227,6 +244,9 @@ class APIConfig(StrictBaseModel):
         # Ollama's /api routes take structured output as a top-level format field, not as response_format.
         if self.type in (APIType.OllamaGenerate, APIType.OllamaChat) and self.response_format is not None:
             raise ValueError(f"response_format is not supported for the {self.type.value} API")
+        # /v1/responses takes structured output as text.format, which is not mapped yet.
+        if self.type == APIType.Responses and self.response_format is not None:
+            raise ValueError("response_format is not supported for the responses API")
         if self.return_token_ids:
             if self.type not in (APIType.Chat, APIType.Completion):
                 raise ValueError(f"return_token_ids is not supported for the {self.type.value} API")
@@ -239,4 +259,9 @@ class APIConfig(StrictBaseModel):
             raise ValueError("embeddings options are only valid when type is 'embeddings'")
         if self.type != APIType.Rerank and self.rerank is not None:
             raise ValueError("rerank options are only valid when type is 'rerank'")
+        # /generative_scoring rejects a request without label_token_ids, and no default fits every model.
+        if self.type == APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is None:
+            raise ValueError("vllm_generative_scoring.label_token_ids is required when type is 'vllm_generative_scoring'")
+        if self.type != APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is not None:
+            raise ValueError("vllm_generative_scoring options are only valid when type is 'vllm_generative_scoring'")
         return self

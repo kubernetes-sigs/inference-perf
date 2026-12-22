@@ -27,6 +27,7 @@ from .replay import (
 )
 from .synthetic import (
     MockDataGenerator,
+    MooncakeTraceDataGenerator,
     MultimodalDataGenerator,
     RandomDataGenerator,
     SharedPrefixDataGenerator,
@@ -40,6 +41,7 @@ __all__ = [
     "SessionGenerator",
     "LazyLoadDataMixin",
     "MockDataGenerator",
+    "MooncakeTraceDataGenerator",
     "HFShareGPTDataGenerator",
     "SyntheticDataGenerator",
     "RandomDataGenerator",

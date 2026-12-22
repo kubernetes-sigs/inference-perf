@@ -72,11 +72,13 @@ class vLLMModelServerClient(openAIModelServerClient):
             APIType.Completion,
             APIType.Chat,
             APIType.AnthropicMessages,
+            APIType.Responses,
             APIType.Embeddings,
             APIType.Rerank,
             APIType.AudioTranscription,
             APIType.AudioTranslation,
             APIType.VLLMGenerate,
+            APIType.VLLMGenerativeScoring,
         ]
 
     def get_prometheus_metric_metadata(self) -> OpenAIMetrics:

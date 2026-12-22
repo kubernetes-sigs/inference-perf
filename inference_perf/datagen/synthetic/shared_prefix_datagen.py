@@ -20,7 +20,13 @@ import numpy as np
 from inference_perf.apis.base import InferenceAPIData, LazyLoadInferenceAPIData
 from inference_perf.apis.completion import CompletionAPIData
 from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
-from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
+from inference_perf.apis.user_session import (
+    LocalTokenIdUserSession,
+    LocalUserSession,
+    UserSessionCompletionAPIData,
+    UserSessionVLLMGenerateAPIData,
+)
+from inference_perf.apis.vllm_generate import VLLMGenerateAPIData
 from inference_perf.config import (
     APIConfig,
     APIType,
@@ -101,7 +107,9 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.num_prompts_per_group: int = self.shared_prefix.num_prompts_per_group
         self.enable_multi_turn_chat: bool = self.shared_prefix.enable_multi_turn_chat
         if self.enable_multi_turn_chat and api_config.type == APIType.Chat:
-            raise ValueError("shared_prefix enable_multi_turn_chat supports only api.type completion")
+            raise ValueError("shared_prefix enable_multi_turn_chat supports only api.type completion or vllm_generate")
+        # vLLM's /inference/v1/generate takes the prompt as token ids: they are drawn and sent as they are.
+        self.token_ids_only: bool = api_config.type == APIType.VLLMGenerate
         # Keep the default aligned with ConversationReplayDataGenerator.  The
         # optional config value lets multi-turn shared-prefix runs use the
         # target model's actual context window when it is smaller.
@@ -113,6 +121,10 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.prefix_multimodal: Optional[SyntheticMultimodalDatagenConfig] = self.shared_prefix.multimodal
         self.payload_multimodal: Optional[SyntheticMultimodalDatagenConfig] = config.multimodal
+        if self.token_ids_only and (self.prefix_multimodal or self.payload_multimodal):
+            raise ValueError(
+                "shared_prefix multimodal is not supported with api.type vllm_generate, which takes token ids only"
+            )
 
         # Resolve each length field to the value to sample from
         system_prompt_spec = self._resolve_length(self.shared_prefix.system_prompt_len)
@@ -154,12 +166,19 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         # requests in a group → server prefix-cache hits.
         self.prefix_specs_by_group: Dict[int, MultimodalSpec] = {}
 
+        # api.type vllm_generate only, in place of the texts: each prompt's prefix and question ids.
+        self.prefix_ids: List[List[int]] = []
+        self.question_ids: List[List[int]] = []
+
         self.user_sessions: List[LocalUserSession] = []
         self.flat_output_lens: List[int] = []
-        self._generate_prompts()
+        if self.token_ids_only:
+            self._generate_prompt_ids()
+        else:
+            self._generate_prompts()
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Chat]
+        return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -181,7 +200,7 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         return _sample_spec(self.payload_multimodal, self.rng)
 
     def load_lazy_data(self, data: LazyLoadInferenceAPIData) -> InferenceAPIData:
-        i = data.data_index % len(self.prompts)
+        i = data.data_index % len(self.prompt_groups)
         output_len = self.flat_output_lens[i]
 
         if self.prefix_multimodal or self.payload_multimodal:
@@ -210,18 +229,17 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
                 # stages. Recreate the session from the immutable shared prefix
                 # so the next stage starts a fresh conversation instead of using
                 # a bare session or carrying over the previous stage's history.
-                session = LocalUserSession(
-                    user_session_id=session.user_session_id,
-                    context=self.prefix_texts[i],
-                    system_prompt=self.prefix_texts[i],
-                    tokenizer=self.tokenizer,
-                    max_model_len=self.max_model_len,
-                    accumulate_history=True,
-                    preserve_initial_prompt_boundary=True,
-                )
+                session = self._new_session(session.user_session_id, i)
                 self.user_sessions[user_id] = session
                 LocalUserSession._instances[session.user_session_id] = session
 
+            if self.token_ids_only:
+                return UserSessionVLLMGenerateAPIData(
+                    token_ids=self.question_ids[i],
+                    max_tokens=output_len,
+                    user_session_id=session.user_session_id,
+                    target_round=round,
+                )
             return UserSessionCompletionAPIData(
                 prompt=self.question_texts[i],
                 max_tokens=output_len,
@@ -229,12 +247,14 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
                 target_round=round,
             )
 
+        if self.token_ids_only:
+            return VLLMGenerateAPIData(token_ids=self.prefix_ids[i] + self.question_ids[i], max_tokens=output_len)
         if self.api_config.type == APIType.Chat:
             return ChatCompletionAPIData(messages=[ChatMessage(role="user", content=self.prompts[i])], max_tokens=output_len)
         return CompletionAPIData(prompt=self.prompts[i], max_tokens=output_len)
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
-        if not self.prompts:
+        if not self.prompt_groups:
             return
 
         i = 0
@@ -298,6 +318,45 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
             add_special_tokens=False,
         )
         return ids
+
+    def _new_session(self, user_session_id: str, i: int) -> LocalUserSession:
+        """A session at prompt ``i``'s shared prefix, with no turns yet."""
+        if self.token_ids_only:
+            return LocalTokenIdUserSession(user_session_id, self.prefix_ids[i], self.max_model_len)
+        return LocalUserSession(
+            user_session_id=user_session_id,
+            context=self.prefix_texts[i],
+            system_prompt=self.prefix_texts[i],
+            tokenizer=self.tokenizer,
+            max_model_len=self.max_model_len,
+            accumulate_history=True,
+            preserve_initial_prompt_boundary=True,
+        )
+
+    def _generate_prompt_ids(self) -> None:
+        """Draws each group's prefix and each prompt's question as token ids, for api.type vllm_generate.
+
+        The route takes the ids as they are, so each length is exact and nothing is decoded or re-tokenized.
+        """
+        for group_id in range(self.num_groups):
+            prefix_ids = self._generate_random_token_ids(self.system_prompt_lens_per_group[group_id])
+            for question_len in self.question_len_list_per_group[group_id]:
+                self.prefix_ids.append(prefix_ids)
+                self.question_ids.append(self._generate_random_token_ids(question_len))
+                self.prompt_groups.append(group_id)
+            self.flat_output_lens.extend(self.output_len_list_per_group[group_id])
+
+        # Shuffled with the seeded RNG, as the texts are. A session is named after its prompt's place before the shuffle.
+        indices = self.rng.permutation(len(self.prompt_groups))
+        self.prefix_ids = [self.prefix_ids[i] for i in indices]
+        self.question_ids = [self.question_ids[i] for i in indices]
+        self.prompt_groups = [self.prompt_groups[i] for i in indices]
+        self.flat_output_lens = [self.flat_output_lens[i] for i in indices]
+        if self.enable_multi_turn_chat:
+            for i, k in enumerate(indices):
+                session = self._new_session(f"{self.session_namespace}_user_session_{k}", i)
+                self.user_sessions.append(session)
+                LocalUserSession._instances[session.user_session_id] = session
 
     def _generate_exact_length_text(self, target_len: int) -> Tuple[str, List[int]]:
         """Generates a string + its underlying token IDs, tokenizing to exactly target_len."""

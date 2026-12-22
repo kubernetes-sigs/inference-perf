@@ -23,9 +23,10 @@ from inference_perf.apis import (
     CompletionAPIData,
     InferenceAPIData,
     LazyLoadInferenceAPIData,
+    ResponsesAPIData,
     VLLMGenerateAPIData,
 )
-from inference_perf.config import APIConfig, APIType, DataConfig, TraceFormat
+from inference_perf.config import APIConfig, APIType, DataConfig, Distribution, DistributionType, TraceFormat
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from ..base import DataGenerator, LazyLoadDataMixin
@@ -88,7 +89,7 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.vocab_size, self.special_token_ids, self.valid_token_ids = init_vocab_sampling(self.tokenizer)
 
-        if api_config.type == APIType.VLLMGenerate and (min_input := int(self.input_lengths.min())) < 1:
+        if api_config.type == APIType.VLLMGenerate and (min_input := self._smallest_input_length(config)) < 1:
             raise ValueError(
                 f"Minimum input length ({min_input}) must be at least 1 with api.type: vllm_generate: "
                 "the route rejects an empty token_ids list."
@@ -96,10 +97,10 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.wrap_fn: Optional[Callable[[str], str]] = None
         if config.use_chat_template:
-            if api_config.type == APIType.Chat:
+            if api_config.type in (APIType.Chat, APIType.Responses):
                 raise ValueError(
-                    "data.use_chat_template cannot be combined with api.type: chat. "
-                    "The chat endpoint applies its chat template to the messages array; "
+                    f"data.use_chat_template cannot be combined with api.type: {api_config.type.value}. "
+                    f"The {api_config.type.value} endpoint applies its chat template to the messages it receives; "
                     "using both would apply chat templating twice."
                 )
             if api_config.type == APIType.VLLMGenerate:
@@ -141,8 +142,19 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
     def get_request_count(self) -> int:
         return min(len(self.input_lengths), len(self.output_lengths))
 
+    def _smallest_input_length(self, config: DataConfig) -> int:
+        """The smallest input length the config allows, not the smallest one this seed drew.
+
+        A Distribution's draws are clipped into [min, max], so a min below 1 allows an empty prompt on some seed;
+        fixed sends int(mean) and ignores the bounds. Expression strings and traces keep the smallest length drawn.
+        """
+        spec = config.input_distribution
+        if self.trace is None and isinstance(spec, Distribution):
+            return int(spec.mean) if spec.type == DistributionType.FIXED else spec.min
+        return int(self.input_lengths.min())
+
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate]
+        return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate, APIType.Responses]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -181,13 +193,20 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
                 token_ids=self._generate_random_token_ids(length),
                 max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
+        elif self.api_config.type == APIType.Responses:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            text = self._generate_exact_length_text(length)
+            return ResponsesAPIData(
+                messages=[ChatMessage(role="user", content=text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
         else:
             raise Exception("Unsupported API type")
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
         if self.api_config.type not in self.get_supported_apis():
             raise Exception(
-                f"Unsupported API type: {self.api_config}. RandomDataGenerator only supports Completion, Chat and VLLMGenerate."
+                f"Unsupported API type: {self.api_config}. RandomDataGenerator only supports Completion, Chat, VLLMGenerate and Responses."
             )
 
         i = 0

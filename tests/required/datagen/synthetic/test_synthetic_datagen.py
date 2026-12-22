@@ -22,10 +22,12 @@ from inference_perf.apis import (
     ChatCompletionAPIData,
     CompletionAPIData,
     EmbeddingsAPIData,
+    VLLMGenerativeScoringAPIData,
     LazyLoadInferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
     RerankAPIData,
+    ResponsesAPIData,
     SGLangGenerateAPIData,
     TGIGenerateAPIData,
 )
@@ -37,6 +39,7 @@ from inference_perf.config import (
     DataGenType,
     DistributionType,
     EmbeddingsConfig,
+    VLLMGenerativeScoringConfig,
     RerankConfig,
 )
 from inference_perf.datagen.synthetic import synthetic_datagen
@@ -213,6 +216,74 @@ def test_synthetic_datagen_rerank_batches_without_output_distribution() -> None:
     assert isinstance(data, RerankAPIData)
     assert tokenizer.count_tokens(data.query) == generator.input_lengths[4]
     assert [tokenizer.count_tokens(doc) for doc in data.documents] == list(generator.input_lengths[5:8])
+
+
+# api.type vllm_generative_scoring with 3 items, no output_distribution -> accepted, as scoring generates no text.
+# Each request carries one query plus 3 items, each with its own sampled length: 4 lengths per request.
+def test_synthetic_datagen_generative_scoring_without_output_distribution() -> None:
+    api_config = APIConfig(
+        type=APIType.VLLMGenerativeScoring,
+        vllm_generative_scoring=VLLMGenerativeScoringConfig(item_count=3, label_token_ids=[7]),
+    )
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+    )
+    tokenizer = DummyCustomTokenizer()
+
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+
+    assert len(generator.input_lengths) == 5 * 4
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=1))
+    assert isinstance(data, VLLMGenerativeScoringAPIData)
+    assert tokenizer.count_tokens(data.query) == generator.input_lengths[4]
+    assert [tokenizer.count_tokens(item) for item in data.items] == list(generator.input_lengths[5:8])
+    assert data.label_token_ids == [7]
+
+
+# A tokenizer that adds one BOS token when asked for special tokens, as Gemma, Llama and OPT do.
+class BOSCustomTokenizer(DummyCustomTokenizer):
+    def count_tokens(self, text: str, add_special_tokens: bool = True) -> int:
+        return len(text.split()) + int(add_special_tokens)
+
+
+# With that tokenizer and fixed 5-token lengths, 2 items per request -> the query is 5 tokens with the BOS and each
+# item 5 tokens without it, as vLLM tokenizes them; an item of 1 token converges to one word.
+def test_synthetic_datagen_generative_scoring_sizes_items_without_special_tokens() -> None:
+    api_config = APIConfig(
+        type=APIType.VLLMGenerativeScoring,
+        vllm_generative_scoring=VLLMGenerativeScoringConfig(item_count=2, label_token_ids=[7]),
+    )
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=5, max=5, mean=5, std_dev=0, total_count=2),
+    )
+    tokenizer = BOSCustomTokenizer()
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
+
+    assert isinstance(data, VLLMGenerativeScoringAPIData)
+    assert tokenizer.count_tokens(data.query) == 5
+    assert [tokenizer.count_tokens(item, add_special_tokens=False) for item in data.items] == [5, 5]
+    assert (
+        tokenizer.count_tokens(generator._generate_exact_length_text(1, add_special_tokens=False), add_special_tokens=False)
+        == 1
+    )
+
+
+# An unvalidated api config of type vllm_generative_scoring without its options -> one item per request, so building
+# a request fails on the missing label_token_ids, not on an empty item list.
+def test_synthetic_datagen_generative_scoring_without_options_names_label_token_ids() -> None:
+    api_config = APIConfig.model_construct(type=APIType.VLLMGenerativeScoring)
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=5, max=5, mean=5, std_dev=0, total_count=2),
+    )
+    generator = SyntheticDataGenerator(api_config, data_config, DummyCustomTokenizer())
+
+    with pytest.raises(ValueError, match="label_token_ids is required"):
+        generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
 
 
 def test_synthetic_datagen_rerank_default_document_count() -> None:
@@ -396,3 +467,38 @@ def test_synthetic_datagen_ollama_chat() -> None:
     assert len(data.messages) == 1 and data.messages[0].role == "user"
     assert isinstance(data.messages[0].content, str) and tokenizer.count_tokens(data.messages[0].content) == 15
     assert data.max_tokens == 7
+
+
+# api.type responses with five synthetic prompts -> get_data() yields lazy requests
+# that materialize into /v1/responses payloads with the sampled output budget.
+async def test_synthetic_datagen_responses_yields_responses_data() -> None:
+    api_config = APIConfig(type=APIType.Responses)
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+
+    assert APIType.Responses in generator.get_supported_apis()
+
+    for i, lazy_data in enumerate(islice(generator.get_data(), 5)):
+        assert isinstance(lazy_data, LazyLoadInferenceAPIData)
+        data = generator.load_lazy_data(lazy_data)
+
+        assert isinstance(data, ResponsesAPIData)
+        assert isinstance(data.messages[0].content, str)
+        assert tokenizer.count_tokens(data.messages[0].content) == generator.input_lengths[i]
+
+        body = await data.to_request_body(
+            effective_model_name="m",
+            max_tokens=999,
+            ignore_eos=False,
+            streaming=False,
+        )
+        assert body["input"] == [{"type": "message", "role": "user", "content": data.messages[0].content}]
+        assert body["max_output_tokens"] == generator.output_lengths[i]
+        assert body["store"] is False
+
+    assert generator._materialized_count == 5

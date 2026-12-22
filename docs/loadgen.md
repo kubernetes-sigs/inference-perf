@@ -120,6 +120,31 @@ sustain is limited, and a rate above `num_workers` times that limit shows up as
 a growing schedule delay. Give the load generator enough workers, and cores for
 them, for the highest rate in the sweep.
 
+### Ending rate stages at their planned end: hard stop
+
+By default a `constant` or `poisson` stage lasts until every scheduled request
+has finished, and `stage_teardown_grace_seconds` applies when a stage ends early
+(e.g., on a timeout, circuit breaker, or `stop_condition`/`stop_conditions`).
+With `hard_stop: true`, a stage ends at its planned end (`start + duration`, or
+`effective_duration` when `stop_condition`/`stop_conditions` is set), or
+immediately when a measured `stop_condition`/`stop_conditions` fires early:
+nothing more is sent and every request still in flight is cancelled at once with
+no teardown grace. Cancelled requests are reported under `cancelled` with error
+type `StageTeardownCancelled` (and in `requests.incomplete` of the benchmark
+report) and are kept out of latency statistics and the throughput window.
+
+```yaml
+load:
+  type: poisson
+  stages:
+  - rate: 50
+    duration: 120
+  hard_stop: true
+```
+
+With `hard_stop`, workers check for the end of a stage at least every 20 ms, so
+requests in flight at the end are cancelled within about 20 ms of the deadline.
+
 ### Run with specific concurrency instead of QPS (Legacy approach)
 
 **Note: This approach is deprecated. Use the `concurrent` load type instead for better concurrency control.**
@@ -244,7 +269,7 @@ lora_traffic_split:
 
 Trace replay allows you to reproduce real-world production traffic patterns in your benchmarks. This is valuable for testing how your inference server performs under realistic load patterns, including request bursts, idle periods, and varying token distributions.
 
-We currently support the [AzurePublicDataset](https://github.com/Azure/AzurePublicDataset/blob/master/data/AzureLLMInferenceTrace_conv.csv) trace format, which contains timestamped request logs with input and output token counts.
+Two trace formats are supported: [AzurePublicDataset](https://github.com/Azure/AzurePublicDataset/blob/master/data/AzureLLMInferenceTrace_conv.csv), timestamped request logs with input and output token counts, and [Mooncake](https://github.com/kvcache-ai/Mooncake/tree/main/FAST25-release), which also records the prefix blocks requests share (see [Mooncake Traces](#mooncake-traces)).
 
 #### How Trace Replay Works
 
@@ -289,6 +314,48 @@ For example:
 ```
 
 The trace reader normalizes timestamps to start from 0, so only the relative timing between requests matters.
+
+#### Mooncake Traces
+
+Mooncake's FAST'25 traces hold one JSON object per line, in a `.jsonl` file or compressed as `.jsonl.gz` or `.jsonl.zst`:
+
+```json
+{"timestamp": 27482, "input_length": 6955, "output_length": 52, "hash_ids": [46, 47, 48]}
+```
+
+`timestamp` is the arrival time in milliseconds and the lengths are token counts. `hash_ids` are the ids of the prompt's blocks of `block_size` tokens (512 in Mooncake's traces), numbered across the whole trace: requests with equal leading ids share that prefix. A line with a missing field, a boolean or negative count, an `output_length` of 0 (it is sent as `max_tokens`, where 0 means the client's default of 30), a hash id that is not an integer, or more hash ids than `ceil(input_length / block_size)` fails the load, naming the line.
+
+Name the format on both sides, as for AzurePublicDataset. `block_size` goes under `data.trace` only: `load.trace` takes just the send times.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: trace_replay
+  trace:
+    file: ./traces/conversation_trace.jsonl
+    format: Mooncake
+```
+
+<!-- checked-example -->
+```yaml
+data:
+  type: random
+  trace:
+    file: ./traces/conversation_trace.jsonl
+    format: Mooncake
+    block_size: 512
+```
+
+Under `trace_replay` the earliest timestamp is sent at t = 0 and every request at its offset from it. With `data.trace` alone, a `constant` or `poisson` stage sends each row once, in file order; a `constant` stage needs `rate * duration` of at least the number of rows.
+
+A Mooncake trace records no text, so the prompts are built from `data.corpus_file_path`, by default the Shakespeare text in `inference_perf/assets`:
+
+- Each hash id is a fixed run of `block_size` tokens, picked from `load.base_seed` and the id alone, so requests with equal leading hash ids send equal leading tokens, from any worker.
+- Blocks start and end on word boundaries, so the tokenizer does not merge tokens across them. The first block is shorter by the special tokens the tokenizer adds (a BOS), so block k is prompt tokens `[k * block_size, (k + 1) * block_size)`.
+- Tokens past the named blocks are picked from `load.base_seed` and the line, so they differ between requests.
+- The prompt, or the chat user message, tokenizes to `input_length`, counted with the BOS as `data.type: random` counts it, and `max_tokens` is `output_length`.
+
+The same `load.base_seed` sends the same prompts, so a second run against a server that keeps its prefix cache starts warm. Change the seed or restart the server between runs.
 
 ## Troubleshooting
 

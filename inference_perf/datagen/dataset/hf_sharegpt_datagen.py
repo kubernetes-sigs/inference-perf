@@ -20,6 +20,7 @@ from inference_perf.apis import (
     ChatMessage,
     CompletionAPIData,
     InferenceAPIData,
+    ResponsesAPIData,
 )
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.utils.dataset import load_dataset_with_deadline
@@ -128,7 +129,7 @@ class HFShareGPTDataGenerator(DataGenerator):
             self._dataset_ready = True
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Chat, APIType.Completion, APIType.AnthropicMessages]
+        return [APIType.Chat, APIType.Completion, APIType.AnthropicMessages, APIType.Responses]
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
         self._ensure_dataset_loaded()
@@ -140,6 +141,9 @@ class HFShareGPTDataGenerator(DataGenerator):
             return
         if self.api_config.type == APIType.AnthropicMessages:
             yield from self.get_anthropic_messages_data()
+            return
+        if self.api_config.type == APIType.Responses:
+            yield from self.get_responses_data()
             return
         raise Exception("Unsupported API type")
 
@@ -228,6 +232,16 @@ class HFShareGPTDataGenerator(DataGenerator):
         for data in self.get_chat_data():
             if isinstance(data, ChatCompletionAPIData):
                 yield AnthropicMessagesAPIData(messages=data.messages, max_tokens=data.max_tokens)
+            else:
+                raise Exception(f"Expected ChatCompletionAPIData, got {type(data).__name__}")
+
+    def get_responses_data(self) -> Generator[InferenceAPIData, None, None]:
+        if self.tokenizer is None:
+            raise Exception("Tokenizer is required for Responses API of HFShareGPTDataGenerator")
+
+        for data in self.get_chat_data():
+            if isinstance(data, ChatCompletionAPIData):
+                yield ResponsesAPIData(messages=data.messages, max_tokens=data.max_tokens)
             else:
                 raise Exception(f"Expected ChatCompletionAPIData, got {type(data).__name__}")
 

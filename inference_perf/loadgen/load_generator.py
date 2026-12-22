@@ -11,12 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections import deque
+from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
 from inference_perf.datagen.base import BaseGenerator
 from inference_perf.utils.numeric.rate_schedule import RateSchedule
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+from inference_perf.utils.trace_reader import MooncakeTraceReader, TraceReader
 from inference_perf.utils.request_queue import RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
@@ -53,7 +56,7 @@ from inference_perf.config.loadgen.config import DURATION_STOP_REASON, SINGLE_ST
 from asyncio import (
     CancelledError,
     Event,
-    Semaphore,
+    Future,
     Task,
     TimeoutError as AsyncioTimeoutError,
     create_task,
@@ -74,10 +77,25 @@ else:
     # Runtime usage will still require Python 3.11+.
     TaskGroup = object
 
-from typing import Awaitable, Callable, List, Sequence, Tuple, Optional, NamedTuple, Protocol, Union, Set, Dict, cast
+from typing import (
+    Awaitable,
+    Callable,
+    Collection,
+    List,
+    Sequence,
+    Tuple,
+    Optional,
+    NamedTuple,
+    Protocol,
+    Union,
+    Set,
+    Dict,
+    cast,
+)
 from types import FrameType
 import ctypes
 from itertools import accumulate, islice
+import threading
 import time
 from bisect import bisect_right
 import traceback
@@ -112,6 +130,7 @@ from inference_perf.observability.progress import (
     ProgressBars,
 )
 from inference_perf.utils.mp_context import MP_CONTEXT, PreloadedForkServerProcess
+from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
 
 logger = logging.getLogger(__name__)
 
@@ -172,11 +191,20 @@ WORKER_EXIT_LOG_AFTER_SEC = 1.0
 _WIND_DOWN_REAP_SECONDS = 10.0
 _TEARDOWN_MARGIN_SECONDS = 15.0
 _FORCE_REAP_SECONDS = 20.0
+# How long the main process waits at the stage boundary before it logs, once, that it is still waiting.
+# The worker-side progress line is at DEBUG, so without this an INFO log shows nothing until the grace expires.
+_TEARDOWN_LOG_AFTER_SECONDS = 1.0
 
 # Longest single sleep of a worker waiting for a request's scheduled time in
 # unbounded (worker_max_concurrency == 0) mode, so it notices the end of a
 # stage promptly even when requests are far apart.
 _OPEN_LOOP_POLL_SECONDS = 0.05
+
+# Longest single wait of a worker for a concurrency permit or due time when the
+# stage has no teardown grace (load.hard_stop): requests in flight at the stage
+# end are cancelled when the worker notices the end, so it must notice within
+# this bound rather than the usual 0.5 s / 0.05 s.
+_NO_GRACE_POLL_SECONDS = 0.02
 
 # ConstantLoadTimer scales its gaps to sum to the stage duration, so its last request is scheduled at the stage end
 # up to float rounding. A request scheduled within this many seconds past the end still belongs to the stage.
@@ -290,6 +318,81 @@ async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> 
             continue
         return False
     return True
+
+
+class _ConcurrencyLimit:
+    """A semaphore whose limit can change while permits are held.
+
+    Raising the limit lets waiters in at once. Lowering it never touches
+    requests already in flight: new acquisitions wait until enough of them
+    finish to bring the count under the new limit. A limit of 0 parks the
+    worker without ending its stage. asyncio.Semaphore cannot do this, and
+    rebuilding one means waiting for every in-flight request to finish first.
+    """
+
+    # How often a worker re-reads its shared limit, in seconds.
+    POLL_INTERVAL = 0.01
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.in_use = 0
+        self._waiters: deque["Future[None]"] = deque()
+
+    async def acquire(self) -> None:
+        while self.in_use >= self.limit:
+            waiter: "Future[None]" = get_event_loop().create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            except BaseException:
+                if waiter.done() and not waiter.cancelled():
+                    # Woken for an available permit, then cancelled before
+                    # taking it; pass the wakeup to the next waiter.
+                    self._wake()
+                raise
+            finally:
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    pass
+        self.in_use += 1
+
+    def release(self) -> None:
+        self.in_use -= 1
+        self._wake()
+
+    def set_limit(self, limit: int) -> None:
+        if limit != self.limit:
+            self.limit = limit
+            self._wake()
+
+    def _wake(self) -> None:
+        # Wake only as many waiters as there are free permits so callers with
+        # many waiting tasks (e.g. SessionGenerator) avoid O(N) thundering herd.
+        available = max(0, self.limit - self.in_use)
+        while available > 0 and self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                available -= 1
+
+
+def _write_worker_concurrency(
+    worker_limits: Sequence[Tuple[int, "Synchronized[int]"]],
+    concurrency_level: int,
+    active_workers: int,
+) -> None:
+    """Split ``concurrency_level`` across the first ``active_workers`` workers, parking the rest at 0."""
+    new_concurrency = concurrency_level // active_workers
+    remainder = concurrency_level % active_workers
+    for worker_id, shared_limit in worker_limits:
+        if worker_id >= active_workers:
+            # Never routed to, so it must not hold any of the budget.
+            worker_concurrency = 0
+        else:
+            worker_concurrency = new_concurrency + 1 if worker_id < remainder else new_concurrency
+        with shared_limit.get_lock():
+            shared_limit.value = worker_concurrency
 
 
 class TeardownResult(NamedTuple):
@@ -485,7 +588,6 @@ class Worker(PreloadedForkServerProcess):
         self.request_slots = request_slots
         self.skipped_requests_counter = skipped_requests_counter
         self.shared_max_concurrency = shared_max_concurrency
-        self.skip = False
         self.base_seed = base_seed
         self.force_stop_signal = force_stop_signal
         self.stage_done_counter = stage_done_counter
@@ -506,14 +608,20 @@ class Worker(PreloadedForkServerProcess):
         # max_concurrency == 0 (for rate-based loads, where shared_max_concurrency is None)
         # means unlimited concurrency (open-loop dispatch): no semaphore permit is taken.
         unbounded = self.max_concurrency == 0 and self.shared_max_concurrency is None
-        # The self.shared_max_concurrency is initialized to self.max_concurrency
-        semaphore = Semaphore(max(1, self.max_concurrency))
+        # Start at the shared value when there is one: the main process may have
+        # set it before this loop ran, and the follower only catches up a poll later.
+        initial_limit = (
+            _counter_value_nolock(self.shared_max_concurrency) if self.shared_max_concurrency else self.max_concurrency
+        )
+        semaphore = _ConcurrencyLimit(initial_limit)
         draining = Event()
-        current_concurrency = self.max_concurrency
+        # Concurrent load type: the main process can change this worker's
+        # limit at any time, including mid-stage, so follow it continuously.
+        follower = create_task(self._follow_shared_limit(semaphore)) if self.shared_max_concurrency else None
         tasks = []
         event_loop = get_event_loop()
         item = None
-        timeout = 0.5
+        timeout = _NO_GRACE_POLL_SECONDS if self.teardown_grace_seconds <= 0 else 0.5
         # Build each request's payload (e.g. tokenizing a long random prompt) on
         # a dedicated thread so CPU work does not block the event loop and delay
         # requests already due. Tokenizers release the GIL, and a single thread
@@ -527,33 +635,14 @@ class Worker(PreloadedForkServerProcess):
 
         try:
             while not self.stop_signal.is_set():
-                # Check if max_concurrency has been updated and recreate semaphore if needed (concurrent load type)
-                if self.shared_max_concurrency and not self.skip:
-                    with self.shared_max_concurrency.get_lock():
-                        new_concurrency = self.shared_max_concurrency.value
-                    if new_concurrency == 0:
-                        self.skip = True
-                    elif new_concurrency != current_concurrency:
-                        logger.debug(f"[Worker {self.id}] updating semaphore from {current_concurrency} to {new_concurrency}")
-                        # Wait for all current semaphore permits to be released
-                        for _ in range(current_concurrency):
-                            await semaphore.acquire()
-                        # Create new semaphore with updated limit
-                        semaphore = Semaphore(new_concurrency)
-                        current_concurrency = new_concurrency
-
-                if not self.skip:
-                    logger.debug(f"Worker {self.id} is currently working")
-                else:
-                    await sleep(0)
-
+                # Synchronously pick up any new stage limit before entering the
+                # dispatch loop: request_phase.wait() above blocks the event loop,
+                # so relying on _follow_shared_limit would let a burst slip out
+                # under the previous stage's higher limit.
+                if self.shared_max_concurrency is not None:
+                    semaphore.set_limit(_counter_value_nolock(self.shared_max_concurrency))
                 # Process requests in loop
-                while (
-                    self.request_phase.is_set()
-                    and not self.cancel_signal.is_set()
-                    and not self.skip
-                    and not self.stop_signal.is_set()
-                ):
+                while self.request_phase.is_set() and not self.cancel_signal.is_set() and not self.stop_signal.is_set():
                     permit_preacquired = False
                     if not isinstance(self.datagen, SessionGenerator) and not unbounded:
                         # Preserve bounded queue admission for ordinary request
@@ -600,7 +689,7 @@ class Worker(PreloadedForkServerProcess):
                         request_data: InferenceAPIData,
                         request_time: float,
                         stage_id: int,
-                        semaphore: Semaphore,
+                        semaphore: _ConcurrencyLimit,
                         lora_adapter: Optional[str],
                         permit_acquired: bool,
                     ) -> None:
@@ -760,9 +849,6 @@ class Worker(PreloadedForkServerProcess):
                     tasks.append(task)
                     await sleep(0)
 
-                # Reset skip
-                self.skip = False
-
                 if self.cancel_signal.is_set() or not self.request_phase.is_set():
                     await self._wind_down_stage(tasks, draining)
                     tasks = []
@@ -798,17 +884,37 @@ class Worker(PreloadedForkServerProcess):
         finally:
             if datagen_executor is not None:
                 datagen_executor.shutdown(wait=False, cancel_futures=True)
+            if follower is not None:
+                follower.cancel()
+                with suppress(CancelledError):
+                    await follower
         logger.debug(f"[Worker {self.id}] stopped")
+
+    async def _follow_shared_limit(self, limit: _ConcurrencyLimit) -> None:
+        """Keep ``limit`` equal to the shared value the main process writes.
+
+        Read without the lock: it is a single int written only by the main
+        process, and a worker killed while polling must not strand the lock
+        the main process takes to write it.
+        """
+        assert self.shared_max_concurrency is not None
+        while not self.stop_signal.is_set():
+            new_limit = _counter_value_nolock(self.shared_max_concurrency)
+            if new_limit != limit.limit:
+                logger.debug(f"[Worker {self.id}] concurrency limit {limit.limit} -> {new_limit}")
+                limit.set_limit(new_limit)
+            await sleep(_ConcurrencyLimit.POLL_INTERVAL)
 
     async def _sleep_until_due(self, when: float) -> bool:
         """Sleep until perf_counter() reaches `when`, returning False if the stage ends early."""
+        poll = _NO_GRACE_POLL_SECONDS if self.teardown_grace_seconds <= 0 else _OPEN_LOOP_POLL_SECONDS
         while self.request_phase.is_set() and not self.cancel_signal.is_set() and not self.stop_signal.is_set():
             remaining = when - time.perf_counter()
             if remaining <= 0:
                 return True
             # Round up to whole milliseconds so uvloop's millisecond-resolution timer
             # wheel does not wake immediately and busy-spin on sub-0.5 ms remainders.
-            await sleep(min(math.ceil(remaining * 1000.0) / 1000.0, _OPEN_LOOP_POLL_SECONDS))
+            await sleep(min(math.ceil(remaining * 1000.0) / 1000.0, poll))
         return False
 
     async def _wind_down_stage(self, tasks: List["Task[None]"], draining: Event) -> None:
@@ -997,7 +1103,10 @@ class LoadGenerator:
         self.sweep_config = load_config.sweep
         self.interrupt_sig = False
         self.session_metrics_collector = session_metrics_collector
-        self.teardown_grace_seconds = load_config.stage_teardown_grace_seconds
+        # A hard stop ends a stage at its planned end and cancels whatever is still in
+        # flight immediately (reported as cancelled), so no teardown grace applies.
+        self.hard_stop = load_config.hard_stop
+        self.teardown_grace_seconds = 0.0 if self.hard_stop else load_config.stage_teardown_grace_seconds
         # Set by mp_run; broadcast to workers when the teardown grace expires
         # so they cancel whatever is still in flight.
         self._force_stop_signal: Optional[SyncEvent] = None
@@ -1033,8 +1142,12 @@ class LoadGenerator:
             if self.trace is None:
                 raise ValueError("Trace file is required for trace replay load generator")
 
+            self.trace_reader: TraceReader
             if self.trace.format == TraceFormat.AZURE_PUBLIC_DATASET:
                 self.trace_reader = AzurePublicDatasetReader()
+            elif self.trace.format == TraceFormat.MOONCAKE:
+                # The load side takes only the send times, so data.trace.block_size alone sizes the hash_ids blocks.
+                self.trace_reader = MooncakeTraceReader(block_size=None)
             else:
                 raise ValueError(f"Unsupported trace format: {self.trace.format}")
         self.lora_adapters: Optional[List[str]] = None
@@ -1211,23 +1324,15 @@ class LoadGenerator:
                 active = min(active, pinned)
         return max(1, active)
 
-    def _set_worker_concurrency(self, concurrency_level: int) -> None:
+    def _set_worker_concurrency(self, concurrency_level: int, max_workers: Optional[int] = None) -> None:
         """Determines the per worker concurrency, handling cases where concurrency_level % num_workers != 0."""
         active_workers = self._active_worker_count(concurrency_level)
-        # Calculate new concurrency for worker (concurrency_level will always be > 0)
-        new_concurrency = concurrency_level // active_workers
-        # Calculate index cutoff for workers with +1 concurrency
-        remainder = concurrency_level % active_workers
-        for worker in self.workers:
-            if worker.id >= active_workers:
-                # Never routed to, so it must not hold any of the budget.
-                worker_concurrency = 0
-            else:
-                worker_concurrency = new_concurrency + 1 if worker.id < remainder else new_concurrency
-            # Update the shared concurrency value to signal the worker to update its semaphore (needs to be synchronized with main process)
-            if worker.shared_max_concurrency:
-                with worker.shared_max_concurrency.get_lock():
-                    worker.shared_max_concurrency.value = worker_concurrency
+        if max_workers is not None:
+            active_workers = min(active_workers, max_workers)
+        worker_limits = [
+            (worker.id, worker.shared_max_concurrency) for worker in self.workers if worker.shared_max_concurrency is not None
+        ]
+        _write_worker_concurrency(worker_limits, concurrency_level, active_workers)
 
     def _get_lora_adapter(self) -> Optional[str]:
         """Returns a randomly selected LoRA adapter based on configured probability weights, or None if not configured."""
@@ -1917,8 +2022,10 @@ class LoadGenerator:
         request_phase.clear()
 
         if self.workers:
-            grace_deadline = time.perf_counter() + self.teardown_grace_seconds + _TEARDOWN_MARGIN_SECONDS
+            teardown_start = time.perf_counter()
+            grace_deadline = teardown_start + self.teardown_grace_seconds + _TEARDOWN_MARGIN_SECONDS
             force_deadline: Optional[float] = None
+            logged_wait = False
             while True:
                 pending = [
                     w
@@ -1938,6 +2045,14 @@ class LoadGenerator:
                     if self._force_stop_signal is not None:
                         self._force_stop_signal.set()
                     force_deadline = now + _FORCE_REAP_SECONDS
+                elif force_deadline is None and not logged_wait and now - teardown_start >= _TEARDOWN_LOG_AFTER_SECONDS:
+                    logger.info(
+                        "Stage %d: waiting for %d worker(s) to finish in-flight requests; forcing cancellation in %.0fs",
+                        stage_id,
+                        len(pending),
+                        grace_deadline - now,
+                    )
+                    logged_wait = True
                 elif force_deadline is not None and now >= force_deadline:
                     for worker in pending:
                         logger.error("Stage %d: terminating worker %d stuck in teardown", stage_id, worker.id)
@@ -2045,11 +2160,18 @@ class LoadGenerator:
         request_phase: SyncEvent,
         cancel_signal: Optional[SyncEvent] = None,
         timeout: Optional[float] = None,
-        concurrency_level: Optional[int] = None,
+        concurrency: Optional[ConcurrencySchedule] = None,
         progress_ctx: Optional[ProgressBars] = None,
         report_stage: bool = True,
         stop_monitor: Optional[StopConditionMonitor] = None,
+        stop_at_deadline: bool = False,
     ) -> None:
+        """Run one constant/poisson/trace_replay/concurrent stage on the worker pool.
+
+        stop_at_deadline, when True, stops the stage at start + duration as COMPLETED
+        even if requests are still pending (load.hard_stop), unlike timeout, which
+        reports TIMED_OUT.
+        """
         logger.info("Stage %d - run started", stage_id)
 
         if timeout is not None and cancel_signal is None:
@@ -2102,7 +2224,7 @@ class LoadGenerator:
             # a standard stage runs a time window; a concurrent stage (the only caller with a level) a request count,
             # and a trace_replay stage the trace's requests whatever its duration
             stop_reason=lambda: _stage_stop_reason(
-                self.stage_runtime_info.get(stage_id), concurrency_level is None and not is_trace_replay
+                self.stage_runtime_info.get(stage_id), concurrency is None and not is_trace_replay
             ),
         )
         if report_stage:
@@ -2113,12 +2235,14 @@ class LoadGenerator:
             data_generator = self.datagen.get_data()
         else:
             raise TypeError("run_stage requires DataGenerator, use run_session_stage for SessionGenerator")
-        # Same count _set_worker_concurrency split the level over, so pinned
-        # requests only ever land on workers that hold a share of it.
-        active_workers = self._active_worker_count(concurrency_level)
-
+        active_workers = self._routable_workers(concurrency)
+        follower = (
+            self._start_concurrency_follower(concurrency, start_time)
+            if concurrency is not None and not concurrency.is_constant
+            else None
+        )
         # A concurrent stage sends as slots free up, so it has no schedule to fall behind.
-        schedule: Optional[List[float]] = [] if concurrency_level is None else None
+        schedule: Optional[List[float]] = [] if concurrency is None else None
         if schedule is not None:
             self._stage_schedule = (schedule, finished_requests_counter)
 
@@ -2149,6 +2273,7 @@ class LoadGenerator:
             if progress_ctx:
                 stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
 
+            deadline = start_time + duration if stop_at_deadline else None
             while finished_requests_counter.value < num_requests or (
                 idle_until is not None and time.perf_counter() < idle_until
             ):
@@ -2175,10 +2300,17 @@ class LoadGenerator:
                         logger.error("A worker process died unexpectedly and left no exit status behind!")
                     stage_status = StageStatus.FAILED  # Trigger cleanup
                     break
-                if idle_until is not None and time.perf_counter() < idle_until:
-                    await sleep(min(1.0, idle_until - time.perf_counter()))
-                else:
-                    await sleep(1)
+                if deadline is not None and time.perf_counter() >= deadline:
+                    logger.info(f"Stage {stage_id} reached its planned end after {duration:0.2f}s")
+                    break
+                # Poll once a second, but wake exactly at idle_until or a hard_stop deadline.
+                next_sleep = 1.0
+                now = time.perf_counter()
+                if idle_until is not None and now < idle_until:
+                    next_sleep = min(next_sleep, idle_until - now)
+                if deadline is not None:
+                    next_sleep = min(next_sleep, max(0.0, deadline - now))
+                await sleep(next_sleep)
                 if progress_ctx:
                     progress_ctx.refresh()
         finally:
@@ -2187,6 +2319,10 @@ class LoadGenerator:
             # Whatever is still unsent is dropped at teardown, not sent late.
             self._stage_schedule = None
             self._stop_monitor = None
+            if follower is not None:
+                follower_stop, follower_thread = follower
+                follower_stop.set()
+                follower_thread.join()
 
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
@@ -2211,7 +2347,8 @@ class LoadGenerator:
             start_time=start_time_epoch,
             end_time=end_time_epoch,
             status=stage_status,
-            concurrency_level=concurrency_level,
+            concurrency_level=concurrency.peak if concurrency is not None else None,
+            concurrency_expression=None if concurrency is None or concurrency.is_constant else str(concurrency.raw),
             max_stage_duration=timeout,
             teardown_duration=teardown_duration,
             dropped_requests=teardown.dropped_requests,
@@ -2222,6 +2359,72 @@ class LoadGenerator:
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
             self._stage_ended(stage_context)
+
+    def _routable_workers(self, concurrency: Optional[ConcurrencySchedule]) -> int:
+        """How many workers preferred-worker requests are spread over.
+
+        The same count _set_worker_concurrency splits a level over, so pinned
+        requests only land on workers that keep at least one permit throughout
+        the stage. Taken at min_level: routing across more workers than
+        min_level would park a worker holding pinned queued requests at limit 0
+        when concurrency drops, deadlocking the stage.
+        """
+        return self._active_worker_count(concurrency.min_level if concurrency is not None else None)
+
+    def _start_concurrency_follower(
+        self, concurrency: ConcurrencySchedule, start_time: float
+    ) -> Tuple[threading.Event, threading.Thread]:
+        """Start a daemon thread that updates workers' shared limits along ``concurrency``."""
+        stop_event = threading.Event()
+        worker_cap = (
+            self._routable_workers(concurrency)
+            if self.datagen.is_preferred_worker_requested()
+            else self._active_worker_count(None)
+        )
+        worker_limits = tuple(
+            (worker.id, worker.shared_max_concurrency) for worker in self.workers if worker.shared_max_concurrency is not None
+        )
+        thread = threading.Thread(
+            target=self._follow_concurrency_schedule,
+            args=(concurrency, start_time, worker_cap, worker_limits, stop_event),
+            name="concurrency-schedule-follower",
+            daemon=True,
+        )
+        thread.start()
+        return stop_event, thread
+
+    @staticmethod
+    def _follow_concurrency_schedule(
+        concurrency: ConcurrencySchedule,
+        start_time: float,
+        worker_cap: int,
+        worker_limits: Sequence[Tuple[int, "Synchronized[int]"]],
+        stop_event: threading.Event,
+    ) -> None:
+        """Move the workers' limits at each time the stage's concurrency level changes.
+
+        Runs on its own thread so a long synchronous enqueue loop in
+        ``run_stage`` cannot delay scheduled changes. ``start_time`` is the
+        stage's ``t = 0`` on the ``perf_counter`` clock. Sleeps on
+        ``stop_event`` until the next exact change time (waking immediately on
+        stage exit); after a late wake-up it applies the level in effect now,
+        skipping any it overslept.
+        """
+        t = 0.0
+        while not stop_event.is_set():
+            change = concurrency.next_change_after(t)
+            if change is None:
+                return
+            delay = start_time + change - time.perf_counter()
+            if delay > 0 and stop_event.wait(delay):
+                return
+            if stop_event.is_set():
+                return
+            t = max(change, time.perf_counter() - start_time)
+            level = concurrency.level_at(t)
+            logger.debug(f"Stage concurrency -> {level} at t={t:.3f}s")
+            active_workers = max(1, min(worker_cap, level))
+            _write_worker_concurrency(worker_limits, level, active_workers)
 
     async def preprocess(
         self,
@@ -2499,13 +2702,28 @@ class LoadGenerator:
                     )
                 # Update worker concurrency for concurrent load type
                 elif self.load_type == LoadType.CONCURRENT and isinstance(stage, ConcurrentLoadStage):
-                    logger.debug(f"Setting worker concurrency to {stage.concurrency_level} for stage {stage_id}")
-                    self._set_worker_concurrency(stage.concurrency_level)
+                    concurrency = stage.concurrency_schedule
+                    pinned_workers = (
+                        self._routable_workers(concurrency) if self.datagen.is_preferred_worker_requested() else None
+                    )
+                    if pinned_workers is not None:
+                        peak_workers = self._active_worker_count(concurrency.peak)
+                        if pinned_workers < peak_workers:
+                            logger.info(
+                                "Stage %d: preferred-worker routing caps active workers at %d (min concurrency %d) "
+                                "instead of %d at peak concurrency %d so pinned requests never strand on a parked worker.",
+                                stage_id,
+                                pinned_workers,
+                                concurrency.min_level,
+                                peak_workers,
+                                concurrency.peak,
+                            )
+                    logger.debug(f"Setting worker concurrency to {concurrency.initial} for stage {stage_id}")
+                    self._set_worker_concurrency(concurrency.initial, max_workers=pinned_workers)
 
                     # Use the dynamically set rate/duration from main.py
                     rate = getattr(stage, "rate", stage.num_requests)
                     duration = getattr(stage, "duration", 1)
-                    concurrency_level = stage.concurrency_level
                     await self._run_reported_stage(
                         stage_id,
                         self.run_stage(
@@ -2517,13 +2735,12 @@ class LoadGenerator:
                             skipped_requests_counter,
                             request_phase,
                             cancel_signal,
-                            concurrency_level=concurrency_level,
+                            concurrency=concurrency,
                             progress_ctx=progress,
                         ),
                     )
                 elif self.load_type != LoadType.CONCURRENT and isinstance(stage, StandardLoadStage):
                     duration = stage.effective_duration
-                    concurrency_level = None
                     await self._run_reported_stage(
                         stage_id,
                         self.run_stage(
@@ -2535,9 +2752,9 @@ class LoadGenerator:
                             skipped_requests_counter,
                             request_phase,
                             cancel_signal,
-                            concurrency_level=concurrency_level,
                             progress_ctx=progress,
                             stop_monitor=self._stop_monitor_for(stage_id, stage),
+                            stop_at_deadline=self.hard_stop,
                         ),
                     )
                 else:
@@ -2616,12 +2833,14 @@ class LoadGenerator:
         stop_monitor: Optional[StopConditionMonitor],
         stop_event: Optional[Event],
         progress: ProgressBars,
+        tasks: Optional[Collection["Task[None]"]] = None,
     ) -> tuple[Optional[StageStatus], bool]:
         """Wait until ``deadline`` in process, exiting early on signal, open breaker, or stop condition.
 
-        Returns ``(early_status, stopped)`` where ``stopped`` is True when the stage
-        should exit early and ``early_status`` is the status override (or None when
-        a measured stop condition ended the stage as COMPLETED).
+        When ``tasks`` is provided, also returns ``(None, False)`` as soon as every task
+        has finished. Returns ``(early_status, stopped)`` where ``stopped`` is True when
+        the stage should exit early and ``early_status`` is the status override (or None
+        when a measured stop condition ended the stage as COMPLETED).
         """
         while time.perf_counter() < deadline:
             if self.interrupt_sig:
@@ -2632,18 +2851,21 @@ class LoadGenerator:
                 return StageStatus.FAILED, True
             if self._stop_condition_held(stage_id, stop_monitor):
                 return None, True
+            if tasks is not None and all(t.done() for t in tasks):
+                return None, False
             progress.refresh()
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
-            timeout = min(math.ceil(remaining * 1000.0) / 1000.0, TICK_SECONDS)
+            poll = min(0.05, TICK_SECONDS) if tasks is not None else TICK_SECONDS
+            timeout = min(math.ceil(remaining * 1000.0) / 1000.0, poll)
             if stop_event is not None:
                 try:
                     await wait_for(stop_event.wait(), timeout=timeout)
                 except (AsyncioTimeoutError, TimeoutError):
                     pass
             else:
-                await sleep(min(TICK_SECONDS, remaining))
+                await sleep(min(poll, remaining))
         if self._stop_condition_held(stage_id, stop_monitor):
             return None, True
         return None, False
@@ -2705,12 +2927,24 @@ class LoadGenerator:
                     dispatch_end_perf = time.perf_counter()
             else:
                 stopped_early = False
+                in_flight: Optional[Set["Task[None]"]] = set() if self.hard_stop else None
                 datagen_executor: Optional[ThreadPoolExecutor] = (
                     ThreadPoolExecutor(max_workers=1, thread_name_prefix="datagen-inproc")
                     if _should_offload_datagen(self.datagen)
                     else None
                 )
                 event_loop = get_event_loop()
+
+                # Wrapper creates process_request() lazily on first step so cancelling a
+                # freshly created task at hard_stop never leaks an unawaited coroutine.
+                async def _send_request(
+                    req: InferenceAPIData,
+                    sid: int,
+                    t_idx: float,
+                    lora: Optional[str],
+                ) -> None:
+                    await self._track_in_flight(client.process_request(req, sid, t_idx, lora))
+
                 try:
                     async with TaskGroup() as tg:
                         time_generator = timer.start_timer(start_time)
@@ -2751,6 +2985,10 @@ class LoadGenerator:
                                         break
                                 else:
                                     await _wait_until(time_index)
+                                if self.hard_stop and time.perf_counter() >= end_time:
+                                    if request_data is not None:
+                                        request_data.on_request_finished()
+                                    break
                                 if request_data is None:
                                     request_data = LazyLoadDataMixin.get_request(self.datagen, data)
                                 request_data = _apply_traffic_class(
@@ -2760,30 +2998,39 @@ class LoadGenerator:
                                 lora_adapter = self._get_lora_adapter()
                                 if stop_monitor is not None:
                                     stop_monitor.dispatched(time_index)
-                                tg.create_task(
-                                    self._track_in_flight(
-                                        client.process_request(request_data, stage_id, time_index, lora_adapter)
-                                    )
-                                )
+                                task = tg.create_task(_send_request(request_data, stage_id, time_index, lora_adapter))
+                                if in_flight is not None:
+                                    in_flight.add(task)
+                                    task.add_done_callback(in_flight.discard)
                                 continue
                             else:
                                 break
-                        # Hold the rest of the dispatch window for expression stages
-                        # whose final send precedes end_time (e.g., a cooldown to 0).
-                        if not stopped_early and self.load_type != LoadType.TRACE_REPLAY and stage.rate_schedule.is_expression:
+                        # Hold the rest of the dispatch window for expression stages whose final
+                        # send precedes end_time (e.g., a cooldown to 0), and for hard_stop stages
+                        # so stop_monitor and circuit_breakers stay active while waiting to end_time
+                        # (exiting immediately if all in-flight tasks finish first).
+                        hold_window = self.load_type != LoadType.TRACE_REPLAY and stage.rate_schedule.is_expression
+                        if not stopped_early and (hold_window or self.hard_stop):
                             early_status, stopped = await self._wait_in_process_until(
-                                stage_id, end_time, stop_monitor, stop_event, progress
+                                stage_id,
+                                end_time,
+                                stop_monitor,
+                                stop_event,
+                                progress,
+                                tasks=None if hold_window else in_flight,
                             )
                             if early_status is not None:
                                 stage_status = early_status
                             if stopped:
                                 stopped_early = True
-                        # Dispatch is over. Detached before the TaskGroup drains the requests still in flight, so a
-                        # result that lands during the drain cannot make the condition hold after the stage ended
+                        # Dispatch is over. Detached before the TaskGroup drains or cancels in-flight requests, so a
+                        # result that lands during teardown cannot make the condition hold after the stage ended
                         # for another reason, such as a signal or an open circuit breaker.
                         self._stop_monitor = None
                         if stopped_early:
                             dispatch_end_perf = time.perf_counter()
+                        if in_flight is not None:
+                            self._cancel_in_flight(in_flight)
                 finally:
                     if datagen_executor is not None:
                         datagen_executor.shutdown(wait=False, cancel_futures=True)
@@ -2812,6 +3059,17 @@ class LoadGenerator:
             stop_condition_met_at=met_at,
             stop_condition_met_by=met_by,
         )
+
+    def _cancel_in_flight(self, tasks: Collection["Task[None]"]) -> None:
+        """Hard stop for the in-process path: cancel every request still in flight.
+
+        Cancelled requests record themselves as cancelled (see process_request).
+        """
+        pending = [t for t in tasks if not t.done()]
+        if pending:
+            logger.info(f"Hard stop: cancelling {len(pending)} in-flight request(s)")
+            for task in pending:
+                task.cancel()
 
     async def run_batch_stages(self, client: ModelServerClient) -> None:
         """Run load.type batch: each stage's jobs go to the OpenAI Batch API together, and the stages run in order."""

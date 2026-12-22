@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import tempfile
 import unittest
 from itertools import count, repeat
+from pathlib import Path
 from unittest.mock import MagicMock, AsyncMock, patch
 import multiprocessing as mp
 import asyncio
@@ -24,6 +26,7 @@ from typing import Any, Iterator, Optional
 
 from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData
 from inference_perf.config import LoadConfig, LoadType, TraceConfig, TraceFormat, StandardLoadStage
+from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
 from inference_perf.client.modelserver import ModelServerClient
 from inference_perf.apis import InferenceAPIData
 from inference_perf.apis.base import ErrorResponseInfo, InferenceInfo, RequestLifecycleMetric
@@ -32,6 +35,7 @@ from inference_perf.config.circuit_breaker import CircuitBreakerConfig, MetricsS
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.utils.mp_context import MP_CONTEXT
 from inference_perf.utils.request_queue import Drained, RequestQueue
+from inference_perf.utils.trace_reader import MooncakeTraceReader
 
 # Patch asyncio.TaskGroup for Python < 3.11
 if sys.version_info < (3, 11):
@@ -170,6 +174,27 @@ class TestLoadGeneratorConcurrency(unittest.TestCase):
         self.assertEqual(self.load_generator.workers[2].shared_max_concurrency.value, 1)  # type: ignore[union-attr]
         self.assertEqual(self.load_generator.workers[3].shared_max_concurrency.value, 0)  # type: ignore[union-attr]
 
+        # max_workers=1 keeps all 4 permits on worker 0 so workers 1..3 get 0.
+        self.load_generator._set_worker_concurrency(4, max_workers=1)
+        w0 = self.load_generator.workers[0].shared_max_concurrency
+        w1 = self.load_generator.workers[1].shared_max_concurrency
+        assert w0 is not None and w1 is not None
+        self.assertEqual(w0.value, 4)
+        self.assertEqual(w1.value, 0)
+
+    # 4 workers. Preferred-worker requests are spread over the workers guaranteed
+    # to hold at least 1 permit throughout the stage (min_level): all 4 with no
+    # level, 3 at fixed level 3, 1 for a ramp starting at 1, 2 for a schedule
+    # spanning [2, 8], and capped by preferred_worker_count when smaller.
+    def test_routable_workers_counts_the_min_level(self) -> None:
+        self.assertEqual(self.load_generator._routable_workers(None), 4)
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule(3)), 3)
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule("floor(Min(1 + t, 8))")), 1)
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule("Piecewise((2, t < 5), (8, True))")), 2)
+        self.mock_datagen.is_preferred_worker_requested.return_value = True
+        self.mock_datagen.preferred_worker_count.return_value = 2
+        self.assertEqual(self.load_generator._routable_workers(ConcurrencySchedule("Piecewise((4, t < 5), (8, True))")), 2)
+
 
 class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -226,6 +251,25 @@ class TestLoadGenerator(unittest.IsolatedAsyncioTestCase):
         self.load_generator.trace_reader = MagicMock()
         timer = self.load_generator.get_timer(10, 5)
         self.assertIsInstance(timer, TraceReplayLoadTimer)
+
+    # load.type trace_replay with a Mooncake trace whose row names 3 blocks of 16 tokens (input_length 40), and
+    # load.trace.block_size left at 512, as when only data.trace sets block_size: 16. Expects the Mooncake reader to
+    # check no hash_ids against a block size, since the load side takes only the send times, and the row to load.
+    def test_trace_replay_reads_only_the_send_times_of_a_mooncake_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            trace.write_text('{"timestamp": 0, "input_length": 40, "output_length": 8, "hash_ids": [7, 8, 9]}\n')
+            config = LoadConfig(
+                type=LoadType.TRACE_REPLAY,
+                stages=[StandardLoadStage(rate=1, duration=1)],
+                trace=TraceConfig(file=str(trace), format=TraceFormat.MOONCAKE),
+            )
+            with patch("inference_perf.loadgen.load_generator.get_circuit_breaker"):
+                load_generator = LoadGenerator(self.mock_datagen, config)
+            reader = load_generator.trace_reader
+            assert isinstance(reader, MooncakeTraceReader)
+            self.assertIsNone(reader.block_size)
+            self.assertEqual(reader.load_traces(trace), [(0.0, 40, 8)])
 
     @patch("inference_perf.loadgen.load_generator.sleep", new_callable=AsyncMock)
     @patch("inference_perf.loadgen.load_generator.time")

@@ -24,6 +24,7 @@ from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_vali
 
 from inference_perf.config.datagen.replay import TraceConfig
 from inference_perf.utils.cpu_count import default_cpu_count
+from inference_perf.utils.numeric.concurrency_schedule import ConcurrencySchedule
 from inference_perf.utils.numeric.expression import Expression, Predicate
 from inference_perf.utils.numeric.rate_schedule import RateSchedule, random_rate_error
 
@@ -367,17 +368,52 @@ class ConcurrentLoadStage(LoadStage):
     """Load stage for CONCURRENT load type."""
 
     num_requests: int = Field(..., gt=0, description="Number of requests to send")
-    concurrency_level: int = Field(..., gt=0, description="Concurrency level")
+    concurrency_level: Union[int, str] = Field(
+        ...,
+        # int first, so a quoted count such as "4" stays the integer it was before expressions
+        union_mode="left_to_right",
+        description="Concurrency level: an integer, or an expression of stage time t such as "
+        "'floor(Min(1 + t/6, 64))', a piecewise-linear line under floor() or ceiling() or a step function of whole "
+        "numbers. At least 1. See docs/config.md#concurrency-expressions.",
+    )
 
     # These fields are set at runtime for load generation but should not be configured
     rate: Optional[float] = Field(None, description="Set at runtime for load generation")
     duration: Optional[int] = Field(None, description="Set at runtime for load generation")
 
+    # Compiled from concurrency_level, and rebuilt if it is reassigned (pydantic
+    # does not re-validate on assignment).
+    _schedule: Optional[ConcurrencySchedule] = PrivateAttr(default=None)
+
+    def __getstate__(self) -> dict[str, object]:
+        # Drop the compiled schedule cache so startup yaml.dump logs stay clean
+        # and pickle payloads stay minimal; .concurrency_schedule rebuilds it lazily.
+        state = dict(super().__getstate__())
+        private = state.get("__pydantic_private__")
+        if isinstance(private, dict):
+            state["__pydantic_private__"] = {k: (None if k == "_schedule" else v) for k, v in private.items()}
+        return state
+
     @model_validator(mode="after")
     def validate_concurrent_fields(self) -> "ConcurrentLoadStage":
         # Allow rate and duration to be set at runtime, but they should start as None
         # No validation needed here since they're set dynamically
+        if isinstance(self.concurrency_level, int) and self.concurrency_level < 1:
+            raise ValueError(f"concurrency_level must be greater than 0, got {self.concurrency_level}")
+        self._schedule = ConcurrencySchedule(self.concurrency_level)
         return self
+
+    @property
+    def concurrency_schedule(self) -> ConcurrencySchedule:
+        """The concurrency level over stage time; constant for an integer ``concurrency_level``."""
+        if self._schedule is None or self._schedule.raw != self.concurrency_level:
+            self._schedule = ConcurrencySchedule(self.concurrency_level)
+        return self._schedule
+
+    @property
+    def peak_concurrency(self) -> int:
+        """The highest level the stage reaches; the stage's ``concurrency_level`` when it is an integer."""
+        return self.concurrency_schedule.peak
 
 
 class TraceSessionReplayLoadStage(LoadStage):
@@ -736,10 +772,7 @@ def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None
 
 
 def _check_worker_max_concurrency(load_type: LoadType, worker_max_concurrency: int) -> None:
-    """Reject worker_max_concurrency=0 for load types that cannot run open-loop.
-
-    Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
-    """
+    """Reject worker_max_concurrency=0 for load types that cannot run open-loop."""
     if worker_max_concurrency == 0 and load_type in (
         LoadType.TRACE_SESSION_REPLAY,
         LoadType.BATCH,
@@ -747,6 +780,14 @@ def _check_worker_max_concurrency(load_type: LoadType, worker_max_concurrency: i
         raise ValueError(
             f"worker_max_concurrency=0 (unlimited) is not supported for the {load_type.value.upper()} load type; "
             "it applies to constant, poisson and trace_replay loads"
+        )
+
+
+def _check_hard_stop(load_type: LoadType, hard_stop: bool) -> None:
+    """Reject hard_stop for load types other than constant and poisson."""
+    if hard_stop and load_type not in (LoadType.CONSTANT, LoadType.POISSON):
+        raise ValueError(
+            f"hard_stop is not supported for the {load_type.value.upper()} load type; it applies to constant and poisson loads"
         )
 
 
@@ -806,6 +847,20 @@ class LoadConfig(StrictBaseModel):
             "is already dropping connections. Ignored when request_retries is 0."
         ),
     )
+    hard_stop: bool = Field(
+        default=False,
+        description=(
+            "End every constant and poisson stage at its planned end (start + duration, or "
+            "effective_duration when stop_condition/stop_conditions is set) instead of waiting "
+            "for all of its requests to finish. At that moment—or immediately when a measured "
+            "stop_condition/stop_conditions fires early—nothing more is sent, every request "
+            "still in flight is cancelled at once (stage_teardown_grace_seconds is not applied), "
+            "and each cancelled request is reported under cancelled (error type "
+            "StageTeardownCancelled), beside successes and failures: it is listed in the "
+            "per-request output and kept out of latency statistics. Only valid for constant "
+            "and poisson loads."
+        ),
+    )
     stage_teardown_grace_seconds: float = Field(
         default=120.0,
         ge=0,
@@ -844,6 +899,7 @@ class LoadConfig(StrictBaseModel):
             raise ValueError(f"Cannot have sweep config with {self.type.value.upper()} load type")
 
         _check_worker_max_concurrency(self.type, self.worker_max_concurrency)
+        _check_hard_stop(self.type, self.hard_stop)
 
         # Validate stage types match load type
         _check_stage_types(self.type, self.stages)

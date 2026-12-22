@@ -24,11 +24,13 @@ from inference_perf.apis import (
     ChatMessage,
     CompletionAPIData,
     EmbeddingsAPIData,
+    VLLMGenerativeScoringAPIData,
     InferenceAPIData,
     LazyLoadInferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
     RerankAPIData,
+    ResponsesAPIData,
     SGLangGenerateAPIData,
     TGIGenerateAPIData,
 )
@@ -62,10 +64,15 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         # hold expression strings.
         input_spec = config.input_distribution
         output_spec = config.output_distribution
-        # Embeddings and rerank requests generate no output, so they take no output lengths.
+        # Embeddings, rerank and generative scoring requests generate no output, so they take no output lengths.
         is_embeddings = api_config.type == APIType.Embeddings
         is_rerank = api_config.type == APIType.Rerank
-        if input_spec is None or (output_spec is None and not (is_embeddings or is_rerank)) or self.tokenizer is None:
+        is_scoring = api_config.type == APIType.VLLMGenerativeScoring
+        if (
+            input_spec is None
+            or (output_spec is None and not (is_embeddings or is_rerank or is_scoring))
+            or self.tokenizer is None
+        ):
             raise ValueError("IODistribution and tokenizer are required for SyntheticDataGenerator")
 
         self.rng: np.random.Generator = np.random.default_rng(seed)
@@ -75,10 +82,14 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         # its own length drawn from input_distribution.
         self.embeddings_batch_size = api_config.embeddings.batch_size if api_config.embeddings else 1
         self.rerank_document_count = (api_config.rerank or RerankConfig()).document_count
+        # A generative scoring request carries one query plus item_count items.
+        self.scoring_item_count = api_config.vllm_generative_scoring.item_count if api_config.vllm_generative_scoring else 1
         if is_embeddings:
             inputs_per_request = self.embeddings_batch_size
         elif is_rerank:
             inputs_per_request = self.rerank_document_count + 1
+        elif is_scoring:
+            inputs_per_request = self.scoring_item_count + 1
         else:
             inputs_per_request = 1
         self.input_lengths = pregenerate_lengths(input_spec, total_count, self.rng, per_request=inputs_per_request)
@@ -115,11 +126,13 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         return [
             APIType.Completion,
             APIType.Chat,
+            APIType.Responses,
             APIType.Embeddings,
             APIType.Rerank,
             APIType.SGLangGenerate,
             APIType.OllamaGenerate,
             APIType.OllamaChat,
+            APIType.VLLMGenerativeScoring,
             APIType.TGIGenerate,
         ]
 
@@ -129,8 +142,12 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
     def is_shared_prefix_supported(self) -> bool:
         return False
 
-    def _generate_exact_length_text(self, target_len: int) -> str:
-        """Generates a string from self.token_ids that tokenizes to exactly target_len."""
+    def _generate_exact_length_text(self, target_len: int, add_special_tokens: bool = True) -> str:
+        """Generates a string from self.token_ids that tokenizes to exactly target_len.
+
+        add_special_tokens says how the server tokenizes the text: False for a text it
+        tokenizes without them, such as a generative scoring item.
+        """
         if target_len <= 0:
             return ""
 
@@ -179,6 +196,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             target_len=target_len,
             initial_tokens=initial_tokens,
             adjust_tokens_fn=adjust_tokens,
+            add_special_tokens=add_special_tokens,
         )
         return text
 
@@ -201,6 +219,14 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return ChatCompletionAPIData(
+                messages=[ChatMessage(role="user", content=prompt_text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
+        elif self.api_config.type == APIType.Responses:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return ResponsesAPIData(
                 messages=[ChatMessage(role="user", content=prompt_text)],
                 max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
@@ -242,6 +268,16 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             texts = [self._generate_exact_length_text(length) for length in lengths]
             self._log_progress()
             return RerankAPIData.from_query_and_documents(texts[0], texts[1:], self.api_config.rerank)
+        elif self.api_config.type == APIType.VLLMGenerativeScoring:
+            inputs_per_request = self.scoring_item_count + 1
+            batch_count = max(1, len(self.input_lengths) // inputs_per_request)
+            start = (n % batch_count) * inputs_per_request
+            lengths = self.input_lengths[start : start + inputs_per_request]
+            # vLLM tokenizes the query with special tokens and each item without.
+            query = self._generate_exact_length_text(lengths[0])
+            items = [self._generate_exact_length_text(length, add_special_tokens=False) for length in lengths[1:]]
+            self._log_progress()
+            return VLLMGenerativeScoringAPIData.from_query_and_items(query, items, self.api_config.vllm_generative_scoring)
         else:
             raise Exception("Unsupported API type")
 

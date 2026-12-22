@@ -37,6 +37,7 @@ from inference_perf.config import (
     LoadType,
     ModelServerType,
     RerankConfig,
+    TraceFormat,
 )
 from inference_perf.config.redaction import redact
 from inference_perf.utils.numeric.expression import Expression
@@ -76,7 +77,7 @@ _SOURCES = {
 
 # The API types whose requests carry ignore_eos (at the top level or in sampling_params). The others generate no
 # tokens or have no such option, so a configured output length is a cap there, not the length generated.
-_IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.SGLangGenerate})
+_IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate})
 
 _SHAPES = {
     DistributionType.NORMAL: Shape.GAUSSIAN,
@@ -112,7 +113,7 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
         standardized=LoadStandardized(
             tool=WorkloadGenerator.INFERENCE_PERF,
             tool_version=_tool_version(),
-            source=_SOURCES.get(config.data.type, LoadSource.UNKNOWN),
+            source=_source(config),
             stage=stage_info.stage_id,
             input_seq_len=input_seq_len,
             output_seq_len=output_seq_len,
@@ -123,6 +124,14 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
         ),
         native=LoadNative(config=redact(config.model_dump(mode="json", by_alias=True, exclude_none=True), Config)),
     )
+
+
+def _source(config: Config) -> LoadSource:
+    data = config.data
+    # A Mooncake trace replays as random data, but MooncakeTraceDataGenerator builds its prompts from corpus text.
+    if data.type == DataGenType.Random and data.trace is not None and data.trace.format == TraceFormat.MOONCAKE:
+        return LoadSource.SAMPLED
+    return _SOURCES.get(data.type, LoadSource.UNKNOWN)
 
 
 def _output_enforced(config: Config) -> bool:
@@ -141,12 +150,16 @@ def _output_enforced(config: Config) -> bool:
 
 
 def _inputs_per_request(config: Config) -> int:
-    """How many inputs one request carries: an embeddings batch, or a rerank query and its documents."""
+    """How many inputs one request carries: an embeddings batch, a rerank query and its documents, or a
+    generative scoring query and its items."""
     api = config.api
     if api.type == APIType.Embeddings:
         return api.embeddings.batch_size if api.embeddings else 1
     if api.type == APIType.Rerank:
         return (api.rerank or RerankConfig()).document_count + 1
+    if api.type == APIType.VLLMGenerativeScoring:
+        # As in the synthetic generator, which draws item_count + 1 lengths per request.
+        return (api.vllm_generative_scoring.item_count if api.vllm_generative_scoring else 1) + 1
     return 1
 
 

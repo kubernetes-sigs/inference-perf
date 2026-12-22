@@ -11,17 +11,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import pytest
+
 from inference_perf.apis import (
     AudioTranscriptionAPIData,
     AudioTranslationAPIData,
     EmbeddingsAPIData,
+    VLLMGenerativeScoringAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
     RerankAPIData,
+    ResponsesAPIData,
     SGLangGenerateAPIData,
     TGIGenerateAPIData,
 )
-from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType, EmbeddingsConfig, RerankConfig
+from inference_perf.config import (
+    APIConfig,
+    APIType,
+    DataConfig,
+    DataGenType,
+    EmbeddingsConfig,
+    VLLMGenerativeScoringConfig,
+    RerankConfig,
+)
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
 from inference_perf.payloads import SyntheticAudioSpec
 
@@ -69,6 +81,16 @@ def test_mock_datagen_rerank_document_count_and_options() -> None:
     assert data.top_n == 2
 
 
+# api.type responses -> the first request is a /v1/responses request with one user message, "mock prompt 1".
+def test_mock_datagen_responses() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.Responses), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, ResponsesAPIData)
+    assert [(m.role, m.content) for m in data.messages] == [("user", "mock prompt 1")]
+
+
 # api.type sglang_generate -> the first request is a /generate request with prompt "1 2 3 1".
 def test_mock_datagen_sglang_generate() -> None:
     generator = MockDataGenerator(APIConfig(type=APIType.SGLangGenerate), DataConfig(type=DataGenType.Mock), None)
@@ -77,6 +99,30 @@ def test_mock_datagen_sglang_generate() -> None:
 
     assert isinstance(data, SGLangGenerateAPIData)
     assert data.prompt == "1 2 3 1"
+
+
+# api.type vllm_generative_scoring with 2 items and label token ids [7] -> the first request scores
+# "mock item 1-0" and "mock item 1-1" against "mock query 1" by [7].
+def test_mock_datagen_generative_scoring() -> None:
+    options = VLLMGenerativeScoringConfig(item_count=2, label_token_ids=[7])
+    generator = MockDataGenerator(
+        APIConfig(type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=options), DataConfig(type=DataGenType.Mock), None
+    )
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, VLLMGenerativeScoringAPIData)
+    assert (data.query, data.items, data.label_token_ids) == ("mock query 1", ["mock item 1-0", "mock item 1-1"], [7])
+
+
+# api.type vllm_generative_scoring in a config built without validation, so without its options -> the first
+# request fails with the config error instead of sending requests the server rejects.
+def test_mock_datagen_generative_scoring_without_options() -> None:
+    api_config = APIConfig.model_construct(type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=None)
+    generator = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+
+    with pytest.raises(ValueError, match="label_token_ids is required"):
+        next(generator.get_data())
 
 
 # api.type tgi_generate -> the first request is a TGI /generate request with prompt "1 2 3 1".

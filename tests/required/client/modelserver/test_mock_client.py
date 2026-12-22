@@ -25,11 +25,12 @@ from inference_perf.apis import (
     CompletionAPIData,
     TGIGenerateAPIData,
     VLLMGenerateAPIData,
+    VLLMGenerativeScoringAPIData,
 )
 from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.client.modelserver.mock_client import MockModelServerClient
-from inference_perf.config import APIConfig, APIType
+from inference_perf.config import APIConfig, APIType, VLLMGenerativeScoringConfig
 from inference_perf.config.apis.config import ResponseFormat, ResponseFormatType
 
 
@@ -319,6 +320,23 @@ async def test_vllm_generate_request_runs_on_the_mock_client() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error is None
     assert json.loads(metric.request_data)["token_ids"] == [5, 6, 7]
+
+
+# A vllm_generative_scoring request of 2 items on the mock client -> recorded without an error, with its items.
+@pytest.mark.asyncio
+async def test_vllm_generative_scoring_request_runs_on_the_mock_client() -> None:
+    collector = MagicMock()
+    api_config = APIConfig(
+        type=APIType.VLLMGenerativeScoring, vllm_generative_scoring=VLLMGenerativeScoringConfig(label_token_ids=[7])
+    )
+    client = MockModelServerClient(collector, api_config, mock_latency=0)
+    data = VLLMGenerativeScoringAPIData(query="q", items=["a", "b"], label_token_ids=[7])
+
+    await client.process_request(data, stage_id=0, scheduled_time=0.0)
+
+    metric = collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert json.loads(metric.request_data)["items"] == ["a", "b"]
 
 
 # A tgi_generate request on the mock client -> recorded without an error, with the body it built.

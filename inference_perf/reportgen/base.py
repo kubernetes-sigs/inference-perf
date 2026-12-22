@@ -253,9 +253,11 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     from a genuine 0% hit rate.
 
     Supports the **nested** layout (OpenAI, vLLM) where ``prompt_tokens`` is the
-    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it, and
-    the **Anthropic** layout where ``cache_read_input_tokens`` is reported next to
-    ``input_tokens``, which leaves it out.
+    whole prompt and ``prompt_tokens_details.cached_tokens`` is a subset of it
+    (the Responses API spells these ``input_tokens`` and
+    ``input_tokens_details.cached_tokens``), and the **Anthropic** layout where
+    ``cache_read_input_tokens`` is reported next to ``input_tokens``, which
+    leaves it out.
 
     Returns ``None`` when the dict carries no cache field, so "the server never
     reported" stays distinguishable from a genuine 0% rate.
@@ -266,10 +268,12 @@ def extract_cached_prompt_tokens(server_usage: Optional[dict[str, Any]]) -> Opti
     if not server_usage:
         return None
 
-    prompt_tokens_details = server_usage.get("prompt_tokens_details")
+    prompt_key, prompt_tokens_details = "prompt_tokens", server_usage.get("prompt_tokens_details")
+    if not prompt_tokens_details:
+        prompt_key, prompt_tokens_details = "input_tokens", server_usage.get("input_tokens_details")
     if prompt_tokens_details and prompt_tokens_details.get("cached_tokens") is not None:
         cached = int(safe_float(prompt_tokens_details.get("cached_tokens")))
-        prompt = int(safe_float(server_usage.get("prompt_tokens")))
+        prompt = int(safe_float(server_usage.get(prompt_key)))
     elif server_usage.get("cache_read_input_tokens") is not None:
         cached = int(safe_float(server_usage.get("cache_read_input_tokens")))
         prompt = anthropic_prompt_tokens(server_usage) or 0
@@ -325,8 +329,8 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     The per-request value is the server-reported usage.prompt_tokens when the server
     provided it, otherwise the client-side tokenization — resolved once by
     _resolve_prompt_tokens at response-processing time and stored in request_metrics.
-    Also reports the cached/uncached split from usage.prompt_tokens_details, or from the
-    Anthropic usage.cache_read_input_tokens, when present.
+    Also reports the cached/uncached split from usage.prompt_tokens_details (input_tokens_details
+    on the Responses API), or from the Anthropic usage.cache_read_input_tokens, when present.
     How many of these requests fell back to the client-side count is counted separately,
     by count_client_fallbacks.
     """
@@ -337,7 +341,11 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     for metric in metrics:
         response_metrics = metric.info.response_metrics
         server_usage = response_metrics.server_usage if response_metrics else None
-        prompt_tokens_details = (server_usage.get("prompt_tokens_details") or {}) if server_usage else {}
+        prompt_tokens_details = (
+            (server_usage.get("prompt_tokens_details") or server_usage.get("input_tokens_details") or {})
+            if server_usage
+            else {}
+        )
         cached_tokens = prompt_tokens_details.get("cached_tokens")
         if cached_tokens is None and server_usage:
             cached_tokens = server_usage.get("cache_read_input_tokens")
@@ -706,13 +714,17 @@ def summarize_prometheus_metrics(metrics: ModelServerMetrics) -> ResponsesSummar
 def _chunk_content(data: Any) -> Optional[str]:
     """Content text from a parsed stream chunk.
 
-    Chat/completions choices, an Anthropic text delta, a bare text chunk or an Ollama line.
+    Chat/completions choices, a Responses text delta, an Anthropic text delta, a bare text chunk or an Ollama line.
     """
     if choices := data.get("choices"):
         delta = choices[0]
         text = delta.get("text") or delta.get("delta", {}).get("content")
         if text:
             return str(text)
+    elif data.get("type") == "response.output_text.delta":
+        # The Responses event's delta is the new text itself, not an object.
+        if isinstance(text := data.get("delta"), str) and text:
+            return text
     elif delta := data.get("delta"):
         if isinstance(delta, dict) and (text := delta.get("text")):
             return str(text)
@@ -737,11 +749,17 @@ def _extract_chunk_text(chunk_str: str) -> Optional[str]:
 
 
 def _extract_chunk_reasoning(data: dict[str, Any]) -> Optional[str]:
-    """Reasoning text from a parsed stream chunk: OpenAI-style delta fields, an Anthropic thinking event or an Ollama line."""
+    """Reasoning text from a parsed stream chunk.
+
+    OpenAI-style delta fields, a Responses reasoning delta, an Anthropic thinking event or an Ollama line.
+    """
     if choices := data.get("choices"):
         delta = choices[0].get("delta") or {}
         return reasoning_field(delta) if isinstance(delta, dict) else None
     event_type = data.get("type")
+    if event_type == "response.reasoning_text.delta":
+        reasoning = data.get("delta")
+        return reasoning if isinstance(reasoning, str) and reasoning else None
     if event_type == "content_block_delta":
         delta = data.get("delta") or {}
         if isinstance(delta, dict) and delta.get("type") == "thinking_delta" and (thinking := delta.get("thinking")):
@@ -982,6 +1000,7 @@ def summarize_requests(
     tokenizer: Optional[CustomTokenizer] = None,
     use_server_output_tokens: bool = False,
     max_error_messages: int = 100,
+    stage_concurrency_expression: Optional[str] = None,
 ) -> ResponsesSummary:
     all_successful: List[RequestLifecycleMetric] = [x for x in metrics if x.error is None]
     all_cancelled: List[RequestLifecycleMetric] = [x for x in metrics if is_stage_teardown_cancelled(x.error)]
@@ -1018,7 +1037,14 @@ def summarize_requests(
             "requested_rate": stage_rate,
             "achieved_rate": achieved_rate,
         }
-        if stage_concurrency is not None:
+        if stage_concurrency_expression is not None:
+            # A varying level has no single fixed concurrency; record its peak
+            # and expression separately so fixed-concurrency consumers do not
+            # misread the peak as a steady-state level.
+            load_summary["concurrency_expression"] = stage_concurrency_expression
+            if stage_concurrency is not None:
+                load_summary["peak_concurrency"] = stage_concurrency
+        elif stage_concurrency is not None:
             load_summary["concurrency"] = stage_concurrency
 
     # --- Pre-calculate Metrics for all successful requests ---
@@ -1430,6 +1456,7 @@ class ReportGenerator:
                             tokenizer=tokenizer,
                             use_server_output_tokens=use_server_output_tokens,
                             max_error_messages=max_error_messages,
+                            stage_concurrency_expression=runtime_parameters.stages[stage_id].concurrency_expression,
                         ).model_dump(),
                     )
                 else:
