@@ -1984,6 +1984,12 @@ class LoadGenerator:
             sessions_not_completed_pending=sessions_not_completed_pending,
             stop_condition_met_at=stop_condition_met_at,
             stop_condition_met_by=stop_condition_met_by,
+            stop_condition_values_when_met=(
+                dict(stop_monitor.values_when_met) if stop_monitor is not None and stop_condition_met_at is not None else {}
+            ),
+        )
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
+            self.stage_runtime_info[stage_id], duration is not None and not ran_short
         )
         logger.info("Stage %d - session-based run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         self._stage_ended(stage_context)
@@ -2324,13 +2330,17 @@ class LoadGenerator:
                 follower_stop.set()
                 follower_thread.join()
 
+        # Only a stage still RUNNING here can have ended on its stop condition, as on the session and
+        # in-process paths; an abnormal status stays the stop reason.
+        ended_on_condition = stage_status == StageStatus.RUNNING
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
 
         # The metrics window ends here: the teardown tail carries no offered
         # load, so including it would stretch every server-side rate average.
         end_time_epoch = time.time()
-        met_at = stop_monitor.met_at if stop_monitor is not None else None
+        met_at = stop_monitor.met_at if stop_monitor is not None and ended_on_condition else None
+        met_by = stop_monitor.met_by if stop_monitor is not None and ended_on_condition else None
         report_rate = _reported_stage_rate(rate, stage_status, time.perf_counter() - start_time, met_at)
 
         # Bounded teardown: stop dispatching, give in-flight requests the
@@ -2354,7 +2364,13 @@ class LoadGenerator:
             dropped_requests=teardown.dropped_requests,
             dropped_requests_exact=teardown.dropped_requests_exact,
             stop_condition_met_at=met_at,
-            stop_condition_met_by=stop_monitor.met_by if stop_monitor is not None else None,
+            stop_condition_met_by=met_by,
+            stop_condition_values_when_met=dict(stop_monitor.values_when_met)
+            if stop_monitor is not None and met_at is not None
+            else {},
+        )
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
+            self.stage_runtime_info[stage_id], concurrency_level is None and not is_trace_replay
         )
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
@@ -3058,6 +3074,13 @@ class LoadGenerator:
             concurrency_level=None,
             stop_condition_met_at=met_at,
             stop_condition_met_by=met_by,
+            stop_condition_values_when_met=dict(stop_monitor.values_when_met)
+            if stop_monitor is not None and met_at is not None
+            else {},
+        )
+        # a trace_replay stage sends the trace's requests rather than running its duration
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
+            self.stage_runtime_info[stage_id], self.load_type != LoadType.TRACE_REPLAY
         )
 
     def _cancel_in_flight(self, tasks: Collection["Task[None]"]) -> None:
@@ -3152,6 +3175,8 @@ class LoadGenerator:
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id, rate=0.0, start_time=start_time, end_time=time.time(), status=stage_status, batches=job_records
         )
+        # A batch stage has no time window, so only a failed or interrupted one has a stop reason.
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(self.stage_runtime_info[stage_id], False)
 
     async def _run_batch_job(
         self,

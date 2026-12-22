@@ -301,6 +301,9 @@ def batch_lifecycle_reports(
                 "status": stages[stage_id].status.name,
                 "actual_duration": stage_seconds[stage_id],
             }
+            # A batch stage has no time window, so only a failed or interrupted one has a stop reason.
+            if stages[stage_id].stop_reason is not None:
+                stage_metadata["stop_reason"] = stages[stage_id].stop_reason
             stage_summary = _summary(stage_jobs, stage_seconds[stage_id], percentiles, max_error_messages)
             reports.append(
                 ReportFile(
