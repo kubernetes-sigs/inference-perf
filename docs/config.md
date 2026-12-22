@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|vllm_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|vllm_generative_scoring|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -74,6 +74,18 @@ api:
     documents_field: documents # Optional request field name for the documents list
     top_n: 5                   # Optional; ask the server to return only the top N results
 ```
+
+With `type: vllm_generative_scoring`, requests go to vLLM's `/generative_scoring` route, which scores a query against a list of items with a generative model: one prompt per item, the query followed by the item, and per item the next-token probability of the first label token id. The response is one score per item and no text, so `streaming` and `response_format` are not supported and TTFT, TPOT and ITL are not reported. vLLM counts each item's decode step as one completion token, and `usage` is reported as sent. NTPOT is not reported while `report.request_lifecycle.use_server_output_tokens` is `false` (the default). With it `true`, the server's count is the output, so NTPOT is the request latency divided by the items scored, and the output token rates, `ntpot` goodput and the BR v0.2 `output_length` count scored items too. The label token ids depend on the model's vocabulary and have no default, so the options are required:
+
+```yaml
+api:
+  type: vllm_generative_scoring
+  vllm_generative_scoring:          # Required with type: vllm_generative_scoring; only valid with it
+    label_token_ids: [9454, 2753]  # Token ids whose probabilities score each item; the score is the first one's
+    item_count: 10             # Items scored against the query per request (default: 10)
+```
+
+With `data.type: synthetic`, `data.input_distribution` is sampled once for the query and once for each item, and each item is sized as vLLM tokenizes it, without special tokens; no `output_distribution` is needed. vLLM runs each item as its own engine request, so its Prometheus metrics count `item_count` requests for each HTTP request. It works with the `vllm` and `mock` server types and the `synthetic` and `mock` data generators.
 
 With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
 
