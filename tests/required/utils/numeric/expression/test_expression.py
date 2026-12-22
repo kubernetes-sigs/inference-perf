@@ -14,7 +14,7 @@
 import numpy as np
 import pytest
 
-from inference_perf.utils.numeric.expression import Expression
+from inference_perf.utils.numeric.expression import DistributionSummary, Expression
 
 
 class TestConstant:
@@ -415,3 +415,73 @@ def test_bounds_through_rounding_and_finite_support(raw: str, expected: tuple[fl
 )
 def test_is_within(raw: str, minimum: float | None, maximum: float | None, expected: bool) -> None:
     assert Expression(raw).is_within(minimum, maximum) is expected
+
+
+# describe() summarizes constants, linear combinations, and single random variables under rounding and
+# constant clamping, recovering the inner distribution shape, mean, std_dev (for Normal), and proven bounds.
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("256", DistributionSummary(name=None, mean=256.0, std_dev=None, bounds=(256.0, 256.0), is_constant=True)),
+        (
+            "floor(Min(Max(Normal(512, 64), 128), 1024) + 1/2)",
+            DistributionSummary(name="Normal", mean=512.0, std_dev=64.0, bounds=(128.0, 1024.0), is_constant=False),
+        ),
+        (
+            "Max(floor(Normal(128, 16)), 1)",
+            DistributionSummary(name="Normal", mean=128.0, std_dev=16.0, bounds=(1.0, float("inf")), is_constant=False),
+        ),
+        (
+            "2 * floor(Normal(50, 5) + 1/2) + 10",
+            DistributionSummary(
+                name="Normal", mean=110.0, std_dev=10.0, bounds=(float("-inf"), float("inf")), is_constant=False
+            ),
+        ),
+        (
+            "floor(Uniform(100, 300) + 1/2)",
+            DistributionSummary(name="Uniform", mean=200.0, std_dev=None, bounds=(100.0, 300.0), is_constant=False),
+        ),
+        (
+            "floor(Min(Uniform(2, 7), 6) + 1/2)",
+            DistributionSummary(name="Uniform", mean=4.0, std_dev=None, bounds=(2.0, 6.0), is_constant=False),
+        ),
+        (
+            "Poisson(32) + Poisson(64)",
+            DistributionSummary(name=None, mean=96.0, std_dev=None, bounds=(0.0, float("inf")), is_constant=False),
+        ),
+    ],
+)
+def test_describe_summarizes_constants_linear_and_wrapped_single_rv(raw: str, expected: DistributionSummary) -> None:
+    assert Expression(raw, allow_time=False).describe() == expected
+
+
+# describe() preserves an integer shift folded with + 1/2 by SymPy inside floor():
+# floor(50 + LogNormal(0, 1) + 1/2) parses as floor(rv + 101/2), whose nominal mean is 50 + exp(0.5).
+def test_describe_preserves_integer_shift_inside_half_rounded_floor() -> None:
+    summary = Expression("floor(50 + LogNormal(0, 1) + 1/2)", allow_time=False).describe()
+    assert summary is not None
+    assert summary.name == "LogNormal"
+    assert summary.std_dev is None
+    assert summary.bounds == (50.0, float("inf"))
+    assert summary.mean == pytest.approx(50.0 + float(np.exp(0.5)))
+
+
+# describe() returns None when an expression varies with t, combines multiple RVs under rounding or clamping,
+# multiplies draws, uses Piecewise, heavily censors a Uniform, clamps past the nominal mean, or has an infinite mean.
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "10 + 2*t",
+        "Poisson(4) * Poisson(4)",
+        "Piecewise((100, Uniform(0, 1) < 0.5), (500, True))",
+        "floor(Normal(10, 2) + Normal(20, 2))",
+        "Min(Normal(10, 2), Normal(20, 2))",
+        "floor(Min(Uniform(10, 50), 20) + 1/2)",
+        "floor(Max(Uniform(10, 50), 30) + 1/2)",
+        "floor(Min(Max(Normal(512, 64), 10), 50) + 1/2)",
+        "Pareto(1, 1)",
+        "floor(Min(Pareto(1, 1), 100))",
+    ],
+)
+def test_describe_returns_none_for_unsummarizable_expressions(raw: str) -> None:
+    assert Expression(raw).describe() is None

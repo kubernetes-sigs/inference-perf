@@ -121,9 +121,9 @@ def test_generate_reports_with_a_teardown_cancel_validates_cleanly() -> None:
     assert (br_requests["failures"], br_requests["incomplete"]) == (1, 1)
 
 
-# Random data whose input length is uniform from 100 to 300 keeps DataConfig's default mean of 512 in the run config
-# that the stage partials echo under scenario.load.native.config. Expects no error in validation.json: the partial's
-# distribution check reads its results, and the echoed mean is not a measurement.
+# Random data whose input length is a legacy uniform 100..300 compiles to an expression string in
+# scenario.load.native.config, and validation.json skips distribution dicts echoed under
+# scenario.load.native.config (reading results only) even when a config mapping carries min/max/mean.
 def test_the_partial_distribution_check_skips_the_echoed_config() -> None:
     data = DataConfig(
         type=DataGenType.Random, input_distribution=Distribution(type=DistributionType.UNIFORM, min=100, max=300)
@@ -131,11 +131,25 @@ def test_the_partial_distribution_check_skips_the_echoed_config() -> None:
 
     contents = {r.get_filename(): r.get_contents() for r in _generate_reports(data=data)}
 
-    echoed = contents["inference-perf.partial.stage_0.yaml"]["scenario"]["load"]["native"]["config"]["data"]
-    assert echoed["input_distribution"]["mean"] == 512.0
+    partial = contents["inference-perf.partial.stage_0.yaml"]
+    echoed = partial["scenario"]["load"]["native"]["config"]["data"]
+    assert echoed["input_distribution"] == "floor(Uniform(100, 300) + 1/2)"
     validation = contents["validation.json"]
     errors = [e for group in validation["reports"].values() for e in group["errors"]]
     assert errors == [], errors
+
+    # Directly verify the partial validator ignores min/max/mean mappings under scenario.load.native.config.
+    partial_with_echoed_bounds = json.loads(json.dumps(partial))
+    partial_with_echoed_bounds["scenario"]["load"]["native"]["config"]["data"]["echoed_bounds"] = {
+        "min": 100,
+        "max": 300,
+        "mean": 512.0,
+    }
+    direct_validation = validate_reports(
+        [ReportFile(name="inference-perf.partial.stage_0", file_type="yaml", contents=partial_with_echoed_bounds)]
+    ).get_contents()
+    direct_errors = [e for group in direct_validation["reports"].values() for e in group["errors"]]
+    assert direct_errors == [], direct_errors
 
 
 def test_generate_reports_validation_covers_the_emitted_files() -> None:
