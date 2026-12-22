@@ -17,6 +17,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
 from inference_perf.apis import (
     ChatCompletionAPIData,
@@ -343,18 +344,15 @@ def test_random_datagen_vllm_generate_rejects_a_zero_input_length(tmp_path: Path
     assert RandomDataGenerator(api_config, one, DummyCustomTokenizer(), total_count=5).input_lengths.tolist() == [1] * 5
 
 
-# api.type vllm_generate with a normal input distribution whose min is 0 but whose draws for this seed are all
-# above it (mean 10, std_dev 1) -> construction fails anyway: the check reads the configured min, so the outcome
-# does not depend on the seed.
+# A normal input distribution whose min is 0 is rejected at config validation regardless of what a seed would
+# draw, once rewritten to an expression.
 def test_random_datagen_vllm_generate_rejects_a_configured_min_of_zero_whatever_the_draw() -> None:
-    api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
-    data = DataConfig(
-        type=DataGenType.Random,
-        input_distribution=Distribution(min=0, max=20, mean=10, std_dev=1, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
-    )
-    with pytest.raises(ValueError, match=r"Minimum input length \(0\) must be at least 1 with api.type: vllm_generate"):
-        RandomDataGenerator(api_config, data, DummyCustomTokenizer(), seed=0)
+    with pytest.raises(ValidationError, match="not provably at least 1"):
+        DataConfig(
+            type=DataGenType.Random,
+            input_distribution=Distribution(min=0, max=20, mean=10, std_dev=1),
+            output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
+        )
 
 
 # A fixed input distribution sends int(mean) and never clips it to [min, max]: mean 5 with min 0 is accepted with
@@ -363,10 +361,12 @@ def test_random_datagen_vllm_generate_reads_a_fixed_length_from_its_mean() -> No
     api_config = APIConfig(type=APIType.VLLMGenerate, streaming=True)
     data = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(type=DistributionType.FIXED, min=0, max=10, mean=5, std_dev=0, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution=Distribution(type=DistributionType.FIXED, min=0, max=10, mean=5, std_dev=0),
+        output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
     )
-    assert RandomDataGenerator(api_config, data, DummyCustomTokenizer(), seed=0).input_lengths.tolist() == [5] * 5
+    assert (
+        RandomDataGenerator(api_config, data, DummyCustomTokenizer(), seed=0, total_count=5).input_lengths.tolist() == [5] * 5
+    )
 
 
 # api.type vllm_generate replaying a trace whose second request has 0 context tokens -> construction fails, though the
@@ -397,16 +397,17 @@ def test_random_datagen_vllm_generate_accepts_an_expression_input_length() -> No
     assert all(1 <= length <= 4 for length in generator.input_lengths.tolist())
 
 
-# An input length of 0 with api.type completion -> accepted: only vllm_generate sends the prompt as a token_ids
-# list that the route rejects when it is empty.
-def test_random_datagen_completion_accepts_a_zero_input_length() -> None:
+# An input length of 0 from a trace with api.type completion -> accepted: only vllm_generate sends the prompt as
+# a token_ids list that the route rejects when it is empty.
+def test_random_datagen_completion_accepts_a_zero_input_length(tmp_path: Path) -> None:
+    trace_file = tmp_path / "zero_input.csv"
+    trace_file.write_text("TIMESTAMP,ContextTokens,GeneratedTokens\n2023-11-16 18:15:46.680590,0,5\n", encoding="utf-8")
     data = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=0, max=0, mean=0, std_dev=0, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        trace=TraceConfig(file=str(trace_file), format=TraceFormat.AZURE_PUBLIC_DATASET),
     )
     generator = RandomDataGenerator(APIConfig(type=APIType.Completion), data, DummyCustomTokenizer())
-    assert generator.input_lengths.tolist() == [0] * 5
+    assert generator.input_lengths.tolist() == [0]
 
 
 # api.type vllm_generate plus data.use_chat_template=true -> construction fails: the prompt is token ids, and
@@ -430,11 +431,11 @@ async def test_random_datagen_responses_yields_responses_data() -> None:
     api_config = APIConfig(type=APIType.Responses, streaming=True)
     data_config = DataConfig(
         type=DataGenType.Random,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="floor(Min(Max(Normal(15, 2), 10), 20) + 1/2)",
+        output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
     )
     tokenizer = DummyCustomTokenizer()
-    generator = RandomDataGenerator(api_config, data_config, tokenizer)
+    generator = RandomDataGenerator(api_config, data_config, tokenizer, total_count=5)
 
     assert APIType.Responses in generator.get_supported_apis()
 
@@ -464,9 +465,9 @@ def test_random_datagen_use_chat_template_rejects_responses_api() -> None:
     data_config = DataConfig(
         type=DataGenType.Random,
         use_chat_template=True,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="floor(Min(Max(Normal(15, 2), 10), 20) + 1/2)",
+        output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
     )
 
     with pytest.raises(ValueError, match="cannot be combined with api.type: responses"):
-        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer())
+        RandomDataGenerator(api_config, data_config, ChatTemplateDummyCustomTokenizer(), total_count=5)

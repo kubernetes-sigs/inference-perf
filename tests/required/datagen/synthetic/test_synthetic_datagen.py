@@ -210,11 +210,11 @@ def test_synthetic_datagen_generative_scoring_without_output_distribution() -> N
     )
     data_config = DataConfig(
         type=DataGenType.Synthetic,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
+        input_distribution="floor(Min(Max(Normal(15, 2), 10), 20) + 1/2)",
     )
     tokenizer = DummyCustomTokenizer()
 
-    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer, total_count=5)
 
     assert len(generator.input_lengths) == 5 * 4
     data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=1))
@@ -239,10 +239,10 @@ def test_synthetic_datagen_generative_scoring_sizes_items_without_special_tokens
     )
     data_config = DataConfig(
         type=DataGenType.Synthetic,
-        input_distribution=Distribution(type=DistributionType.FIXED, min=5, max=5, mean=5, std_dev=0, total_count=2),
+        input_distribution=5,
     )
     tokenizer = BOSCustomTokenizer()
-    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer, total_count=2)
 
     data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
 
@@ -261,9 +261,9 @@ def test_synthetic_datagen_generative_scoring_without_options_names_label_token_
     api_config = APIConfig.model_construct(type=APIType.VLLMGenerativeScoring)
     data_config = DataConfig(
         type=DataGenType.Synthetic,
-        input_distribution=Distribution(type=DistributionType.FIXED, min=5, max=5, mean=5, std_dev=0, total_count=2),
+        input_distribution=5,
     )
-    generator = SyntheticDataGenerator(api_config, data_config, DummyCustomTokenizer())
+    generator = SyntheticDataGenerator(api_config, data_config, DummyCustomTokenizer(), total_count=2)
 
     with pytest.raises(ValueError, match="label_token_ids is required"):
         generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
@@ -421,11 +421,11 @@ async def test_synthetic_datagen_responses_yields_responses_data() -> None:
     api_config = APIConfig(type=APIType.Responses)
     data_config = DataConfig(
         type=DataGenType.Synthetic,
-        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=5),
-        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+        input_distribution="floor(Min(Max(Normal(15, 2), 10), 20) + 1/2)",
+        output_distribution="floor(Min(Max(Normal(7, 1), 5), 10) + 1/2)",
     )
     tokenizer = DummyCustomTokenizer()
-    generator = SyntheticDataGenerator(api_config, data_config, tokenizer)
+    generator = SyntheticDataGenerator(api_config, data_config, tokenizer, total_count=5)
 
     assert APIType.Responses in generator.get_supported_apis()
 
