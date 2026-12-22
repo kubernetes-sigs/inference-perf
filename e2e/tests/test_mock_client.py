@@ -257,3 +257,37 @@ async def test_otel_replay_timeout_fails_the_session_and_ends_the_run() -> None:
     assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
     entries = result.reports["per_request_lifecycle_metrics.json"]
     assert [entry["error"]["error_type"] for entry in entries] == ["TimeoutError"] * 2
+
+
+# Azure trace with a blank line between the header and its 3 rows, sent 0.5 s apart, against the
+# mock server. Expects the run to end with all 3 requests: the offsets count from the first row,
+# not from the epoch, which would put the first send decades away.
+@pytest.mark.asyncio
+async def test_azure_trace_replay_with_a_blank_first_row_sends_every_request(tmp_path: Path) -> None:
+    trace = tmp_path / "trace.csv"
+    trace.write_text(
+        "TIMESTAMP,ContextTokens,GeneratedTokens\n"
+        "\n"
+        "2023-01-01 00:00:00.000000,15,5\n"
+        "2023-01-01 00:00:00.500000,20,6\n"
+        "2023-01-01 00:00:01.000000,25,7\n"
+    )
+    trace_config = {"file": str(trace), "format": "AzurePublicDataset"}
+    config = {
+        "data": {"type": "random", "trace": trace_config},
+        "load": {
+            "type": "trace_replay",
+            "trace": trace_config,
+            "stages": [{"rate": 1, "duration": 3}],
+            "num_workers": 1,
+        },
+        "api": {"type": "completion"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=120)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    assert len(result.reports["per_request_lifecycle_metrics.json"]) == 3

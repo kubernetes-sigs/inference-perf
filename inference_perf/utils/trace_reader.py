@@ -49,7 +49,7 @@ class AzurePublicDatasetReader(TraceReader):
         logger.info(f"Loading traces from {file_path}")
         traces = []
         start_line = 1
-        initial_timestamp: float = 0
+        initial_timestamp: Optional[float] = None
         before = time.time()
         with open(file_path, "r", encoding="utf-8") as f:
             if self.has_header(file_path):
@@ -60,7 +60,7 @@ class AzurePublicDatasetReader(TraceReader):
                     if line.strip():  # Skip empty lines
                         entry_data = line.split(",")
                         timestamp = self.parse_timestamp(entry_data[0])
-                        if line_num == start_line:
+                        if initial_timestamp is None:
                             initial_timestamp = timestamp
                         traces.append((timestamp - initial_timestamp, int(entry_data[1].strip()), int(entry_data[2].strip())))
                 except Exception as e:

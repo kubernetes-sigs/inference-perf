@@ -210,6 +210,21 @@ class TestAzureTimestampPrecision:
         # Epoch-sized float64 timestamps have sub-microsecond rounding error.
         assert actual == pytest.approx([0, 0.001, 0.008, 0.010, 0.010123, 1], abs=5e-7)
 
+    def test_offsets_start_at_the_first_row_that_parses(self, tmp_path: Path) -> None:
+        """A blank or malformed first row does not leave the send times as absolute epoch seconds."""
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        header = "TIMESTAMP,ContextTokens,GeneratedTokens\n"
+        rows = "2023-01-01 00:00:05.000000,150,20\n2023-01-01 00:00:06.500000,300,15\n"
+        trace = tmp_path / "trace.csv"
+        for name, content in {
+            "blank line after the header": header + "\n" + rows,
+            "blank first line, no header": "\n" + rows,
+            "malformed first timestamp": header + "N/A,100,10\n" + rows,
+        }.items():
+            trace.write_text(content)
+            assert AzurePublicDatasetReader().load_traces(trace) == [(0.0, 150, 20), (1.5, 300, 15)], name
+
     def test_timestamp_format_compatibility(self) -> None:
         from datetime import datetime, timezone
         from inference_perf.utils.trace_reader import AzurePublicDatasetReader
