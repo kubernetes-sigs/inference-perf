@@ -1520,6 +1520,10 @@ def _convert_goodput(conversion: Conversion, parsed: _Parsed, facts: AiperfProfi
             millis = float(value)
         except ValueError as exc:
             raise PeerUsageError(f"--goodput value '{value}' is not a number") from exc
+        if not (millis > 0 and math.isfinite(millis)):
+            # aiperf accepts any number here; GoodputConfig needs a positive, finite threshold.
+            conversion.refuse("--goodput", f"goodput value '{value}' for '{tag}' is not a positive, finite threshold")
+            return None
         constraints[target] = millis / 1000.0
     conversion.assume("goodput thresholds are converted from aiperf's milliseconds to seconds")
     return GoodputConfig(constraints=constraints)

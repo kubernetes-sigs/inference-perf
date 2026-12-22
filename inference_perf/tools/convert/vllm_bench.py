@@ -752,6 +752,12 @@ def _convert_goodput(conversion: Conversion, ns: argparse.Namespace) -> Optional
             millis = float(value)
         except ValueError as exc:
             raise PeerUsageError(f"--goodput value '{value}' is not a number") from exc
+        if millis < 0:
+            # vllm rejects a negative SLO itself; it accepts 0, nan and inf, which GoodputConfig cannot hold.
+            raise PeerUsageError(f"--goodput value '{value}' for '{key}' is negative")
+        if not (millis > 0 and math.isfinite(millis)):
+            conversion.refuse("--goodput", f"goodput value '{value}' for '{key}' is not a positive, finite threshold")
+            return None
         constraints[key_map[key]] = millis / 1000.0
     conversion.assume("goodput thresholds are converted from vllm's milliseconds to seconds")
     return GoodputConfig(constraints=constraints)

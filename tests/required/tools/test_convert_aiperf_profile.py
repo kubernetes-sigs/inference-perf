@@ -598,6 +598,14 @@ def test_refusals_carry_named_reasons(argv: List[str], reason_fragment: str) -> 
     assert any(reason_fragment in refusal for refusal in conversion.refusals), conversion.refusals
 
 
+@pytest.mark.parametrize("value", ["0", "-5", "nan", "inf"])
+def test_goodput_value_goodputconfig_cannot_hold_is_refused(value: str) -> None:
+    # aiperf accepts any number; these used to escape as a pydantic ValidationError.
+    conversion = convert(["--model", "m", "--osl", "64", "--goodput", f"time_to_first_token:{value}"])
+    assert conversion.config is None
+    assert any("not a positive, finite threshold" in refusal for refusal in conversion.refusals), conversion.refusals
+
+
 # Even fixed 512x512 JPEG images would be ignored by the random completions
 # generator. Refuse the conversion instead of emitting an unused media block.
 def test_multimodal_image_refuses_on_completions() -> None:

@@ -299,6 +299,19 @@ def test_refusals_carry_named_reasons(argv: List[str], reason_fragment: str) -> 
     assert any(reason_fragment in refusal for refusal in conversion.refusals), conversion.refusals
 
 
+@pytest.mark.parametrize("value", ["0", "nan", "inf"])
+def test_goodput_value_goodputconfig_cannot_hold_is_refused(value: str) -> None:
+    # vllm accepts these; they used to escape as a pydantic ValidationError.
+    conversion = convert(["--model", "m", "--goodput", f"ttft:{value}"])
+    assert conversion.config is None
+    assert any("not a positive, finite threshold" in refusal for refusal in conversion.refusals), conversion.refusals
+
+
+def test_negative_goodput_value_is_a_usage_error() -> None:
+    with pytest.raises(PeerUsageError, match="negative"):
+        convert(["--model", "m", "--goodput", "ttft:-5"])
+
+
 def test_all_refusals_are_collected_not_thrown() -> None:
     argv = ["--model", "m", "--temperature", "0.7", "--top-p", "0.9", "--profile", "--dataset-name", "sonnet"]
     conversion = convert(argv)
