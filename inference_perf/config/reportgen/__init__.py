@@ -13,6 +13,7 @@
 # limitations under the License.
 from inference_perf.config.reportgen.config import (
     BatchLifecycleReportConfig,
+    BenchmarkReportConfig,
     GoodputConfig,
     PerRequestFieldsConfig,
     PrometheusMetricsReportConfig,
@@ -23,6 +24,7 @@ from inference_perf.config.reportgen.config import (
 
 __all__ = [
     "BatchLifecycleReportConfig",
+    "BenchmarkReportConfig",
     "GoodputConfig",
     "PerRequestFieldsConfig",
     "PrometheusMetricsReportConfig",

@@ -10,7 +10,7 @@ inference-perf writes only the fields it can speak to truthfully from the run it
 
 The same partial is printed to stdout after a run. `partial_report.without_inline_time_series` drops each component's `time_series` for that log only: a real run has one point per series per step, and the written partial and raw artifact already carry them.
 
-Emission is unconditional and has no config surface: every run drops one `inference-perf.partial.stage_<n>.yaml` per stage, mirroring the existing per-stage lifecycle reports.
+Emission is unconditional: every run drops one `inference-perf.partial.stage_<n>.yaml` per stage, mirroring the existing per-stage lifecycle reports. The one config field, `report.benchmark_report.base_file`, names a partial BR0.2 document each stage's partial is built on. `fillability.py` decides which of its fields a base may set.
 
 ## File layout
 
@@ -20,6 +20,8 @@ Emission is unconditional and has no config surface: every run drops one `infere
 | `adapter.py` | inference-perf | `build_results(request_metrics, tokenizer, use_server_output_tokens, *, session_metrics, server_metrics, server_time_series, server_raw_paths)`: projects inference-perf `RequestLifecycleMetric`s — and, for session workloads, `SessionLifecycleMetric`s, the stage's Prometheus summary, and its time series — into a BR0.2 `Results` object. `build_resource_time_series` maps raw Prometheus streams onto the schema's resource fields. Pure functions, no I/O. |
 | `scenario.py` | inference-perf | `build_load(config, stage_info, results)`: describes the load a stage sent as a BR0.2 `Load`, from the run's config and the stage's runtime info. Pure function, no I/O. |
 | `partial_report.py` | inference-perf | `build_partial_report` / `generate_run_uid` / `generate_experiment_eid` / `without_inline_time_series`: assemble the per-stage partial dict (`version` + `run` + `scenario` + `results`) with `None` fields stripped so it deep-merges cleanly, and trim the unbounded `time_series` from the copy printed to a log. |
+| `fillability.py` | inference-perf | `FILLABILITY`: the class of every BR0.2 leaf (fillable, defaulted, written, reserved), plus the schema walk (`schema_leaves`, `document_leaves`) that tests hold it to. |
+| `base_report.py` | inference-perf | `load_base_report` / `apply_base_report`: check a base report at config load and merge it under each stage's partial. |
 | `__init__.py` | inference-perf | Re-exports the inference-perf-owned API surface (`build_results`, `build_partial_report`, `generate_run_uid`, `generate_experiment_eid`). |
 
 ## Schema dependency
