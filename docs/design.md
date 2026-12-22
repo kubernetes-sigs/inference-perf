@@ -41,7 +41,7 @@ The load generator orchestrates multi-stage execution and scales to 10k+ QPS usi
 
 Engine-agnostic request encoding and async HTTP (`aiohttp`) transport allow apples-to-apples comparisons across serving stacks:
 
-- **API Adapters**: OpenAI Completions, Chat Completions, Embeddings, Rerank, Audio Transcription & Translation, and Batch API; Anthropic Messages; vLLM native `/inference/v1/generate` (token IDs); SGLang native `/generate`; and Ollama native `/api/generate` and `/api/chat`.
+- **API Adapters**: OpenAI Completions, Chat Completions, Embeddings, Rerank, Audio Transcription & Translation, and Batch API; Anthropic Messages; vLLM native `/inference/v1/generate` (token IDs); SGLang native `/generate`; Ollama native `/api/generate` and `/api/chat`; and TGI native `/generate` and `/generate_stream` (experimental).
 - **Model Server Clients**: Dedicated clients for **vLLM**, **SGLang**, **TGI**, **Ollama**, and **Mock**, compatible with OpenAI-compliant serving stacks such as llm-d, Dynamo, and Kubernetes Gateway API Inference Extension.
 - **Wire & Resilience Features**: Streaming SSE parsing (capturing text, reasoning channels, tool-call deltas, and optional `return_token_ids`), structured output (`response_format`), experimental async HTTP 202 enqueue/polling, per-request SLO and session-affinity headers, bearer auth, mTLS, readiness probes (`wait_for`), and pre-header connection retries.
 

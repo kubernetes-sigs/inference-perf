@@ -23,6 +23,7 @@ from inference_perf.apis import (
     RerankAPIData,
     ResponsesAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.config import (
     APIConfig,
@@ -122,6 +123,16 @@ def test_mock_datagen_generative_scoring_without_options() -> None:
 
     with pytest.raises(ValueError, match="label_token_ids is required"):
         next(generator.get_data())
+
+
+# api.type tgi_generate -> the first request is a TGI /generate request with prompt "1 2 3 1".
+def test_mock_datagen_tgi_generate() -> None:
+    generator = MockDataGenerator(APIConfig(type=APIType.TGIGenerate), DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, TGIGenerateAPIData)
+    assert data.prompt == "1 2 3 1"
 
 
 # api.type ollama_generate -> the first request is an /api/generate request with prompt "1 2 3 1".

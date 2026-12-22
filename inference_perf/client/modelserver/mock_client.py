@@ -192,6 +192,7 @@ class MockModelServerClient(ModelServerClient):
             APIType.AudioTranslation,
             APIType.VLLMGenerate,
             APIType.VLLMGenerativeScoring,
+            APIType.TGIGenerate,
         ]
 
     def get_prometheus_metric_metadata(self) -> BaseMetrics:

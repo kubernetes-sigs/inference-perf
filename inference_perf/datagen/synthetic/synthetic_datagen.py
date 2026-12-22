@@ -32,6 +32,7 @@ from inference_perf.apis import (
     RerankAPIData,
     ResponsesAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -95,6 +96,11 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.output_lengths = (
             pregenerate_lengths(output_spec, total_count, self.rng) if output_spec is not None else np.array([], dtype=np.int_)
         )
+        if api_config.type == APIType.TGIGenerate and (min_input := int(self.input_lengths.min())) < 1:
+            raise ValueError(
+                f"Minimum input length ({min_input}) must be at least 1 with api.type: tgi_generate: "
+                "TGI rejects an empty inputs string."
+            )
         if self.config and self.config.corpus_file_path:
             corpus_path = Path(self.config.corpus_file_path)
         else:
@@ -127,6 +133,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             APIType.OllamaGenerate,
             APIType.OllamaChat,
             APIType.VLLMGenerativeScoring,
+            APIType.TGIGenerate,
         ]
 
     def is_io_distribution_supported(self) -> bool:
@@ -241,6 +248,11 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
                 messages=[ChatMessage(role="user", content=prompt_text)],
                 max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
+        elif self.api_config.type == APIType.TGIGenerate:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return TGIGenerateAPIData(prompt=prompt_text, max_tokens=self.output_lengths[n % len(self.output_lengths)])
         elif self.api_config.type == APIType.Embeddings:
             batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
             start = (n % batch_count) * self.embeddings_batch_size

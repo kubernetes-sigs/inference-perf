@@ -32,6 +32,7 @@ class APIType(Enum):
     AudioTranslation = "audio_translation"
     VLLMGenerate = "vllm_generate"
     VLLMGenerativeScoring = "vllm_generative_scoring"
+    TGIGenerate = "tgi_generate"
 
 
 class EmbeddingsEncodingFormat(Enum):
@@ -166,7 +167,8 @@ class APIConfig(StrictBaseModel):
             "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), "
             "embeddings, rerank, vLLM's /generative_scoring, SGLang's native /generate, "
             "Ollama's native /api/generate or /api/chat, audio transcription or audio translation, "
-            "or vLLM's /inference/v1/generate with token IDs."
+            "vLLM's /inference/v1/generate with token IDs, "
+            "or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream)."
         ),
     )
     streaming: bool = Field(
@@ -232,9 +234,12 @@ class APIConfig(StrictBaseModel):
                 raise ValueError(f"streaming is not supported for the {self.type.value} API")
             if self.response_format is not None:
                 raise ValueError(f"response_format is not supported for the {self.type.value} API")
-        # SGLang's /generate and vLLM's /inference/v1/generate take structured output inside sampling_params,
-        # not as response_format, which vLLM's route would ignore.
-        if self.type in (APIType.SGLangGenerate, APIType.VLLMGenerate) and self.response_format is not None:
+        # SGLang's /generate and vLLM's /inference/v1/generate take structured output inside sampling_params
+        # and TGI's as parameters.grammar, not as response_format, which vLLM's route would ignore.
+        if (
+            self.type in (APIType.SGLangGenerate, APIType.VLLMGenerate, APIType.TGIGenerate)
+            and self.response_format is not None
+        ):
             raise ValueError(f"response_format is not supported for the {self.type.value} API")
         # Ollama's /api routes take structured output as a top-level format field, not as response_format.
         if self.type in (APIType.OllamaGenerate, APIType.OllamaChat) and self.response_format is not None:

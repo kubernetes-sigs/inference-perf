@@ -262,6 +262,25 @@ def test_sglang_generate_read_from_cli() -> None:
     assert cfg.api.type == APIType.SGLangGenerate
 
 
+# tgi_generate with streaming on -> accepted: it streams from /generate_stream.
+def test_tgi_generate_accepts_streaming() -> None:
+    cfg = APIConfig(type=APIType.TGIGenerate, streaming=True)
+    assert cfg.type == APIType.TGIGenerate
+    assert cfg.streaming is True
+
+
+# tgi_generate with a response_format -> rejected: TGI takes structured output as parameters.grammar.
+def test_tgi_generate_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the tgi_generate API"):
+        APIConfig(type=APIType.TGIGenerate, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# api.type tgi_generate from the CLI -> the enum member.
+def test_tgi_generate_read_from_cli() -> None:
+    cfg = read_config(cli_overrides={"api": {"type": "tgi_generate", "streaming": True}})
+    assert cfg.api.type == APIType.TGIGenerate
+
+
 # Streaming chat and streaming completion both accept return_token_ids. It is off by default.
 @pytest.mark.parametrize("api_type", [APIType.Chat, APIType.Completion])
 def test_return_token_ids_accepted_for_streaming_chat_and_completion(api_type: APIType) -> None:
