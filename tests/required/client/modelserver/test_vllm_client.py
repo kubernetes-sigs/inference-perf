@@ -202,6 +202,7 @@ BACKEND = Backend(
         APIType.AudioTranscription,
         APIType.AudioTranslation,
         APIType.VLLMGenerate,
+        APIType.VLLMGenerativeScoring,
     ],
     expected_metric_filters=[f"model_name='{MODEL}'"],
     queue_metric_name="vllm:num_requests_waiting",

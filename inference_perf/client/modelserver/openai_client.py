@@ -798,6 +798,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
             operation_name = "audio.transcriptions"
         elif self.client.api_config.type == APIType.AudioTranslation:
             operation_name = "audio.translations"
+        elif self.client.api_config.type == APIType.VLLMGenerativeScoring:
+            operation_name = "generative_scoring"
         else:
             operation_name = "completions"
 
