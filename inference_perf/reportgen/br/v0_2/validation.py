@@ -13,17 +13,21 @@
 # limitations under the License.
 """Validation of the emitted BR0.2 partial reports.
 
-Four contracts are enforced per ``inference-perf.partial.stage_<n>.yaml``:
+Five contracts are enforced per ``inference-perf.partial.stage_<n>.yaml``:
 
-1. **Schema**: the partial must validate as a ``BenchmarkReportV021`` document
+1. **Schema**: the partial must validate as a ``BenchmarkReportV02`` document
    on its own (required fields populated, optional sections absent).
-2. **Mergeability**: no ``None`` values anywhere — a downstream composer's
+2. **Sanity rules**: ``BenchmarkReportV02.validate()`` must return no issues.
+   Those rules always run, including ``producer-missing`` and
+   ``run-time-missing``. ``complete=True`` (scenario load and stack) is for a
+   merged report, not for this partial.
+3. **Mergeability**: no ``None`` values anywhere — a downstream composer's
    deep-merge must never see an inference-perf ``null`` clobber real data.
-3. **Agreement**: the BR aggregate and the native per-stage lifecycle report
+4. **Agreement**: the BR aggregate and the native per-stage lifecycle report
    are two projections of the same request metrics through two code paths
    (``br/v0_2/adapter.py`` vs ``reportgen/base.py``). Any disagreement is
    #564-family drift: one of the paths changed and the other did not.
-4. **Self-consistency**: ``run.time.duration`` must match the window its own
+5. **Self-consistency**: ``run.time.duration`` must match the window its own
    ``start`` and ``end`` describe. It is deliberately not checked against the
    lifecycle report's ``benchmark_time_seconds``, which measures a different
    window; see :meth:`BrPartialValidator._check_run_time`.
@@ -48,7 +52,7 @@ from inference_perf.reportgen.validation import (
     is_number,
 )
 
-from .schema import VERSION, BenchmarkReportV021
+from .schema import VERSION, BenchmarkReportV02
 
 _ISO_DURATION_RE = re.compile(r"^PT(\d+(?:\.\d+)?)S$")
 
@@ -121,6 +125,7 @@ class BrPartialValidator(ReportSetValidator):
     def checks(self) -> Sequence[Check]:
         return [
             self._check_schema,
+            self._check_rules,
             self._check_version,
             self._check_nulls,
             self._check_distributions,
@@ -133,7 +138,7 @@ class BrPartialValidator(ReportSetValidator):
         valid: Dict[int, Any] = {}
         for stage_id, contents in reports.br_partial_files().items():
             try:
-                BenchmarkReportV021.model_validate(contents)
+                BenchmarkReportV02.model_validate(contents)
             except Exception:
                 continue
             valid[stage_id] = contents
@@ -146,13 +151,29 @@ class BrPartialValidator(ReportSetValidator):
         findings: List[Finding] = []
         for stage_id, contents in sorted(partials.items()):
             try:
-                BenchmarkReportV021.model_validate(contents)
+                BenchmarkReportV02.model_validate(contents)
             except Exception as exc:
                 findings.append(
                     Finding(
                         check=f"{self.name}.schema",
                         severity=Severity.ERROR,
                         message=f"does not validate as a BR {VERSION} document: {exc}",
+                        report=_partial_filename(stage_id),
+                    )
+                )
+        return findings
+
+    def _check_rules(self, reports: ReportSet) -> List[Finding]:
+        """Upstream sanity rules. ``complete=True`` is left to the merged report."""
+        findings: List[Finding] = []
+        for stage_id, contents in sorted(self._schema_valid(reports).items()):
+            report = BenchmarkReportV02.model_validate(contents)
+            for issue in report.validate():
+                findings.append(
+                    Finding(
+                        check=f"{self.name}.rules",
+                        severity=Severity.ERROR,
+                        message=f"{issue.rule} at {issue.path}: {issue.message}",
                         report=_partial_filename(stage_id),
                     )
                 )
