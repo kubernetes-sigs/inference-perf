@@ -17,9 +17,14 @@ Uses an ``AbsorberServer`` subclass that enqueues ``POST /v1/completions`` with 
 answers 202 on the first poll, and returns either 200 (completion) or 504
 (DEADLINE_EXCEEDED) on the second poll. Exercises real aiohttp transport, config
 loading, header forwarding/exclusion, and summary/goodput report output.
+
+A second gateway serves wait mode: it holds each POST and answers it with the
+result, with 504 at the deadline, or with 202 at the wait cap.
 """
 
+import asyncio
 from dataclasses import dataclass, field
+import json
 import time
 from typing import Dict, List, Set
 
@@ -171,3 +176,81 @@ async def test_async_polling_e2e_202_to_200_and_504() -> None:
     assert goodput["submitted_requests"] == 6
     assert goodput["good_requests"] == 4
     assert goodput["submitted_attainment_percentage"] == pytest.approx(400.0 / 6.0)
+
+
+@dataclass
+class AsyncWaitGateway(AsyncEnqueueGateway):
+    """Fake async-broker gateway in wait mode: it holds each POST for hold_s before answering it."""
+
+    hold_s: float = 0.2
+    capped_indices: Set[int] = field(default_factory=set)
+    post_modes: List[str] = field(default_factory=list)
+
+    # Hold POST /v1/completions, then answer 202 (wait cap), 504 DEADLINE_EXCEEDED, or 200 with the result.
+    async def _respond(self, request: web.Request, route: str) -> web.StreamResponse:
+        self.post_modes.append(request.headers.get("x-llm-d-async-mode", ""))
+        accepted = await super()._respond(request, route)
+        assert isinstance(accepted, web.Response) and accepted.text is not None
+        job = self._jobs[json.loads(accepted.text)["id"]]
+        await asyncio.sleep(self.hold_s)
+        if job.index in self.capped_indices:
+            return accepted
+        if job.index in self.expire_indices:
+            return web.json_response(
+                {"error": {"code": "DEADLINE_EXCEEDED", "message": "deadline exceeded"}},
+                status=504,
+            )
+        return web.json_response(job.payload)
+
+
+# Run 6 mock requests in wait mode, each held 0.2s: 2 get their result, 2 pass their deadline (504), and 2 reach the wait
+# cap (202) and are polled to their result (202 -> 200). Verifies one POST each, polls for the capped requests only, and
+# latencies that include the hold.
+@pytest.mark.asyncio
+async def test_async_wait_mode_e2e_result_504_and_202_at_the_cap() -> None:
+    async with AsyncWaitGateway(
+        port=get_free_port(), model=MODEL_NAME, expire_indices={2, 5}, capped_indices={3, 6}
+    ) as gateway:
+        result = await run_benchmark_minimal(
+            {
+                "api": {
+                    "type": "completion",
+                    "streaming": False,
+                    "headers": {
+                        "x-llm-d-async-mode": "wait",
+                        "x-llm-d-tenant": "batch",
+                        "x-llm-d-request-timeout-seconds": "3",
+                    },
+                    "async_polling": {"poll_interval_sec": 0.05},
+                },
+                "data": {"type": "mock"},
+                "load": {
+                    "type": "constant",
+                    "stages": [{"rate": 3, "duration": 2}],
+                    "num_workers": 1,
+                    "request_timeout": 5.0,
+                    "request_retries": 2,
+                },
+                "server": {
+                    "type": "vllm",
+                    "base_url": gateway.base_url,
+                    "model_name": MODEL_NAME,
+                    "wait_for": "none",
+                },
+                "tokenizer": {"pretrained_model_name_or_path": MODEL_PATH},
+                "report": {"request_lifecycle": {"summary": True, "per_stage": False, "per_request": False}},
+            },
+            timeout_sec=60,
+        )
+
+    assert result.success, f"run failed (rc={result.return_code}):\n{result.stdout[-4000:]}"
+    assert result.reports, "no report was written"
+    assert gateway.post_modes == ["wait"] * 6
+    assert {job.index: job.polls for job in gateway._jobs.values()} == {1: 0, 2: 0, 3: 2, 4: 0, 5: 0, 6: 2}
+
+    summary = result.reports["summary_lifecycle_metrics.json"]
+    assert summary["load_summary"]["count"] == 6
+    assert summary["successes"]["count"] == 4
+    assert summary["successes"]["latency"]["request_latency"]["min"] >= gateway.hold_s
+    assert summary["failures"]["count"] == 2
+    assert summary["failures"]["by_label"]["504 - Gateway Timeout"]["count"] == 2
