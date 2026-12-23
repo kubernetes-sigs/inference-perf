@@ -100,6 +100,7 @@ from inference_perf.config.reportgen import (
     ReportConfig,
     RequestLifecycleMetricsReportConfig,
     SessionLifecycleReportConfig,
+    StackRecordReportConfig,
 )
 from inference_perf.config.utils import CustomTokenizerConfig
 
@@ -152,6 +153,7 @@ __all__ = [
     "ResponseFormatType",
     "RuntimeMetricsConfig",
     "SessionLifecycleReportConfig",
+    "StackRecordReportConfig",
     "SessionReplayConfig",
     "SharedPrefix",
     "SimpleStorageServiceConfig",
