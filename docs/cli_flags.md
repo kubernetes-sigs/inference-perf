@@ -545,7 +545,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--report.request_lifecycle.per_request_fields.computed_metrics` | boolean | Include computed per-request latency and token metrics in report entries. |
 | `--report.request_lifecycle.per_adapter` | boolean | Generate a report for each LoRA adapter. |
 | `--report.request_lifecycle.per_adapter_stage` | boolean | Generate a report for each LoRA adapter within each load stage. |
-| `--report.request_lifecycle.percentiles` | JSON | Percentiles reported for each metric. |
+| `--report.request_lifecycle.percentiles` | JSON | Percentiles reported for each metric, each from 0 to 100. |
 | `--report.request_lifecycle.use_server_output_tokens` | boolean | Use the server-reported output token counts in metrics instead of tokenizing the response text. |
 | `--report.request_lifecycle.max_error_messages` | int | Cap on the number of distinct example error messages retained per error label in the failure report, and per substitution entry. |
 | `--report.prometheus.summary` | boolean | Generate a summary report across the whole run. |
