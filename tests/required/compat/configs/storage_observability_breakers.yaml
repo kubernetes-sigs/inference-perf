@@ -1,0 +1,48 @@
+# Storage backends, runtime metrics endpoint and circuit breakers.
+data:
+  type: shareGPT
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30
+  circuit_breakers:
+  - request_timeout_breaker
+  request_timeout: 60.0
+circuit_breakers:
+- name: request_timeout_breaker
+  metrics:
+    matches:
+    - error.error_type == 'TimeoutError'
+  triggers:
+  - type: consecutive
+    threshold: 10
+  - type: rate_over_window
+    window_sec: 2.5
+    threshold: 0.8
+    min_samples: 2
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+storage:
+  local_storage:
+    path: "reports-{timestamp}"
+    report_file_prefix: run1
+  google_cloud_storage:
+    bucket_name: your-bucket-name
+    path: "reports-{timestamp}"
+    report_file_prefix: run1
+  simple_storage_service:
+    bucket_name: your-bucket-name
+    path: "reports-{timestamp}"
+    endpoint_url: http://minio:9000
+    region_name: us-east-1
+    report_file_prefix: run1
+    addressing_style: path
+observability:
+  metrics:
+    port: 9464
+    linger_seconds: 30

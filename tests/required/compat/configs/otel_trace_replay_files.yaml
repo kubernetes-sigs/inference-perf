@@ -1,0 +1,23 @@
+# data.type otel_trace_replay from a list of trace files, with recorded model names remapped.
+data:
+  type: otel_trace_replay
+  otel_trace_replay:
+    trace_files:
+    - path/to/trace1.json
+    - path/to/trace2.json
+    use_static_model: false
+    model_mapping:
+      gpt-4: my-model
+      gpt-3.5-turbo: my-other-model
+load:
+  type: trace_session_replay
+  stages:
+  - concurrent_sessions: 4
+    num_sessions: 20
+api:
+  type: chat
+  streaming: true
+server:
+  type: vllm
+  model_name: my-model
+  base_url: http://0.0.0.0:8000

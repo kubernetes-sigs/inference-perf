@@ -1,0 +1,38 @@
+# The API, model server and tokenizer options docs/config.md documents.
+api:
+  type: completion
+  streaming: true
+  headers:
+    x-inference-model: llama
+    x-slo-tpot-ms: "2"
+    x-slo-ttft-ms: "1000"
+  slo_unit: ms
+  slo_tpot_header: x-slo-tpot-ms
+  slo_ttft_header: x-slo-ttft-ms
+  slo_request_latency_header: x-slo-request-latency-ms
+  clean_tool_schemas: false
+  return_token_ids: false
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+  ignore_eos: true
+  api_key: test-api-key
+  cert_path: /etc/inference-perf/client.crt
+  key_path: /etc/inference-perf/client.key
+  wait_for: ready
+  wait_timeout: 600
+data:
+  type: random
+  input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+  output_distribution: "100 + floor(Uniform(0, 400))"
+tokenizer:
+  pretrained_model_name_or_path: HuggingFaceTB/SmolLM2-135M-Instruct
+  trust_remote_code: false
+  token: test-hf-token
+  load_timeout: null
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

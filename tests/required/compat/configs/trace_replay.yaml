@@ -1,0 +1,24 @@
+# load.type trace_replay with a request timing trace (examples/vllm/config-trace-replay.yml).
+load:
+  type: trace_replay
+  trace:
+    file: ./traces/trace.csv
+    format: AzurePublicDataset
+  stages:
+  - rate: 1
+    duration: 30
+api:
+  type: completion
+  streaming: true
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+  ignore_eos: true
+tokenizer:
+  pretrained_model_name_or_path: HuggingFaceTB/SmolLM2-135M-Instruct
+data:
+  type: random
+  trace:
+    file: ./traces/trace.csv
+    format: AzurePublicDataset

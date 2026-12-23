@@ -1,0 +1,14 @@
+# server.type tgi on the OpenAI-compatible completions API.
+server:
+  type: tgi
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8080
+api:
+  type: completion
+data:
+  type: shareGPT
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30
