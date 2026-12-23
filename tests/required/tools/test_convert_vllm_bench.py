@@ -299,6 +299,51 @@ def test_refusals_carry_named_reasons(argv: List[str], reason_fragment: str) -> 
     assert any(reason_fragment in refusal for refusal in conversion.refusals), conversion.refusals
 
 
+# --goodput ttft:0.5 is a valid 0.5 ms threshold and converts to 0.0005 s.
+def test_goodput_sub_millisecond_value_converts() -> None:
+    conversion = convert(["--model", "m", "--goodput", "ttft:0.5"])
+    assert conversion.config is not None
+    assert conversion.config.report.goodput is not None
+    assert conversion.config.report.goodput.constraints == {"ttft": 0.0005}
+
+
+# vllm accepts --goodput ttft:0, nan, inf and 1e-322 (which underflows to 0 s), but
+# GoodputConfig needs a positive, finite threshold: each is refused, not a ValidationError.
+@pytest.mark.parametrize("value", ["0", "nan", "inf", "1e-322"])
+def test_goodput_value_goodputconfig_cannot_hold_is_refused(value: str) -> None:
+    conversion = convert(["--model", "m", "--goodput", f"ttft:{value}"])
+    assert conversion.config is None
+    assert len(conversion.refusals) == 1, conversion.refusals
+    assert conversion.refusals[0].startswith("--goodput:")
+    assert "not a positive, finite threshold" in conversion.refusals[0]
+    assert not any("goodput" in assumption for assumption in conversion.assumptions)
+
+
+# vllm itself rejects a negative SLO, so --goodput ttft:-5, -0.5, -inf or -1e-322
+# is a usage error rather than a refusal.
+@pytest.mark.parametrize("value", ["-5", "-0.5", "-inf", "-1e-322"])
+def test_negative_goodput_value_is_a_usage_error(value: str) -> None:
+    with pytest.raises(PeerUsageError, match="negative"):
+        convert(["--model", "m", "--goodput", f"ttft:{value}"])
+
+
+# --goodput ttft:0 tpot:-5 and tpot:-5 ttft:0 are both usage errors: a refused
+# entry does not stop the loop before a later negative one is seen.
+@pytest.mark.parametrize("entries", [["ttft:0", "tpot:-5"], ["tpot:-5", "ttft:0"]])
+def test_negative_goodput_value_wins_over_refusal_in_any_order(entries: List[str]) -> None:
+    with pytest.raises(PeerUsageError, match="negative"):
+        convert(["--model", "m", "--goodput", *entries])
+
+
+# --goodput itl:5 ttft:0 tpot:nan reports all three entries, not only the first;
+# the unknown key comes first so a refused key does not end the loop either.
+def test_goodput_refusals_are_collected_for_every_entry() -> None:
+    conversion = convert(["--model", "m", "--goodput", "itl:5", "ttft:0", "tpot:nan"])
+    assert conversion.config is None
+    assert len(conversion.refusals) == 3, conversion.refusals
+    assert all(refusal.startswith("--goodput:") for refusal in conversion.refusals)
+
+
 def test_all_refusals_are_collected_not_thrown() -> None:
     argv = ["--model", "m", "--temperature", "0.7", "--top-p", "0.9", "--profile", "--dataset-name", "sonnet"]
     conversion = convert(argv)
