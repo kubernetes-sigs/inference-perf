@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from inference_perf.apis import EmbeddingsAPIData, RequestLifecycleMetric, UnaryResponseMetrics
 from inference_perf.apis.response_errors import InBandError
@@ -29,7 +29,7 @@ def _make_tokenizer() -> MagicMock:
     return tok
 
 
-def _make_response(body: dict[str, Any]) -> MagicMock:
+def _make_response(body: object) -> MagicMock:
     response = MagicMock()
     response.json = AsyncMock(return_value=body)
     return response
@@ -155,3 +155,46 @@ async def test_embeddings_leave_token_latency_metrics_unset() -> None:
     assert latency["time_per_output_token"] is None
     assert latency["inter_token_latency"] is None
     assert latency["inter_token_latency_deltas"] == []
+
+
+# A 200 whose body carries no embeddings: no "data", usage alone, an empty list, "data" that is not a list, an
+# entry that is not an object, an entry without an embedding, usage that is not an object, a body that is not an object.
+# Each raises ValidationError, so the client records a failed request instead of a success with input tokens.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"usage": {"prompt_tokens": 9}},
+        {"data": [], "usage": {"prompt_tokens": 9}},
+        {"data": {"index": 0, "embedding": [0.1]}},
+        {"data": [1]},
+        {"data": [{"index": 0}]},
+        {"data": [{"index": 0, "embedding": [0.1]}], "usage": 3},
+        [1, 2],
+    ],
+    ids=[
+        "empty object",
+        "usage only",
+        "empty list",
+        "data not a list",
+        "entry not an object",
+        "entry without an embedding",
+        "usage not an object",
+        "not an object",
+    ],
+)
+async def test_embeddings_process_response_raises_on_body_without_embeddings(body: object) -> None:
+    with pytest.raises(ValidationError):
+        await EmbeddingsAPIData(input=["a", "b"]).process_response(_make_response(body), _CONFIG, _make_tokenizer())
+
+
+# encoding_format: base64 returns each vector as a string, and usage is optional: both are valid bodies.
+@pytest.mark.asyncio
+async def test_embeddings_process_response_accepts_float_and_base64_vectors() -> None:
+    info = await EmbeddingsAPIData(input=["a", "b"]).process_response(
+        _make_response({"data": [{"index": 0, "embedding": [0.1]}, {"index": 1, "embedding": "AACAPw=="}]}),
+        _CONFIG,
+        _make_tokenizer(),
+    )
+    assert info.request_metrics.text.input_tokens == 2

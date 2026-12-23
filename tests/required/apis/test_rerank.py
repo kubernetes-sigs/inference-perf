@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from inference_perf.apis import RequestLifecycleMetric, RerankAPIData, UnaryResponseMetrics
 from inference_perf.apis.response_errors import InBandError
@@ -29,7 +29,7 @@ def _make_tokenizer() -> MagicMock:
     return tok
 
 
-def _make_response(body: dict[str, Any]) -> MagicMock:
+def _make_response(body: object) -> MagicMock:
     response = MagicMock()
     response.json = AsyncMock(return_value=body)
     return response
@@ -179,3 +179,44 @@ async def test_rerank_leaves_token_latency_metrics_unset() -> None:
     assert latency["time_per_output_token"] is None
     assert latency["inter_token_latency"] is None
     assert latency["inter_token_latency_deltas"] == []
+
+
+# A 200 whose body carries no results: no "results", usage alone, an empty list, "results" that is not a list, an
+# entry that is not an object, an entry without an index, usage that is not an object, a body that is not an object.
+# Each raises ValidationError, so the client records a failed request instead of a success with input tokens.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"usage": {"prompt_tokens": 9}},
+        {"results": [], "usage": {"prompt_tokens": 9}},
+        {"results": {"index": 0, "relevance_score": 0.9}},
+        {"results": [1]},
+        {"results": [{"relevance_score": 0.9}]},
+        {"results": [{"index": 0, "relevance_score": 0.9}], "usage": 3},
+        [1, 2],
+    ],
+    ids=[
+        "empty object",
+        "usage only",
+        "empty list",
+        "results not a list",
+        "entry not an object",
+        "entry without an index",
+        "usage not an object",
+        "not an object",
+    ],
+)
+async def test_rerank_process_response_raises_on_body_without_results(body: object) -> None:
+    with pytest.raises(ValidationError):
+        await RerankAPIData(query="q", documents=["a", "b"]).process_response(_make_response(body), _CONFIG, _make_tokenizer())
+
+
+# top_n may return fewer results than documents, and usage is optional: both are valid bodies.
+@pytest.mark.asyncio
+async def test_rerank_process_response_accepts_fewer_results_than_documents() -> None:
+    info = await RerankAPIData(query="q", documents=["a", "b"]).process_response(
+        _make_response({"results": [{"index": 1, "relevance_score": 0.9}]}), _CONFIG, _make_tokenizer()
+    )
+    assert info.request_metrics.text.input_tokens == 4
