@@ -19,7 +19,7 @@ from tokenize import TokenError
 from enum import Enum
 from typing import Annotated, List, Optional, Sequence, Union
 
-from inference_perf.config.common import StrictBaseModel
+from inference_perf.config.common import Distribution, StrictBaseModel, check_whole_number
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from inference_perf.config.datagen.replay import TraceConfig
@@ -688,8 +688,25 @@ class MultiLoRAConfig(StrictBaseModel):
     split: float = Field(description="Fraction of traffic sent to this adapter. All splits must sum to 1.0.")
 
 
+class TrafficClassData(StrictBaseModel):
+    """Request lengths of one traffic class. A field left out keeps the top-level data's."""
+
+    input_distribution: Optional[Union[Distribution, str]] = Field(
+        default=None, description="Input length in tokens for this class, as data.input_distribution. At least 1."
+    )
+    output_distribution: Optional[Union[Distribution, str]] = Field(
+        default=None, description="Output length in tokens for this class, as data.output_distribution. At least 1."
+    )
+
+    @field_validator("input_distribution", "output_distribution", mode="after")
+    @classmethod
+    def validate_lengths(cls, value: Optional[Union[Distribution, str]]) -> Optional[Union[Distribution, str]]:
+        check_whole_number(value, 1)
+        return value
+
+
 class TrafficClass(StrictBaseModel):
-    """Weighted traffic class defining correlated per-request headers and metric labels."""
+    """Weighted traffic class defining correlated per-request headers, metric labels and, optionally, lengths."""
 
     weight: float = Field(
         ...,
@@ -703,6 +720,10 @@ class TrafficClass(StrictBaseModel):
     labels: dict[str, str] = Field(
         default_factory=dict,
         description="Labels attached to request metrics for grouping (e.g. --analyze-group-by-labels).",
+    )
+    data: Optional[TrafficClassData] = Field(
+        default=None,
+        description="Request lengths for this class in place of the top-level data's. Needs data.type 'random' or 'synthetic'.",
     )
 
     @field_validator("weight", mode="before")
@@ -883,8 +904,8 @@ class LoadConfig(StrictBaseModel):
     traffic_classes: Optional[List[TrafficClass]] = Field(
         default=None,
         description=(
-            "Weighted traffic classes sampled per request to attach correlated HTTP headers and metric labels. "
-            "Sampled deterministically from load.base_seed."
+            "Weighted traffic classes sampled per request to attach correlated HTTP headers, metric labels and "
+            "request lengths. Sampled deterministically from load.base_seed."
         ),
     )
     base_seed: int = Field(
