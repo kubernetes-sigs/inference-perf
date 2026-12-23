@@ -33,6 +33,7 @@ from inference_perf.config import (
     PrometheusClientConfig,
     MultiLoRAConfig,
     GoodputConfig,
+    ReportConfig,
 )
 import os
 import tempfile
@@ -469,6 +470,19 @@ def test_goodput_config_rejects_non_positive_or_non_finite_value(value: float) -
 def test_goodput_config_accepts_all_known_keys() -> None:
     constraints = {"ttft": 0.5, "tpot": 0.05, "itl": 0.05, "ntpot": 0.05, "request_latency": 10.0}
     assert GoodputConfig(constraints=constraints).constraints == constraints
+
+
+# numpy only rejects these when the reports are built, after the load has run, and no report is written.
+@pytest.mark.parametrize("value", [-1.0, 100.1, 999.0, float("nan"), float("inf")])
+def test_percentiles_config_rejects_out_of_range_value(value: float) -> None:
+    with pytest.raises(ValidationError, match="percentiles"):
+        ReportConfig.model_validate({"request_lifecycle": {"percentiles": [50, value]}})
+
+
+# 0 and 100 are the ends of the range: the minimum and the maximum.
+def test_percentiles_config_accepts_range_ends() -> None:
+    config = ReportConfig.model_validate({"request_lifecycle": {"percentiles": [0, 99.9, 100]}})
+    assert config.request_lifecycle.percentiles == [0, 99.9, 100]
 
 
 def test_multimodal_config_parsing() -> None:
