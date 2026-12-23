@@ -1,15 +1,31 @@
 # See https://cloud.google.com/cloud-build/docs/build-config
-timeout: 1200s
+# post-inference-perf-push-images (kubernetes/test-infra) runs this build in the
+# k8s-staging-images project and fills _GIT_TAG and _PULL_BASE_REF. The image and
+# the chart go to us-central1-docker.pkg.dev/k8s-staging-images/inference-perf,
+# the repository the registry.k8s.io promoter reads.
+timeout: 5400s
 steps:
-  - name: gcr.io/cloud-builders/docker
+  # The image's entrypoint installs QEMU and creates a buildx builder, so one step
+  # builds both platforms. The arm64 half runs emulated and compiles PyAV, hence
+  # the timeout.
+  - name: registry.k8s.io/releng/gcb-docker-gcloud:v20261022
     args:
-    - build
-    - --tag=gcr.io/$PROJECT_ID/inference-perf:$_GIT_TAG
-    - --tag=gcr.io/$PROJECT_ID/inference-perf:latest
-    - .
-    # default cloudbuild has HOME=/builder/home and docker buildx is in /root/.docker/cli-plugins/docker-buildx
-    # set the home to /root explicitly to if using docker buildx
-    # - HOME=/root
+      - docker
+      - buildx
+      - build
+      - --platform=linux/amd64,linux/arm64
+      - --tag=us-central1-docker.pkg.dev/$PROJECT_ID/inference-perf/inference-perf:$_GIT_TAG
+      - --tag=us-central1-docker.pkg.dev/$PROJECT_ID/inference-perf/inference-perf:$_PULL_BASE_REF
+      - --push
+      - .
+  - name: registry.k8s.io/releng/gcb-docker-gcloud:v20261022
+    entrypoint: bash
+    args:
+      - scripts/push_staging_chart.sh
+    env:
+      - STAGING_REGISTRY=us-central1-docker.pkg.dev/$PROJECT_ID/inference-perf
+      - GIT_TAG=$_GIT_TAG
+      - PULL_BASE_REF=$_PULL_BASE_REF
 substitutions:
   _GIT_TAG: '12345'
   _PULL_BASE_REF: 'main'
@@ -17,7 +33,4 @@ substitutions:
 # or any new substitutions added in the future.
 options:
   substitution_option: ALLOW_LOOSE
-# this will push these images, or cause the build to fail if they weren't built.
-images:
-  - 'gcr.io/$PROJECT_ID/inference-perf:$_GIT_TAG'
-  - 'gcr.io/$PROJECT_ID/inference-perf:latest'
+  machineType: E2_HIGHCPU_32
