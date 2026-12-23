@@ -14,19 +14,23 @@
 from inference_perf.config.reportgen.config import (
     BatchLifecycleReportConfig,
     GoodputConfig,
+    MetricTimeSeriesReportConfig,
     PerRequestFieldsConfig,
     PrometheusMetricsReportConfig,
     ReportConfig,
     RequestLifecycleMetricsReportConfig,
     SessionLifecycleReportConfig,
+    StackRecordReportConfig,
 )
 
 __all__ = [
     "BatchLifecycleReportConfig",
     "GoodputConfig",
+    "MetricTimeSeriesReportConfig",
     "PerRequestFieldsConfig",
     "PrometheusMetricsReportConfig",
     "ReportConfig",
     "RequestLifecycleMetricsReportConfig",
     "SessionLifecycleReportConfig",
+    "StackRecordReportConfig",
 ]
