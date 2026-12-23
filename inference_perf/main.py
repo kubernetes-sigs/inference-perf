@@ -515,7 +515,7 @@ def main_cli() -> None:
                 config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count
             )
         elif config.data.type == DataGenType.SharedPrefix:
-            datagen = SharedPrefixDataGenerator(config.api, config.data, tokenizer)
+            datagen = SharedPrefixDataGenerator(config.api, config.data, tokenizer, seed=config.load.base_seed)
         elif config.data.type == DataGenType.ConversationReplay:
             datagen = ConversationReplayDataGenerator(config.api, config.data, tokenizer)
         elif config.data.type == DataGenType.InfinityInstruct:

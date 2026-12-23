@@ -91,7 +91,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--data.shared_prefix.output_len.variance` | float | Variance of the distribution. Exclusive with 'std_dev'. |
 | `--data.shared_prefix.output_len.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
 | `--data.shared_prefix.max_model_len` | int | Maximum model context length in tokens for multi-turn sessions. Defaults to 225000 when omitted, matching conversation_replay. |
-| `--data.shared_prefix.seed` | int | Random seed for reproducible prompt generation. |
+| `--data.shared_prefix.seed` | int | Random seed for reproducible prompt generation. Defaults to load.base_seed. |
 | `--data.shared_prefix.question_distribution.min` | int | Smallest value the distribution can produce; samples below are clamped. |
 | `--data.shared_prefix.question_distribution.max` | int | Largest value the distribution can produce; samples above are clamped. |
 | `--data.shared_prefix.question_distribution.mean` | float | Mean of the distribution. |
