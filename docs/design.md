@@ -35,7 +35,7 @@ The load generator orchestrates multi-stage execution and scales to 10k+ QPS usi
 
 - **Load Patterns**: `constant` (fixed or time-varying rate expressions), `poisson`, `concurrent`, `trace_replay`, `trace_session_replay` (session concurrency and causal DAG dispatch), and `batch` (OpenAI Batch API `/v1/files` + `/v1/batches`).
 - **Stage Orchestration & Sweeps**: Sequential multi-stage runs, automatic linear/geometric saturation sweeps (`load.sweep`), and bounded stage teardown (`stage_teardown_grace_seconds`) that cleanly drains or cancels in-flight requests so reporting always runs.
-- **Traffic Shaping & Adaptive Control**: Weighted per-request `traffic_classes` (correlated headers and metric labels), Multi-LoRA traffic splits (`lora_traffic_split`), expression-based `stop_condition` early termination, and declarative `circuit_breakers` (consecutive or rate-over-window triggers).
+- **Traffic Shaping & Adaptive Control**: Weighted per-request `traffic_classes` (correlated headers, metric labels and lengths), Multi-LoRA traffic splits (`lora_traffic_split`), expression-based `stop_condition` early termination, and declarative `circuit_breakers` (consecutive or rate-over-window triggers).
 
 ### 4. API Adapters & Model Server Clients (`inference_perf/apis/`, `inference_perf/client/modelserver/`, `inference_perf/client/batch/`)
 

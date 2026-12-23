@@ -18,12 +18,14 @@ from collections import Counter
 from collections.abc import Generator
 import json
 import multiprocessing as mp
+from pathlib import Path
 from types import TracebackType
 from typing import Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic import ValidationError
 import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers
 
 from inference_perf.apis import (
     CompletionAPIData,
@@ -44,6 +46,8 @@ from inference_perf.config import (
     AsyncPollingConfig,
     BatchJobConfig,
     BatchLoadStage,
+    Config,
+    CustomTokenizerConfig,
     DataConfig,
     DataGenType,
     LoadConfig,
@@ -53,13 +57,15 @@ from inference_perf.config import (
     TrafficClass,
 )
 from inference_perf.config.redaction import redact
-from inference_perf.datagen import MockDataGenerator
+from inference_perf.datagen import MockDataGenerator, RandomDataGenerator, SyntheticDataGenerator
 from inference_perf.datagen.base import DataGenerator, SessionGenerator
 from inference_perf.loadgen.load_generator import LoadGenerator, RequestQueueData, _apply_traffic_class
 from inference_perf.metrics.request_collector import (
     MultiprocessRequestMetricCollector,
     RequestMetricCollector,
 )
+from inference_perf.main import traffic_class_datagens
+from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.utils.request_queue import RequestQueue
 
 
@@ -691,3 +697,78 @@ async def test_mp_run_determinism_across_worker_counts() -> None:
     )
     assert results_by_workers[1] == expected_counts
     assert results_by_workers[2] == expected_counts
+
+
+# A tokenizer with one token per word (w0 to w599), saved where CustomTokenizer loads it from.
+def _word_tokenizer(directory: Path) -> CustomTokenizer:
+    tokenizer = Tokenizer(models.WordLevel({"<unk>": 0} | {f"w{i}": i + 1 for i in range(600)}, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.save(str(directory / "tokenizer.json"))
+    (directory / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+    return CustomTokenizer(CustomTokenizerConfig(pretrained_model_name_or_path=str(directory)))
+
+
+# A run of 40 requests with prompts of 40-49 tokens and 20-29 output tokens, and three classes in equal parts: "short" and
+# "long" set lengths of their own, "run" sets none. Whatever builds the requests (2 workers or this process), each one has
+# the lengths of its label's class. No two random prompts start with the same 3 words, as they would if two generators
+# drew from equally seeded streams.
+@pytest.mark.parametrize("data_type, num_workers", [("random", 2), ("synthetic", 2), ("random", 0)])
+async def test_request_lengths_follow_the_sampled_class(tmp_path: Path, data_type: str, num_workers: int) -> None:
+    ranges = {"run": ((40, 50), (20, 30)), "short": ((10, 20), (5, 10)), "long": ((100, 120), (50, 60))}
+    lengths = {
+        mode: {"input_distribution": f"floor(Uniform{prompt})", "output_distribution": f"floor(Uniform{output})"}
+        for mode, (prompt, output) in ranges.items()
+    }
+    config = Config.model_validate(
+        {
+            "data": {"type": data_type, **lengths["run"]},
+            "load": {
+                "num_workers": num_workers,
+                "base_seed": 7,
+                "stages": [{"rate": 40, "duration": 1}],
+                "traffic_classes": [
+                    {"weight": 1, "labels": {"mode": "short"}, "data": lengths["short"]},
+                    {"weight": 1, "labels": {"mode": "long"}, "data": lengths["long"]},
+                    {"weight": 1, "labels": {"mode": "run"}},
+                ],
+            },
+        }
+    )
+    tokenizer = _word_tokenizer(tmp_path)
+    generator_type = RandomDataGenerator if data_type == "random" else SyntheticDataGenerator
+    datagen = generator_type(config.api, config.data, tokenizer, seed=7, total_count=40)
+    datagen.class_datagens = traffic_class_datagens(config, datagen, tokenizer, 40)
+    collector = MultiprocessRequestMetricCollector()
+    async with collector.start():
+        await LoadGenerator(datagen, config.load).run(MockModelServerClient(collector, config.api, mock_latency=0))
+
+    metrics = collector.get_metrics()
+    assert len(metrics) == 40
+    assert {metric.info.labels["mode"] for metric in metrics} == set(ranges)
+    starts = set()
+    for metric in metrics:
+        body = json.loads(metric.request_data)
+        words = body["prompt"].split()
+        starts.add(tuple(words[:3]))
+        prompt, output = ranges[metric.info.labels["mode"]]
+        assert prompt[0] <= len(words) < prompt[1] and output[0] <= body["max_tokens"] < output[1], (
+            metric.info.labels,
+            len(words),
+        )
+    assert data_type != "random" or len(starts) == 40
+
+
+# Per-class lengths are rejected, naming the class, where the run does not draw its lengths from input_distribution and
+# output_distribution: another data type, a random run on a trace, and synthetic multimodal data.
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        ({"type": "shared_prefix", "shared_prefix": {}}, "needs data.type 'random' or 'synthetic', not 'shared_prefix'"),
+        ({"type": "random", "trace": {"file": "trace.csv"}}, "cannot be combined with data.trace or data.multimodal"),
+        ({"type": "synthetic", "multimodal": {}}, "cannot be combined with data.trace or data.multimodal"),
+    ],
+)
+def test_class_lengths_are_rejected_where_the_run_draws_none(data: Dict[str, object], message: str) -> None:
+    classes = [{"weight": 1}, {"weight": 1, "data": {"input_distribution": "100"}}]
+    with pytest.raises(ValidationError, match=rf"load.traffic_classes\[1\].data {message}"):
+        Config.model_validate({"data": data, "load": {"traffic_classes": classes}})

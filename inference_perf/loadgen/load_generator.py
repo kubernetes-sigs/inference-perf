@@ -800,7 +800,7 @@ class Worker(PreloadedForkServerProcess):
                         stage_id, request, request_time, lora_adapter, traffic_class_idx = item
                         if datagen_executor is not None:
                             request_data = await event_loop.run_in_executor(
-                                datagen_executor, LazyLoadDataMixin.get_request, self.datagen, request
+                                datagen_executor, LazyLoadDataMixin.get_request, self.datagen, request, traffic_class_idx
                             )
                         else:
                             request_data = LazyLoadDataMixin.get_request(self.datagen, request)
@@ -1000,6 +1000,10 @@ class Worker(PreloadedForkServerProcess):
         # since np.random.seed() only affects the legacy module, not Generator instances.
         if hasattr(self.datagen, "rng") and isinstance(self.datagen.rng, np.random.Generator):
             self.datagen.rng = np.random.default_rng(seed)
+            # The traffic classes' generators share the stream, so that no two requests of a worker repeat its tokens.
+            for class_datagen in self.datagen.class_datagens:
+                if class_datagen is not None and hasattr(class_datagen, "rng"):
+                    class_datagen.rng = self.datagen.rng
         logger.debug(f"[Worker {self.id}] seeded numpy with {seed} and base seed {self.base_seed}")
 
         # Ignore SIGINT in workers to prevent multiple calls to SIGINT handler
@@ -2967,10 +2971,12 @@ class LoadGenerator:
                                 break
                             if time_index < end_time + _STAGE_END_TOLERANCE:
                                 data.stage_id = stage_id
+                                # Sampled before the request is built: the class can set its own lengths.
+                                traffic_class_idx = self._get_traffic_class_idx()
                                 request_data: Optional[InferenceAPIData] = None
                                 if datagen_executor is not None:
                                     request_data = await event_loop.run_in_executor(
-                                        datagen_executor, LazyLoadDataMixin.get_request, self.datagen, data
+                                        datagen_executor, LazyLoadDataMixin.get_request, self.datagen, data, traffic_class_idx
                                     )
                                 if stop_event is not None:
                                     early_status, stopped = await self._wait_in_process_until(
@@ -2991,10 +2997,8 @@ class LoadGenerator:
                                     break
                                 if request_data is None:
                                     request_data = LazyLoadDataMixin.get_request(self.datagen, data)
-                                request_data = _apply_traffic_class(
-                                    request_data,
-                                    self._get_traffic_class(),
-                                )
+                                if traffic_class_idx is not None:
+                                    request_data = _apply_traffic_class(request_data, self.traffic_classes[traffic_class_idx])
                                 lora_adapter = self._get_lora_adapter()
                                 if stop_monitor is not None:
                                     stop_monitor.dispatched(time_index)

@@ -164,3 +164,41 @@ async def test_traffic_classes_e2e_headers_and_label_slices() -> None:
     assert urgent_goodput["submitted_attainment_percentage"] == pytest.approx(0.0)
     assert bulk_goodput["goodput_percentage"] == pytest.approx(100.0)
     assert bulk_goodput["submitted_attainment_percentage"] == pytest.approx(100.0)
+
+
+# Random data with 20 output tokens, and two 50/50 classes: "chat" uses that length, "document" sets 40. Each of the 12
+# requests in the per-request report was sent with the max_tokens of its label's class.
+async def test_traffic_classes_e2e_request_lengths() -> None:
+    model_path = str(extract_tarball(TEST_E2E_TESTDATA / "models" / "google_gemma-3-270m.tar.gz"))
+    async with AbsorberServer(port=get_free_port(), model=MODEL_NAME) as server:
+        result = await run_benchmark_minimal(
+            {
+                "api": {"type": "completion"},
+                "data": {"type": "random", "input_distribution": "200", "output_distribution": "20"},
+                "load": {
+                    "type": "concurrent",
+                    "stages": [{"num_requests": 12, "concurrency_level": 4}],
+                    "num_workers": 2,
+                    "base_seed": 12345,
+                    "traffic_classes": [
+                        {"weight": 0.5, "labels": {"mode": "chat"}},
+                        {
+                            "weight": 0.5,
+                            "labels": {"mode": "document"},
+                            "data": {"output_distribution": "40"},
+                        },
+                    ],
+                },
+                "server": {"type": "vllm", "base_url": server.base_url, "model_name": MODEL_NAME, "wait_for": "none"},
+                "tokenizer": {"pretrained_model_name_or_path": model_path},
+                "report": {"request_lifecycle": {"per_request": True}},
+            },
+            timeout_sec=60,
+        )
+
+    assert result.success, f"run failed (rc={result.return_code}):\n{result.stdout[-4000:]}"
+    assert result.reports, "no report was written"
+    per_request = result.reports["per_request_lifecycle_metrics.json"]
+    sent = [(entry["info"]["labels"]["mode"], json.loads(entry["request"])["max_tokens"]) for entry in per_request]
+    assert len(sent) == 12
+    assert set(sent) == {("chat", 20), ("document", 40)}

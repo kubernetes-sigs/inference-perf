@@ -300,6 +300,10 @@ class Config(StrictBaseModel):
     def validate_ollama_metrics(self) -> "Config":
         return _validate_ollama_metrics(self)
 
+    @model_validator(mode="after")
+    def validate_traffic_class_data(self) -> "Config":
+        return _validate_traffic_class_data(self)
+
 
 def _validate_batch_load(config: Config) -> Config:
     """Reject the settings a batch run cannot honor.
@@ -325,6 +329,24 @@ def _validate_batch_load(config: Config) -> Config:
         raise ValueError(
             f"load.type 'batch' needs an OpenAI-compatible server.type (vllm, sglang or tgi), not {config.server.type.value}"
         )
+    return config
+
+
+def _validate_traffic_class_data(config: Config) -> Config:
+    """Reject per-class lengths when the run does not draw its lengths from input_distribution and output_distribution.
+
+    Undecorated for mutation testing, as _validate_batch_load is.
+    """
+    data = config.data
+    for idx, traffic_class in enumerate(config.load.traffic_classes or ()):
+        if traffic_class.data is None:
+            continue
+        if data.type not in (DataGenType.Random, DataGenType.Synthetic):
+            raise ValueError(
+                f"load.traffic_classes[{idx}].data needs data.type 'random' or 'synthetic', not '{data.type.value}'"
+            )
+        if data.trace is not None or data.multimodal is not None:
+            raise ValueError(f"load.traffic_classes[{idx}].data cannot be combined with data.trace or data.multimodal")
     return config
 
 

@@ -15,7 +15,7 @@ from inference_perf.apis import InferenceAPIData, LazyLoadInferenceAPIData
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig, APIType, DataConfig, Distribution, SharedPrefix, TraceConfig
 from abc import ABC, abstractmethod
-from typing import Generator, Optional, List, Dict, Any
+from typing import Generator, Optional, List, Dict, Any, Sequence
 
 
 class BaseGenerator(ABC):
@@ -24,6 +24,8 @@ class BaseGenerator(ABC):
     api_config: APIConfig
     tokenizer: Optional[CustomTokenizer]
     config: DataConfig
+    # One entry per load.traffic_classes entry: the generator of a class that sets its own lengths, else None.
+    class_datagens: Sequence[Optional["BaseGenerator"]] = ()
 
     def __init__(self, api_config: APIConfig, config: DataConfig, tokenizer: Optional[CustomTokenizer]) -> None:
         """Initialize base generator with common attributes.
@@ -278,7 +280,9 @@ class LazyLoadDataMixin(ABC):
         raise NotImplementedError
 
     @staticmethod
-    def get_request(data_generator: BaseGenerator, data: InferenceAPIData) -> InferenceAPIData:
+    def get_request(
+        data_generator: BaseGenerator, data: InferenceAPIData, traffic_class_idx: Optional[int] = None
+    ) -> InferenceAPIData:
         """Static utility method to handle lazy loading.
 
         Usage: LazyLoadDataMixin.get_request(datagen, data)
@@ -289,11 +293,14 @@ class LazyLoadDataMixin(ABC):
         Args:
             data_generator: The generator (DataGenerator or SessionGenerator)
             data: The data (may be lazy or already materialized)
+            traffic_class_idx: The request's traffic class. The class's own generator builds it, if it has one.
 
         Returns:
             Materialized InferenceAPIData object
         """
         if isinstance(data, LazyLoadInferenceAPIData):
+            if traffic_class_idx is not None and data_generator.class_datagens:
+                data_generator = data_generator.class_datagens[traffic_class_idx] or data_generator
             if isinstance(data_generator, LazyLoadDataMixin):
                 result = data_generator.load_lazy_data(data)
                 # Propagate session_id from the lazy wrapper to the materialized object

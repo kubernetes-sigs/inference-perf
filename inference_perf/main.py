@@ -125,6 +125,25 @@ def max_stage_requests(stages: Sequence[LoadStage]) -> int:
     return max_requests
 
 
+def traffic_class_datagens(
+    config: Config, datagen: BaseGenerator, tokenizer: Optional[CustomTokenizer], sample_count: Optional[int]
+) -> List[Optional[BaseGenerator]]:
+    """The generator of each traffic class that sets its own lengths, None for a class that uses the run's.
+
+    It is the run's generator on the run's data config with the class's lengths in place. It draws from the run
+    generator's random stream, so that no two requests repeat its tokens.
+    """
+    generators: List[Optional[BaseGenerator]] = []
+    for traffic_class in config.load.traffic_classes or ():
+        generator: Optional[BaseGenerator] = None
+        if traffic_class.data is not None and isinstance(datagen, (RandomDataGenerator, SyntheticDataGenerator)):
+            data = config.data.model_copy(update={name: value for name, value in traffic_class.data if value is not None})
+            generator = type(datagen)(config.api, data, tokenizer, seed=config.load.base_seed, total_count=sample_count)
+            generator.rng = datagen.rng
+        generators.append(generator)
+    return generators
+
+
 def log_metrics_endpoint_failure(metrics_config: RuntimeMetricsConfig, error: OSError) -> None:
     """Report a metrics endpoint that would not bind, without failing the run.
 
@@ -541,6 +560,7 @@ def main_cli() -> None:
             )
         else:
             datagen = MockDataGenerator(config.api, config.data, tokenizer)
+        datagen.class_datagens = traffic_class_datagens(config, datagen, tokenizer, sample_count)
     else:
         raise Exception("data config missing")
 

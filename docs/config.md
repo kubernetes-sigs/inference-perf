@@ -319,13 +319,15 @@ load:
       split: 0.5                    # Traffic weight (must sum to 1.0)
     - name: adapter_2
       split: 0.5
-  traffic_classes:                  # Optional: weighted per-request headers and metric labels
+  traffic_classes:                  # Optional: weighted per-request headers, metric labels and lengths
     - weight: 0.2                   # Relative sampling weight (positive, finite)
       headers:                      # Optional: HTTP headers applied to sampled requests
         x-llm-d-tenant: premium
         x-llm-d-request-timeout-seconds: "30"
       labels:                       # Optional: metric labels for --analyze-group-by-labels
         tenant: premium
+      data:                         # Optional: this class's lengths, in place of the top-level data's
+        output_distribution: "floor(Uniform(16, 65))"
     - weight: 0.8
       headers:
         x-llm-d-tenant: batch
@@ -496,6 +498,24 @@ load:
   or trace. Labels are recorded in `per_request_lifecycle_metrics.json` (`info.labels`) and work directly with
   `--analyze-group-by-labels` (for example `--analyze-group-by-labels tenant`) to slice latency, throughput, and
   per-class SLO attainment / goodput (including headers matched by `api.slo_request_latency_header`).
+- **Per-class lengths:** With `data.type: random` or `synthetic`, a class can set `data.input_distribution` and
+  `data.output_distribution` for its own requests, so that short chat turns and long document requests keep their input
+  and output lengths together. A field the class leaves out keeps the top-level value. It cannot be combined with
+  `data.trace` or `data.multimodal`. The BR0.2 partial then reports the mean input length sent, since no one configured
+  distribution describes the run.
+
+<!-- checked-example -->
+```yaml
+load:
+  traffic_classes:
+    - weight: 0.8
+      labels: {mode: chat}          # lengths from the top-level data
+    - weight: 0.2
+      labels: {mode: document}
+      data:
+        input_distribution: "floor(Uniform(2000, 6001))"
+        output_distribution: "300"
+```
 
 #### Concurrency Expressions
 

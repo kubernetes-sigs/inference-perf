@@ -170,6 +170,9 @@ def _configured_lengths(config: Config) -> Tuple[Optional[_Length], Optional[_Le
         # The generator draws one length per input, so a request's input is a sum of draws: the sent mean describes it.
         return None, data.output_distribution
     if data.type == DataGenType.Synthetic or (data.type == DataGenType.Random and data.trace is None):
+        if any(traffic_class.data is not None for traffic_class in config.load.traffic_classes or ()):
+            # A class draws its own lengths, so no configured distribution describes every request: the sent mean does.
+            return None, None
         return data.input_distribution, data.output_distribution
     if data.type == DataGenType.SharedPrefix and data.shared_prefix is not None:
         output = data.shared_prefix.output_len
