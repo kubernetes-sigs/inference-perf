@@ -37,7 +37,7 @@ from inference_perf.apis import (
 from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from ..base import DataGenerator, LazyLoadDataMixin
-from ..datagen_utils import converge_to_exact_length_text, pregenerate_lengths
+from ..datagen_utils import converge_to_exact_length_text, pregenerate_lengths, smallest_input_length
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +96,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.output_lengths = (
             pregenerate_lengths(output_spec, total_count, self.rng) if output_spec is not None else np.array([], dtype=np.int_)
         )
-        if api_config.type == APIType.TGIGenerate and (min_input := int(self.input_lengths.min())) < 1:
+        if api_config.type == APIType.TGIGenerate and (min_input := smallest_input_length(input_spec, self.input_lengths)) < 1:
             raise ValueError(
                 f"Minimum input length ({min_input}) must be at least 1 with api.type: tgi_generate: "
                 "TGI rejects an empty inputs string."

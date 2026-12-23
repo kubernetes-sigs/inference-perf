@@ -54,6 +54,18 @@ def pregenerate_lengths(
     )
 
 
+def smallest_input_length(spec: Union[Distribution, str, None], drawn: np.ndarray) -> int:
+    """The smallest input length the config allows, not the smallest one this seed drew.
+
+    A Distribution's draws are clipped into [min, max], so a min below 1 allows an empty prompt on some seed;
+    fixed sends int(mean) and ignores the bounds. Expression strings, and lengths read from a trace (no spec),
+    keep the smallest length drawn.
+    """
+    if isinstance(spec, Distribution):
+        return int(spec.mean) if spec.type == DistributionType.FIXED else spec.min
+    return int(drawn.min())
+
+
 def effective_sample_count(run_count: Optional[int], distribution: Distribution) -> int:
     """Resolve how many values to pre-generate for one IO distribution.
 

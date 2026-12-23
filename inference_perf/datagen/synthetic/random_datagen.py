@@ -26,7 +26,7 @@ from inference_perf.apis import (
     ResponsesAPIData,
     VLLMGenerateAPIData,
 )
-from inference_perf.config import APIConfig, APIType, DataConfig, Distribution, DistributionType, TraceFormat
+from inference_perf.config import APIConfig, APIType, DataConfig, TraceFormat
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from ..base import DataGenerator, LazyLoadDataMixin
@@ -35,6 +35,7 @@ from ..datagen_utils import (
     init_vocab_sampling,
     pregenerate_lengths,
     random_token_ids,
+    smallest_input_length,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,7 +90,12 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.vocab_size, self.special_token_ids, self.valid_token_ids = init_vocab_sampling(self.tokenizer)
 
-        if api_config.type == APIType.VLLMGenerate and (min_input := self._smallest_input_length(config)) < 1:
+        # A trace overrides input_distribution, so then the trace's lengths are the ones checked.
+        length_spec = config.input_distribution if self.trace is None else None
+        if (
+            api_config.type == APIType.VLLMGenerate
+            and (min_input := smallest_input_length(length_spec, self.input_lengths)) < 1
+        ):
             raise ValueError(
                 f"Minimum input length ({min_input}) must be at least 1 with api.type: vllm_generate: "
                 "the route rejects an empty token_ids list."
@@ -141,17 +147,6 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
     def get_request_count(self) -> int:
         return min(len(self.input_lengths), len(self.output_lengths))
-
-    def _smallest_input_length(self, config: DataConfig) -> int:
-        """The smallest input length the config allows, not the smallest one this seed drew.
-
-        A Distribution's draws are clipped into [min, max], so a min below 1 allows an empty prompt on some seed;
-        fixed sends int(mean) and ignores the bounds. Expression strings and traces keep the smallest length drawn.
-        """
-        spec = config.input_distribution
-        if self.trace is None and isinstance(spec, Distribution):
-            return int(spec.mean) if spec.type == DistributionType.FIXED else spec.min
-        return int(self.input_lengths.min())
 
     def get_supported_apis(self) -> List[APIType]:
         return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate, APIType.Responses]
