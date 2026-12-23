@@ -114,6 +114,22 @@ api:
 
 While the server responds `202`, the client polls `poll_url_template` until a terminal `200` (parsed as a standard response), non-`200`/`202` HTTP error (recorded without re-POSTing), or `load.request_timeout` (including one final poll at the deadline). End-to-end request latency spans from initial enqueue dispatch to the terminal poll response; because the first poll fires after `poll_interval_sec` and completions are observed on the next poll, measured latency can read up to `poll_interval_sec` higher than server completion, and polling adds roughly `pending_requests / poll_interval_sec` GET requests per second to the gateway. `api.async_polling` is experimental: its config keys may change until [#800](https://github.com/kubernetes-sigs/inference-perf/issues/800) and [#909](https://github.com/kubernetes-sigs/inference-perf/issues/909) settle where async transport and delivery options live.
 
+In the async-broker's wait mode, the server queues a request but holds its connection open until the result is ready, so there is nothing to poll:
+
+```yaml
+api:
+  type: chat
+  streaming: false                          # In this mode the broker answers stream: true with 400
+  headers:
+    x-llm-d-async-mode: wait
+    x-llm-d-tenant: batch
+    x-llm-d-request-timeout-seconds: "120"  # The request's deadline, 60 when unset
+load:
+  request_timeout: 150                      # Longer than the deadline
+```
+
+Request latency includes the time in the queue. A request that misses its deadline gets a `504` and counts as a `504 - Gateway Timeout` failure. Keep `load.request_timeout` (5 minutes when unset) above the deadline: otherwise the client gives up first, the failure counts as `Timeout`, and the broker drops the request if it is still queued. A broker with `wait_cap_seconds` set answers `202` once a request has waited that long. Add the `async_polling` block above to collect those results; without it they count as failures.
+
 ### Data Generation
 
 Configures the test data generation methodology:
