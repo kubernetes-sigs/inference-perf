@@ -71,7 +71,7 @@ See [docs/design.md](./docs/design.md) for a detailed walkthrough of each compon
 
 Alternatively, you can run using a configuration file:
 ```bash
-inference-perf --config_file config.yml
+inference-perf --config-file config.yml
 ```
 
 Coming from `vllm bench serve` or `aiperf profile`? `inference-perf-convert` turns a peer argument list

@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from enum import Enum
+import logging
 from typing import Optional
 
 from inference_perf.config.common import StrictBaseModel
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from inference_perf.config.client.server_metrics import PrometheusClientConfig
+
+logger = logging.getLogger(__name__)
 
 
 class MetricsClientType(Enum):
@@ -30,3 +33,12 @@ class MetricsClientConfig(StrictBaseModel):
     prometheus: Optional[PrometheusClientConfig] = Field(
         default=None, description="Prometheus client settings. Required when type is 'prometheus'."
     )
+
+    @model_validator(mode="after")
+    def warn_deprecated_default(self) -> "MetricsClientConfig":
+        if self.type == MetricsClientType.DEFAULT:
+            logger.warning(
+                "metrics.type 'default' is deprecated and will be removed in a future release; "
+                "it is a no-op, so omit the 'metrics' section instead."
+            )
+        return self

@@ -62,7 +62,7 @@ Other useful commands:
 ```bash
 pdm run test:e2e             # end-to-end tests (e2e/ + tests/optional), parallel
 pdm run update:cli-flags     # regenerate docs/cli_flags.md after adding a CLI flag
-inference-perf --config_file config.yml           # run a benchmark from a config file
+inference-perf --config-file config.yml           # run a benchmark from a config file
 inference-perf --server.type vllm --server.base_url http://localhost:8000 \
   --data.type random --load.type constant \
   --load.stages '[{"rate": 10, "duration": 60}]' --api.streaming true

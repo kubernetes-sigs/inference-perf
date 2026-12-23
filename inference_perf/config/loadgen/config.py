@@ -19,7 +19,7 @@ from tokenize import TokenError
 from enum import Enum
 from typing import Annotated, List, Optional, Sequence, Union
 
-from inference_perf.config.common import StrictBaseModel
+from inference_perf.config.common import StrictBaseModel, fold_deprecated_aliases
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from inference_perf.config.datagen.replay import TraceConfig
@@ -377,9 +377,10 @@ class ConcurrentLoadStage(LoadStage):
         "numbers. At least 1. See docs/config.md#concurrency-expressions.",
     )
 
-    # These fields are set at runtime for load generation but should not be configured
-    rate: Optional[float] = Field(None, description="Set at runtime for load generation")
-    duration: Optional[int] = Field(None, description="Set at runtime for load generation")
+    # These fields are set at runtime for load generation; they should not be configured
+    # or serialized into the saved report bundle's config.yaml.
+    rate: Optional[float] = Field(None, exclude=True, description="Set at runtime for load generation")
+    duration: Optional[int] = Field(None, exclude=True, description="Set at runtime for load generation")
 
     # Compiled from concurrency_level, and rebuilt if it is reassigned (pydantic
     # does not re-validate on assignment).
@@ -394,10 +395,20 @@ class ConcurrentLoadStage(LoadStage):
             state["__pydantic_private__"] = {k: (None if k == "_schedule" else v) for k, v in private.items()}
         return state
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_runtime_concurrent_fields(cls, data: object) -> object:
+        # Reject rate and duration when configured in YAML/dicts, while still allowing
+        # main.py and tests to attach them dynamically to an existing stage instance.
+        if isinstance(data, dict):
+            if data.get("rate") is not None:
+                raise ValueError("rate should not be set for CONCURRENT load types")
+            if data.get("duration") is not None:
+                raise ValueError("duration should not be set for CONCURRENT load types")
+        return data
+
     @model_validator(mode="after")
     def validate_concurrent_fields(self) -> "ConcurrentLoadStage":
-        # Allow rate and duration to be set at runtime, but they should start as None
-        # No validation needed here since they're set dynamically
         if isinstance(self.concurrency_level, int) and self.concurrency_level < 1:
             raise ValueError(f"concurrency_level must be greater than 0, got {self.concurrency_level}")
         self._schedule = ConcurrencySchedule(self.concurrency_level)
@@ -522,20 +533,13 @@ class TraceSessionReplayLoadStage(LoadStage):
         logged once per stage at validation time. Both spellings together are rejected
         rather than one silently winning.
         """
-        if not isinstance(data, dict) or "timeout" not in data:
-            return data
-        data = dict(data)
-        timeout = data.pop("timeout")
-        if timeout is None:
-            return data
-        logger.warning("load.stages[].timeout is deprecated; use max_stage_duration instead.")
-        if data.get("max_stage_duration") is not None:
-            raise ValueError(
-                "timeout and max_stage_duration are two spellings of the same wall-clock cap. "
-                "Set only max_stage_duration; timeout is deprecated."
-            )
-        data["max_stage_duration"] = timeout
-        return data
+        return fold_deprecated_aliases(
+            data,
+            {"timeout": "max_stage_duration"},
+            "load.stages[]",
+            log=logger,
+            conflict_noun="wall-clock cap",
+        )
 
     @model_validator(mode="after")
     def validate_trace_session_fields(self) -> "TraceSessionReplayLoadStage":

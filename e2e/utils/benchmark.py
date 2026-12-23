@@ -120,7 +120,7 @@ async def run_benchmark_minimal(
     """
     Minimal wrapper:
       - materializes config to YAML in work_dir,
-      - runs `inference-perf --config_file <config.yml>`,
+      - runs `inference-perf --config-file <config.yml>`,
       - returns success/failure, stdout text, and parsed report.json (if present).
     On timeout:
       - kills the spawned process,
@@ -137,7 +137,7 @@ async def run_benchmark_minimal(
         args = [executable]
     else:
         args = list(executable)
-    args.extend(["--config_file", str(cfg_path), "--log-level", "DEBUG"])
+    args.extend(["--config-file", str(cfg_path), "--log-level", "DEBUG"])
     logger.debug(f"starting inference-perf, {args=}")
 
     proc = await asyncio.create_subprocess_exec(
