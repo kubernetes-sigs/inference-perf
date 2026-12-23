@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|tgi_generate|vllm_generative_scoring|vllm_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|tgi_generate|vllm_generative_scoring|pooling|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -86,6 +86,8 @@ api:
 ```
 
 With `data.type: synthetic`, `data.input_distribution` is sampled once for the query and once for each item, and each item is sized as vLLM tokenizes it, without special tokens; no `output_distribution` is needed. vLLM runs each item as its own engine request, so its Prometheus metrics count `item_count` requests for each HTTP request. It works with the `vllm` and `mock` server types and the `synthetic` and `mock` data generators.
+
+With `type: pooling`, requests go to vLLM's `/pooling` route with one input each, as `model` and `input`, and the server runs the model's own pooling task. The response's vectors are not kept: each request records how many came back (`vector_count`: one per input for a sequence-level task such as embed or classify, one per input token for a token-level one) and how many values each has (`vector_size`, null for a base64 string or vectors of mixed length) under `info.response_metrics` in `per_request_lifecycle_metrics.json`, which is written only with `report.request_lifecycle.per_request: true` (default `false`); with `server.type: mock` the two fields are not set. Pooling generates no tokens, so `streaming` and `response_format` are not supported and only request latency is reported, no TTFT, TPOT, ITL or NTPOT. It works with the `vllm` and `mock` server types and the `synthetic` and `mock` data generators. `type: pooling` is experimental: `vector_count` and `vector_size` may change until [#1219](https://github.com/kubernetes-sigs/inference-perf/issues/1219) settles the output metrics and encodings for `/pooling`.
 
 With `type: sglang_generate`, requests go to SGLang's native `/generate` route as `text` plus `sampling_params` (`max_new_tokens`, `ignore_eos`), with no `model` field. Prompt and completion token counts come from the response's `meta_info`, and `meta_info.cached_tokens` is reported as cached prompt tokens. Streaming reads both the server's default cumulative chunks and the delta chunks of a server started with `--incremental-streaming-output`. Either way, the per-request report records each streamed chunk as only its new text (`response_chunks`), so every token is counted once; the raw body is kept in `response`. `response_format` and `load.lora_traffic_split` are not supported yet. It works with the `sglang` and `mock` server types and the `synthetic` and `mock` data generators.
 
