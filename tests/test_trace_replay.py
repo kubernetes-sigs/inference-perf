@@ -253,8 +253,9 @@ class TestAzureTraceCaching:
         path.write_text("\n".join(lines) + "\n")
         return path
 
+    # A three-row trace, parsed once and then deleted: the second call must return the cached
+    # list rather than try to read the file again, which would raise FileNotFoundError.
     def test_load_traces_parses_the_file_once(self, tmp_path: Path) -> None:
-        """Every stage of a run asks for the same file, so only the first parses it."""
         from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 
         trace = self._write_trace(tmp_path / "trace.csv", rows=3)
@@ -266,8 +267,9 @@ class TestAzureTraceCaching:
         assert second is first
         assert len(second) == 3
 
+    # A three-row file then a five-row file on one reader: the second call returns the five rows,
+    # so a reader handed another path parses that path instead of replaying the first one.
     def test_load_traces_parses_a_different_file(self, tmp_path: Path) -> None:
-        """A reader handed another trace file replays that file, not the cached one."""
         from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 
         first_trace = self._write_trace(tmp_path / "first.csv", rows=3)
@@ -276,3 +278,14 @@ class TestAzureTraceCaching:
         assert len(reader.load_traces(first_trace)) == 3
         assert len(reader.load_traces(second_trace)) == 5
         assert len(reader.load_traces(first_trace)) == 3
+
+    # A header with no rows parses to an empty list, which must still count as cached: the file is
+    # deleted before the second call, so a re-parse would raise instead of returning [].
+    def test_load_traces_caches_an_empty_trace(self, tmp_path: Path) -> None:
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        trace = self._write_trace(tmp_path / "trace.csv", rows=0)
+        reader = AzurePublicDatasetReader()
+        assert reader.load_traces(trace) == []
+        trace.unlink()
+        assert reader.load_traces(trace) == []

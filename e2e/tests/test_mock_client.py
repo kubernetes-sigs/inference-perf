@@ -291,3 +291,36 @@ async def test_azure_trace_replay_with_a_blank_first_row_sends_every_request(tmp
 
     assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
     assert len(result.reports["per_request_lifecycle_metrics.json"]) == 3
+
+
+# A two-stage trace_replay run builds one trace reader in LoadGenerator and a new load timer for each
+# stage, and both stages replay the same two-request trace. The trace is parsed once for the whole run,
+# so the run's output carries exactly one "Loading traces from" line rather than one per stage.
+@pytest.mark.asyncio
+async def test_trace_replay_parses_the_trace_once_across_stages(tmp_path: Path) -> None:
+    trace_file = tmp_path / "trace.csv"
+    trace_file.write_text(
+        "TIMESTAMP,ContextTokens,GeneratedTokens\n"
+        "2024-01-01 00:00:00.000000,10,5\n"
+        "2024-01-01 00:00:00.050000,10,5\n"
+    )
+    config = {
+        "data": {"type": "mock"},
+        "load": {
+            "type": "trace_replay",
+            "num_workers": 1,
+            "trace": {"file": str(trace_file)},
+            # The trace sets the send times; the stage rate only sizes the planned request count
+            # for a mock datagen, which carries no trace of its own.
+            "stages": [{"rate": 1, "duration": 2}, {"rate": 1, "duration": 2}],
+        },
+        "api": {"type": "completion"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+    result = await run_benchmark_minimal(config, timeout_sec=None)
+    assert result.success, f"Benchmark failed: {result.stdout[-2000:]}"
+    assert result.stdout.count("Loading traces from") == 1, result.stdout
+    # Both stages replay the trace's two requests, so four requests reach the mock server.
+    summary = result.reports["summary_lifecycle_metrics.json"]
+    assert summary["successes"]["count"] == 4, summary
