@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+from pathlib import Path
+
 import pytest
-from typing import Any, Union
+from typing import Any, Optional, Union
 from unittest.mock import AsyncMock, MagicMock
 
+from inference_perf import main
 from inference_perf.apis import LazyLoadInferenceAPIData
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.config import (
@@ -57,10 +61,10 @@ def _make_mock_tokenizer(vocab_size: int = 1000) -> MagicMock:
     return mock_tokenizer
 
 
-def _make_generator(shared_prefix: SharedPrefix) -> SharedPrefixDataGenerator:
+def _make_generator(shared_prefix: SharedPrefix, seed: Optional[int] = None) -> SharedPrefixDataGenerator:
     api_config = APIConfig(type=APIType.Completion)
     data_config = DataConfig(type=DataGenType.SharedPrefix, shared_prefix=shared_prefix)
-    return SharedPrefixDataGenerator(api_config, data_config, _make_mock_tokenizer())
+    return SharedPrefixDataGenerator(api_config, data_config, _make_mock_tokenizer(), seed=seed)
 
 
 class TestDeterministicSeeding:
@@ -84,6 +88,70 @@ class TestDeterministicSeeding:
         gen1 = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist, output_len=50))
         gen2 = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist, output_len=50))
         assert gen1.question_len_list_per_group != gen2.question_len_list_per_group
+
+    # Without data.shared_prefix.seed, the run seed (load.base_seed) pins prompts, lengths and order.
+    def test_run_seed_is_used_when_shared_prefix_seed_is_unset(self) -> None:
+        dist = Distribution(type=DistributionType.NORMAL, mean=100.0, min=10, max=500, std_dev=50.0)
+        gen1 = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist), seed=7)
+        gen2 = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist), seed=7)
+        gen3 = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist), seed=8)
+        assert gen1.prompts == gen2.prompts
+        assert gen1.question_len_list_per_group == gen2.question_len_list_per_group
+        assert gen1.question_len_list_per_group != gen3.question_len_list_per_group
+
+    # An explicit data.shared_prefix.seed (0 included) wins over the run seed.
+    @pytest.mark.parametrize("sp_seed", [0, 42])
+    def test_shared_prefix_seed_wins_over_run_seed(self, sp_seed: int) -> None:
+        dist = Distribution(type=DistributionType.NORMAL, mean=100.0, min=10, max=500, std_dev=50.0)
+        alone = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist, seed=sp_seed))
+        run7 = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist, seed=sp_seed), seed=7)
+        run8 = _make_generator(SharedPrefix(num_groups=3, num_prompts_per_group=10, question_len=dist, seed=sp_seed), seed=8)
+        assert alone.prompts == run7.prompts == run8.prompts
+        assert alone.question_len_list_per_group == run7.question_len_list_per_group == run8.question_len_list_per_group
+
+
+class _StopAfterDatagen(RuntimeError):
+    pass
+
+
+# main_cli hands load.base_seed to the shared_prefix generator, as it does for random and synthetic.
+def test_main_cli_passes_base_seed_to_shared_prefix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    cfg_path = tmp_path / "shared_prefix.yml"
+    cfg_path.write_text(
+        "api:\n"
+        "  type: completion\n"
+        "data:\n"
+        "  type: shared_prefix\n"
+        "  shared_prefix:\n"
+        "    num_groups: 2\n"
+        "    num_prompts_per_group: 3\n"
+        "load:\n"
+        "  type: constant\n"
+        "  num_workers: 0\n"
+        "  base_seed: 1234\n"
+        "  stages:\n"
+        "    - rate: 1\n"
+        "      duration: 1\n"
+        "server:\n"
+        "  type: mock\n"
+        "  base_url: http://localhost:8000\n"
+        "tokenizer:\n"
+        "  pretrained_model_name_or_path: fake-tok\n"
+    )
+    seen: list[Optional[int]] = []
+
+    def fake_datagen(*args: object, seed: Optional[int] = None, **kwargs: object) -> object:
+        seen.append(seed)
+        raise _StopAfterDatagen()
+
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--config_file", str(cfg_path)])
+    monkeypatch.setattr(main, "CustomTokenizer", lambda _cfg: object())
+    monkeypatch.setattr(main, "SharedPrefixDataGenerator", fake_datagen)
+
+    with pytest.raises(_StopAfterDatagen):
+        main.main_cli()
+
+    assert seen == [1234]
 
 
 class TestFixedLengths:

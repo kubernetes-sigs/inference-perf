@@ -26,9 +26,11 @@ from inference_perf.apis import (
     InferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
+    PoolingAPIData,
     RerankAPIData,
     ResponsesAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.payloads import SyntheticAudioSpec
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
@@ -52,6 +54,8 @@ class MockDataGenerator(DataGenerator):
             APIType.AudioTranscription,
             APIType.AudioTranslation,
             APIType.VLLMGenerativeScoring,
+            APIType.TGIGenerate,
+            APIType.Pooling,
         ]
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
@@ -110,6 +114,14 @@ class MockDataGenerator(DataGenerator):
                 i += 1
                 items = [f"mock item {i}-{j}" for j in range(item_count)]
                 yield VLLMGenerativeScoringAPIData.from_query_and_items(f"mock query {i}", items, scoring_options)
+        elif self.api_config.type == APIType.TGIGenerate:
+            while True:
+                i += 1
+                yield TGIGenerateAPIData(prompt=f"1 2 3 {i}")
+        elif self.api_config.type == APIType.Pooling:
+            while True:
+                i += 1
+                yield PoolingAPIData(input=f"mock prompt {i}")
         else:
             raise Exception("Unsupported API type")
 

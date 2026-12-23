@@ -23,6 +23,7 @@ from inference_perf.apis import (
     ChatCompletionAPIData,
     ChatMessage,
     CompletionAPIData,
+    TGIGenerateAPIData,
     VLLMGenerateAPIData,
     VLLMGenerativeScoringAPIData,
 )
@@ -336,3 +337,16 @@ async def test_vllm_generative_scoring_request_runs_on_the_mock_client() -> None
     metric = collector.record_metric.call_args[0][0]
     assert metric.error is None
     assert json.loads(metric.request_data)["items"] == ["a", "b"]
+
+
+# A tgi_generate request on the mock client -> recorded without an error, with the body it built.
+@pytest.mark.asyncio
+async def test_tgi_generate_request_runs_on_the_mock_client() -> None:
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.TGIGenerate), mock_latency=0)
+
+    await client.process_request(TGIGenerateAPIData(prompt="hi", max_tokens=4), stage_id=0, scheduled_time=0.0)
+
+    metric = collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert json.loads(metric.request_data)["inputs"] == "hi"

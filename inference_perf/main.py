@@ -494,7 +494,7 @@ def main_cli() -> None:
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'input_distribution' to be configured if no trace config is provided"
                     )
-                # Embeddings, rerank and generative scoring requests generate no output, and audio endpoints
+                # Embeddings, rerank, generative scoring and pooling requests generate no output, and audio endpoints
                 # take clip durations from data.multimodal.audio instead of token distributions.
                 if config.data.output_distribution is None and config.api.type not in (
                     APIType.Embeddings,
@@ -502,6 +502,7 @@ def main_cli() -> None:
                     APIType.AudioTranscription,
                     APIType.AudioTranslation,
                     APIType.VLLMGenerativeScoring,
+                    APIType.Pooling,
                 ):
                     raise Exception(
                         f"{config.data.type.value} data generator requires 'output_distribution' to be configured if no trace config is provided"
@@ -537,7 +538,7 @@ def main_cli() -> None:
                 config.api, config.data, tokenizer, seed=config.load.base_seed, total_count=sample_count
             )
         elif config.data.type == DataGenType.SharedPrefix:
-            datagen = SharedPrefixDataGenerator(config.api, config.data, tokenizer)
+            datagen = SharedPrefixDataGenerator(config.api, config.data, tokenizer, seed=config.load.base_seed)
         elif config.data.type == DataGenType.ConversationReplay:
             datagen = ConversationReplayDataGenerator(config.api, config.data, tokenizer)
         elif config.data.type == DataGenType.InfinityInstruct:

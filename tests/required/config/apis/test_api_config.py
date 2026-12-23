@@ -186,6 +186,25 @@ def test_generative_scoring_read_from_cli() -> None:
     assert cfg.api.vllm_generative_scoring.label_token_ids == [9454, 2753]
 
 
+# api.type pooling, unary -> accepted.
+def test_pooling_api_type_accepted() -> None:
+    cfg = APIConfig(type=APIType.Pooling)
+    assert cfg.type == APIType.Pooling
+    assert cfg.streaming is False
+
+
+# api.type pooling with streaming on -> rejected: a pooling response is one body with no generated tokens.
+def test_pooling_rejects_streaming() -> None:
+    with pytest.raises(ValidationError, match="streaming is not supported for the pooling API"):
+        APIConfig(type=APIType.Pooling, streaming=True)
+
+
+# api.type pooling with a response_format -> rejected: nothing is generated to constrain.
+def test_pooling_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the pooling API"):
+        APIConfig(type=APIType.Pooling, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
 def test_rerank_config_defaults() -> None:
     cfg = RerankConfig()
     assert cfg.document_count == 10
@@ -260,6 +279,25 @@ def test_sglang_generate_rejects_response_format() -> None:
 def test_sglang_generate_read_from_cli() -> None:
     cfg = read_config(cli_overrides={"api": {"type": "sglang_generate", "streaming": True}})
     assert cfg.api.type == APIType.SGLangGenerate
+
+
+# tgi_generate with streaming on -> accepted: it streams from /generate_stream.
+def test_tgi_generate_accepts_streaming() -> None:
+    cfg = APIConfig(type=APIType.TGIGenerate, streaming=True)
+    assert cfg.type == APIType.TGIGenerate
+    assert cfg.streaming is True
+
+
+# tgi_generate with a response_format -> rejected: TGI takes structured output as parameters.grammar.
+def test_tgi_generate_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the tgi_generate API"):
+        APIConfig(type=APIType.TGIGenerate, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# api.type tgi_generate from the CLI -> the enum member.
+def test_tgi_generate_read_from_cli() -> None:
+    cfg = read_config(cli_overrides={"api": {"type": "tgi_generate", "streaming": True}})
+    assert cfg.api.type == APIType.TGIGenerate
 
 
 # Streaming chat and streaming completion both accept return_token_ids. It is off by default.

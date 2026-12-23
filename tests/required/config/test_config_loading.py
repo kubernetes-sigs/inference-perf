@@ -367,6 +367,18 @@ def test_sglang_generate_accepted_without_lora_traffic_split() -> None:
     assert config.load.lora_traffic_split is None
 
 
+# api.type tgi_generate with a LoRA traffic split -> rejected: /generate would serve the base model.
+def test_tgi_generate_rejects_lora_traffic_split() -> None:
+    with pytest.raises(ValueError, match="lora_traffic_split is not supported with api.type 'tgi_generate'"):
+        Config.model_validate({"api": {"type": "tgi_generate"}, "load": _LORA_SPLIT})
+
+
+# api.type tgi_generate with no split -> accepted.
+def test_tgi_generate_accepted_without_lora_traffic_split() -> None:
+    config = Config.model_validate({"api": {"type": "tgi_generate"}})
+    assert config.load.lora_traffic_split is None
+
+
 # --- batch load type -----------------------------------------------------
 
 # One batch stage of one job of 2 records.

@@ -26,9 +26,11 @@ from inference_perf.apis import (
     LazyLoadInferenceAPIData,
     OllamaChatAPIData,
     OllamaGenerateAPIData,
+    PoolingAPIData,
     RerankAPIData,
     ResponsesAPIData,
     SGLangGenerateAPIData,
+    TGIGenerateAPIData,
 )
 from inference_perf.config import (
     APIConfig,
@@ -285,6 +287,22 @@ def test_synthetic_datagen_generative_scoring_without_options_names_label_token_
         generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
 
 
+# api.type pooling with fixed 15-token inputs and no output_distribution -> accepted, as pooling generates
+# nothing; each /pooling request carries one 15-token input.
+def test_synthetic_datagen_pooling_without_output_distribution() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=10, max=20, mean=15, std_dev=2, total_count=3),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(APIConfig(type=APIType.Pooling), data_config, tokenizer)
+
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=2))
+
+    assert isinstance(data, PoolingAPIData)
+    assert tokenizer.count_tokens(data.input) == 15
+
+
 def test_synthetic_datagen_rerank_default_document_count() -> None:
     api_config = APIConfig(type=APIType.Rerank)
     data_config = DataConfig(
@@ -325,6 +343,44 @@ def test_synthetic_datagen_sglang_generate() -> None:
     assert isinstance(data, SGLangGenerateAPIData)
     assert tokenizer.count_tokens(data.prompt) == 15
     assert data.max_tokens == 7
+
+
+# Fixed 15-token inputs and 7-token outputs with api.type tgi_generate -> a TGI /generate request whose
+# prompt is 15 tokens and whose max_tokens is 7.
+def test_synthetic_datagen_tgi_generate() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=10, max=20, mean=15, std_dev=2, total_count=3),
+        output_distribution=Distribution(type=DistributionType.FIXED, min=5, max=10, mean=7, std_dev=1, total_count=3),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(APIConfig(type=APIType.TGIGenerate), data_config, tokenizer)
+
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=2))
+
+    assert isinstance(data, TGIGenerateAPIData)
+    assert tokenizer.count_tokens(data.prompt) == 15
+    assert data.max_tokens == 7
+
+
+# api.type tgi_generate with an input length of 0 -> refused at startup (TGI rejects an empty `inputs`);
+# a minimum of 1 -> accepted.
+def test_synthetic_datagen_tgi_generate_refuses_empty_inputs() -> None:
+    output_distribution = Distribution(type=DistributionType.FIXED, min=5, max=10, mean=7, std_dev=1, total_count=3)
+    zero = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=0, max=0, mean=0, std_dev=0, total_count=3),
+        output_distribution=output_distribution,
+    )
+    with pytest.raises(ValueError, match=r"Minimum input length \(0\) must be at least 1 with api.type: tgi_generate"):
+        SyntheticDataGenerator(APIConfig(type=APIType.TGIGenerate), zero, DummyCustomTokenizer())
+
+    one = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=1, max=1, mean=1, std_dev=0, total_count=3),
+        output_distribution=output_distribution,
+    )
+    assert SyntheticDataGenerator(APIConfig(type=APIType.TGIGenerate), one, DummyCustomTokenizer()).input_lengths.min() == 1
 
 
 # api.type sglang_generate with no output_distribution -> rejected, as for completions: /generate generates.

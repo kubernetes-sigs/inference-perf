@@ -12,7 +12,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
 | `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, vLLM's /generative_scoring, SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, or vLLM's /inference/v1/generate with token IDs. |
+| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring, tgi_generate, pooling) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream). |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
@@ -91,7 +91,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--data.shared_prefix.output_len.variance` | float | Variance of the distribution. Exclusive with 'std_dev'. |
 | `--data.shared_prefix.output_len.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
 | `--data.shared_prefix.max_model_len` | int | Maximum model context length in tokens for multi-turn sessions. Defaults to 225000 when omitted, matching conversation_replay. |
-| `--data.shared_prefix.seed` | int | Random seed for reproducible prompt generation. |
+| `--data.shared_prefix.seed` | int | Random seed for reproducible prompt generation. Defaults to load.base_seed. |
 | `--data.shared_prefix.question_distribution.min` | int | Smallest value the distribution can produce; samples below are clamped. |
 | `--data.shared_prefix.question_distribution.max` | int | Largest value the distribution can produce; samples above are clamped. |
 | `--data.shared_prefix.question_distribution.mean` | float | Mean of the distribution. |
