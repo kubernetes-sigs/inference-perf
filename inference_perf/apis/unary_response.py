@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The shape a unary chat or completion body must have to be read at all.
+"""The shape a unary chat, completion or Anthropic Messages body must have to be read at all.
 
 Only the fields ``process_response`` reads directly are declared. The envelope
 (``id``, ``object``, ``created``, ``model``), ``finish_reason`` values and every
@@ -52,6 +52,18 @@ class CompletionChoice(_Body):
 
 class CompletionResponse(_Body):
     choices: List[CompletionChoice] = []
+    usage: Optional[Dict[str, object]] = None
+
+
+class AnthropicContentBlock(_Body):
+    # text, thinking, tool_use and the rest: each block names its type
+    type: str
+
+
+class AnthropicMessagesResponse(_Body):
+    # the Messages API always sends it, [] when nothing was generated, which the empty-response check then reports
+    content: List[AnthropicContentBlock]
+    # kept as a plain dict so it is reported exactly as the server sent it
     usage: Optional[Dict[str, object]] = None
 
 
