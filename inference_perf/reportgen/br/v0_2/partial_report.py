@@ -14,14 +14,17 @@
 """Emit inference-perf's slice of a BR0.2 benchmark report.
 
 Inference-perf only speaks to the sections of a BR0.2 report it can fill
-truthfully from a run: the schema ``version``, the ``run`` block (a generated
-``uid``, an ``eid`` shared by every stage of the invocation, and the
-wall-clock ``time`` window of the stage), ``scenario.load`` (the load the
-stage sent), and the ``results`` block built from the actual request
-metrics. Everything else (the stack, observability beyond what we measure,
-user/cid/pid/description) is left absent so a downstream composer can merge
-another producer's partial on top with ``yq '. * load("other.yaml")'`` and
-have no inference-perf field silently overwrite the composer's data.
+truthfully from a run: the schema ``version``, ``producer`` (this tool's name
+and package version), the ``run`` block (a generated ``uid``, an ``eid``
+shared by every stage of the invocation, and the wall-clock ``time`` window
+of the stage), ``scenario.load`` (the load the stage sent), and the
+``results`` block built from the actual request metrics. Everything else
+(the stack, observability beyond what we measure, user/cid/pid/description)
+is left absent so a downstream composer can merge another producer's partial
+on top with ``yq '. * load("other.yaml")'`` and have no inference-perf field
+silently overwrite the composer's data. ``producer`` is the exception that
+is filled in: ``validate()`` always requires it, and a composer that sets
+``producer`` in the overlay replaces this one.
 
 Convention: emitted maps omit ``None`` values entirely (``exclude_none=True``)
 so a deep-merge never overwrites a real value with ``null``. Datetimes are
@@ -42,7 +45,7 @@ from inference_perf.config import Config
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 from .adapter import build_results
-from .scenario import build_load
+from .scenario import _tool_version, build_load
 from .schema import VERSION, Run, RunTime, Scenario, TimeSeriesResourceMetrics
 
 
@@ -125,6 +128,10 @@ def build_partial_report(
     ``config`` is the run's config and ``stage_info`` the stage's runtime
     info. Together they fill ``scenario.load``; without both the partial has
     no ``scenario``.
+
+    ``producer`` is always set to inference-perf and this package's version.
+    ``BenchmarkReportV02.validate()`` reports ``producer-missing`` when it is
+    absent. A composer merged on top replaces it by setting its own.
     """
     run = Run(uid=run_uid, eid=run_eid, time=_build_run_time(stage_start, stage_end))
     results = build_results(
@@ -145,6 +152,7 @@ def build_partial_report(
 
     return {
         "version": VERSION,
+        "producer": {"name": "inference-perf", "version": _tool_version()},
         "run": run.model_dump(mode="json", by_alias=True, exclude_none=True),
         **scenario,
         "results": results.model_dump(mode="json", by_alias=True, exclude_none=True),

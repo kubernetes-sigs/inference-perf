@@ -7,12 +7,15 @@ llm-d-benchmark CLI, wrapper scripts, ad-hoc `yq` merges) layer their own
 partials on top to produce a complete BR0.2 document.
 
 inference-perf only writes the fields it can speak to truthfully from the
-run itself: the schema `version`, the `run.uid`, `run.eid`, and `run.time`
-window, `scenario.load`, and the entire `results` block. Everything else
+run itself: the schema `version`, `producer` (name `inference-perf` and this
+package's version), the `run.uid`, `run.eid`, and `run.time` window,
+`scenario.load`, and the entire `results` block. Everything else
 (`scenario.stack`, `run.{cid, pid, user, description, keywords}`,
 observability beyond what inference-perf measures) is left absent so a
 composer can merge another producer's partial on top without any
-inference-perf field silently overwriting their data.
+inference-perf field silently overwriting their data. `producer` is written
+because the schema's `validate()` always requires it. A composer that sets
+`producer` in the overlay replaces it.
 
 ## Output
 
@@ -41,6 +44,9 @@ they are written then instead.
 
 ```yaml
 version: "0.2.1"
+producer:
+  name: inference-perf
+  version: "0.7.1"
 run:
   uid: inference-perf-stage-0-a1b2c3d4
   eid: inference-perf-experiment-e5f6a7b8
@@ -220,12 +226,18 @@ merged = deep_merge(a, b)
 ```
 
 The merged document validates against `BenchmarkReportV021` in
-`inference_perf/reportgen/br/v0_2/schema.py`.
+`inference_perf/reportgen/br/v0_2/schema.py`, and
+`BenchmarkReportV02.validate(complete=True)` accepts it: the partial already
+satisfies the sanity rules, and the composer's `scenario.stack` supplies the
+completeness rule the partial leaves open.
 
 ## Schema source
 
 The pydantic models come from the
 [`llmd-benchmark-report`](https://pypi.org/project/llmd-benchmark-report/)
 package, published from `llm-d/llm-d-benchmark`. inference-perf depends on
-`>=0.2.1,<0.3`. Releases within a minor line only add optional fields, so a
-partial that validates today keeps validating on every later 0.2.x.
+`>=0.2.2,<0.3`. `0.2.2` adds `BenchmarkReportV02.validate()` and keeps
+`llmd_benchmark_report.schema_v0_2` as a deprecated alias until 0.3. The
+schema `version` inference-perf writes stays `0.2.1`. Releases within a minor
+line only add optional fields, so a partial that validates today keeps
+validating on every later 0.2.x.
