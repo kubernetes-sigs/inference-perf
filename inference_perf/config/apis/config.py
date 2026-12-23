@@ -86,6 +86,35 @@ class EmbeddingsConfig(StrictBaseModel):
     )
 
 
+class PoolingEncodingFormat(Enum):
+    FLOAT = "float"
+    BASE64 = "base64"
+
+
+class PoolingEmbedDType(Enum):
+    FLOAT32 = "float32"
+    FLOAT16 = "float16"
+    BFLOAT16 = "bfloat16"
+    FP8_E4M3 = "fp8_e4m3"
+    FP8_E5M2 = "fp8_e5m2"
+
+
+class PoolingConfig(StrictBaseModel):
+    """Request options for vLLM's /pooling (type 'pooling'). Experimental, like the type (#1219)."""
+
+    encoding_format: Optional[PoolingEncodingFormat] = Field(
+        default=None,
+        description=(
+            "Format of the pooled outputs in the JSON body: 'float' values or 'base64' strings. "
+            "Unset uses the server's default ('float')."
+        ),
+    )
+    embed_dtype: Optional[PoolingEmbedDType] = Field(
+        default=None,
+        description="Value type of 'base64' outputs. Unset uses the server's default ('float32').",
+    )
+
+
 class RerankConfig(StrictBaseModel):
     """Request options for the rerank API (type 'rerank')."""
 
@@ -208,6 +237,9 @@ class APIConfig(StrictBaseModel):
         default=None,
         description="Generative scoring request options. Required when type is 'vllm_generative_scoring' and only valid then.",
     )
+    pooling: Optional[PoolingConfig] = Field(
+        default=None, description="vLLM /pooling request options (experimental). Only valid when type is 'pooling'."
+    )
     session_id_header_key: Optional[str] = Field(
         default=None, description="Header used to send the session ID with each request in multi-turn benchmarks."
     )
@@ -265,4 +297,6 @@ class APIConfig(StrictBaseModel):
             raise ValueError("vllm_generative_scoring.label_token_ids is required when type is 'vllm_generative_scoring'")
         if self.type != APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is not None:
             raise ValueError("vllm_generative_scoring options are only valid when type is 'vllm_generative_scoring'")
+        if self.type != APIType.Pooling and self.pooling is not None:
+            raise ValueError("pooling options are only valid when type is 'pooling'")
         return self

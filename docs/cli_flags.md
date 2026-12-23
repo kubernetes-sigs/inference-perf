@@ -35,6 +35,8 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.rerank.top_n` | int | Optional top_n sent to the server to limit the number of results returned. 0 means all results. |
 | `--api.vllm_generative_scoring.item_count` | int | Number of items scored against the query in each request. |
 | `--api.vllm_generative_scoring.label_token_ids` | JSON | Token ids whose next-token probabilities score each item; the score is the first one's. vLLM requires at least one. |
+| `--api.pooling.encoding_format` | Enum (float, base64) | Format of the pooled outputs in the JSON body: 'float' values or 'base64' strings. Unset uses the server's default ('float'). |
+| `--api.pooling.embed_dtype` | Enum (float32, float16, bfloat16, fp8_e4m3, fp8_e5m2) | Value type of 'base64' outputs. Unset uses the server's default ('float32'). |
 | `--api.session_id_header_key` | str | Header used to send the session ID with each request in multi-turn benchmarks. |
 | `--api.clean_tool_schemas` | boolean | Rewrite tool parameter schemas into the subset strict servers accept (e.g. vLLM with xgrammar): drop keys such as 'default' and 'title', collapse anyOf/oneOf, coerce object-valued additionalProperties to false. Changes the prompt; use only when the server rejects the recorded schemas. |
 | `--api.return_token_ids` | boolean | Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. Streaming chat and completion only. A server that does not know the field may reject the request. |
