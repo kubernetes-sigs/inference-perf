@@ -770,6 +770,22 @@ def test_malformed_header_name_refuses(entry: str, bad_name: str) -> None:
     assert any(item.startswith("--header:") and f"'{bad_name}'" in item for item in conversion.refusals), conversion.refusals
 
 
+# aiperf sends any string as x-slo-ttft-ms; api.headers takes a positive number or 'default' there. "fast" and "0"
+# are both refused in one run, and "0.5" converts.
+def test_header_with_a_bad_slo_value_refuses() -> None:
+    conversion = convert(_HEADER_BASE + ["--header", "x-slo-ttft-ms: fast", "--header", '{"x-slo-tpot-ms": "0"}'])
+    assert conversion.config is None
+    assert conversion.refusals == [
+        "--header: api.headers x-slo-ttft-ms: invalid TTFT SLO value 'fast'; expected a positive number or 'default'",
+        "--header: api.headers x-slo-tpot-ms: invalid TPOT SLO value '0'; expected a positive number or 'default'",
+    ]
+
+    conversion = convert(_HEADER_BASE + ["--header", '{"x-slo-ttft-ms": "0.5"}'])
+    assert conversion.refusals == []
+    assert conversion.config is not None
+    assert conversion.config.api.headers == {"x-slo-ttft-ms": "0.5"}
+
+
 # --header X-A:a X-B:b --streaming: one consume_multiple occurrence carries
 # both tokens at v0.12.0, so api.headers is {"X-A": "a", "X-B": "b"} and
 # --streaming is read as the next flag, not as a third header.

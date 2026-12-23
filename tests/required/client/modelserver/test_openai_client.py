@@ -1713,8 +1713,9 @@ async def test_process_request_failed_504_streaming_attaches_all_slo_thresholds(
     assert metric.request_latency_slo_sec == pytest.approx(4.0)
 
 
-# Non-finite or non-positive SLO header values ("nan", "inf", "-inf", "-5", "0") are
+# Non-finite or non-positive per-request SLO header values ("nan", "inf", "-inf", "-5", "0") are
 # rejected with None and a warning instead of serializing NaN or marking every request bad.
+# (The same values in api.headers fail when the config loads.)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf", "-5", "0"])
 async def test_process_request_rejects_non_finite_and_non_positive_slo_headers(
@@ -1723,17 +1724,12 @@ async def test_process_request_rejects_non_finite_and_non_positive_slo_headers(
     caplog: pytest.LogCaptureFixture,
     bad_value: str,
 ) -> None:
-    mock_client.api_config = APIConfig(
-        type=APIType.Completion,
-        streaming=True,
-        slo_unit="ms",
-        headers={
-            "x-slo-ttft-ms": bad_value,
-            "x-slo-tpot-ms": bad_value,
-            "x-slo-request-latency-ms": bad_value,
-        },
-    )
-    mock_data.headers = None
+    mock_client.api_config = APIConfig(type=APIType.Completion, streaming=True, slo_unit="ms")
+    mock_data.headers = {
+        "x-slo-ttft-ms": bad_value,
+        "x-slo-tpot-ms": bad_value,
+        "x-slo-request-latency-ms": bad_value,
+    }
     session = _retrying_session(mock_client, retries=0)
     _post(session).return_value = _ok_ctx()
 
@@ -1750,3 +1746,26 @@ async def test_process_request_rejects_non_finite_and_non_positive_slo_headers(
         f"Invalid TPOT SLO value: {bad_value}",
         f"Invalid request latency SLO value: {bad_value}",
     ]
+
+
+# Three requests of one session with the per-request TTFT SLOs "fast", "fast" and "0" -> one warning for
+# "fast" and one for "0", and no TTFT SLO on any of the three.
+@pytest.mark.asyncio
+async def test_process_request_warns_once_per_bad_slo_value(
+    mock_client: MagicMock,
+    mock_data: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion, streaming=True)
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).return_value = _ok_ctx()
+
+    with caplog.at_level(logging.WARNING, logger="inference_perf.client.modelserver.openai_client"):
+        for value in ("fast", "fast", "0"):
+            mock_data.headers = {"x-slo-ttft-ms": value}
+            await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    slo_warnings = [r.message for r in caplog.records if "SLO value" in r.message]
+    assert slo_warnings == ["Invalid TTFT SLO value: fast", "Invalid TTFT SLO value: 0"]
+    metrics = [call.args[0] for call in mock_client.metrics_collector.record_metric.call_args_list]
+    assert [metric.ttft_slo_sec for metric in metrics] == [None, None, None]

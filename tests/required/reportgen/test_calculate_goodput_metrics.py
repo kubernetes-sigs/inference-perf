@@ -423,13 +423,9 @@ def test_extract_request_slo_thresholds_uses_api_slo_unit() -> None:
     assert tpot_ms == 0.05
     assert req_lat_override == 1.2
 
-    # Invalid numeric values and 'default' sentinel are ignored without raising
-    cfg_bad = APIConfig(
-        type=APIType.Completion,
-        slo_unit="s",
-        headers={"x-slo-ttft-s": "bad", "x-slo-tpot-s": "not-a-num", "x-slo-request-latency-s": "oops"},
-    )
-    assert extract_request_slo_thresholds(cfg_bad) == (None, None, None)
+    # Invalid per-request values and the 'default' sentinel are ignored without raising
+    bad_headers = {"x-slo-ttft-s": "bad", "x-slo-tpot-s": "not-a-num", "x-slo-request-latency-s": "oops"}
+    assert extract_request_slo_thresholds(APIConfig(type=APIType.Completion, slo_unit="s"), bad_headers) == (None, None, None)
 
     cfg_default = APIConfig(
         type=APIType.Completion,
