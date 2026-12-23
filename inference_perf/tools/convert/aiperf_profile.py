@@ -153,6 +153,8 @@ import math
 import re
 from typing import Callable, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple, Union
 
+from pydantic import ValidationError
+
 from inference_perf.config import (
     APIConfig,
     APIType,
@@ -1389,6 +1391,7 @@ def _convert_headers(conversion: Conversion, parsed: _Parsed, facts: AiperfProfi
     is not an HTTP token refuses, and a credential header is dropped with an
     assumption to set it on the run host, as ``--api-key`` is. A header AIPerf
     overwrites with the correlation id never reaches its server, so it drops.
+    An SLO header whose value ``api.headers`` rejects refuses.
     """
     headers: Dict[str, str] = {}
     affinity = facts.session_affinity_header
@@ -1425,6 +1428,11 @@ def _convert_headers(conversion: Conversion, parsed: _Parsed, facts: AiperfProfi
             if name in headers:
                 conversion.refuse("--header", f"duplicate header '{name}'; refusing to pick one instead of last-wins")
                 return None
+            try:
+                APIConfig(headers={name: value})
+            except ValidationError as error:
+                conversion.refuse("--header", error.errors()[0]["msg"].removeprefix("Value error, "))
+                continue
             headers[name] = value
     return headers or None
 

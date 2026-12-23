@@ -345,11 +345,8 @@ class TestMultiTenantLoadGen:
         """Verify that client handles malformed SLO thresholds gracefully by logging warning and keeping None."""
         # Setup mock client and session
         metrics_collector = MagicMock()
-        api_config = APIConfig(
-            type=APIType.Chat,
-            streaming=True,
-            headers={"x-slo-ttft-ms": "not-a-float", "x-slo-tpot-ms": "also-not-a-float"},  # Global malformed SLOs
-        )
+        # Malformed SLOs in api.headers fail when the config loads, so they arrive per request here.
+        api_config = APIConfig(type=APIType.Chat, streaming=True)
         client = ConcreteOpenAIClient(
             metrics_collector=metrics_collector,
             api_config=api_config,
@@ -369,7 +366,7 @@ class TestMultiTenantLoadGen:
 
         # Mock data
         data = MagicMock()
-        data.headers = {"x-slo-ttft-ms": "bad-request-value"}  # Request-specific override (also malformed)
+        data.headers = {"x-slo-ttft-ms": "bad-request-value", "x-slo-tpot-ms": "also-not-a-float"}
         data.labels = {}
         data.session_id = "sess-1"
         data.get_route.return_value = "/v1/chat/completions"

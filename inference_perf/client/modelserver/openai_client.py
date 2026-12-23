@@ -22,6 +22,7 @@ from inference_perf.config import (
     MultiLoRAConfig,
     WaitFor,
 )
+from inference_perf.config.apis.config import parse_slo_header_value
 from inference_perf.apis import (
     InferenceAPIData,
     InferenceInfo,
@@ -47,7 +48,6 @@ import asyncio
 import random
 from asyncio import sleep
 import json
-import math
 import time
 import logging
 import requests
@@ -531,6 +531,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
         # Sessions are pinned to a worker (preferred_worker_id), so a per-worker
         # store sees every request of its sessions.
         self._session_tokens: dict[str, str] = {}
+        # (threshold, value) pairs of per-request SLO headers already reported as invalid.
+        self._warned_slo_values: set[tuple[str, str]] = set()
 
     def _get_session_otel_context(self, data: InferenceAPIData) -> Optional[Dict[str, str]]:
         """Get session OTEL context if available (for OTel trace replay)."""
@@ -1103,7 +1105,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
             scheduled_time=scheduled_time,
         )
 
-        ttft_slo, tpot_slo, req_lat_slo = extract_request_slo_thresholds(self.client.api_config, data.headers)
+        ttft_slo, tpot_slo, req_lat_slo = extract_request_slo_thresholds(
+            self.client.api_config, data.headers, warned=self._warned_slo_values
+        )
         if req_lat_slo is not None:
             metric.request_latency_slo_sec = req_lat_slo
 
@@ -1251,26 +1255,35 @@ def _slo_unit_factor(unit_name: str) -> float:
     return unit_to_s.get(unit_name.lower(), 1.0)
 
 
-def _parse_positive_slo_seconds(raw_value: Optional[str], factor: float, label: str) -> Optional[float]:
-    """Parse a positive, finite SLO threshold header value and convert it to seconds."""
-    if raw_value is None or raw_value == "default":
+def _parse_positive_slo_seconds(
+    raw_value: Optional[str], factor: float, label: str, warned: set[tuple[str, str]]
+) -> Optional[float]:
+    """Parse a positive, finite SLO threshold header value and convert it to seconds.
+
+    An invalid value is dropped, with a warning unless ``warned`` already holds it.
+    """
+    if raw_value is None:
         return None
     try:
-        parsed = float(raw_value)
+        threshold = parse_slo_header_value(raw_value)
     except ValueError:
-        logger.warning(f"Invalid {label} SLO value: {raw_value}")
+        if (label, raw_value) not in warned:
+            warned.add((label, raw_value))
+            logger.warning(f"Invalid {label} SLO value: {raw_value}")
         return None
-    if not math.isfinite(parsed) or parsed <= 0:
-        logger.warning(f"Invalid {label} SLO value: {raw_value}")
-        return None
-    return parsed * factor
+    return None if threshold is None else threshold * factor
 
 
 def extract_request_slo_thresholds(
     api_config: APIConfig,
     data_headers: Optional[Mapping[str, str]] = None,
+    warned: Optional[set[tuple[str, str]]] = None,
 ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
-    """Extract (ttft_slo_sec, tpot_slo_sec, request_latency_slo_sec) from configured and per-request headers."""
+    """Extract (ttft_slo_sec, tpot_slo_sec, request_latency_slo_sec) from configured and per-request headers.
+
+    ``warned`` holds the (threshold, value) pairs already logged as invalid, so that a caller which passes
+    the same set for every request logs each one once.
+    """
     combined_headers: Dict[str, str] = {}
     cfg_headers = getattr(api_config, "headers", None)
     if isinstance(cfg_headers, Mapping):
@@ -1285,21 +1298,12 @@ def extract_request_slo_thresholds(
     if not combined_headers:
         return None, None, None
 
-    raw_unit = getattr(api_config, "slo_unit", None)
-    slo_unit = raw_unit if isinstance(raw_unit, str) and raw_unit else "ms"
-    factor = _slo_unit_factor(slo_unit)
-
-    raw_ttft_h = getattr(api_config, "slo_ttft_header", None)
-    ttft_header = raw_ttft_h if isinstance(raw_ttft_h, str) and raw_ttft_h else f"x-slo-ttft-{slo_unit}"
-    raw_tpot_h = getattr(api_config, "slo_tpot_header", None)
-    tpot_header = raw_tpot_h if isinstance(raw_tpot_h, str) and raw_tpot_h else f"x-slo-tpot-{slo_unit}"
-    raw_lat_h = getattr(api_config, "slo_request_latency_header", None)
-    lat_header = raw_lat_h if isinstance(raw_lat_h, str) and raw_lat_h else f"x-slo-request-latency-{slo_unit}"
-
-    ttft_slo = _parse_positive_slo_seconds(combined_headers.get(ttft_header.lower()), factor, "TTFT")
-    tpot_slo = _parse_positive_slo_seconds(combined_headers.get(tpot_header.lower()), factor, "TPOT")
-    req_lat_slo = _parse_positive_slo_seconds(combined_headers.get(lat_header.lower()), factor, "request latency")
-
+    factor = _slo_unit_factor(api_config.slo_unit or "ms")
+    warned = set() if warned is None else warned
+    ttft_slo, tpot_slo, req_lat_slo = (
+        _parse_positive_slo_seconds(combined_headers.get(header), factor, label, warned)
+        for label, header in api_config.slo_headers()
+    )
     return ttft_slo, tpot_slo, req_lat_slo
 
 
