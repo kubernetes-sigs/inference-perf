@@ -1,4 +1,4 @@
-# api.type vllm_generate (token IDs) on the billsum_conversations dataset.
+# api.type vllm_generate (token IDs) on the random generator.
 server:
   type: vllm
   model_name: Qwen/Qwen3-8B
@@ -9,7 +9,9 @@ api:
   type: vllm_generate
   streaming: true
 data:
-  type: billsum_conversations
+  type: random
+  input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+  output_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
 load:
   type: constant
   stages:

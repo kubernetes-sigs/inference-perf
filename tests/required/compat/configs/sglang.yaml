@@ -7,7 +7,7 @@ api:
   type: sglang_generate
   streaming: true
 data:
-  type: random
+  type: synthetic
   input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
   output_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
 load:

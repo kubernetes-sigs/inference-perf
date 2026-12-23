@@ -15,8 +15,9 @@
 
 docs/versioning.md: every valid 1.0 config continues to load and run without error in 1.x, and a deprecated
 spelling keeps working until 2.0. Each file under configs/ is a config that is valid at 1.0. Together they use
-every server.type, api.type, data.type and load.type except load.type batch, and every option the per-section
-examples of docs/config.md show except api.async_polling (both experimental, outside the contract).
+every server.type, api.type, data.type and load.type, and every option the per-section examples of docs/config.md
+show, except those marked experimental (load.type batch and api.async_polling, for example), which are outside the
+contract.
 
 Here every file is loaded; test_compat_cli_exit_codes.py and test_compat_report.py run mock.yaml end to end.
 
@@ -38,21 +39,25 @@ FIXTURES: List[Path] = sorted(CONFIGS.glob("*.yaml"))
 # The 1.0 files. A missing one fails test_fixtures_are_found, so deleting or renaming a file cannot pass quietly.
 FROZEN_AT_1_0 = frozenset(
     {
-        "anthropic_cnn_dailymail",
+        "anthropic_messages",
         "api_and_server_options",
         "audio_transcription",
         "audio_translation",
+        "billsum_conversations",
+        "cnn_dailymail",
         "concurrent",
         "conversation_replay",
         "deprecated_spellings",
         "deprecated_stage_timeout",
         "embeddings",
+        "infinity_instruct",
         "load_options",
         "minimal",
         "mock",
         "ollama",
-        "ollama_generate_infinity_instruct",
+        "ollama_generate",
         "otel_trace_replay",
+        "otel_trace_replay_files",
         "poisson",
         "random_prometheus_reports",
         "rerank",
@@ -68,7 +73,8 @@ FROZEN_AT_1_0 = frozenset(
         "trace_replay",
         "tracelab_trace_replay",
         "visionarena",
-        "vllm_generate_billsum",
+        "vllm_generate",
+        "vllm_generative_scoring",
         "weka_trace_replay",
     }
 )

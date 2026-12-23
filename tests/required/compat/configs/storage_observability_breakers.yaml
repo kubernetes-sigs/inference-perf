@@ -34,11 +34,13 @@ storage:
   google_cloud_storage:
     bucket_name: your-bucket-name
     path: "reports-{timestamp}"
+    report_file_prefix: run1
   simple_storage_service:
     bucket_name: your-bucket-name
     path: "reports-{timestamp}"
     endpoint_url: http://minio:9000
     region_name: us-east-1
+    report_file_prefix: run1
     addressing_style: path
 observability:
   metrics:

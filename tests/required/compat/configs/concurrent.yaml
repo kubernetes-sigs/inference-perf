@@ -1,4 +1,4 @@
-# load.type concurrent (docs/conversation_replay.md).
+# load.type concurrent, with an integer and an expression concurrency_level (docs/config.md).
 load:
   type: concurrent
   stages:
@@ -6,6 +6,8 @@ load:
     concurrency_level: 5
   - num_requests: 2000
     concurrency_level: 10
+  - num_requests: 2000
+    concurrency_level: "floor(Min(1 + t/6, 64))"
 api:
   type: completion
 server:

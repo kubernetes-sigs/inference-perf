@@ -3,6 +3,8 @@ data:
   type: otel_trace_replay
   otel_trace_replay:
     trace_directory: traces/
+    remote_cache_dir: /scratch/trace-cache
+    remote_cache_max_gb: 10
     use_static_model: true
     static_model_name: my-model
     default_max_tokens: 1000

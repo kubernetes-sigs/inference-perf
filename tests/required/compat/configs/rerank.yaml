@@ -12,7 +12,7 @@ server:
   model_name: BAAI/bge-reranker-base
   base_url: http://0.0.0.0:8000
 data:
-  type: random
+  type: synthetic
   input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
 load:
   type: constant

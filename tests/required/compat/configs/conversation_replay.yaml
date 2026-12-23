@@ -15,7 +15,7 @@ load:
   stages:
   - num_requests: 200
 api:
-  type: chat
+  type: completion
   streaming: true
 server:
   type: vllm

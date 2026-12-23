@@ -1,4 +1,4 @@
-# api.type anthropic_messages on the cnn_dailymail dataset.
+# api.type anthropic_messages on the shareGPT dataset.
 api:
   type: anthropic_messages
   streaming: true
@@ -7,7 +7,7 @@ server:
   model_name: Qwen/Qwen3-8B
   base_url: http://0.0.0.0:8000
 data:
-  type: cnn_dailymail
+  type: shareGPT
 load:
   type: constant
   stages:

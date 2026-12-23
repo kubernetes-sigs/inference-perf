@@ -5,7 +5,7 @@
 groups = ["default", "analysis", "dev", "lint", "mutation", "otel", "test", "types"]
 strategy = ["inherit_metadata"]
 lock_version = "4.5.1"
-content_hash = "sha256:79af4c96e3c9306d5d0786f0631b9e3721b5d024efc145587010a71e505d7066"
+content_hash = "sha256:dff8594b800f4a66b4f2cedb7dc13be0b3a33df5bcd3c5033c14ec59a599ac39"
 
 [[metadata.targets]]
 requires_python = ">=3.12"

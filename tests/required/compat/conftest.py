@@ -27,9 +27,10 @@ RUN_TIMEOUT_SEC = 300
 
 
 # Runs a [project.scripts] command, e.g. ("inference-perf", "--help"), as a user does: the installed script
-# from this interpreter's scripts directory (else PATH), never its Python entry point. Fails if it is not installed.
+# from this interpreter's scripts directory, never one found on PATH or its Python entry point. Fails if it is
+# not installed there.
 def _run_console_script(name: str, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    executable = shutil.which(name, path=sysconfig.get_path("scripts")) or shutil.which(name)
+    executable = shutil.which(name, path=sysconfig.get_path("scripts"))
     if executable is None:
         pytest.fail(f"{name} is not installed; install the project (pdm sync) so its console scripts exist")
     return subprocess.run([executable, *args], cwd=cwd, capture_output=True, text=True, timeout=RUN_TIMEOUT_SEC, check=False)

@@ -7,7 +7,7 @@ api:
   type: ollama_chat
   streaming: true
 data:
-  type: shareGPT
+  type: mock
 load:
   type: constant
   stages:
