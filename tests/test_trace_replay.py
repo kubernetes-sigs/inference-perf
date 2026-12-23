@@ -245,6 +245,7 @@ class TestAzureTimestampPrecision:
 
 
 class TestAzureTraceCaching:
+    # Writes a trace CSV with the header and `rows` generated rows, and returns its path.
     @staticmethod
     def _write_trace(path: Path, rows: int) -> Path:
         lines = ["TIMESTAMP,ContextTokens,GeneratedTokens"]
