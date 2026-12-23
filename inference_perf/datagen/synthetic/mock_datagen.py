@@ -121,7 +121,7 @@ class MockDataGenerator(DataGenerator):
         elif self.api_config.type == APIType.Pooling:
             while True:
                 i += 1
-                yield PoolingAPIData(input=f"mock prompt {i}")
+                yield PoolingAPIData.from_text(f"mock prompt {i}", self.api_config.pooling)
         else:
             raise Exception("Unsupported API type")
 

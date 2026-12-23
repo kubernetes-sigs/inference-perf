@@ -554,7 +554,7 @@ async def test_pooling_request_round_trip(mock_client: MagicMock) -> None:
     assert metric.error is None
     assert metric.info.request_metrics.text.input_tokens == 4
     assert isinstance(metric.info.response_metrics, PoolingResponseMetrics)
-    assert (metric.info.response_metrics.vector_count, metric.info.response_metrics.vector_size) == (3, 2)
+    assert (metric.info.response_metrics.outputs, metric.info.response_metrics.shapes) == (1, [[3, 2]])
     assert json.loads(metric.response_data) == {
         "model": "pool-model",
         "usage": {"prompt_tokens": 4, "total_tokens": 4, "completion_tokens": 0},
