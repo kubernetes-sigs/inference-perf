@@ -21,6 +21,7 @@ from inference_perf.apis.base import InferenceAPIData, LazyLoadInferenceAPIData
 from inference_perf.apis.completion import CompletionAPIData
 from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
 from inference_perf.apis.user_session import (
+    PROMPT_TOKEN_BUFFER,
     LocalTokenIdUserSession,
     LocalUserSession,
     UserSessionCompletionAPIData,
@@ -104,7 +105,11 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
             raise ValueError("Tokenizer is required for SharedPrefixDataGenerator but was not initialized.")
 
         self.vocab_size, self.special_token_ids, self.valid_token_ids = init_vocab_sampling(self.tokenizer)
-        self.word_start_token_ids = build_word_start_token_ids(self.tokenizer, self.valid_token_ids)
+        # vLLM's /inference/v1/generate takes the prompt as token ids: they are drawn and sent as they are.
+        self.token_ids_only: bool = api_config.type == APIType.VLLMGenerate
+        if not self.token_ids_only:
+            # Decodes the whole vocabulary, and only text prompts use it.
+            self.word_start_token_ids = build_word_start_token_ids(self.tokenizer, self.valid_token_ids)
 
         if self.shared_prefix is None:
             raise ValueError("Shared Prefix config is required for SharedPrefixDataGenerator")
@@ -114,8 +119,6 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.enable_multi_turn_chat: bool = self.shared_prefix.enable_multi_turn_chat
         if self.enable_multi_turn_chat and api_config.type == APIType.Chat:
             raise ValueError("shared_prefix enable_multi_turn_chat supports only api.type completion or vllm_generate")
-        # vLLM's /inference/v1/generate takes the prompt as token ids: they are drawn and sent as they are.
-        self.token_ids_only: bool = api_config.type == APIType.VLLMGenerate
         # Keep the default aligned with ConversationReplayDataGenerator.  The
         # optional config value lets multi-turn shared-prefix runs use the
         # target model's actual context window when it is smaller.
@@ -140,7 +143,9 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         output_spec = self._resolve_length(self.shared_prefix.output_len, self.shared_prefix.output_distribution)
 
         if self.enable_multi_turn_chat:
-            check_output_leaves_prompt_budget(output_spec, "output_len", self.max_model_len)
+            # A token-id session reserves nothing on top of the output (UserSessionVLLMGenerateAPIData).
+            buffer = 0 if self.token_ids_only else PROMPT_TOKEN_BUFFER
+            check_output_leaves_prompt_budget(output_spec, "output_len", self.max_model_len, buffer)
 
         # Generate per-group system prompt lengths
         self.system_prompt_lens_per_group: List[int] = sample_lengths(system_prompt_spec, self.num_groups, self.rng).tolist()

@@ -17,6 +17,7 @@ from itertools import islice
 from typing import Iterator, List, Optional
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from inference_perf.apis import InferenceAPIData, VLLMGenerateAPIData
@@ -32,6 +33,8 @@ from inference_perf.config import (
     SharedPrefix,
     SyntheticMultimodalDatagenConfig,
 )
+from inference_perf.datagen.datagen_utils import build_word_start_token_ids
+from inference_perf.datagen.synthetic import shared_prefix_datagen
 from inference_perf.datagen.synthetic.shared_prefix_datagen import SharedPrefixDataGenerator
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
@@ -125,6 +128,48 @@ def test_multi_turn_pins_each_session_to_one_worker(enable_multi_turn_chat: bool
     lazy = list(islice(_generator(enable_multi_turn_chat=enable_multi_turn_chat).get_data(), 6))
 
     assert [item.preferred_worker_id for item in lazy if isinstance(item, LazyLoadInferenceAPIData)] == expected
+
+
+# Multi-turn in a 256-token context. A token-id session reserves only the output, so 64 or 255 output tokens are
+# accepted; 256 leave no id for a prompt and are rejected, with no buffer named.
+def test_multi_turn_output_may_use_all_but_one_token_of_the_context() -> None:
+    def build(output_len: int) -> SharedPrefixDataGenerator:
+        shared_prefix = SharedPrefix(
+            num_groups=1,
+            num_prompts_per_group=1,
+            system_prompt_len=8,
+            question_len=4,
+            output_len=output_len,
+            seed=7,
+            enable_multi_turn_chat=True,
+            max_model_len=256,
+        )
+        config = DataConfig(type=DataGenType.SharedPrefix, shared_prefix=shared_prefix)
+        return SharedPrefixDataGenerator(APIConfig(type=APIType.VLLMGenerate), config, _tokenizer())
+
+    assert build(64).max_model_len == 256
+    assert build(255).max_model_len == 256
+    with pytest.raises(
+        ValueError, match=r"output_len \(256\) leaves no room for a prompt within max_model_len \(256\)\. Lower"
+    ):
+        build(256)
+
+
+# The ids whose text starts a word are found by decoding the whole vocabulary, and only text prompts use them ->
+# built once for a completion generator, never for a vllm_generate one.
+def test_only_text_prompts_decode_the_vocabulary_for_word_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: List[int] = []
+
+    def counted(tokenizer: CustomTokenizer, valid_token_ids: np.ndarray) -> np.ndarray:
+        calls.append(len(valid_token_ids))
+        return build_word_start_token_ids(tokenizer, valid_token_ids)
+
+    monkeypatch.setattr(shared_prefix_datagen, "build_word_start_token_ids", counted)
+
+    _generator()
+    assert calls == []
+    _generator(api_type=APIType.Completion)
+    assert len(calls) == 1
 
 
 # Seed 7 twice -> the same prefix and question ids in the same order.
