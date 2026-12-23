@@ -312,8 +312,9 @@ def main() -> None:
         default=None,
         help="If provided, is the path to the graph structure to be displayed in https://viz-js.com/",
     )
-    args = ap.parse_args()
+    # Before parse_args(): --help prints the module docstring, which has non-ASCII dashes.
     write_stdout_as_utf8()
+    args = ap.parse_args()
 
     config = read_config(args.config)
     if config.data.type != DataGenType.SyntheticAgentic or config.data.synthetic_agentic is None:

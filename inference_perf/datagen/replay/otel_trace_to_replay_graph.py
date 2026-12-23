@@ -1843,8 +1843,9 @@ def main() -> None:
         default=None,
         help="If provided, is the path to the graph structure to be displayed in https://viz-js.com/",
     )
-    args = ap.parse_args()
+    # Before parse_args(): --help prints the module docstring, which has non-ASCII dashes.
     write_stdout_as_utf8()
+    args = ap.parse_args()
 
     data = json.loads(Path(args.input).read_text(encoding="utf-8"))
     spans = data.get("spans") or []
