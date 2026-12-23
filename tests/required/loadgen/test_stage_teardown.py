@@ -1127,6 +1127,30 @@ async def test_sweep_preprocess_timeout_is_bounded() -> None:
         await loadgen.stop()
 
 
+# A sweep whose probe (8 requests, 2 s) gets no answer from a hanging server: run returns, and
+# preprocess_error says the probe could not gather enough samples, so main_cli can exit 1.
+async def test_failed_sweep_probe_records_preprocess_error() -> None:
+    api_config = APIConfig(type=APIType.Chat)
+    datagen = MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None)
+    load_config = LoadConfig(
+        type=LoadType.CONSTANT,
+        stages=[],
+        sweep=SweepConfig(type=StageGenType.GEOM, num_requests=8, timeout=2.0, num_stages=2, stage_duration=1),
+        num_workers=1,
+        worker_max_concurrency=4,
+        stage_teardown_grace_seconds=1.0,
+    )
+    loadgen = LoadGenerator(datagen, load_config)
+    assert loadgen.preprocess_error is None
+
+    try:
+        await loadgen.run(HangingAsyncClient())
+        assert loadgen.preprocess_error is not None
+        assert "failed to gather enough samples to determine saturation" in loadgen.preprocess_error
+    finally:
+        await loadgen.stop()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
 

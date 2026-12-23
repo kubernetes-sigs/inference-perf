@@ -39,6 +39,7 @@ from inference_perf.config import (
     StandardLoadStage,
     ConcurrentLoadStage,
     LoadStage,
+    SweepConfig,
     TraceFormat,
     read_config,
 )
@@ -123,6 +124,23 @@ def max_stage_requests(stages: Sequence[LoadStage]) -> int:
             # One record per line of each of the stage's batches.
             max_requests = max(max_requests, sum(job.batch_size for job in stage.batches))
     return max_requests
+
+
+def sweep_failure(
+    sweep: Optional[SweepConfig], preprocess_error: Optional[str], stages: Sequence[LoadStage], interrupted: bool
+) -> Optional[str]:
+    """Why a run with load.sweep ran no benchmark, or None if it ran one, has no sweep, or was interrupted.
+
+    The saturation probe can fail (preprocess_error), and the in-process run (num_workers: 0) does not run
+    the probe, so a sweep without configured stages generates none. Either way no stage ran.
+    """
+    if sweep is None or interrupted:
+        return None
+    if preprocess_error is not None:
+        return f"load.sweep ran no stages: the saturation probe failed: {preprocess_error}"
+    if not stages:
+        return "load.sweep ran no stages: the saturation probe runs only with load.num_workers above 0"
+    return None
 
 
 def log_metrics_endpoint_failure(metrics_config: RuntimeMetricsConfig, error: OSError) -> None:
@@ -674,6 +692,12 @@ def main_cli() -> None:
     )
 
     perfrunner.stop()
+
+    # A sweep that ran no stage measured nothing. Exit 1, so a script that runs it sees that.
+    failure = sweep_failure(config.load.sweep, loadgen.preprocess_error, loadgen.stages, loadgen.interrupt_sig)
+    if failure is not None:
+        logger.error(failure)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
