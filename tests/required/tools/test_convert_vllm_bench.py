@@ -316,6 +316,7 @@ def test_goodput_value_goodputconfig_cannot_hold_is_refused(value: str) -> None:
     assert len(conversion.refusals) == 1, conversion.refusals
     assert conversion.refusals[0].startswith("--goodput:")
     assert "not a positive, finite threshold" in conversion.refusals[0]
+    assert not any("goodput" in assumption for assumption in conversion.assumptions)
 
 
 # vllm itself rejects a negative SLO, so --goodput ttft:-5, -0.5, -inf or -1e-322
@@ -334,9 +335,10 @@ def test_negative_goodput_value_wins_over_refusal_in_any_order(entries: List[str
         convert(["--model", "m", "--goodput", *entries])
 
 
-# --goodput ttft:0 tpot:nan itl:5 reports all three entries, not only the first.
+# --goodput itl:5 ttft:0 tpot:nan reports all three entries, not only the first;
+# the unknown key comes first so a refused key does not end the loop either.
 def test_goodput_refusals_are_collected_for_every_entry() -> None:
-    conversion = convert(["--model", "m", "--goodput", "ttft:0", "tpot:nan", "itl:5"])
+    conversion = convert(["--model", "m", "--goodput", "itl:5", "ttft:0", "tpot:nan"])
     assert conversion.config is None
     assert len(conversion.refusals) == 3, conversion.refusals
     assert all(refusal.startswith("--goodput:") for refusal in conversion.refusals)

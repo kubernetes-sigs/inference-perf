@@ -615,6 +615,7 @@ def test_goodput_value_goodputconfig_cannot_hold_is_refused(value: str) -> None:
     assert len(conversion.refusals) == 1, conversion.refusals
     assert conversion.refusals[0].startswith("--goodput:")
     assert "not a positive, finite threshold" in conversion.refusals[0]
+    assert not any("goodput" in assumption for assumption in conversion.assumptions)
 
 
 # --goodput time_to_first_token:0 with request_latency:x is a usage error in either
@@ -630,11 +631,12 @@ def test_unparsable_goodput_value_wins_over_refusal_in_any_order(entries: List[s
         convert(argv)
 
 
-# --goodput time_to_first_token:0, request_latency:nan and
-# output_token_throughput_per_user:100 are all reported, not only the first.
+# --goodput output_token_throughput_per_user:100, time_to_first_token:0 and
+# request_latency:nan are all reported, not only the first; the unknown tag
+# comes first so a refused tag does not end the loop either.
 def test_goodput_refusals_are_collected_for_every_entry() -> None:
     argv = ["--model", "m", "--osl", "64"]
-    for entry in ["time_to_first_token:0", "request_latency:nan", "output_token_throughput_per_user:100"]:
+    for entry in ["output_token_throughput_per_user:100", "time_to_first_token:0", "request_latency:nan"]:
         argv += ["--goodput", entry]
     conversion = convert(argv)
     assert conversion.config is None
