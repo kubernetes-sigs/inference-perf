@@ -14,7 +14,7 @@
 """Unit tests for scenario.load in the BR0.2 partial (#799, row 2)."""
 
 from importlib.metadata import PackageNotFoundError
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 from unittest.mock import Mock, patch
 
 import pytest
@@ -22,13 +22,16 @@ import pytest
 from inference_perf.apis import InferenceInfo, RequestLifecycleMetric
 from inference_perf.client.server_metrics import PerfRuntimeParameters
 from inference_perf.client.server_metrics.base import StageRuntimeInfo, StageStatus
-from inference_perf.config import Config
+from inference_perf.config import Config, SyntheticAgenticConfig
 from inference_perf.config.reportgen.config import ReportConfig
+from inference_perf.datagen.synthetic_agentic.synthetic_agentic_datagen import build_graph_for_session
+from inference_perf.datagen.synthetic_agentic.synthetic_themes import GENERIC_THEME
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen import ReportGenerator
 from inference_perf.reportgen.br.v0_2 import build_partial_report
 from inference_perf.reportgen.br.v0_2.scenario import _expression_length
 from inference_perf.reportgen.br.v0_2.schema import BenchmarkReportV021
+from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 _RANDOM = {
     "type": "random",
@@ -398,6 +401,94 @@ def test_multi_turn_follows_the_conversation_config(data: Dict[str, object], exp
     standardized = _standardized({"data": data, "load": {"type": "concurrent"}})
 
     assert standardized["multi_turn"] == expected
+
+
+# A synthetic_agentic data block with 200 input and 60 output tokens per turn, plus `fields`.
+def _agentic(**fields: object) -> Dict[str, object]:
+    lengths = {
+        "input_tokens_per_turn": {"type": "fixed", "mean": 200},
+        "output_tokens_per_turn": {"type": "fixed", "mean": 60},
+    }
+    return {"type": "synthetic_agentic", "synthetic_agentic": {"num_sessions": 5, **lengths, **fields}}
+
+
+_NO_TOOLS = {"tool_catalog_size_per_agent": {"type": "fixed", "mean": 0}}
+_TWO_TURNS = {"turns_per_session": {"type": "fixed", "mean": 2}}
+_SESSIONS = {"type": "trace_session_replay"}
+
+
+# max_turns counts requests per session. A turn of synthetic_agentic is one request without tools, else its tool loop
+# plus the answer: 2 turns give 2 requests, 6 with the default loop of 2 and 4 with a loop of 1, and uniform 2..4 turns
+# give uniform 6..12. No max_turns when sub-agents can spawn, when the loop depth or an empty catalog is a matter of the
+# draw, or when 2 turns of 40 requests do not fit the default budget of 64. A session of one request is not multi-turn.
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({**_TWO_TURNS, **_NO_TOOLS}, {"enabled": True, "max_turns": {"distribution": "fixed", "value": 2}}),
+        (_TWO_TURNS, {"enabled": True, "max_turns": {"distribution": "fixed", "value": 6}}),
+        (
+            {**_TWO_TURNS, "tool_loop_depth": {"type": "fixed", "mean": 1}},
+            {"enabled": True, "max_turns": {"distribution": "fixed", "value": 4}},
+        ),
+        (
+            {"turns_per_session": {"type": "uniform", "min": 2, "max": 4}},
+            {"enabled": True, "max_turns": {"distribution": "uniform", "value": 9.0, "min": 6, "max": 12}},
+        ),
+        ({**_TWO_TURNS, "fanout_probability": 0.5}, {"enabled": True}),
+        ({**_TWO_TURNS, "tool_loop_depth": {"type": "uniform", "min": 0, "max": 3}}, {"enabled": True}),
+        ({**_TWO_TURNS, "tool_catalog_size_per_agent": {"type": "uniform", "min": 0, "max": 4}}, {"enabled": True}),
+        ({**_TWO_TURNS, "tool_loop_depth": {"type": "fixed", "mean": 39}}, {"enabled": True}),
+        (_NO_TOOLS, None),
+    ],
+)
+def test_synthetic_agentic_counts_the_requests_of_a_session(fields: Dict[str, object], expected: object) -> None:
+    standardized = _standardized({"data": _agentic(**fields), "api": {"type": "chat"}, "load": _SESSIONS})
+
+    assert standardized.get("multi_turn") == expected
+    # the 200 tokens per turn are the new user message only, so the input is the mean the stage sent
+    assert standardized["input_seq_len"] == {"distribution": "other", "value": 200.0}
+
+
+# max_turns against the sessions the generator builds, with a tool loop of 2. Each of 8 sessions of 3 turns emits
+# exactly the 9 requests reported, and sessions of uniform 1..3 turns emit a multiple of 3 within the reported 3..9.
+@pytest.mark.parametrize(
+    ("turns", "expected", "possible"),
+    [
+        ({"type": "fixed", "mean": 3}, {"distribution": "fixed", "value": 9}, {9}),
+        ({"type": "uniform", "min": 1, "max": 3}, {"distribution": "uniform", "value": 6.0, "min": 3, "max": 9}, {3, 6, 9}),
+    ],
+)
+def test_max_turns_matches_the_sessions_the_generator_builds(
+    turns: Dict[str, object], expected: Dict[str, object], possible: Set[int]
+) -> None:
+    data = _agentic(turns_per_session=turns, tool_loop_depth={"type": "fixed", "mean": 2})
+    standardized = _standardized({"data": data, "api": {"type": "chat"}, "load": _SESSIONS})
+    assert standardized.get("multi_turn") == {"enabled": True, "max_turns": expected}
+
+    config = SyntheticAgenticConfig.model_validate(data["synthetic_agentic"])
+    tokenizer = Mock(spec=CustomTokenizer)
+    tokenizer.count_tokens.side_effect = lambda text: len(text.split())
+    sent = {len(build_graph_for_session(config, GENERIC_THEME, tokenizer, session).events) for session in range(8)}
+    assert sent <= possible
+
+
+# Without tools and sub-agents every request is an answer of output_tokens_per_turn tokens. With tools the requests turn
+# ignore_eos off, and with sub-agents some of them are short acknowledgements, so no output length is enforced.
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({**_TWO_TURNS, **_NO_TOOLS}, {"distribution": "fixed", "value": 60}),
+        (_TWO_TURNS, None),
+        ({**_TWO_TURNS, **_NO_TOOLS, "fanout_probability": 0.5}, None),
+        ({**_TWO_TURNS, **_NO_TOOLS, "fanout_probability": 0.5, "max_depth": 0}, {"distribution": "fixed", "value": 60}),
+    ],
+)
+def test_synthetic_agentic_reports_an_output_length_only_for_plain_answers(
+    fields: Dict[str, object], expected: object
+) -> None:
+    config = {"data": _agentic(**fields), "server": _SERVER, "api": {"type": "chat"}, "load": _SESSIONS}
+
+    assert _standardized(config).get("output_seq_len") == expected
 
 
 # ShareGPT data that also carries shared_prefix and conversation_replay blocks, which only their own data types read,

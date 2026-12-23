@@ -37,6 +37,7 @@ from inference_perf.config import (
     LoadType,
     ModelServerType,
     RerankConfig,
+    SyntheticAgenticConfig,
     TraceFormat,
 )
 from inference_perf.config.redaction import redact
@@ -179,6 +180,13 @@ def _configured_lengths(config: Config) -> Tuple[Optional[_Length], Optional[_Le
         return None, output
     if data.type == DataGenType.ConversationReplay and data.conversation_replay is not None:
         return None, data.conversation_replay.output_tokens_per_turn
+    if data.type == DataGenType.SyntheticAgentic and data.synthetic_agentic is not None:
+        agentic = data.synthetic_agentic
+        # input_tokens_per_turn sizes the new user message only: the request also carries the system head, the tool
+        # catalog and the transcript. output_tokens_per_turn sizes the answers, and a request that advertises tools
+        # turns ignore_eos off, so it is every request's length only without tools and sub-agents.
+        plain = _has_tools(agentic) is False and not _may_spawn(agentic)
+        return None, agentic.output_tokens_per_turn if plain else None
     return None, None
 
 
@@ -199,10 +207,10 @@ def _prefix(config: Config) -> Optional[LoadPrefix]:
 
 
 def _multi_turn(config: Config) -> Optional[MultiTurn]:
-    """conversation_replay, and shared_prefix with multi-turn chat.
+    """conversation_replay, synthetic_agentic, and shared_prefix with multi-turn chat.
 
-    The other data types with sessions (synthetic_agentic, billsum_conversations, session trace replay) report no
-    multi_turn yet; docs/br_v0_2.md says so.
+    The other data types with sessions (billsum_conversations, session trace replay) report no multi_turn yet;
+    docs/br_v0_2.md says so.
     """
     data = config.data
     if data.type == DataGenType.ConversationReplay and data.conversation_replay is not None:
@@ -211,7 +219,57 @@ def _multi_turn(config: Config) -> Optional[MultiTurn]:
     if data.type == DataGenType.SharedPrefix and data.shared_prefix is not None and data.shared_prefix.enable_multi_turn_chat:
         # Every prompt is its own session, so its turns follow the number of requests the stage sends.
         return MultiTurn()
+    if data.type == DataGenType.SyntheticAgentic and data.synthetic_agentic is not None:
+        requests = _requests_per_session(data.synthetic_agentic)
+        # One turn without a tool loop is a session of a single request.
+        if requests != SequenceLength(distribution=Shape.FIXED, value=1):
+            return MultiTurn(max_turns=requests)
     return None
+
+
+def _requests_per_session(agentic: SyntheticAgenticConfig) -> Optional[SequenceLength]:
+    """The requests of one synthetic_agentic session, which is what the schema counts as turns.
+
+    A user turn is one request per iteration of the tool loop and one for the answer. ``None`` when that is not a
+    constant, when sub-agents add requests of their own, and when max_events_per_session could cut a session short.
+    """
+    has_tools = _has_tools(agentic)
+    turns = _sequence_length(agentic.turns_per_session)
+    if has_tools is None or turns is None or _may_spawn(agentic):
+        return None
+    per_turn = 1
+    if has_tools:
+        # As in the generator, an unset depth is 2.
+        depth = _sequence_length(agentic.tool_loop_depth if agentic.tool_loop_depth is not None else 2)
+        if depth is None or depth.distribution != Shape.FIXED:
+            return None
+        per_turn += int(depth.value)
+    most = turns.value if turns.distribution == Shape.FIXED else turns.max
+    if most is None or most * per_turn > agentic.max_events_per_session:
+        return None
+    return SequenceLength(
+        distribution=turns.distribution,
+        value=turns.value * per_turn,
+        std_dev=turns.std_dev * per_turn if turns.std_dev is not None else None,
+        min=turns.min * per_turn if turns.min is not None else None,
+        max=turns.max * per_turn if turns.max is not None else None,
+    )
+
+
+def _has_tools(agentic: SyntheticAgenticConfig) -> Optional[bool]:
+    """Whether the agents of a synthetic_agentic run have tools, or ``None`` when some catalogs may be drawn empty."""
+    if agentic.tool_catalog_size_per_agent is None:
+        return True  # 8 tools in the generator
+    size = _sequence_length(agentic.tool_catalog_size_per_agent)
+    if size is None:
+        return None
+    if size.distribution == Shape.FIXED:
+        return size.value > 0
+    return True if size.min else None
+
+
+def _may_spawn(agentic: SyntheticAgenticConfig) -> bool:
+    return agentic.fanout_probability > 0 and agentic.max_depth > 0
 
 
 def _sequence_length(length: _Length) -> Optional[SequenceLength]:
