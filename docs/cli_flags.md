@@ -12,7 +12,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
 | `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring, tgi_generate, pooling) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream). |
+| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring, tgi_generate, pooling) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses, embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream). |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
@@ -33,6 +33,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.rerank.query_field` | str | Request field name carrying the query text. |
 | `--api.rerank.documents_field` | str | Request field name carrying the list of candidate documents. |
 | `--api.rerank.top_n` | int | Optional top_n sent to the server to limit the number of results returned. 0 means all results. |
+| `--api.responses.stateful` | boolean | Chain each session's turns on the server: a turn sends store true, previous_response_id and only its own message, instead of the whole conversation. Requires data.type shared_prefix with enable_multi_turn_chat. |
 | `--api.vllm_generative_scoring.item_count` | int | Number of items scored against the query in each request. |
 | `--api.vllm_generative_scoring.label_token_ids` | JSON | Token ids whose next-token probabilities score each item; the score is the first one's. vLLM requires at least one. |
 | `--api.session_id_header_key` | str | Header used to send the session ID with each request in multi-turn benchmarks. |
@@ -108,7 +109,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--data.shared_prefix.output_distribution.type` | Enum (normal, skew_normal, lognormal, uniform, poisson, fixed) | Shape of the distribution to sample values from. |
 | `--data.shared_prefix.output_distribution.variance` | float | Variance of the distribution. Exclusive with 'std_dev'. |
 | `--data.shared_prefix.output_distribution.skew` | float | Skewness of the distribution. Only used when type is 'skew_normal'. |
-| `--data.shared_prefix.enable_multi_turn_chat` | boolean | Send each group's prompts as consecutive turns of one chat conversation. Requires api.type completion or vllm_generate. |
+| `--data.shared_prefix.enable_multi_turn_chat` | boolean | Send each group's prompts as consecutive turns of one chat conversation. Requires api.type completion, responses or vllm_generate. |
 | `--data.shared_prefix.multimodal.image.count` | string | Number of media items to generate per request: a Distribution, or an expression string like 'Poisson(2)'. At least 0. |
 | `--data.shared_prefix.multimodal.image.count.min` | int | Smallest value the distribution can produce; samples below are clamped. |
 | `--data.shared_prefix.multimodal.image.count.max` | int | Largest value the distribution can produce; samples above are clamped. |

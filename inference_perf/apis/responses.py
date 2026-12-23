@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Optional, TypedDict
 
 from aiohttp import ClientResponse
+from pydantic import PrivateAttr
 
 from inference_perf.apis.base import InferenceAPIData, InferenceInfo, StreamedResponseMetrics, UnaryResponseMetrics
 from inference_perf.apis.chat import ChatMessage
@@ -160,6 +161,8 @@ def _count_generated_tokens(tokenizer: CustomTokenizer, output_text: str, reason
 class ResponsesAPIData(InferenceAPIData):
     messages: list[ChatMessage]
     max_tokens: int = 0
+    # The response's id, which a stateful session (``UserSessionResponsesAPIData``) chains its next turn on.
+    _response_id: Optional[str] = PrivateAttr(default=None)
 
     def get_api_type(self) -> APIType:
         return APIType.Responses
@@ -216,6 +219,7 @@ class ResponsesAPIData(InferenceAPIData):
             if state.error is not None:
                 raise InBandError(state.error, parsed.raw_content)
             final = state.final or {}
+            self._response_id = str(final["id"]) if final.get("id") else None
             usage = _usage(final)
             if not parsed.output_text and not parsed.reasoning_text and usage is None:
                 raise EmptyResponseError(parsed.raw_content)
@@ -241,6 +245,7 @@ class ResponsesAPIData(InferenceAPIData):
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data) or _failed_payload(data)) is not None:
             raise InBandError(error_payload)
+        self._response_id = str(data["id"]) if data.get("id") else None
         output_text, reasoning_text = responses_output_text(data)
         usage = _usage(data)
         if not output_text and not reasoning_text and usage is None:

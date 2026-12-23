@@ -102,7 +102,7 @@ class SharedPrefix(StrictBaseModel):
         default=False,
         description=(
             "Send each group's prompts as consecutive turns of one chat conversation. "
-            "Requires api.type completion or vllm_generate."
+            "Requires api.type completion, responses or vllm_generate."
         ),
     )
     multimodal: Optional[SyntheticMultimodalDatagenConfig] = Field(

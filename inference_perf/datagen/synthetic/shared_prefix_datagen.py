@@ -20,10 +20,13 @@ import numpy as np
 from inference_perf.apis.base import InferenceAPIData, LazyLoadInferenceAPIData
 from inference_perf.apis.completion import CompletionAPIData
 from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
+from inference_perf.apis.responses import ResponsesAPIData
 from inference_perf.apis.user_session import (
+    LocalResponsesUserSession,
     LocalTokenIdUserSession,
     LocalUserSession,
     UserSessionCompletionAPIData,
+    UserSessionResponsesAPIData,
     UserSessionVLLMGenerateAPIData,
 )
 from inference_perf.apis.vllm_generate import VLLMGenerateAPIData
@@ -107,7 +110,7 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.num_prompts_per_group: int = self.shared_prefix.num_prompts_per_group
         self.enable_multi_turn_chat: bool = self.shared_prefix.enable_multi_turn_chat
         if self.enable_multi_turn_chat and api_config.type == APIType.Chat:
-            raise ValueError("shared_prefix enable_multi_turn_chat supports only api.type completion or vllm_generate")
+            raise ValueError("shared_prefix enable_multi_turn_chat supports only api.type completion/responses/vllm_generate")
         # vLLM's /inference/v1/generate takes the prompt as token ids: they are drawn and sent as they are.
         self.token_ids_only: bool = api_config.type == APIType.VLLMGenerate
         # Keep the default aligned with ConversationReplayDataGenerator.  The
@@ -121,9 +124,10 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.prefix_multimodal: Optional[SyntheticMultimodalDatagenConfig] = self.shared_prefix.multimodal
         self.payload_multimodal: Optional[SyntheticMultimodalDatagenConfig] = config.multimodal
-        if self.token_ids_only and (self.prefix_multimodal or self.payload_multimodal):
+        takes = {APIType.VLLMGenerate: "token ids", APIType.Responses: "text"}.get(api_config.type)
+        if takes and (self.prefix_multimodal or self.payload_multimodal):
             raise ValueError(
-                "shared_prefix multimodal is not supported with api.type vllm_generate, which takes token ids only"
+                f"shared_prefix multimodal is not supported with api.type {api_config.type.value}, which takes {takes} only"
             )
 
         # Resolve each length field to the value to sample from
@@ -178,7 +182,7 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
             self._generate_prompts()
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate]
+        return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate, APIType.Responses]
 
     def is_io_distribution_supported(self) -> bool:
         return True
@@ -240,6 +244,14 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
                     user_session_id=session.user_session_id,
                     target_round=round,
                 )
+            if self.api_config.type == APIType.Responses:
+                return UserSessionResponsesAPIData(
+                    messages=[ChatMessage(role="user", content=self.question_texts[i])],
+                    max_tokens=output_len,
+                    user_session_id=session.user_session_id,
+                    target_round=round,
+                    stateful=self.api_config.responses is not None and self.api_config.responses.stateful,
+                )
             return UserSessionCompletionAPIData(
                 prompt=self.question_texts[i],
                 max_tokens=output_len,
@@ -251,6 +263,8 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
             return VLLMGenerateAPIData(token_ids=self.prefix_ids[i] + self.question_ids[i], max_tokens=output_len)
         if self.api_config.type == APIType.Chat:
             return ChatCompletionAPIData(messages=[ChatMessage(role="user", content=self.prompts[i])], max_tokens=output_len)
+        if self.api_config.type == APIType.Responses:
+            return ResponsesAPIData(messages=[ChatMessage(role="user", content=self.prompts[i])], max_tokens=output_len)
         return CompletionAPIData(prompt=self.prompts[i], max_tokens=output_len)
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
@@ -323,6 +337,10 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         """A session at prompt ``i``'s shared prefix, with no turns yet."""
         if self.token_ids_only:
             return LocalTokenIdUserSession(user_session_id, self.prefix_ids[i], self.max_model_len)
+        if self.api_config.type == APIType.Responses:
+            return LocalResponsesUserSession(
+                user_session_id, system_prompt=self.prefix_texts[i], tokenizer=self.tokenizer, max_model_len=self.max_model_len
+            )
         return LocalUserSession(
             user_session_id=user_session_id,
             context=self.prefix_texts[i],
@@ -414,17 +432,8 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
                     # Multi-turn is text-only (multimodal+multi-turn raises in
                     # load_lazy_data). The shared prefix serves as the session's
                     # initial context.
-                    session = LocalUserSession(
-                        user_session_id=(
-                            f"{self.session_namespace}_user_session_{self.num_prompts_per_group * group_id + prompt_id}"
-                        ),
-                        context=shared_prefix_text,
-                        system_prompt=shared_prefix_text,
-                        tokenizer=self.tokenizer,
-                        max_model_len=self.max_model_len,
-                        accumulate_history=True,
-                        preserve_initial_prompt_boundary=True,
-                    )
+                    k = self.num_prompts_per_group * group_id + prompt_id
+                    session = self._new_session(f"{self.session_namespace}_user_session_{k}", k)
                     self.user_sessions.append(session)
                     LocalUserSession._instances[session.user_session_id] = session
 

@@ -293,6 +293,14 @@ class Config(StrictBaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_stateful_responses(self) -> "Config":
+        """Reject stateful responses where no request has an earlier turn to chain on."""
+        shared_prefix = self.data.shared_prefix if self.data.type == DataGenType.SharedPrefix else None
+        if self.api.responses and self.api.responses.stateful and not (shared_prefix and shared_prefix.enable_multi_turn_chat):
+            raise ValueError("api.responses.stateful requires data.type 'shared_prefix' with enable_multi_turn_chat")
+        return self
+
+    @model_validator(mode="after")
     def validate_batch_load(self) -> "Config":
         return _validate_batch_load(self)
 
