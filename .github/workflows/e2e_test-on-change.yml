@@ -392,10 +392,12 @@ jobs:
   # the text-only model of e2e-tests, so this job serves a small embedding
   # model of the same releases (e2e/vllm_releases.txt) and runs it there.
   #
-  # A separate job because it needs another model and context length, and
-  # because e2e-tests is the slowest job here: a pass added to it would hold
-  # every merge longer, and this job ends well before it.
-  pooling-e2e:
+  # A separate job because one vLLM instance runs either the generate or the
+  # pooling runner, and because e2e-tests is the slowest job here: a pass
+  # added to it would hold every merge longer, and this job ends well before
+  # it. Tests of other pooling-mode endpoints belong in this job, as more
+  # passes, not in new jobs.
+  pooling-models-e2e:
     # ARM for the reason e2e-tests gives.
     runs-on: ubuntu-24.04-arm
     # A few times what two releases need, so a server that hangs rather than
@@ -452,21 +454,29 @@ jobs:
       # A pass that skips fails, as in multimodal-e2e: the served model is
       # then not one the test knows, and nothing was checked. Known-bad
       # releases are skipped the way e2e-tests does it.
-      - name: Run pooling e2e test per vLLM version
+      - name: Run pooling-model e2e tests per vLLM version
         run: |
           set -uo pipefail
           failed=""
           ran=0
           for v in $VLLM_VERSIONS; do
-            out="test_pooling_e2e-$v.out"
+            out="test_pooling_models_e2e-$v.out"
             if e2e/vllm_cpu_server.sh start "$v"; then
               resolved="$(.venv/bin/python e2e/known_bad.py version http://127.0.0.1:8000 || echo unknown)"
-              echo "$VLLM_MODEL on $v resolved to $resolved" >> "$GITHUB_STEP_SUMMARY"
+              {
+                echo "### $VLLM_MODEL on $v resolved to"
+                echo '```'
+                echo "$resolved"
+                docker inspect --format '{{index .RepoDigests 0}}' \
+                  "docker.io/vllm/vllm-openai-cpu:$v" || true
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
               if ! reason="$(.venv/bin/python e2e/known_bad.py skip-reason "$v" "$resolved")"; then
                 echo "::error::$v: e2e/known_bad.py skip-reason failed, see the log"
                 failed="$failed $v"
               elif [ -n "$reason" ]; then
                 echo "::warning::$v resolved to $resolved, skipped: $reason"
+                echo "skipped: $reason" >> "$GITHUB_STEP_SUMMARY"
               else
                 ran=$((ran + 1))
                 if ! E2E_VLLM_BASE_URL=http://127.0.0.1:8000 \
@@ -499,7 +509,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: test_e2e_pooling
+          name: test_e2e_pooling_models
           path: |
-            test_pooling_e2e-*.out
+            test_pooling_models_e2e-*.out
             vllm_server-pooling-*.log

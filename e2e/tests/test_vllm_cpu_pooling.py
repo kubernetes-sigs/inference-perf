@@ -28,7 +28,7 @@ generate nothing may leave out, so the run also covers that allowlist in
 A pooling model is needed. In spawned mode the test starts ``POOLING_MODEL``.
 Against an external server (``E2E_VLLM_BASE_URL``) it runs only when the
 served model is in ``POOLING_MODELS``, so the default opt-125m pass skips it.
-The ``pooling-e2e`` CI job serves ``POOLING_MODEL`` and fails if it skips.
+The ``pooling-models-e2e`` CI job serves ``POOLING_MODEL`` and fails if it skips.
 Local run:
 
     VLLM_MODEL=intfloat/e5-small-v2 VLLM_CHAT_TEMPLATE= VLLM_MAX_MODEL_LEN=512 \

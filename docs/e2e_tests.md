@@ -106,8 +106,8 @@ Server resolution, in order:
    floating tag that resolves to it is skipped with a warning annotation
    instead of pinned around. `test_vllm_cpu_pooling.py` needs a pooling
    model and skips on the slice's text-only one, so the workflow's
-   `pooling-e2e` job serves `intfloat/e5-small-v2` on the same releases and
-   fails if the test skips there.
+   `pooling-models-e2e` job serves `intfloat/e5-small-v2` on the same
+   releases and fails if the test skips there.
 2. A `vllm` executable on `PATH` (spawned by `e2e/utils/vllm_server.py`).
 3. Neither: the slice skips, and the run behaves as if it did not exist.
 
