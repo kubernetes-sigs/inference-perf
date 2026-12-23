@@ -234,38 +234,63 @@ async def test_a_turn_ends_on_the_session_it_took() -> None:
     assert new.turn_ids == []
 
 
-# max_model_len 12 or 13 and 4 max tokens (the request's 4, or the client's 4 when the request has 0) leave 8 or 9
-# ids. Finished turns [4, 5] and [6, 7]; turn 3's own ids are [8, 9]. 3 + 2 + 2 + 2 = 9 ids: they fit 9, so all
-# go; they do not fit 8, so the oldest turn leaves the session and turn 3 sends [1, 2, 3, 6, 7, 8, 9].
+# max_model_len 10, 12 or 13 and 4 max tokens (the request's 4, or the client's 4 when the request has 0) leave 6, 8
+# or 9 ids. Finished turns [4, 5] and [6, 7]; turn 3's own ids are [8, 9]. 3 + 2 + 2 + 2 = 9 ids: they fit 9, so all
+# go; they do not fit 8, so turn 3 sends [1, 2, 3, 6, 7, 8, 9]; with 6, both turns stay out. The turns left out leave
+# the session when turn 3 completes with [10], not before.
 @pytest.mark.parametrize(
     ("max_model_len", "request_max_tokens", "client_max_tokens", "expected", "kept"),
     [
         (13, 4, 8, [1, 2, 3, 4, 5, 6, 7, 8, 9], [[4, 5], [6, 7]]),
         (12, 4, 8, [1, 2, 3, 6, 7, 8, 9], [[6, 7]]),
         (12, 0, 4, [1, 2, 3, 6, 7, 8, 9], [[6, 7]]),
+        (10, 4, 8, [1, 2, 3, 8, 9], []),
     ],
-    ids=["fits", "oldest-turn-dropped", "client-max-tokens"],
+    ids=["fits", "oldest-turn-dropped", "client-max-tokens", "both-turns-dropped"],
 )
 async def test_the_oldest_turns_go_when_the_prompt_does_not_fit(
     max_model_len: int, request_max_tokens: int, client_max_tokens: int, expected: List[int], kept: List[List[int]]
 ) -> None:
     session = _session(max_model_len)
     session.turn_ids = [[4, 5], [6, 7]]
+    turn = _turn([8, 9], max_tokens=request_max_tokens)
 
-    sent = await _sent(_turn([8, 9], max_tokens=request_max_tokens), client_max_tokens)
+    sent = await _sent(turn, client_max_tokens)
 
     assert sent == expected
-    assert session.turn_ids == kept
+    assert session.turn_ids == [[4, 5], [6, 7]]
+
+    await turn.process_response(_unary([10]), UNARY, MagicMock())
+
+    assert session.turn_ids == kept + [[8, 9, 10]]
+
+
+# The same session with room for 8 ids. Turn 3 ([8, 9]) leaves the oldest turn out and then fails, or is cancelled
+# -> the session keeps both turns, and turn 4 ([8]), which fits with them, sends [1, 2, 3, 4, 5, 6, 7, 8].
+@pytest.mark.parametrize("cancelled", [False, True], ids=["failed", "cancelled"])
+async def test_a_turn_that_does_not_complete_drops_no_turn(cancelled: bool) -> None:
+    session = _session(12)
+    session.turn_ids = [[4, 5], [6, 7]]
+    lost = _turn([8, 9])
+    assert await _sent(lost) == [1, 2, 3, 6, 7, 8, 9]
+
+    if cancelled:
+        lost.on_request_finished()
+    else:
+        await lost.process_failure(None, UNARY, None, RuntimeError("connection reset"))
+
+    assert session.turn_ids == [[4, 5], [6, 7]]
+    assert await _sent(_turn([8])) == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 # max_model_len 6 and 4 max tokens leave 2 ids, fewer than the prefix [1, 2, 3] and the own ids [8] -> the finished
-# turn goes and the request is sent as [1, 2, 3, 8], with nothing cut, for the server to refuse.
+# turn is left out and the request is sent as [1, 2, 3, 8], with nothing cut, for the server to refuse.
 async def test_a_prefix_and_turn_that_do_not_fit_go_uncut() -> None:
     session = _session(6)
     session.turn_ids = [[4, 5]]
 
     assert await _sent(_turn([8])) == [1, 2, 3, 8]
-    assert session.turn_ids == []
+    assert session.turn_ids == [[4, 5]]
 
 
 # No max_model_len and 4 max tokens -> nothing is dropped, however long the conversation: 3 + 2 * 50 + 1 ids go.

@@ -422,13 +422,16 @@ class UserSessionVLLMGenerateAPIData(VLLMGenerateAPIData):
     _held_session: Optional[LocalTokenIdUserSession] = PrivateAttr(default=None)
     # Where the turn's own ids start in the prompt sent.
     _turn_start: int = PrivateAttr(default=0)
+    # How many of the session's oldest turns this request left out to fit max_model_len.
+    _turns_left_out: int = PrivateAttr(default=0)
 
     @property
     def user_session(self) -> LocalTokenIdUserSession:
         return LocalTokenIdUserSession.get_instance(self.user_session_id)
 
     def _end_turn(self, generated: Optional[List[int]] = None) -> None:
-        """Give the session's turn back. With ``generated``, the turn's own ids and these join the conversation.
+        """Give the session's turn back. With ``generated``, the turn's own ids and these join the conversation, and
+        the turns this request left out leave it.
 
         Does nothing unless this request holds the turn, so a request ends its turn once.
         """
@@ -437,6 +440,7 @@ class UserSessionVLLMGenerateAPIData(VLLMGenerateAPIData):
             return
         self._held_session = None
         if generated is not None:
+            del session.turn_ids[: self._turns_left_out]
             session.turn_ids.append(self.token_ids[self._turn_start :] + generated)
         session.release_turn()
 
@@ -450,16 +454,19 @@ class UserSessionVLLMGenerateAPIData(VLLMGenerateAPIData):
         session = self.user_session
         await session.get_context(self.target_round)
         self._held_session = session
+        turns = session.turn_ids
+        self._turns_left_out = 0
         if session.max_model_len is not None:
             # The server counts these ids, so the prompt may use all of max_model_len that the request's max_tokens
-            # leaves. The oldest turns go first. The prefix and the turn's own ids are not cut: if they alone do not
-            # fit, the request goes as it is and the server refuses it.
+            # leaves. The oldest turns go first, from this prompt only: they leave the session when the turn completes
+            # (_end_turn), so a failed turn drops nothing. The prefix and the turn's own ids are not cut: if they alone
+            # do not fit, the request goes as it is and the server refuses it.
             budget = session.max_model_len - (self.max_tokens or max_tokens)
-            while (
-                session.turn_ids and len(session.prefix_ids) + sum(map(len, session.turn_ids)) + len(self.token_ids) > budget
-            ):
-                session.turn_ids.pop(0)
-        context = session.prefix_ids + [token_id for turn in session.turn_ids for token_id in turn]
+            length = len(session.prefix_ids) + sum(map(len, turns)) + len(self.token_ids)
+            while self._turns_left_out < len(turns) and length > budget:
+                length -= len(turns[self._turns_left_out])
+                self._turns_left_out += 1
+        context = session.prefix_ids + [token_id for turn in turns[self._turns_left_out :] for token_id in turn]
         self._turn_start = len(context)
         self.token_ids = context + self.token_ids
         return await super().to_request_body(effective_model_name, max_tokens, ignore_eos, streaming)
