@@ -41,9 +41,14 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.chart_version }}" != "" ]]; then
             # --- MANUAL RELEASE VERSION ---
             VERSION="${{ inputs.chart_version }}"
+            if [[ "${VERSION}" == "latest" ]]; then
+              echo "Error: chart_version cannot be 'latest'; only publish-on-release.yml updates :latest." >&2
+              exit 1
+            fi
             echo "Workflow manually triggered for version: $VERSION"
 
-            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${VERSION},quay.io/inference-perf/inference-perf:latest"
+            # No :latest here either: only verify-tag in publish-on-release.yml decides which release is latest.
+            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${VERSION}"
             CHART_VERSION="${VERSION}"
             APP_VERSION="${VERSION}"
 
@@ -55,7 +60,8 @@ jobs:
             LATEST_TAG=$(git describe --tags --abbrev=0 || echo "v0.0.0")
             LATEST_VERSION=${LATEST_TAG#v}
 
-            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${SHA_SHORT},quay.io/inference-perf/inference-perf:latest,quay.io/inference-perf/inference-perf:main"
+            # Reserve :latest for tagged releases in publish-on-release.yml.
+            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${SHA_SHORT},quay.io/inference-perf/inference-perf:main"
             CHART_VERSION="${LATEST_VERSION}-${SHA_SHORT}"
             APP_VERSION="${SHA_SHORT}"
           fi
@@ -197,11 +203,7 @@ jobs:
           echo "${{ secrets.QUAY_PASSWORD }}" | helm registry login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
 
           OCI_BASE_URL="oci://quay.io/inference-perf/charts"
-          OCI_CHART_REPO="oci://quay.io/inference-perf/charts/inference-perf"
           CHART_VERSION="${{ needs.version.outputs.chart_version }}"
 
           echo "Pushing Helm chart ${CHART_VERSION} to ${OCI_BASE_URL}"
           helm push helm-releases/inference-perf-${CHART_VERSION}.tgz ${OCI_BASE_URL}
-
-          echo "Tagging Helm chart ${CHART_VERSION} as latest..."
-          helm registry copy "${OCI_CHART_REPO}:${CHART_VERSION}" "${OCI_CHART_REPO}:latest"
