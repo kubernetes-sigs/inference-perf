@@ -300,9 +300,7 @@ async def test_azure_trace_replay_with_a_blank_first_row_sends_every_request(tmp
 async def test_trace_replay_parses_the_trace_once_across_stages(tmp_path: Path) -> None:
     trace_file = tmp_path / "trace.csv"
     trace_file.write_text(
-        "TIMESTAMP,ContextTokens,GeneratedTokens\n"
-        "2024-01-01 00:00:00.000000,10,5\n"
-        "2024-01-01 00:00:00.050000,10,5\n"
+        "TIMESTAMP,ContextTokens,GeneratedTokens\n2024-01-01 00:00:00.000000,10,5\n2024-01-01 00:00:00.050000,10,5\n"
     )
     config = {
         "data": {"type": "mock"},
