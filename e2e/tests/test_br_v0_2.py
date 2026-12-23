@@ -165,9 +165,11 @@ async def test_br_v0_2_partial_emitted_and_mergeable() -> None:
         BenchmarkReportV021.model_validate(partial)
 
         # Merging the composer's partial on top produces a complete BR0.2
-        # with both producers' fields preserved.
+        # with both producers' fields preserved. validate(complete=True) is the
+        # check a finished report has to pass; the partial alone does not.
         merged = _deep_merge(partial, composer_partial)
         parsed = BenchmarkReportV021.model_validate(merged)
+        assert parsed.validate(complete=True) == []
         assert parsed.run.uid == partial["run"]["uid"]
         # The composer's own eid wins the merge over the generated one.
         assert parsed.run.eid == "br-v0-2-e2e"

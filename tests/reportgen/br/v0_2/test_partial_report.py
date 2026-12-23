@@ -13,14 +13,16 @@
 # limitations under the License.
 """Tests for inference-perf's BR0.2 partial-report emission.
 
-Inference-perf emits its slice of a BR0.2 report (``version``, ``run`` with
-the generated uid and stage time window, ``results`` from request metrics).
+Inference-perf emits its slice of a BR0.2 report (``version``, ``producer``,
+``run`` with the generated uid and stage time window, ``results`` from
+request metrics).
 A downstream composer merges in stack/scenario/observability/etc to produce
 a full BR0.2 document. These tests pin down the shape and mergeability of
 the emitted partial.
 """
 
 import time
+from importlib.metadata import version
 from typing import Any, Dict
 
 from inference_perf.apis import (
@@ -34,7 +36,7 @@ from inference_perf.apis.base import stage_teardown_cancelled_error
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.br.v0_2 import build_partial_report, generate_experiment_eid, generate_run_uid
 from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
-from inference_perf.reportgen.br.v0_2.schema import VERSION
+from inference_perf.reportgen.br.v0_2.schema import VERSION, BenchmarkReportV02
 
 import pytest
 import yaml
@@ -116,7 +118,7 @@ def test_partial_report_top_level_shape() -> None:
 
     partial = build_partial_report(metrics, tokenizer=None, run_uid="test-uid-abc", stage_start=now, stage_end=now + 1.0)
 
-    assert set(partial.keys()) == {"version", "run", "results"}
+    assert set(partial.keys()) == {"version", "producer", "run", "results"}
     assert partial["version"] == VERSION
     assert partial["run"]["uid"] == "test-uid-abc"
     assert "time" in partial["run"]
@@ -222,12 +224,39 @@ def test_partial_report_deep_merges_cleanly_with_other_producer() -> None:
 
     # Both partials' fields coexist; neither overwrites the other.
     assert merged["version"] == VERSION
+    assert merged["producer"] == {"name": "inference-perf", "version": version("inference-perf")}
     assert merged["run"]["uid"] == "ip-uid"
     assert merged["run"]["eid"] == "exp-42"
     assert merged["run"]["user"] == "brendan"
     assert "start" in merged["run"]["time"]
     assert merged["scenario"]["stack"][0]["name"] == "vllm"
     assert "request_performance" in merged["results"]
+
+
+# A partial with a run window names inference-perf as its producer and passes
+# BenchmarkReportV02.validate() with no findings. Expects the installed package version.
+def test_partial_report_names_producer_and_passes_sanity_rules() -> None:
+    now = time.time()
+    partial = build_partial_report(
+        [_metric(now, now + 0.1)], tokenizer=None, run_uid="uid", stage_start=now, stage_end=now + 0.2
+    )
+
+    assert partial["producer"] == {"name": "inference-perf", "version": version("inference-perf")}
+    assert BenchmarkReportV02.model_validate(partial).validate() == []
+
+
+# The documented merge puts the composer on top, so its producer replaces
+# inference-perf's. Expects name "llm-d-benchmark" and version "9.9.9".
+def test_composer_producer_replaces_inference_perf_when_merged_on_top() -> None:
+    now = time.time()
+    ip_partial = build_partial_report(
+        [_metric(now, now + 0.5)], tokenizer=None, run_uid="ip-uid", stage_start=now, stage_end=now + 0.6
+    )
+
+    merged = _deep_merge(ip_partial, {"producer": {"name": "llm-d-benchmark", "version": "9.9.9"}})
+
+    assert merged["producer"] == {"name": "llm-d-benchmark", "version": "9.9.9"}
+    assert merged["run"]["uid"] == "ip-uid"
 
 
 # Three requests: one success, one HTTP 500, one cancelled at stage teardown. Expects
