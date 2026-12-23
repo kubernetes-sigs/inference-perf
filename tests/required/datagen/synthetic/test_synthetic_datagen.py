@@ -383,6 +383,19 @@ def test_synthetic_datagen_tgi_generate_refuses_empty_inputs() -> None:
     assert SyntheticDataGenerator(APIConfig(type=APIType.TGIGenerate), one, DummyCustomTokenizer()).input_lengths.min() == 1
 
 
+# api.type tgi_generate with a normal input distribution whose min is 0 but whose draws for this seed are all above
+# it (mean 10, std_dev 1) -> refused anyway: the check reads the configured min, so the outcome does not depend on
+# the seed.
+def test_synthetic_datagen_tgi_generate_refuses_a_configured_min_of_zero_whatever_the_draw() -> None:
+    data_config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(min=0, max=20, mean=10, std_dev=1, total_count=5),
+        output_distribution=Distribution(min=5, max=10, mean=7, std_dev=1, total_count=5),
+    )
+    with pytest.raises(ValueError, match=r"Minimum input length \(0\) must be at least 1 with api.type: tgi_generate"):
+        SyntheticDataGenerator(APIConfig(type=APIType.TGIGenerate), data_config, DummyCustomTokenizer(), seed=0)
+
+
 # api.type sglang_generate with no output_distribution -> rejected, as for completions: /generate generates.
 def test_synthetic_datagen_sglang_generate_requires_output_distribution() -> None:
     data_config = DataConfig(

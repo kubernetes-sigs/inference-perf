@@ -87,6 +87,12 @@ that count from the same usage keys the report does, so either spelling switches
 The flag does not change `output_len` or `output_tokens` themselves, only which of the two the
 per-token metrics divide by.
 
+A stream can deliver the closing EOS as a token of its own, as with `api.type: tgi_generate` or
+`api.return_token_ids: true`. `output_len` counts the visible text, so a response that stops at EOS
+has one more token time than `output_len` and its default TPOT reads high: 4 visible tokens plus
+the EOS at 20 ms steps give 80 ms / 3 = 26.7 ms, while ITL is 20 ms. The server count includes the
+EOS, so `use_server_output_tokens: true` gives 20 ms for both.
+
 In `per_request_lifecycle_metrics.json`, `computed_metrics.tpot_output_tokens` names the selected
 count N for that request: measurable TPOT divides by N - 1 and normalized TPOT divides by N.
 This exposes the count without backing it out of `request_latency / normalized_time_per_output_token`. The sibling
