@@ -1301,6 +1301,8 @@ class LoadGenerator:
                 self._stage_started(StageContext(stage_id=stage_id))
             if self._open_stage is not None:
                 self._stage_ended(self._open_stage)
+            if (info := self.stage_runtime_info.get(stage_id)) is not None:
+                info.warmup = self.stages[stage_id].warmup
 
     def _interrupt_handler(self, _signum: int, _frame: Optional[FrameType]) -> None:
         """Ends the run after the current stage's teardown, so its reports are still written."""

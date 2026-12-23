@@ -119,12 +119,21 @@ class CrossReportValidator(ReportSetValidator):
             ]
         return []
 
+    @staticmethod
+    def _warmup_stage_ids(reports: ReportSet) -> set[int]:
+        """Stages the config marks warmup: true. The reports leave their requests out, so they have no stage report."""
+        config = reports.contents(CONFIG_FILENAME)
+        stages = get_path(config, "load", "stages") if isinstance(config, dict) else None
+        if not isinstance(stages, list):
+            return set()
+        return {stage_id for stage_id, stage in enumerate(stages) if isinstance(stage, dict) and stage.get("warmup") is True}
+
     def _check_stage_indices(self, reports: ReportSet) -> List[Finding]:
         """A gap in stage numbering means a stage produced no report at all."""
         stage_ids = sorted(reports.stage_lifecycle_files())
         if not stage_ids:
             return []
-        missing = sorted(set(range(max(stage_ids) + 1)) - set(stage_ids))
+        missing = sorted(set(range(max(stage_ids) + 1)) - set(stage_ids) - self._warmup_stage_ids(reports))
         if missing:
             return [
                 _global_warning(
@@ -167,7 +176,7 @@ class CrossReportValidator(ReportSetValidator):
                     f"per-stage report(s) for stage(s) {extra} but the config declares only {declared} stage(s)",
                 )
             )
-        absent = sorted(set(range(declared)) - set(stage_ids))
+        absent = sorted(set(range(declared)) - set(stage_ids) - self._warmup_stage_ids(reports))
         if absent:
             findings.append(
                 _global_warning(

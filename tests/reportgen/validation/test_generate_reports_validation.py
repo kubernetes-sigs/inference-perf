@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest.mock import Mock
 
 from inference_perf.analysis.analyze import _current_run_stage_files
@@ -46,9 +46,11 @@ from .helpers import STAGE_DISPATCH_LEAD, STAGE_TEARDOWN_OVERHANG, make_metric, 
 # Drives the real generate_reports over two stages of synthesized requests
 # (by default stage 0: 3 successes + 1 failure, stage 1: 2 successes) and
 # returns the emitted report files, validation.json included. `data` replaces the default DataConfig, in the run
-# config too.
+# config too. The stages in `warmup` are warmup stages, in the run config and in what the run recorded.
 def _generate_reports(
-    stage_metrics: Optional[Dict[int, List[RequestLifecycleMetric]]] = None, data: Optional[DataConfig] = None
+    stage_metrics: Optional[Dict[int, List[RequestLifecycleMetric]]] = None,
+    data: Optional[DataConfig] = None,
+    warmup: Tuple[int, ...] = (),
 ) -> List[ReportFile]:
     stage_metrics = stage_metrics if stage_metrics is not None else make_stage_metrics()
     all_metrics = [m for metrics in stage_metrics.values() for m in metrics]
@@ -62,7 +64,7 @@ def _generate_reports(
     config.load = LoadConfig(type=LoadType.CONSTANT)
     config.data = data or DataConfig()
     config.model_dump.return_value = {
-        "load": {"stages": [{"rate": 1.0}, {"rate": 1.0}]},
+        "load": {"stages": [{"rate": 1.0, "warmup": stage_id in warmup} for stage_id in range(2)]},
         **({"data": data.model_dump(mode="json", exclude_none=True)} if data is not None else {}),
     }
 
@@ -78,6 +80,7 @@ def _generate_reports(
             start_time=min(m.start_time for m in metrics) - STAGE_DISPATCH_LEAD,
             end_time=max(m.end_time for m in metrics) - STAGE_TEARDOWN_OVERHANG,
             status=StageStatus.COMPLETED,
+            warmup=stage_id in warmup,
         )
         for stage_id, metrics in stage_metrics.items()
     }
@@ -119,6 +122,21 @@ def test_generate_reports_with_a_teardown_cancel_validates_cleanly() -> None:
     assert contents["stage_0_lifecycle_metrics.json"]["cancelled"]["count"] == 1
     br_requests = contents["inference-perf.partial.stage_0.yaml"]["results"]["request_performance"]["aggregate"]["requests"]
     assert (br_requests["failures"], br_requests["incomplete"]) == (1, 1)
+
+
+# Stage 0 (3 successes, 1 failure) is a warmup stage. It has no stage report and no partial, the summary and the
+# per-request report hold stage 1's 2 successes alone, and validation.json has nothing to say about the gap.
+def test_a_warmup_stage_is_left_out_of_every_report() -> None:
+    contents = {r.get_filename(): r.get_contents() for r in _generate_reports(warmup=(0,))}
+
+    assert "stage_0_lifecycle_metrics.json" not in contents
+    assert "inference-perf.partial.stage_0.yaml" not in contents
+    assert "inference-perf.partial.stage_1.yaml" in contents
+    assert contents["stage_1_lifecycle_metrics.json"]["load_summary"]["count"] == 2
+    summary = contents["summary_lifecycle_metrics.json"]
+    assert (summary["successes"]["count"], summary["failures"]["count"]) == (2, 0)
+    assert [entry["stage_id"] for entry in contents["per_request_lifecycle_metrics.json"]] == [1, 1]
+    assert contents["validation.json"]["global"] == {"errors": [], "warnings": []}
 
 
 # Random data whose input length is uniform from 100 to 300 keeps DataConfig's default mean of 512 in the run config
@@ -283,7 +301,7 @@ def make_session_metrics() -> List[SessionLifecycleMetric]:
     ]
 
 
-def _reports_with_sessions() -> Dict[str, Any]:
+def _reports_with_sessions(warmup: Tuple[int, ...] = ()) -> Dict[str, Any]:
     """Drive the real ``generate_reports`` for a session workload.
 
     Returns every emitted report keyed by name. The session collector is a real
@@ -315,6 +333,7 @@ def _reports_with_sessions() -> Dict[str, Any]:
             start_time=min(m.start_time for m in metrics) - STAGE_DISPATCH_LEAD,
             end_time=max(m.end_time for m in metrics) - STAGE_TEARDOWN_OVERHANG,
             status=StageStatus.COMPLETED,
+            warmup=stage_id in warmup,
         )
         for stage_id, metrics in stage_metrics.items()
     }
@@ -361,6 +380,16 @@ def test_partial_carries_each_stages_own_sessions() -> None:
     assert stage_0["total_events"] == 2
     assert stage_1["total"] == 1
     assert stage_1["total_events"] == 1
+
+
+# Stage 0 of the session run is a warmup stage: its one session is in no session report. The summary counts the 4 sessions
+# of stages 1 and 2 and the 2 that stages 2 and 3 never finished.
+def test_a_warmup_stages_sessions_are_left_out() -> None:
+    reports = _reports_with_sessions(warmup=(0,))
+
+    assert "stage_0_session_lifecycle_metrics" not in reports
+    assert "inference-perf.partial.stage_0" not in reports
+    assert reports["summary_session_lifecycle_metrics"]["num_sessions"] == 6
 
 
 def test_partial_session_token_totals_come_from_the_request_enrichment() -> None:

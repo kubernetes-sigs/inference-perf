@@ -154,6 +154,17 @@ def test_stage_reports_without_sweep_or_stages_are_undeclared() -> None:
     assert any(f.check == "cross_report.configured_stages" for f in result.global_findings.errors)
 
 
+# The config has stage 0 (warmup), 1 and 2, and only stage 1 has a report. The missing stage 2 is a warning, the missing
+# stage 0 is not.
+def test_a_warmup_stage_needs_no_stage_report() -> None:
+    stages = [{"rate": 1.0, "warmup": True}, {"rate": 1.0, "warmup": False}, {"rate": 1.0, "warmup": False}]
+    reports = [r for r in _with_load({"type": "constant", "stages": stages}) if r.get_filename() != STAGE_0_FILE]
+
+    warnings = {f.check: f.message for f in _validate(reports).global_findings.warnings}
+    assert "cross_report.stage_indices" not in warnings
+    assert "stage(s) [2] emitted no lifecycle report" in warnings["cross_report.configured_stages"]
+
+
 def test_fewer_stage_reports_than_configured_stages_is_a_warning() -> None:
     reports = [r for r in make_report_set(with_br_partials=False) if r.get_filename() != "stage_1_lifecycle_metrics.json"]
 

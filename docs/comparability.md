@@ -65,14 +65,14 @@ when the goal is comparability rather than a realistic mix.
 
 ## Warmup and the measurement window
 
-inference-perf has no dedicated warmup phase; every request it sends is measured. Tools that
-exclude a warmup set are therefore reporting a different window on the same server, and the
-difference is largest exactly where warmup matters most: first-token latency tails on backends
-that compile or populate caches on first use.
+Tools that exclude a warmup set report a different window on the same server than a run that
+measures every request it sends, and the difference is largest exactly where warmup matters most:
+first-token latency tails on backends that compile or populate caches on first use.
 
-Until a first-class warmup stage exists, approximate it with a short first stage in
-`load.stages` and compare later stages only, or hold the server warm before the run and say so
-alongside the numbers.
+In inference-perf, mark the first stage `warmup: true` (see
+[Warmup Stages](config.md#warmup-stages)). It sends its load like any other stage, and its
+requests stay out of the lifecycle reports, goodput and the BR0.2 partials, so the reported
+window starts where the peers' does.
 
 ## Load model
 
@@ -118,7 +118,7 @@ it. The version of vLLM the parity harness (#481) pins is the one these rows wer
 | Streaming | `api.streaming` | fixed by the endpoint, no flag | `--streaming` |
 | Tokenizer | `tokenizer.pretrained_model_name_or_path` | `--tokenizer` | `--tokenizer` |
 | Reproducible prompts | `load.base_seed` (default current time); `shared_prefix` uses `data.shared_prefix.seed` instead when it is set | `--seed` (default `0`) | `--random-seed` |
-| Excluded warmup | no equivalent | `--num-warmups`, `--ready-check-timeout-sec` (both default `0`) | `--warmup-request-count`, `--warmup-duration` |
+| Excluded warmup | `warmup: true` on a first stage | `--num-warmups`, `--ready-check-timeout-sec` (both default `0`) | `--warmup-request-count`, `--warmup-duration` |
 | Sampling parameters | no equivalent for synthetic data | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--frequency-penalty`, `--presence-penalty`, `--repetition-penalty` | `--extra-inputs temperature:0` and similar |
 
 ### Where the map breaks
@@ -157,9 +157,9 @@ a converted config still needs reading:
   nonzero `std_dev`, AIPerf's `--isl-stddev` and `--osl-stddev` default to `0` (fixed) with
   `--isl` defaulting to 550, and vLLM's range ratio defaults to `0` (fixed) at this version.
   A comparison of two default configs compares three different workloads.
-- **Only the peers can exclude a warmup.** AIPerf's warmup requests and vLLM's `--num-warmups`
-  are sent and dropped; inference-perf measures everything it sends. See the warmup section above
-  for the workaround.
+- **Warmup is counted in requests by the peers and in a stage here.** AIPerf's warmup requests
+  and vLLM's `--num-warmups` are sent and dropped; inference-perf drops a whole stage marked
+  `warmup: true`, so size that stage to cover the peer's warmup count.
 - **Sampling parameters are not configurable here** for synthetic workloads, so runs take the
   server's defaults while both peers can pin greedy decoding. Pin the peer to whatever the
   server defaults to, and say which that was.
