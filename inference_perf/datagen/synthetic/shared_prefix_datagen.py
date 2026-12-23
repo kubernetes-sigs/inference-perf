@@ -85,7 +85,13 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
             return legacy_dist
         return param
 
-    def __init__(self, api_config: APIConfig, config: DataConfig, tokenizer: Optional[CustomTokenizer]) -> None:
+    def __init__(
+        self,
+        api_config: APIConfig,
+        config: DataConfig,
+        tokenizer: Optional[CustomTokenizer],
+        seed: Optional[int] = None,
+    ) -> None:
         super().__init__(api_config, config, tokenizer)
 
         if self.tokenizer is None:
@@ -108,8 +114,10 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         self.max_model_len: int = self.shared_prefix.max_model_len or 225000
         self.session_namespace: str = f"shared_prefix_generator_{next(SharedPrefixDataGenerator._session_namespace_counter)}"
 
-        # Deterministic seeded RNG
-        self.rng: np.random.Generator = np.random.default_rng(self.shared_prefix.seed)
+        # Deterministic seeded RNG: data.shared_prefix.seed when set, else the run's load.base_seed (seed).
+        self.rng: np.random.Generator = np.random.default_rng(
+            self.shared_prefix.seed if self.shared_prefix.seed is not None else seed
+        )
 
         self.prefix_multimodal: Optional[SyntheticMultimodalDatagenConfig] = self.shared_prefix.multimodal
         self.payload_multimodal: Optional[SyntheticMultimodalDatagenConfig] = config.multimodal
