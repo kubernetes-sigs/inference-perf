@@ -1183,12 +1183,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
             await sleep(sleep_dur)
 
             if poll_deadline is not None:
+                # The sleep can end past the deadline or just before it, so give every GET a minimum
+                # timeout (aiohttp treats ClientTimeout(total=0) as unbounded).
                 remaining = poll_deadline - time.perf_counter()
-                if not final_poll and remaining <= 0:
-                    raise asyncio.TimeoutError("Async poll timed out waiting for terminal response")
-                # On the final deadline poll, bound the GET with a short positive timeout
-                # (aiohttp treats ClientTimeout(total=0) as unbounded).
-                poll_timeout_sec = remaining if remaining > 0 else min(polling_cfg.poll_interval_sec, 1.0)
+                poll_timeout_sec = max(remaining, min(polling_cfg.poll_interval_sec, 1.0))
                 get_cm = self.session.get(
                     poll_url,
                     headers=poll_headers,

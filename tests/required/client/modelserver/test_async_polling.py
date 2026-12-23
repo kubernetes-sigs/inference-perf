@@ -129,6 +129,9 @@ def test_extract_async_request_id_variants() -> None:
     # Empty-string JSON id returns None.
     flat_cfg = AsyncPollingConfig(id_json_field="id")
     assert _extract_async_request_id(json.dumps({"id": ""}), flat_cfg) is None
+    # Neither JSON null nor a float is an id: null must not come back as the string "None".
+    assert _extract_async_request_id(json.dumps({"id": None}), flat_cfg) is None
+    assert _extract_async_request_id(json.dumps({"id": 1.5}), flat_cfg) is None
     # Empty body, malformed JSON, non-object JSON, and missing field all return None.
     assert _extract_async_request_id("   ", flat_cfg) is None
     assert _extract_async_request_id("not-json", nested_cfg) is None
@@ -336,6 +339,79 @@ async def test_enqueue_202_final_poll_at_deadline_catches_late_200() -> None:
     assert poll_count == 2
     recorded: RequestLifecycleMetric = client.metrics_collector.record_metric.call_args.args[0]
     assert recorded.error is None
+
+
+# A clock that moves only when the client sleeps, each time by the requested seconds plus drift_sec.
+class _DriftingClock:
+    def __init__(self, drift_sec: float) -> None:
+        self.now = 0.0
+        self.drift_sec = drift_sec
+
+    # Stand in for time.perf_counter.
+    def perf_counter(self) -> float:
+        return self.now
+
+    # Stand in for asyncio.sleep.
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds + self.drift_sec
+
+
+# Send one request that gets a 202 and poll it on a _DriftingClock, with every GET answered by poll_response.
+# Returns the timeout of each GET in seconds, and the recorded metric.
+async def _poll_with_drift(
+    monkeypatch: pytest.MonkeyPatch,
+    poll_interval_sec: float,
+    request_timeout: float,
+    drift_sec: float,
+    poll_response: _MockHttpContext,
+) -> tuple[List[float], RequestLifecycleMetric]:
+    api_cfg = APIConfig(type=APIType.Completion, async_polling=AsyncPollingConfig(poll_interval_sec=poll_interval_sec))
+    client = _make_mock_client(api_cfg, timeout=request_timeout)
+    session, mock_http = await _make_session(client)
+    clock = _DriftingClock(drift_sec)
+    monkeypatch.setattr("inference_perf.client.modelserver.openai_client.sleep", clock.sleep)
+    monkeypatch.setattr("inference_perf.client.modelserver.openai_client.time.perf_counter", clock.perf_counter)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-deadline"}))
+    mock_http.get.return_value = poll_response
+
+    await session.process_request(CompletionAPIData(prompt="At the deadline", max_tokens=8), stage_id=0, scheduled_time=0.0)
+
+    timeouts = [call.kwargs["timeout"].total for call in mock_http.get.call_args_list]
+    recorded: RequestLifecycleMetric = client.metrics_collector.record_metric.call_args.args[0]
+    return timeouts, recorded
+
+
+# One GET goes out after the first sleep, wherever that sleep ends, and its 200 is a success. Its timeout is the time
+# left, but at least the poll interval, capped at 1s.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "poll_interval_sec, request_timeout, drift_sec, get_timeout",
+    [
+        pytest.param(0.5, 10.0, 0.0, 9.5, id="9.5s left"),
+        pytest.param(0.5, 0.8, 0.4, 0.5, id="0.1s after the deadline"),
+        pytest.param(0.5, 0.4, -0.0001, 0.5, id="0.1ms left on the last poll"),
+        pytest.param(0.5, 0.5001, 0.0, 0.5, id="0.1ms left on an earlier poll"),
+        pytest.param(5.0, 4.0, 0.0, 1.0, id="no time left and a 5s interval"),
+    ],
+)
+async def test_enqueue_202_poll_gets_time_to_answer(
+    monkeypatch: pytest.MonkeyPatch, poll_interval_sec: float, request_timeout: float, drift_sec: float, get_timeout: float
+) -> None:
+    done = json.dumps({"id": "cmpl-deadline", "choices": [{"text": "done"}], "usage": {"completion_tokens": 1}})
+    response = _MockHttpContext(200, done)
+    timeouts, recorded = await _poll_with_drift(monkeypatch, poll_interval_sec, request_timeout, drift_sec, response)
+    assert timeouts == [get_timeout]
+    assert recorded.error is None
+
+
+# A sleep that ends 0.1s after the deadline, with the job still pending -> one GET, then TimeoutError.
+@pytest.mark.asyncio
+async def test_enqueue_202_still_pending_after_the_deadline_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    pending = json.dumps({"id": "job-deadline", "status": "pending"})
+    timeouts, recorded = await _poll_with_drift(monkeypatch, 0.5, 0.8, 0.4, _MockHttpContext(202, pending))
+    assert timeouts == [0.5]
+    assert recorded.error is not None
+    assert recorded.error.error_type == "TimeoutError"
 
 
 # Record InvalidEnqueueResponse without polling when a 202 response body contains no request ID.

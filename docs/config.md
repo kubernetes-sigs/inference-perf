@@ -627,7 +627,8 @@ reports. The line is a warning when any line failed or got no answer. A stage wh
 complete is marked failed. The run writes [batch reports](reports.md#batch-reports) instead of request lifecycle
 reports, because a batch gives its lines no timings of their own.
 
-- `api.type` must be `completion`, `chat` or `embeddings`, and `api.streaming` must be `false`.
+- `api.type` must be `completion`, `chat` or `embeddings`, `api.streaming` must be `false`, and
+  `api.async_polling` must be unset.
 - A line's body is the one the HTTP path would send for the record, `api.response_format` and
   `api.clean_tool_schemas` included.
 - `server.type` must be an OpenAI-compatible type (`vllm`, `sglang` or `tgi`). The run sends to its base URL
