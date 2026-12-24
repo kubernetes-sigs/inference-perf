@@ -326,6 +326,10 @@ def count_client_fallbacks(metrics: List[RequestLifecycleMetric], keys: tuple[st
     )
 
 
+# Cache tiers whose share of the cached prompt tokens the report carries as prompt_tokens.cached_<tier>.
+CACHED_TOKEN_TIERS = ("device", "host", "storage")
+
+
 def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percentiles: List[float]) -> dict[str, float]:
     """Input tokens already resolved at request time (request_metrics.text.input_tokens).
 
@@ -336,10 +340,15 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
     on the Responses API), or from the Anthropic usage.cache_read_input_tokens, when present.
     How many of these requests fell back to the client-side count is counted separately,
     by count_client_fallbacks.
+    The cached tokens of each tier in CACHED_TOKEN_TIERS (prompt_tokens_details.cached_tokens_details,
+    from SGLang) are summed as cached_<tier>, only when every request with cached tokens reported
+    the split; otherwise the tier totals would not add up to the cached total.
     """
     prompt_tokens_total = 0.0
     prompt_tokens_cached = 0.0
     per_request: List[float] = []
+    cached_by_tier: dict[str, float] = {}
+    split_complete = True
 
     for metric in metrics:
         response_metrics = metric.info.response_metrics
@@ -357,12 +366,21 @@ def summarize_prompt_token_usage(metrics: List[RequestLifecycleMetric], percenti
         prompt_tokens_total += prompt_tokens_value
         per_request.append(prompt_tokens_value)
         prompt_tokens_cached += safe_float(cached_tokens)
+        tiers = prompt_tokens_details.get("cached_tokens_details")
+        if isinstance(tiers, dict):
+            for tier in CACHED_TOKEN_TIERS:
+                if tier in tiers:
+                    cached_by_tier[tier] = cached_by_tier.get(tier, 0.0) + safe_float(tiers[tier])
+        elif safe_float(cached_tokens) > 0:
+            split_complete = False
 
     result = {
         "total": prompt_tokens_total,
         "cached": prompt_tokens_cached,
         "uncached": max(prompt_tokens_total - prompt_tokens_cached, 0.0),
     }
+    if split_complete:
+        result.update({f"cached_{tier}": cached_by_tier[tier] for tier in CACHED_TOKEN_TIERS if tier in cached_by_tier})
     if distribution := summarize(per_request, percentiles):
         result.update(distribution)
     return result

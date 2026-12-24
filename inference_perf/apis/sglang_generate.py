@@ -119,14 +119,24 @@ def finish_reason(meta_info: object) -> Optional[str]:
 
 
 def server_usage(meta_info: object) -> Optional[Dict[str, object]]:
-    """meta_info's token counts under the OpenAI usage keys the reports read, or None without any."""
+    """meta_info's token counts under the OpenAI usage keys the reports read, or None without any.
+
+    SGLang's split of the cached tokens by the tier that served them (``cached_tokens_details``:
+    ``device``, ``host``, and ``storage`` with a storage backend) is kept next to ``cached_tokens``.
+    """
     if not isinstance(meta_info, dict):
         return None
     usage: Dict[str, object] = {
         key: meta_info[key] for key in ("prompt_tokens", "completion_tokens") if isinstance(meta_info.get(key), int)
     }
     if isinstance(meta_info.get("cached_tokens"), int):
-        usage["prompt_tokens_details"] = {"cached_tokens": meta_info["cached_tokens"]}
+        details: Dict[str, object] = {"cached_tokens": meta_info["cached_tokens"]}
+        tiers = meta_info.get("cached_tokens_details")
+        if isinstance(tiers, dict):
+            by_tier = {tier: count for tier, count in tiers.items() if isinstance(count, int)}
+            if by_tier:
+                details["cached_tokens_details"] = by_tier
+        usage["prompt_tokens_details"] = details
     return usage or None
 
 
