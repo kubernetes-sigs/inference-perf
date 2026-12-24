@@ -41,6 +41,11 @@ def test_api_config_defaults() -> None:
     assert cfg.response_format is None
 
 
+# APIConfig() with no request_id_header_key sends the client-generated request ID as x-request-id.
+def test_api_config_request_id_header_key_defaults_to_x_request_id() -> None:
+    assert APIConfig().request_id_header_key == "x-request-id"
+
+
 def test_response_format_json_schema_is_default() -> None:
     fmt = ResponseFormat(json_schema={"type": "object"})
     assert fmt.type == ResponseFormatType.JSON_SCHEMA

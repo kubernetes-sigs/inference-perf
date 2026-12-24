@@ -43,6 +43,7 @@ api:
   slo_request_latency_header: "x-slo-request-latency-ms" # Optional header name for request latency/deadline SLO, default is x-slo-request-latency-<slo_unit>
   clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
   return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
+  request_id_header_key: "x-request-id"  # Optional header for the client-generated request ID (see reports.md), default is x-request-id; "" sends no ID
 ```  
 
 `type: responses` sends each request to `/v1/responses` with the whole conversation as `input` and `store: false`, so the server keeps no state between requests (stateless mode). Streamed text comes from `response.output_text.delta` events and reasoning from `response.reasoning_text.delta`; usage and the finish reason come from the terminal `response.completed` or `response.incomplete` event (`max_output_tokens` when the output budget ran out). It works with the `random`, `synthetic`, `shareGPT` and `mock` data generators, on the `vllm` and `mock` server types. `response_format` is not supported for it.
@@ -840,6 +841,9 @@ be grouped by load stage. These fields are included regardless of `per_request_f
 In `trace_session_replay` runs, each entry also carries a top-level
 `session_id` naming the session the request belongs to, regardless of
 `per_request_fields`. Other workloads do not set it.
+
+When available, `request_id` and `server_request_id` are included as top-level
+fields, regardless of `per_request_fields`. See [Report Files](reports.md#report-files).
 
 `computed_metrics` (off by default) adds a `computed_metrics` block to each
 successful entry with `request_latency`, `normalized_time_per_output_token`,
