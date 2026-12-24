@@ -69,6 +69,8 @@ load:
 
 **Key differences from rate-based load types:**
 - Uses `num_requests` and `concurrency_level` instead of `rate` and `duration`
+- Ends once `num_requests` have finished, or earlier with an optional `stop_condition` such as `"t >= 60"` (see
+  [Stop Conditions](config.md#stop-conditions))
 - Maintains exactly the specified concurrency throughout the test
 - Cannot be used with sweep configuration
 - Workers are dynamically allocated based on concurrency requirements

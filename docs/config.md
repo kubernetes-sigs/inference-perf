@@ -306,9 +306,9 @@ load:
   stages:                           # Load progression stages
     - rate: 1                       # Requests per second (CONSTANT or POISSON LOADS); a number, or an expression over stage seconds t such as "10 + 5*sin(2*pi*t/60)" (the stage sends the rate integrated over its window, and reports carry the mean), with load.type left out for an expression
       duration: 30                  # Seconds to maintain this rate (CONSTANT or POISSON LOADS)
-      stop_condition: "t >= 30"     # Alternative to duration (duration: N means "t >= N"): stop admitting requests once this holds, t = stage seconds; may read measured terms, see Stop Conditions (CONSTANT or POISSON LOADS)
+      stop_condition: "t >= 30"     # Alternative to duration (duration: N means "t >= N"): stop admitting requests once this holds, t = stage seconds; may read measured terms, see Stop Conditions (CONSTANT or POISSON LOADS; optional on CONCURRENT LOADS, beside num_requests)
       concurrency_level: 3          # Level of concurrency/number of worker threads (CONCURRENT LOADS, defaults to num_conversations for conversation_replay)
-      num_requests: 40              # Number of requests to be processed by concurrency_level worker threads (CONCURRENT LOADS)
+      num_requests: 40              # Number of requests to be processed by concurrency_level worker threads, fewer if stop_condition ends the stage first (CONCURRENT LOADS)
   num_workers: 4                    # Concurrent worker threads (default: cgroup-aware CPU count: min(CPU affinity, cgroup CPU quota when present, host CPUs))
   worker_max_concurrency: 10        # Max concurrent requests per worker
   worker_max_tcp_connections: 2500  # Max TCP connections per worker
@@ -461,6 +461,23 @@ load:
     stop_condition: "(t >= 1800) | (errors >= 10)"   # the tenth failure ends it, 1800s at the latest
 ```
 
+A `concurrent` stage takes `stop_condition` beside `num_requests`. The stage ends once `num_requests` have finished or the condition holds, whichever comes first, and is COMPLETED either way. When the condition ends it, requests in flight get `stage_teardown_grace_seconds` to finish and requests still queued are reported as dropped. `stop_conditions` is not accepted on these stages.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: concurrent
+  stages:
+  - num_requests: 5000
+    concurrency_level: 32
+    stop_condition: "t >= 60"                       # 5000 requests or 60s, whichever comes first
+  - num_requests: 5000
+    concurrency_level: 64
+    stop_condition: "(t >= 60) | (errors >= 10)"    # or the tenth failure
+```
+
+`num_requests` is then a ceiling: set it above what the server can finish in the time, but not far above. Requests are queued when the stage starts, and the ones never sent are cleared from the queue before the next stage starts, which takes 10 seconds or more for 200,000 requests.
+
 Under `load.type: trace_replay` the trace sets when each request is sent, so `stop_condition` is rejected there.
 
 #### Traffic Classes
@@ -517,7 +534,7 @@ Checked when the config loads:
 - The line under `floor` or `ceiling` is [piecewise linear](expressions.md#piecewise-linear-expressions) in `t`, so every time the level changes is exact. The rounding wraps the whole expression.
 - Without a rounding, every step is a whole number.
 - The level is at least 1 at every `t`.
-- It is bounded above. A concurrent stage runs until `num_requests` finish, so there is no end time to bound `t`. Cap a ramp with `Min(...)`.
+- It is bounded above. A concurrent stage can run until `num_requests` finish, so there is no end time to bound `t`, and a `stop_condition` is not read as one. Cap a ramp with `Min(...)`.
 
 | Concurrency level | Start | Peak |
 | --- | --- | --- |

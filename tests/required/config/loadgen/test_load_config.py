@@ -331,6 +331,77 @@ def test_concurrent_load_stage_pickles_cleanly() -> None:
     assert (restored.concurrency_schedule.initial, restored.peak_concurrency) == (1, 64)
 
 
+# num_requests=5000 with stop_condition 't >= 60': the stage keeps its request count and gets a 60.0s deadline,
+# with nothing measured.
+def test_concurrent_load_stage_stop_condition_valid() -> None:
+    stage = ConcurrentLoadStage(num_requests=5000, concurrency_level=32, stop_condition="t >= 60")
+    assert stage.num_requests == 5000
+    assert stage.effective_duration == 60.0
+    assert stage.predicate is not None and not stage.predicate.measured_symbols
+
+
+# Without a stop_condition the stage has no deadline, predicate or stop settings: it runs its request count.
+def test_concurrent_load_stage_without_stop_condition_has_no_deadline() -> None:
+    stage = ConcurrentLoadStage(num_requests=100, concurrency_level=10)
+    assert (stage.stop_settings, stage.predicate, stage.effective_duration) == (None, None, None)
+
+
+# A string holds once. The object form keeps the hold it sets, here 3, and compiles the same condition.
+def test_concurrent_load_stage_stop_condition_object_form() -> None:
+    condition = "(t >= 60) | (avg_over_last(error, 10) >= 1)"
+    settings = StopConditionConfig(condition=condition, hold=3)
+    as_string = ConcurrentLoadStage(num_requests=100, concurrency_level=10, stop_condition=condition)
+    as_object = ConcurrentLoadStage(num_requests=100, concurrency_level=10, stop_condition=settings)
+    assert as_string.stop_settings == StopConditionConfig(condition=condition, hold=1)
+    assert as_object.stop_settings == settings
+    assert as_object.effective_duration == as_string.effective_duration == 60.0
+
+
+# 'errors >= 10' may never hold and 't < 60' stops holding at 60s. num_requests does not stand in for the missing
+# deadline, so both are rejected, as on the other stages.
+@pytest.mark.parametrize(
+    ("condition", "reason"),
+    [
+        ("errors >= 10", "stop_condition 'errors >= 10' can only hold on measured values"),
+        ("t < 60", r"stop_condition 't < 60' holds only on \[0, 60\)"),
+    ],
+)
+def test_concurrent_load_stage_rejects_a_stop_condition_without_a_deadline(condition: str, reason: str) -> None:
+    with pytest.raises(ValidationError, match=reason):
+        ConcurrentLoadStage(num_requests=100, concurrency_level=10, stop_condition=condition)
+
+
+# avg_over_sent(ttft, 0, 100) reads requests 0 to 99: a stage of 100 requests sends them all, one of 99 never does.
+def test_concurrent_load_stage_stop_condition_sent_window_must_fit_num_requests() -> None:
+    condition = "(t >= 60) | (avg_over_sent(ttft, 0, 100) > 2)"
+    ConcurrentLoadStage(num_requests=100, concurrency_level=10, stop_condition=condition)
+    with pytest.raises(ValidationError, match=r"reads requests up to 100, but the stage sends at most 99"):
+        ConcurrentLoadStage(num_requests=99, concurrency_level=10, stop_condition=condition)
+
+
+# The compiled condition is dropped on pickling and follows a reassigned one: 't >= 60' survives a round trip, and
+# assigning 't >= 5' moves the deadline to 5.0.
+def test_concurrent_load_stage_stop_condition_pickles_and_follows_reassignment() -> None:
+    stage = ConcurrentLoadStage(num_requests=100, concurrency_level=10, stop_condition="t >= 60")
+    restored = pickle.loads(pickle.dumps(stage))
+    assert restored.effective_duration == 60.0
+    restored.stop_condition = "t >= 5"
+    assert restored.effective_duration == 5.0
+
+
+# A YAML concurrent stage of 5000 requests with stop_condition 't >= 60' loads through read_config as a
+# ConcurrentLoadStage with num_requests 5000 and a 60.0s deadline.
+def test_concurrent_stop_condition_loads_from_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "config.yml"
+    path.write_text(
+        "load:\n  type: concurrent\n  stages:\n"
+        "    - num_requests: 5000\n      concurrency_level: 32\n      stop_condition: 't >= 60'\n"
+    )
+    stage = read_config(str(path)).load.stages[0]
+    assert isinstance(stage, ConcurrentLoadStage)
+    assert (stage.num_requests, stage.effective_duration) == (5000, 60.0)
+
+
 # --- TraceSessionReplayLoadStage ----------------------------------------
 
 

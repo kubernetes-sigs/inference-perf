@@ -17,7 +17,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`data.multimodal.*.count`, `data.shared_prefix.multimodal.*.count`](./config.md#multimodal-data-generation) | no | yes | Whole items, see [Whole numbers](#whole-numbers). |
 | [`data.multimodal.*.insertion_point`, `data.shared_prefix.multimodal.*.insertion_point`, `data.visionarena.insertion_point`](./config.md#multimodal-data-generation) | no | yes | Provably within [0, 1]. |
 | [`load.stages[].rate`](./config.md#rate-expressions) | yes | no | Nonnegative over the stage. Zero for the whole stage sends nothing. Works with `load.type: constant` (or omitted); rejected under `poisson` and `trace_replay`. |
-| [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
+| [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson, concurrent) | yes | no | A [condition](#conditions). |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (trace_session_replay) | yes | no | A [condition](#conditions) without `_over_sent` windows. |
 | [`load.stages[].concurrency_level`](./config.md#concurrency-expressions) | yes | no | [Piecewise linear](#piecewise-linear-expressions), rounded (`floor`, `ceiling`, or whole-number steps), at least 1, bounded. |
 

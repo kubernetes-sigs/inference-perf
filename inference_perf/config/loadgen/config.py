@@ -364,8 +364,24 @@ class StandardLoadStage(LoadStage):
         return self.rate_schedule.zero_requests_reason
 
 
+def _check_sent_windows(predicate: Optional[Predicate], num_requests: int) -> None:
+    """Raise if a concurrent stage's stop condition reads a request past the last one the stage sends."""
+    if predicate is None:
+        return
+    for term in predicate.terms.values():
+        if term.sent_stop is not None and term.sent_stop > num_requests:
+            raise ValueError(
+                f"stop_condition term {term.source!r} reads requests up to {term.sent_stop}, but the stage sends "
+                f"at most {num_requests} (num_requests), so the term would never have a value."
+            )
+
+
 class ConcurrentLoadStage(LoadStage):
-    """Load stage for CONCURRENT load type."""
+    """Load stage for CONCURRENT load type.
+
+    A stage ends once ``num_requests`` have finished or, when ``stop_condition``
+    is set, once the condition holds, whichever comes first.
+    """
 
     num_requests: int = Field(..., gt=0, description="Number of requests to send")
     concurrency_level: Union[int, str] = Field(
@@ -376,6 +392,15 @@ class ConcurrentLoadStage(LoadStage):
         "'floor(Min(1 + t/6, 64))', a piecewise-linear line under floor() or ceiling() or a step function of whole "
         "numbers. At least 1. See docs/config.md#concurrency-expressions.",
     )
+    stop_condition: Optional[Union[str, StopConditionConfig]] = Field(
+        default=None,
+        description=(
+            "Condition at which the stage stops admitting requests, in the same grammar as on constant and poisson "
+            "stages, e.g. 't >= 60' or '(t >= 600) | (errors >= 10)'. See docs/expressions.md. The stage ends once "
+            "num_requests have finished or the condition holds, whichever comes first, and reports COMPLETED either "
+            "way. The condition must hold on time alone. Optional."
+        ),
+    )
 
     # These fields are set at runtime for load generation but should not be configured
     rate: Optional[float] = Field(None, description="Set at runtime for load generation")
@@ -384,14 +409,15 @@ class ConcurrentLoadStage(LoadStage):
     # Compiled from concurrency_level, and rebuilt if it is reassigned (pydantic
     # does not re-validate on assignment).
     _schedule: Optional[ConcurrencySchedule] = PrivateAttr(default=None)
+    _predicate: Optional[Predicate] = PrivateAttr(default=None)
 
     def __getstate__(self) -> dict[str, object]:
-        # Drop the compiled schedule cache so startup yaml.dump logs stay clean
-        # and pickle payloads stay minimal; .concurrency_schedule rebuilds it lazily.
+        # Drop the compiled schedule and stop condition so startup yaml.dump logs stay clean
+        # and the stage pickles; .concurrency_schedule and .predicate rebuild them lazily.
         state = dict(super().__getstate__())
         private = state.get("__pydantic_private__")
         if isinstance(private, dict):
-            state["__pydantic_private__"] = {k: (None if k == "_schedule" else v) for k, v in private.items()}
+            state["__pydantic_private__"] = {k: (None if k in ("_schedule", "_predicate") else v) for k, v in private.items()}
         return state
 
     @model_validator(mode="after")
@@ -401,7 +427,35 @@ class ConcurrentLoadStage(LoadStage):
         if isinstance(self.concurrency_level, int) and self.concurrency_level < 1:
             raise ValueError(f"concurrency_level must be greater than 0, got {self.concurrency_level}")
         self._schedule = ConcurrencySchedule(self.concurrency_level)
+        # Compiled here so a bad stop_condition fails at config load, with Predicate's reason as-is.
+        _check_sent_windows(self.predicate, self.num_requests)
         return self
+
+    @property
+    def stop_settings(self) -> Optional[StopConditionConfig]:
+        """``stop_condition`` in its object form, or None for a stage bounded by its request count alone."""
+        if isinstance(self.stop_condition, str):
+            return StopConditionConfig(condition=self.stop_condition)
+        return self.stop_condition
+
+    @property
+    def predicate(self) -> Optional[Predicate]:
+        """The stage's stop condition, or None for a stage bounded by its request count alone.
+
+        Rebuilt whenever its source string changes, as on StandardLoadStage.
+        """
+        settings = self.stop_settings
+        if settings is None:
+            return None
+        if self._predicate is None or self._predicate.raw != settings.condition:
+            self._predicate = Predicate(settings.condition, name="stop_condition")
+        return self._predicate
+
+    @property
+    def effective_duration(self) -> Optional[float]:
+        """The stage's deadline in seconds, or None for a stage bounded by its request count alone."""
+        predicate = self.predicate
+        return predicate.boundary if predicate is not None else None
 
     @property
     def concurrency_schedule(self) -> ConcurrencySchedule:
