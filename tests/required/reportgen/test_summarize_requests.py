@@ -648,6 +648,42 @@ def test_anthropic_cache_usage_is_reported() -> None:
     assert (summary["total"], summary["cached"], summary["uncached"]) == (323, 192, 131)
 
 
+def _tiered(cached: int, **tiers: int) -> dict[str, object]:
+    """An SGLang usage of 50 prompt tokens with the cached ones split by tier."""
+    return {"prompt_tokens": 50, "prompt_tokens_details": {"cached_tokens": cached, "cached_tokens_details": tiers}}
+
+
+# Three SGLang requests: 30 cached (20 device, 10 host), none cached and no split, 12 cached
+# (4 host, 8 storage). Expects 20 device, 14 host and 8 storage next to 42 cached.
+def test_cached_prompt_tokens_are_summed_by_tier() -> None:
+    summary = summarize_prompt_token_usage(
+        [
+            _cached_request("s1", 50, _tiered(30, device=20, host=10)),
+            _cached_request("s1", 50, {"prompt_tokens": 50, "prompt_tokens_details": {"cached_tokens": 0}}),
+            _cached_request("s1", 50, _tiered(12, device=0, host=4, storage=8)),
+        ],
+        DEFAULT_PERCENTILES,
+    )
+
+    assert summary["cached"] == 42
+    assert (summary["cached_device"], summary["cached_host"], summary["cached_storage"]) == (20, 14, 8)
+
+
+# 30 cached tokens split by tier, and 7 cached tokens from a request without the split.
+# Expects 37 cached and no tier totals, which would cover only 30 of them.
+def test_cached_prompt_tokens_by_tier_need_every_cached_request_split() -> None:
+    summary = summarize_prompt_token_usage(
+        [
+            _cached_request("s1", 50, _tiered(30, device=20, host=10)),
+            _cached_request("s1", 50, {"prompt_tokens": 50, "prompt_tokens_details": {"cached_tokens": 7}}),
+        ],
+        DEFAULT_PERCENTILES,
+    )
+
+    assert summary["cached"] == 37
+    assert not [key for key in summary if key.startswith("cached_")]
+
+
 # An Anthropic usage with no cache fields. Expects no cache information rather than a 0% hit rate.
 def test_anthropic_usage_without_cache_fields_reports_no_cache_info() -> None:
     assert extract_cached_prompt_tokens({"input_tokens": 31, "output_tokens": 5}) is None

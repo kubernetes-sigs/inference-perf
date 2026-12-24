@@ -67,6 +67,7 @@ therefore keeps both and records which is which.
 | :--- | :--- | :---
 | `prompt_tokens` | server `usage.prompt_tokens`, client tokenization when the server reports none | Resolved per request while the response is processed. Supersedes `prompt_len`. For `anthropic_messages`, the sum of `usage.input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens` |
 | `prompt_tokens.cached` / `.uncached` | server `usage.prompt_tokens_details`, `usage.cache_read_input_tokens` for `anthropic_messages` | Absent when the server does not report the detail |
+| `prompt_tokens.cached_device` / `.cached_host` / `.cached_storage` | SGLang `meta_info.cached_tokens_details` (`sglang_generate`) | Cached tokens by the tier that served them. Absent unless every request with cached tokens reported the split; `.cached_storage` only with a storage backend |
 | `output_len` | client | Client re-tokenized text, reasoning, tool names, and tool-call arguments; each channel and each assembled call counted separately, without special tokens |
 | `output_tokens` | server `usage.completion_tokens` / `usage.output_tokens`, client `output_len` when the server reports none | Server-side this is an exact count of decode steps |
 | `client_fallback_requests` | n/a | Per side (`prompt`, `output`), how many successful requests carry a client count because the server reported none. Counts requests, not tokens. Nonzero means that distribution mixes sources |
