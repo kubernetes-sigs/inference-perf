@@ -1668,13 +1668,16 @@ class ReportGenerator:
 
         Returns only the files the end-of-run pass writes for this stage, with the
         same contents: object storage keeps the first upload of a name, so these
-        are the copies that stay there. Returns none if some of the stage's
-        metrics have not reached the collector. Run-wide files (summaries, per-request and
+        are the copies that stay there. Returns none for a warmup stage, or if some of the
+        stage's metrics have not reached the collector. Run-wide files (summaries, per-request and
         per-session lists, Prometheus, validation) are left to the end of the run;
         so are the stage's Prometheus metrics, which are queried after the scrape
         that covers the end of the stage, and, when those are on, its BR0.2
         partial, which carries them.
         """
+        # The end-of-run pass leaves a warmup stage out, so a file written for it here would stay.
+        if stage_info.warmup:
+            return []
         # Workers have handed over this stage's metrics, but they can still be on
         # their way to this process.
         stage_id = stage_info.stage_id

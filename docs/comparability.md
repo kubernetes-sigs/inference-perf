@@ -157,9 +157,9 @@ a converted config still needs reading:
   nonzero `std_dev`, AIPerf's `--isl-stddev` and `--osl-stddev` default to `0` (fixed) with
   `--isl` defaulting to 550, and vLLM's range ratio defaults to `0` (fixed) at this version.
   A comparison of two default configs compares three different workloads.
-- **Warmup is counted in requests by the peers and in a stage here.** AIPerf's warmup requests
-  and vLLM's `--num-warmups` are sent and dropped; inference-perf drops a whole stage marked
-  `warmup: true`, so size that stage to cover the peer's warmup count.
+- **Warmup is counted in requests or duration by the peers and in a stage here.** AIPerf's warmup
+  requests and vLLM's `--num-warmups` are sent and dropped; inference-perf drops a whole stage
+  marked `warmup: true`, so size that stage to cover the peer's warmup count or duration.
 - **Sampling parameters are not configurable here** for synthetic workloads, so runs take the
   server's defaults while both peers can pin greedy decoding. Pin the peer to whatever the
   server defaults to, and say which that was.

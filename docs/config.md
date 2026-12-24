@@ -465,8 +465,11 @@ Under `load.type: trace_replay` the trace sets when each request is sent, so `st
 
 #### Warmup Stages
 
-A stage with `warmup: true` sends and drains its load like any other stage, but its requests are left out of every lifecycle report (summary, per-stage, per-request, per-adapter and session), goodput and the BR0.2 partials. A backend that compiles or fills caches on first use then keeps that cost out of the measured tails. The other stages keep their numbers, so the stage reports below start at `stage_1_lifecycle_metrics.json`. Warmup requests still count on `/metrics` under their stage label, and `summary_prometheus_metrics` still spans the whole run.
+A stage with `warmup: true` sends and drains its load like any other stage, but its requests are left out of every lifecycle report (summary, per-stage, per-request, per-adapter and session), goodput and the BR0.2 partials. A backend that compiles or fills caches on first use then keeps that cost out of the measured tails. The other stages keep their numbers, so the stage reports below start at `stage_1_lifecycle_metrics.json`. Warmup requests still count on `/metrics` under their stage label.
 
+The run-wide Prometheus files do cover the warmup: `summary_prometheus_metrics.json`, `server_prometheus_time_series.json` and `runner_prometheus_time_series.json` span the whole run. A warmup stage has no `stage_N_prometheus_metrics.json`, so use those of the measured stages to see the server without the warmup.
+
+<!-- checked-example -->
 ```yaml
 load:
   type: constant
@@ -478,7 +481,7 @@ load:
       duration: 300
 ```
 
-Every stage type except batch takes it. It is rejected with `load.sweep`, which generates its own stages and already leaves its probe out, and at least one stage must be measured. On a constant or Poisson stage, a `stop_condition` such as `(t >= 60) | (completed >= 100)` warms up for a number of requests instead of a time.
+Every stage type except batch takes it. Warmup stages come first: one after a measured stage is rejected, since the summary's time span would include it, and at least one stage must be measured. `warmup` is also rejected with `load.sweep`, which generates its own stages and already leaves its probe out. On a constant or Poisson stage, a `stop_condition` such as `(t >= 60) | (completed >= 100)` warms up for a number of requests instead of a time.
 
 #### Traffic Classes
 

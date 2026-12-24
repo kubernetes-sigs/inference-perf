@@ -47,8 +47,10 @@ class LoadStage(StrictBaseModel):
         default=False,
         description=(
             "Send this stage's load and drain it like any other stage, but leave its requests out of every lifecycle "
-            "report, goodput and the BR0.2 partials. They still count on /metrics under the stage label. Not valid "
-            "with load.sweep or on batch stages, and at least one stage must be measured."
+            "report, goodput and the BR0.2 partials. They still count on /metrics under the stage label, and "
+            "summary_prometheus_metrics and the raw Prometheus time series still span the whole run. Warmup stages come "
+            "before every measured stage, and at least one stage must be measured. Not valid with load.sweep or on "
+            "batch stages."
         ),
     )
 
@@ -756,6 +758,11 @@ def _check_warmup_stages(load_type: LoadType, stages: Sequence[LoadStage], sweep
         raise ValueError(f"Stage {warmup[0]}: warmup is not supported on BATCH stages")
     if len(warmup) == len(stages):
         raise ValueError("Every stage in load.stages is a warmup stage, so the run would report no requests")
+    # The summary's time span runs from the first measured request to the last one. A warmup stage inside it would
+    # stretch benchmark_time_seconds and lower every rate.
+    late = [i for position, i in enumerate(warmup) if i != position]
+    if late:
+        raise ValueError(f"Stage {late[0]}: a warmup stage must come before every measured stage")
 
 
 def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None:

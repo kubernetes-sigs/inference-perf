@@ -139,6 +139,16 @@ def test_a_warmup_stage_is_left_out_of_every_report() -> None:
     assert contents["validation.json"]["global"] == {"errors": [], "warnings": []}
 
 
+# The run stops inside stage 0, a warmup stage, so it measured nothing: no summary, no stage report, no partial, an empty
+# per-request report, and nothing for validation.json to flag.
+def test_a_run_that_stops_in_its_warmup_stage_has_no_measurements() -> None:
+    contents = {r.get_filename(): r.get_contents() for r in _generate_reports({0: make_stage_metrics()[0]}, warmup=(0,))}
+
+    assert set(contents) == {"config.yaml", "per_request_lifecycle_metrics.json", "validation.json"}
+    assert contents["per_request_lifecycle_metrics.json"] == []
+    assert contents["validation.json"]["global"] == {"errors": [], "warnings": []}
+
+
 # Random data whose input length is uniform from 100 to 300 keeps DataConfig's default mean of 512 in the run config
 # that the stage partials echo under scenario.load.native.config. Expects no error in validation.json: the partial's
 # distribution check reads its results, and the echoed mean is not a measurement.
@@ -318,7 +328,9 @@ def _reports_with_sessions(warmup: Tuple[int, ...] = ()) -> Dict[str, Any]:
     # session stages are not rate stages, so a stage that sent nothing gets no request report
     config.load = LoadConfig(type=LoadType.TRACE_SESSION_REPLAY)
     config.data = DataConfig()
-    config.model_dump.return_value = {"load": {"stages": [{"rate": 1.0}] * 4}}
+    config.model_dump.return_value = {
+        "load": {"stages": [{"rate": 1.0, "warmup": stage_id in warmup} for stage_id in range(4)]}
+    }
 
     generator = ReportGenerator(metrics_client=None, metrics_collector=collector, config=cast(Config, config))
     sessions = SessionMetricsCollector()
@@ -383,13 +395,19 @@ def test_partial_carries_each_stages_own_sessions() -> None:
 
 
 # Stage 0 of the session run is a warmup stage: its one session is in no session report. The summary counts the 4 sessions
-# of stages 1 and 2 and the 2 that stages 2 and 3 never finished.
+# of stages 1 and 2 and the 2 that stages 2 and 3 never finished. validation.json misses the report of stage 3, which sent
+# nothing, and not the one of stage 0.
 def test_a_warmup_stages_sessions_are_left_out() -> None:
     reports = _reports_with_sessions(warmup=(0,))
 
     assert "stage_0_session_lifecycle_metrics" not in reports
     assert "inference-perf.partial.stage_0" not in reports
     assert reports["summary_session_lifecycle_metrics"]["num_sessions"] == 6
+    findings = reports["validation"]["global"]
+    assert findings["errors"] == []
+    assert [w["message"] for w in findings["warnings"]] == [
+        "config declares 4 stage(s) but stage(s) [3] emitted no lifecycle report"
+    ]
 
 
 def test_partial_session_token_totals_come_from_the_request_enrichment() -> None:

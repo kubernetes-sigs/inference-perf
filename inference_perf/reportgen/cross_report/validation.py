@@ -122,8 +122,7 @@ class CrossReportValidator(ReportSetValidator):
     @staticmethod
     def _warmup_stage_ids(reports: ReportSet) -> set[int]:
         """Stages the config marks warmup: true. The reports leave their requests out, so they have no stage report."""
-        config = reports.contents(CONFIG_FILENAME)
-        stages = get_path(config, "load", "stages") if isinstance(config, dict) else None
+        stages = get_path(reports.contents(CONFIG_FILENAME), "load", "stages")
         if not isinstance(stages, list):
             return set()
         return {stage_id for stage_id, stage in enumerate(stages) if isinstance(stage, dict) and stage.get("warmup") is True}
@@ -144,7 +143,7 @@ class CrossReportValidator(ReportSetValidator):
         return []
 
     def _check_configured_stages(self, reports: ReportSet) -> List[Finding]:
-        """Emitted stage reports must correspond to stages the config declares.
+        """Emitted stage reports must correspond to stages the config declares and measures.
 
         A run with ``load.sweep`` and worker processes generates ``load.sweep.num_stages``
         stages at run time, and leaves ``load.stages`` empty, so that is the count it
@@ -176,7 +175,16 @@ class CrossReportValidator(ReportSetValidator):
                     f"per-stage report(s) for stage(s) {extra} but the config declares only {declared} stage(s)",
                 )
             )
-        absent = sorted(set(range(declared)) - set(stage_ids) - self._warmup_stage_ids(reports))
+        warmup_ids = self._warmup_stage_ids(reports)
+        leaked = sorted(warmup_ids & set(stage_ids))
+        if leaked:
+            findings.append(
+                _global_error(
+                    f"{self.name}.configured_stages",
+                    f"per-stage report(s) for warmup stage(s) {leaked}, whose requests the reports leave out",
+                )
+            )
+        absent = sorted(set(range(declared)) - set(stage_ids) - warmup_ids)
         if absent:
             findings.append(
                 _global_warning(
