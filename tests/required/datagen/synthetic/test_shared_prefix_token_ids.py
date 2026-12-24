@@ -188,23 +188,23 @@ def test_a_new_stage_restarts_each_session_at_its_prefix() -> None:
     assert session.turn_ids == []
 
 
-# api.type vllm_generate with an image on the shared prefix, or on each request -> refused: the route takes
-# token ids only.
+# An api.type that takes token ids only, or text only, with an image on the shared prefix or on each request -> refused.
+@pytest.mark.parametrize(("api_type", "takes"), [(APIType.VLLMGenerate, "token ids"), (APIType.Responses, "text")])
 @pytest.mark.parametrize("where", ["prefix", "payload"])
-def test_multimodal_is_refused(where: str) -> None:
+def test_multimodal_is_refused(where: str, api_type: APIType, takes: str) -> None:
     with pytest.raises(
         ValueError,
-        match=r"^shared_prefix multimodal is not supported with api\.type vllm_generate, which takes token ids only$",
+        match=rf"^shared_prefix multimodal is not supported with api\.type {api_type.value}, which takes {takes} only$",
     ):
         if where == "prefix":
-            _generator(prefix_multimodal=_one_image())
+            _generator(api_type=api_type, prefix_multimodal=_one_image())
         else:
-            _generator(payload_multimodal=_one_image())
+            _generator(api_type=api_type, payload_multimodal=_one_image())
 
 
-# api.type chat with enable_multi_turn_chat -> refused, naming the two API types multi-turn supports.
+# api.type chat with enable_multi_turn_chat -> refused, naming the three API types multi-turn supports.
 def test_multi_turn_names_the_api_types_it_supports() -> None:
     with pytest.raises(
-        ValueError, match=r"^shared_prefix enable_multi_turn_chat supports only api\.type completion or vllm_generate$"
+        ValueError, match=r"^shared_prefix enable_multi_turn_chat supports only api\.type completion/responses/vllm_generate$"
     ):
         _generator(enable_multi_turn_chat=True, api_type=APIType.Chat)

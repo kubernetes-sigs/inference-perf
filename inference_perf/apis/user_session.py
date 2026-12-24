@@ -17,7 +17,9 @@ from typing import List, Optional, Sequence
 from pydantic import ConfigDict, Field, PrivateAttr
 
 from aiohttp import ClientResponse
-from inference_perf.apis import CompletionAPIData, InferenceInfo, VLLMGenerateAPIData
+from inference_perf.apis import ChatMessage, CompletionAPIData, InferenceInfo, ResponsesAPIData, VLLMGenerateAPIData
+from inference_perf.apis.response_errors import InvalidResponseError
+from inference_perf.apis.responses import usage_count
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig
@@ -491,6 +493,126 @@ class UserSessionVLLMGenerateAPIData(VLLMGenerateAPIData):
         lora_adapter: Optional[str] = None,
     ) -> Optional[InferenceInfo]:
         # No response: the conversation stays as it was, as on UserSessionCompletionAPIData.
+        inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
+        self.update_inference_info(inference_info)
+        self._end_turn()
+        return inference_info
+
+
+class LocalResponsesUserSession(LocalUserSession):
+    """A conversation on /v1/responses (#765): its messages, or the id of its last response when the server keeps them."""
+
+    messages: Sequence[ChatMessage] = ()
+    previous_response_id: Optional[str] = None
+    context_tokens: int = 0
+
+
+class UserSessionResponsesAPIData(ResponsesAPIData):
+    """One turn of a conversation on /v1/responses.
+
+    ``messages`` holds the turn's own message until the request is built, then what it sends: the whole conversation,
+    or, when ``stateful``, only that message, chained on the last answered turn with ``previous_response_id``.
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    user_session_id: str = Field(exclude=True)
+    target_round: int
+    stateful: bool = False
+    # The session whose turn this request holds, as on UserSessionCompletionAPIData.
+    _held_session: Optional[LocalResponsesUserSession] = PrivateAttr(default=None)
+
+    @property
+    def user_session(self) -> LocalResponsesUserSession:
+        session = LocalUserSession._instances.get(self.user_session_id)
+        if not isinstance(session, LocalResponsesUserSession):
+            session = LocalUserSession._instances[self.user_session_id] = LocalResponsesUserSession(self.user_session_id)
+        return session
+
+    def _end_turn(self, answer: Optional[str] = None, context_tokens: int = 0) -> None:
+        """Give the session's turn back. With an ``answer``, the turn joins the conversation, now ``context_tokens`` long.
+
+        Does nothing unless this request holds the turn, so a request ends its turn once.
+        """
+        session = self._held_session
+        if session is None:
+            return
+        self._held_session = None
+        # The turn goes back even if storing the answer raises, or the session's later turns would wait forever.
+        try:
+            if answer is not None:
+                session.context_tokens = context_tokens
+                if self.stateful:
+                    session.previous_response_id = self._response_id
+                else:
+                    session.messages = [*self.messages, ChatMessage(role="assistant", content=answer)]
+        finally:
+            session.release_turn()
+
+    def on_request_finished(self) -> None:
+        self._end_turn()  # cancelled in flight or never completed
+
+    async def to_request_body(
+        self, effective_model_name: str, max_tokens: int, ignore_eos: bool, streaming: bool
+    ) -> RequestBody:
+        session = self.user_session
+        await session.get_context(self.target_round)
+        self._held_session = session
+        if session.tokenizer is not None and session.max_model_len is not None:
+            # The server cannot drop a stored conversation's oldest turns, so one that would outgrow max_model_len
+            # starts over. So does a stateless one, which keeps the two modes comparable.
+            turn_tokens = self._count_prompt_tokens(session.tokenizer) + (self.max_tokens or max_tokens)
+            if session.context_tokens + turn_tokens + PROMPT_TOKEN_BUFFER > session.max_model_len:
+                session.messages, session.previous_response_id, session.context_tokens = (), None, 0
+        if session.previous_response_id is None and not session.messages:
+            # In the user message, because vLLM drops a stored conversation's system messages.
+            self.messages[0].content = f"{session.system_prompt}{self.messages[0].content}"
+        self.messages = [*session.messages, *self.messages]
+        body = await super().to_request_body(effective_model_name, max_tokens, ignore_eos, streaming)
+        body["store"] = self.stateful
+        if session.previous_response_id is not None:
+            body["previous_response_id"] = session.previous_response_id
+        return body
+
+    def update_inference_info(self, inference_info: InferenceInfo) -> None:
+        inference_info.extra_info["user_session"] = self.user_session_id
+        inference_info.extra_info["chat_round"] = (self._held_session or self.user_session)._current_round
+
+    async def process_response(
+        self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
+    ) -> InferenceInfo:
+        inference_info = await super().process_response(response, config, tokenizer, lora_adapter)
+        metrics = inference_info.response_metrics
+        assert metrics is not None  # ResponsesAPIData sets it for every answer
+        raw_content = str(inference_info.extra_info.get("raw_response") or "")
+        if self.stateful and self._response_id is None:
+            raise InvalidResponseError("the response has no id for the next turn to chain on", raw_content)
+        chained = self._held_session is not None and self._held_session.previous_response_id is not None
+        if chained and usage_count(metrics.server_usage, "input_tokens") is None:
+            # Only the server can count a conversation it keeps: this request holds one turn of it.
+            raise InvalidResponseError("the response to a chained turn has no usage.input_tokens", raw_content)
+        # The server's count first: it has the reasoning that no text shows.
+        output_tokens = usage_count(metrics.server_usage, "output_tokens")
+        if output_tokens is None:
+            output_tokens = metrics.output_tokens
+        self.update_inference_info(inference_info)
+        self._end_turn(str(inference_info.extra_info["output_text"]), inference_info.input_tokens + output_tokens)
+        return inference_info
+
+    def on_completion(self, info: InferenceInfo) -> None:
+        # The mock client gets no response and counts no tokens. The conversation is counted here, or it would grow past
+        # max_model_len and never start over.
+        self.update_inference_info(info)
+        tokenizer = (self._held_session or self.user_session).tokenizer
+        self._end_turn("", self._count_prompt_tokens(tokenizer) if tokenizer else 0)
+
+    async def process_failure(
+        self,
+        response: Optional[ClientResponse],
+        config: APIConfig,
+        tokenizer: Optional[CustomTokenizer],
+        exception: Exception,
+        lora_adapter: Optional[str] = None,
+    ) -> Optional[InferenceInfo]:
         inference_info = InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
         self.update_inference_info(inference_info)
         self._end_turn()

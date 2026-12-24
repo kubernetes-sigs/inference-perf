@@ -21,6 +21,7 @@ from inference_perf.config.apis import (
     RerankConfig,
     ResponseFormat,
     ResponseFormatType,
+    ResponsesConfig,
 )
 from inference_perf.config.circuit_breaker import (
     CircuitBreakerConfig,
@@ -150,6 +151,7 @@ __all__ = [
     "ResolutionPreset",
     "ResponseFormat",
     "ResponseFormatType",
+    "ResponsesConfig",
     "RuntimeMetricsConfig",
     "SessionLifecycleReportConfig",
     "SessionReplayConfig",

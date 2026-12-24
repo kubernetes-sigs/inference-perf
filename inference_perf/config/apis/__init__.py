@@ -21,6 +21,7 @@ from inference_perf.config.apis.config import (
     RerankConfig,
     ResponseFormat,
     ResponseFormatType,
+    ResponsesConfig,
 )
 
 __all__ = [
@@ -33,4 +34,5 @@ __all__ = [
     "RerankConfig",
     "ResponseFormat",
     "ResponseFormatType",
+    "ResponsesConfig",
 ]

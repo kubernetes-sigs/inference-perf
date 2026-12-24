@@ -293,6 +293,10 @@ class Config(StrictBaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_stateful_responses(self) -> "Config":
+        return _validate_stateful_responses(self)
+
+    @model_validator(mode="after")
     def validate_batch_load(self) -> "Config":
         return _validate_batch_load(self)
 
@@ -338,6 +342,21 @@ def _validate_ollama_metrics(config: Config) -> Config:
         return config
     if config.metrics is not None and config.metrics.type == MetricsClientType.PROMETHEUS:
         raise ValueError("metrics.type 'prometheus' is not supported with server.type 'ollama': Ollama exports no metrics")
+    return config
+
+
+def _validate_stateful_responses(config: Config) -> Config:
+    """Reject stateful responses where a request would have no earlier response to chain on.
+
+    Undecorated for mutation testing, as _validate_batch_load is.
+    """
+    if config.api.responses is None or not config.api.responses.stateful:
+        return config
+    shared_prefix = config.data.shared_prefix if config.data.type == DataGenType.SharedPrefix else None
+    if shared_prefix is None or not shared_prefix.enable_multi_turn_chat:
+        raise ValueError("api.responses.stateful requires data.type 'shared_prefix' with enable_multi_turn_chat")
+    if config.server is not None and config.server.type == ModelServerType.MOCK:
+        raise ValueError("api.responses.stateful is not supported with server.type 'mock', which returns no response")
     return config
 
 
