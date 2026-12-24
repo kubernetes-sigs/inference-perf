@@ -25,7 +25,9 @@ jobs:
         fetch-depth: 0  # Get full history for changelog
 
     - name: Set env variable for tag name
-      run: echo "RELEASE_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+      run: |
+        echo "RELEASE_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
+        echo "PYTHON_VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_ENV
 
     - name: Set image name
       run: echo "IMAGE_NAME=quay.io/inference-perf/inference-perf" >> $GITHUB_ENV
@@ -55,7 +57,7 @@ jobs:
 
           ## Python Package
 
-          `pip install inference-perf==${{ env.RELEASE_VERSION }}`
+          `pip install inference-perf==${{ env.PYTHON_VERSION }}`
 
           ## Helm Chart
 
