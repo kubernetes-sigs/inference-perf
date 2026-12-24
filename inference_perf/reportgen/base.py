@@ -217,6 +217,19 @@ def summarize(items: List[float], percentiles: List[float]) -> Optional[dict[str
     return result
 
 
+def summarize_latency(items: List[float], percentiles: List[float]) -> Optional[dict[str, float]]:
+    """summarize() plus ``count``, the number of samples behind it.
+
+    TTFT, TPOT and ITL each come from a different subset of the successes (streamed
+    requests, requests with more than one output token, the gaps between tokens), so
+    successes.count does not say how many samples a latency percentile rests on.
+    """
+    result = summarize(items, percentiles)
+    if result is not None:
+        result["count"] = len(items)
+    return result
+
+
 # Per-instance fields each modality's report block summarizes after its count.
 MEDIA_FIELDS: dict[str, tuple[str, ...]] = {
     "image": ("pixels", "bytes", "aspect_ratio"),
@@ -1127,12 +1140,12 @@ def summarize_requests(
     successes_dict: dict[str, Any] = {
         "count": len(all_successful),
         "latency": {
-            "request_latency": summarize(request_latency_values, percentiles),
-            "normalized_time_per_output_token": summarize(valid_ntpot, percentiles),
-            "time_per_output_token": summarize(valid_tpot, percentiles),
-            "time_to_first_token": summarize(valid_ttft, percentiles),
-            "time_to_first_output_token": summarize(valid_ttfo, percentiles),
-            "inter_token_latency": summarize(inter_token_latencies, percentiles),
+            "request_latency": summarize_latency(request_latency_values, percentiles),
+            "normalized_time_per_output_token": summarize_latency(valid_ntpot, percentiles),
+            "time_per_output_token": summarize_latency(valid_tpot, percentiles),
+            "time_to_first_token": summarize_latency(valid_ttft, percentiles),
+            "time_to_first_output_token": summarize_latency(valid_ttfo, percentiles),
+            "inter_token_latency": summarize_latency(inter_token_latencies, percentiles),
         },
         "throughput": {
             "input_tokens_per_sec": (

@@ -43,17 +43,20 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
       "request_latency": {
         "mean": 3.31,
         "median": 2.11,
-        "p90": 5.94
+        "p90": 5.94,
+        "count": 480
       },
       "time_to_first_token": {
         "mean": 0.80,
         "median": 0.20,
-        "p90": 2.26
+        "p90": 2.26,
+        "count": 480
       },
       "time_to_first_output_token": {
         "mean": 0.80,
         "median": 0.20,
-        "p90": 2.26
+        "p90": 2.26,
+        "count": 480
       }
     },
     "throughput": {
@@ -116,7 +119,7 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
 ### Key Sections
 
 - **`load_summary`**: Details about the requested vs achieved load.
-- **`successes`**: Metrics for successful requests. Three fields describe whether those requests ran to the output length they asked for:
+- **`successes`**: Metrics for successful requests. Each `latency` distribution carries `count`, the number of samples it summarizes. The counts differ: `time_to_first_token` counts the streamed requests, `time_per_output_token` the streamed requests with more than one output token, and `inter_token_latency` the gaps between tokens, so `successes.count` is not the sample size behind every percentile. Three fields describe whether those requests ran to the output length they asked for:
   - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`; TGI `/generate` `details.finish_reason`: `length`, `eos_token`, `stop_sequence`; Responses `status`, or `incomplete_details.reason` for an incomplete response). `length`, `max_tokens` and `max_output_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
   - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.
   - `ignore_eos_shortfalls`: how many of those shortfalls came from requests whose wire payload carried `ignore_eos: true` (Anthropic, Ollama and TGI `/generate` requests never send `ignore_eos`, and replay turns that override `ignore_eos: false` per request are excluded). When this count is non-zero, `validation.json` emits a `summary.output_shortfalls` (and per-stage `per_stage.output_shortfalls`) warning and logs it, flagging that the server stopped early, ignored `ignore_eos`, or hit a context cap. Each per-request entry also records `max_tokens` and `ignore_eos` when carried by the request body, alongside `info.response_metrics.finish_reason`.
