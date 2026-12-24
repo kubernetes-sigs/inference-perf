@@ -33,7 +33,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.rerank.query_field` | str | Request field name carrying the query text. |
 | `--api.rerank.documents_field` | str | Request field name carrying the list of candidate documents. |
 | `--api.rerank.top_n` | int | Optional top_n sent to the server to limit the number of results returned. 0 means all results. |
-| `--api.responses.stateful` | boolean | Chain each session's turns on the server: a turn sends store true, previous_response_id and only its own message, instead of the whole conversation. Requires data.type shared_prefix with enable_multi_turn_chat. |
+| `--api.responses.stateful` | boolean | Experimental: chain each session's turns on the server (this key may change until #765 settles). A turn sends store true, previous_response_id and only its own message, instead of the whole conversation. Requires data.type shared_prefix with enable_multi_turn_chat. Not valid with server.type mock. |
 | `--api.vllm_generative_scoring.item_count` | int | Number of items scored against the query in each request. |
 | `--api.vllm_generative_scoring.label_token_ids` | JSON | Token ids whose next-token probabilities score each item; the score is the first one's. vLLM requires at least one. |
 | `--api.session_id_header_key` | str | Header used to send the session ID with each request in multi-turn benchmarks. |

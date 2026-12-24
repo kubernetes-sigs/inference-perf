@@ -19,6 +19,7 @@ from pydantic import ConfigDict, Field, PrivateAttr
 from aiohttp import ClientResponse
 from inference_perf.apis import ChatMessage, CompletionAPIData, InferenceInfo, ResponsesAPIData, VLLMGenerateAPIData
 from inference_perf.apis.response_errors import InvalidResponseError
+from inference_perf.apis.responses import usage_count
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig
@@ -527,20 +528,25 @@ class UserSessionResponsesAPIData(ResponsesAPIData):
             session = LocalUserSession._instances[self.user_session_id] = LocalResponsesUserSession(self.user_session_id)
         return session
 
-    def _end_turn(self, info: Optional[InferenceInfo] = None) -> None:
-        """Give the session's turn back. With ``info``, the turn and its answer join the conversation."""
+    def _end_turn(self, answer: Optional[str] = None, context_tokens: int = 0) -> None:
+        """Give the session's turn back. With an ``answer``, the turn joins the conversation, now ``context_tokens`` long.
+
+        Does nothing unless this request holds the turn, so a request ends its turn once.
+        """
         session = self._held_session
         if session is None:
             return
         self._held_session = None
-        if info is not None:
-            session.context_tokens = info.input_tokens + (info.response_metrics.output_tokens if info.response_metrics else 0)
-            if self.stateful:
-                session.previous_response_id = self._response_id
-            else:
-                answer = ChatMessage(role="assistant", content=str(info.extra_info.get("output_text") or ""))
-                session.messages = [*self.messages, answer]
-        session.release_turn()
+        # The turn goes back even if storing the answer raises, or the session's later turns would wait forever.
+        try:
+            if answer is not None:
+                session.context_tokens = context_tokens
+                if self.stateful:
+                    session.previous_response_id = self._response_id
+                else:
+                    session.messages = [*self.messages, ChatMessage(role="assistant", content=answer)]
+        finally:
+            session.release_turn()
 
     def on_request_finished(self) -> None:
         self._end_turn()  # cancelled in flight or never completed
@@ -575,14 +581,29 @@ class UserSessionResponsesAPIData(ResponsesAPIData):
         self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
     ) -> InferenceInfo:
         inference_info = await super().process_response(response, config, tokenizer, lora_adapter)
+        metrics = inference_info.response_metrics
+        assert metrics is not None  # ResponsesAPIData sets it for every answer
+        raw_content = str(inference_info.extra_info.get("raw_response") or "")
         if self.stateful and self._response_id is None:
-            raise InvalidResponseError("the response has no id for the next turn to chain on")
-        self.on_completion(inference_info)
+            raise InvalidResponseError("the response has no id for the next turn to chain on", raw_content)
+        chained = self._held_session is not None and self._held_session.previous_response_id is not None
+        if chained and usage_count(metrics.server_usage, "input_tokens") is None:
+            # Only the server can count a conversation it keeps: this request holds one turn of it.
+            raise InvalidResponseError("the response to a chained turn has no usage.input_tokens", raw_content)
+        # The server's count first: it has the reasoning that no text shows.
+        output_tokens = usage_count(metrics.server_usage, "output_tokens")
+        if output_tokens is None:
+            output_tokens = metrics.output_tokens
+        self.update_inference_info(inference_info)
+        self._end_turn(str(inference_info.extra_info["output_text"]), inference_info.input_tokens + output_tokens)
         return inference_info
 
     def on_completion(self, info: InferenceInfo) -> None:
+        # The mock client gets no response and counts no tokens. The conversation is counted here, or it would grow past
+        # max_model_len and never start over.
         self.update_inference_info(info)
-        self._end_turn(info)
+        tokenizer = (self._held_session or self.user_session).tokenizer
+        self._end_turn("", self._count_prompt_tokens(tokenizer) if tokenizer else 0)
 
     async def process_failure(
         self,

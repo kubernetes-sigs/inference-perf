@@ -121,7 +121,7 @@ class ResponsesConfig(StrictBaseModel):
 
     stateful: bool = Field(
         default=False,
-        description="Chain each session's turns on the server: a turn sends store true, previous_response_id and only its own message, instead of the whole conversation. Requires data.type shared_prefix with enable_multi_turn_chat.",
+        description="Experimental: chain each session's turns on the server (this key may change until #765 settles). A turn sends store true, previous_response_id and only its own message, instead of the whole conversation. Requires data.type shared_prefix with enable_multi_turn_chat. Not valid with server.type mock.",
     )
 
 
