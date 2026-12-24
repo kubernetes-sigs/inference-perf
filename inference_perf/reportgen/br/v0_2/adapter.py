@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Iterable, List, Mapping, Optional, Tuple
 import numpy as np
 
 from inference_perf.apis import RequestLifecycleMetric, SessionLifecycleMetric, StreamedResponseMetrics
-from inference_perf.apis.base import is_stage_teardown_cancelled
+from inference_perf.apis.base import is_cancelled
 from inference_perf.reportgen.base import effective_output_tokens, retokenize_output_token_times
 from inference_perf.payloads import Audios, Images, Videos
 from inference_perf.client.modelserver.metrics import BaseMetrics, GaugeResult
@@ -326,10 +326,10 @@ def _build_aggregate(
     use_server_output_tokens: bool,
 ) -> AggregateRequestPerformance:
     successful = [m for m in metrics if m.error is None]
-    # A request cancelled at stage teardown never got an answer, so it is incomplete rather than
-    # a failure, which the schema defines as a request that responded with an error.
-    cancelled = [m for m in metrics if is_stage_teardown_cancelled(m.error)]
-    failed = [m for m in metrics if m.error is not None and not is_stage_teardown_cancelled(m.error)]
+    # A request cancelled in flight (at stage teardown or by the client) never got an answer, so it is
+    # incomplete rather than a failure, which the schema defines as a request that responded with an error.
+    cancelled = [m for m in metrics if is_cancelled(m.error)]
+    failed = [m for m in metrics if m.error is not None and not is_cancelled(m.error)]
 
     input_lengths = [float(m.info.input_tokens) for m in successful]
     # Zero is a real output length (immediate EOS, stop sequence) and stays in
