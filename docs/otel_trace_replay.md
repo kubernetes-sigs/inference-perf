@@ -519,10 +519,11 @@ Note that a stage's wall-clock time is `duration` plus however long teardown tak
 load:
   type: trace_session_replay
   stages:
-    # Stage 1: Warm-up with low concurrency
+    # Stage 1: Warm-up with low concurrency, left out of the reports
     - concurrent_sessions: 2
       num_sessions: 10
       session_rate: 1.0
+      warmup: true
     
     # Stage 2: Ramp up
     - concurrent_sessions: 4

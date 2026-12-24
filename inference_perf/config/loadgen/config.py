@@ -43,7 +43,16 @@ class LoadType(Enum):
 class LoadStage(StrictBaseModel):
     """Base class for load stages. Use specific subclasses for different load types."""
 
-    pass
+    warmup: bool = Field(
+        default=False,
+        description=(
+            "Send this stage's load and drain it like any other stage, but leave its requests out of every lifecycle "
+            "report, goodput and the BR0.2 partials. They still count on /metrics under the stage label, and "
+            "summary_prometheus_metrics and the raw Prometheus time series still span the whole run. Warmup stages come "
+            "before every measured stage, and at least one stage must be measured. Not valid with load.sweep or on "
+            "batch stages."
+        ),
+    )
 
 
 class StopConditionConfig(StrictBaseModel):
@@ -733,6 +742,29 @@ _STAGE_MODELS: dict[LoadType, type[LoadStage]] = {
 }
 
 
+def _check_warmup_stages(load_type: LoadType, stages: Sequence[LoadStage], sweep: Optional[SweepConfig]) -> None:
+    """Raise if the reports could not leave the warmup stages out as configured.
+
+    Undecorated so mutation testing reaches it, as with _check_stage_types.
+    """
+    warmup = [i for i, stage in enumerate(stages) if stage.warmup]
+    if not warmup:
+        return
+    # The sweep replaces load.stages with the stages it generates, and leaves its own probe stage out of the reports.
+    if sweep is not None:
+        raise ValueError(f"Stage {warmup[0]}: warmup cannot be used with load.sweep, which generates its own stages")
+    # A batch stage reports its jobs, not request lifecycles.
+    if load_type == LoadType.BATCH:
+        raise ValueError(f"Stage {warmup[0]}: warmup is not supported on BATCH stages")
+    if len(warmup) == len(stages):
+        raise ValueError("Every stage in load.stages is a warmup stage, so the run would report no requests")
+    # The summary's time span runs from the first measured request to the last one. A warmup stage inside it would
+    # stretch benchmark_time_seconds and lower every rate.
+    late = [i for position, i in enumerate(warmup) if i != position]
+    if late:
+        raise ValueError(f"Stage {late[0]}: a warmup stage must come before every measured stage")
+
+
 def _check_stage_types(load_type: LoadType, stages: Sequence[LoadStage]) -> None:
     """Raise unless every stage is the model its load type takes.
 
@@ -903,6 +935,7 @@ class LoadConfig(StrictBaseModel):
 
         # Validate stage types match load type
         _check_stage_types(self.type, self.stages)
+        _check_warmup_stages(self.type, self.stages, self.sweep)
 
         # Validate multilora traffic split adds up to 1.0 if present
         if self.lora_traffic_split is not None:

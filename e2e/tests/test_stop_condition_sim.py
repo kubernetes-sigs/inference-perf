@@ -153,3 +153,25 @@ async def test_stop_condition_ends_a_stage_when_every_request_fails() -> None:
     assert _counts(result, 1) == (0, 20)
 
     _assert_reports_valid(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+# A warmup stage at 10 requests/s that ends on its 20th response, the shape of `vllm bench --num-warmups 20`, then 3s of
+# measured load. The warmup stage has no report and no partial, stage 1 and the run summary both count its 30 requests,
+# and validation.json has no error and no warning about the missing stage 0.
+async def test_warmup_stage_that_ends_on_a_request_count_is_left_out_of_the_reports() -> None:
+    warmup = {"rate": RATE, "stop_condition": f"(t >= {TIME_BOUND_SEC}) | (completed >= 20)", "warmup": True}
+    async with LLMDInferenceSimRunner(TEST_MODEL_NAME, "--time-to-first-token", "20ms", port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(_config(sim, [warmup, {"rate": RATE, "duration": 3}]), timeout_sec=90)
+
+    assert result.success, f"Benchmark did not complete cleanly:\n{result.stdout}"
+    assert set(_held_at(result)) == {0}
+    assert _counts(result, 1) == (30, 0)
+    assert result.reports
+    assert result.reports["summary_lifecycle_metrics.json"]["load_summary"]["count"] == 30
+    assert "stage_0_lifecycle_metrics.json" not in result.reports
+    assert "inference-perf.partial.stage_0.yaml" not in result.reports
+    _assert_reports_valid(result)
+    checks = {warning["check"] for warning in result.reports["validation.json"]["global"]["warnings"]}
+    assert not checks & {"cross_report.stage_indices", "cross_report.configured_stages"}

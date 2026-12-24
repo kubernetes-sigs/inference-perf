@@ -73,6 +73,8 @@ class StageRuntimeInfo(BaseModel):
     duration: Optional[float] = None
     # Batch stages only: the stage's batch jobs, in the order the stage lists them.
     batches: list[BatchJobRecord] = []
+    # The stage was configured with warmup: true, so the reports leave its requests out.
+    warmup: bool = False
 
 
 class PerfRuntimeParameters:

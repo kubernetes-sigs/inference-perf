@@ -1446,9 +1446,23 @@ class ReportGenerator:
 
         tokenizer = self._get_tokenizer()
 
-        # Filter out the preprocessing stage -1
+        # The reports describe the run without its warmup stages, as they do without the sweep's probe (stage -1).
+        # Only summary_prometheus_metrics and the raw time series span the whole run.
+        warmup_stage_ids = {stage_id for stage_id, info in runtime_parameters.stages.items() if info.warmup}
+        if warmup_stage_ids:
+            logger.info(f"Leaving warmup stage(s) {sorted(warmup_stage_ids)} out of the reports")
+            runtime_parameters = PerfRuntimeParameters(
+                start_time=runtime_parameters.start_time,
+                duration=runtime_parameters.duration,
+                model_server_metrics=runtime_parameters.model_server_metrics,
+                stages={k: v for k, v in runtime_parameters.stages.items() if k not in warmup_stage_ids},
+            )
+
+        # Filter out the preprocessing stage -1 and the warmup stages
         request_metrics = [
-            metric for metric in self.metrics_collector.get_metrics() if metric.stage_id is not None and metric.stage_id >= 0
+            metric
+            for metric in self.metrics_collector.get_metrics()
+            if metric.stage_id is not None and metric.stage_id >= 0 and metric.stage_id not in warmup_stage_ids
         ]
 
         if report_config.request_lifecycle.summary:
@@ -1566,7 +1580,7 @@ class ReportGenerator:
         # partial has to match.
         session_stage_ids: set[int] = set()
         if self.session_metrics_collector and report_config.session_lifecycle:
-            session_metrics = self.session_metrics_collector.get_metrics()
+            session_metrics = [m for m in self.session_metrics_collector.get_metrics() if m.stage_id not in warmup_stage_ids]
             self._enrich_sessions(session_metrics, request_metrics, use_server_output_tokens)
             for session_metric in session_metrics:
                 session_metrics_by_stage[session_metric.stage_id].append(session_metric)
@@ -1654,13 +1668,16 @@ class ReportGenerator:
 
         Returns only the files the end-of-run pass writes for this stage, with the
         same contents: object storage keeps the first upload of a name, so these
-        are the copies that stay there. Returns none if some of the stage's
-        metrics have not reached the collector. Run-wide files (summaries, per-request and
+        are the copies that stay there. Returns none for a warmup stage, or if some of the
+        stage's metrics have not reached the collector. Run-wide files (summaries, per-request and
         per-session lists, Prometheus, validation) are left to the end of the run;
         so are the stage's Prometheus metrics, which are queried after the scrape
         that covers the end of the stage, and, when those are on, its BR0.2
         partial, which carries them.
         """
+        # The end-of-run pass leaves a warmup stage out, so a file written for it here would stay.
+        if stage_info.warmup:
+            return []
         # Workers have handed over this stage's metrics, but they can still be on
         # their way to this process.
         stage_id = stage_info.stage_id
