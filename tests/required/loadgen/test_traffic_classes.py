@@ -163,6 +163,9 @@ class _RecordingMetricsClient(RequestMetricCollector):
     def get_metrics(self) -> List[RequestLifecycleMetric]:
         return list(self.metrics)
 
+    def snapshot(self) -> List[RequestLifecycleMetric]:
+        return list(self.metrics)
+
     def clear(self) -> None:
         self.metrics.clear()
 

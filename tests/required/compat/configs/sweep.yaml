@@ -1,0 +1,18 @@
+# load.sweep (docs/config.md "Load Sweeps").
+load:
+  type: constant
+  interval: 15
+  sweep:
+    type: linear
+    timeout: 60
+    num_stages: 5
+    stage_duration: 180
+    saturation_percentile: 95
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+data:
+  type: shareGPT

@@ -1,0 +1,18 @@
+# api.type ollama_generate (Ollama's native /api/generate) on the synthetic generator.
+server:
+  type: ollama
+  model_name: llama3.2
+  base_url: http://0.0.0.0:11434
+tokenizer:
+  pretrained_model_name_or_path: meta-llama/Llama-3.2-1B
+api:
+  type: ollama_generate
+data:
+  type: synthetic
+  input_distribution: "floor(Uniform(64, 256))"
+  output_distribution: "floor(Uniform(64, 256))"
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

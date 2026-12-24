@@ -1,0 +1,19 @@
+# api.type vllm_generate (token IDs) on the random generator.
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000
+tokenizer:
+  pretrained_model_name_or_path: Qwen/Qwen3-8B
+api:
+  type: vllm_generate
+  streaming: true
+data:
+  type: random
+  input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+  output_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

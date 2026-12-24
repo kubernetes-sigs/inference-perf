@@ -68,14 +68,16 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
             self.output_lengths = pregenerate_lengths(output_spec, total_count, self.rng)
         else:
             # let's read the trace file and get the input and output lengths
+            # Local, not stored on the generator: the reader caches the parsed trace, and keeping it
+            # here would pickle the whole trace into every worker that copies this generator.
             if self.trace.format == TraceFormat.AZURE_PUBLIC_DATASET:
-                self.trace_reader = AzurePublicDatasetReader()
+                trace_reader = AzurePublicDatasetReader()
             else:
                 raise ValueError(f"Unsupported trace format: {self.trace.format}")
 
             input_lengths_list: List[int] = []
             output_lengths_list: List[int] = []
-            for _, input_tokens, output_tokens in self.trace_reader.load_traces(Path(self.trace.file)):
+            for _, input_tokens, output_tokens in trace_reader.load_traces(Path(self.trace.file)):
                 input_lengths_list.append(input_tokens)
                 output_lengths_list.append(output_tokens)
 

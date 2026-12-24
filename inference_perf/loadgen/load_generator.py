@@ -1107,6 +1107,10 @@ class LoadGenerator:
         # flight immediately (reported as cancelled), so no teardown grace applies.
         self.hard_stop = load_config.hard_stop
         self.teardown_grace_seconds = 0.0 if self.hard_stop else load_config.stage_teardown_grace_seconds
+        # Awaited after every stage that recorded its runtime info, before the
+        # next stage starts; InferencePerfRunner sets it to write the stage's
+        # reports. Not called for the sweep's preprocessing stage.
+        self.after_stage: Optional[Callable[[StageRuntimeInfo], Awaitable[None]]] = None
         # Set by mp_run; broadcast to workers when the teardown grace expires
         # so they cancel whatever is still in flight.
         self._force_stop_signal: Optional[SyncEvent] = None
@@ -2765,12 +2769,18 @@ class LoadGenerator:
                 # Stage rendezvous already happened inside _teardown_stage
                 # (bounded, liveness-aware), so no barrier is needed here.
 
+                # Runs while no load is in flight, alongside the interval below,
+                # so it only lengthens the gap between stages when it takes longer.
+                after_stage = create_task(self._run_after_stage(stage_id))
+
                 # If we were interrupted by a signal, we can break out of run stages loop
                 if self.interrupt_sig:
+                    await after_stage
                     break
                 progress.refresh(force=True)
                 if self.stageInterval:
                     await sleep(self.stageInterval)
+                await after_stage
 
         # Reset the request phase to get workers out of their final wait()
         request_phase.set()
@@ -2823,10 +2833,24 @@ class LoadGenerator:
                 await self._run_reported_stage(stage_id, self._run_in_process_stage(client, stage_id, stage, progress))
                 progress.refresh(force=True)
                 LocalUserSession.clear_instances()
+                after_stage = create_task(self._run_after_stage(stage_id))
                 if self.interrupt_sig:
+                    await after_stage
                     break
                 if self.stageInterval and stage_id < len(self.stages) - 1:
                     await sleep(self.stageInterval)
+                await after_stage
+
+    async def _run_after_stage(self, stage_id: int) -> None:
+        # A session stage that found no sessions left returns without runtime info.
+        stage_info = self.stage_runtime_info.get(stage_id)
+        if self.after_stage is None or stage_info is None:
+            return
+        try:
+            await self.after_stage(stage_info)
+        except Exception:
+            # The remaining stages still run, and the end-of-run reports are still written.
+            logger.exception("Stage %d: post-stage hook failed; continuing", stage_id)
 
     async def _wait_in_process_until(
         self,

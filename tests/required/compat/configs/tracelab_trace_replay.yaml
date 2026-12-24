@@ -1,0 +1,19 @@
+# data.type tracelab_trace_replay (docs/tracelab_trace_replay.md).
+data:
+  type: tracelab_trace_replay
+  tracelab_trace_replay:
+    trace_files:
+    - ./traces/tracelab_round_trace.jsonl
+    use_static_model: true
+    static_model_name: mock-model
+load:
+  type: trace_session_replay
+  stages:
+  - concurrent_sessions: 8
+api:
+  type: chat
+  streaming: true
+server:
+  type: vllm
+  model_name: mock-model
+  base_url: http://0.0.0.0:8000

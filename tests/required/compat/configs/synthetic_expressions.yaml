@@ -1,0 +1,21 @@
+# data.type synthetic with expression strings for lengths, image count and insertion point
+# (docs/config.md "Multimodal Data Generation").
+data:
+  type: synthetic
+  input_distribution: "floor(Min(Max(LogNormal(6, 0.5), 1), 4096))"
+  output_distribution: "floor(Uniform(64, 256))"
+  multimodal:
+    image:
+      count: "Poisson(2)"
+      insertion_point: "Beta(2, 5)"
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: Qwen/Qwen2.5-VL-3B-Instruct
+  base_url: http://0.0.0.0:8000

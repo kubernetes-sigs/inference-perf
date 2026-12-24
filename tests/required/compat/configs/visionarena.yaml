@@ -1,0 +1,22 @@
+# data.type visionarena (examples/multimodal/visionarena.yaml).
+api:
+  type: chat
+  streaming: true
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-VL-8B-Instruct
+  base_url: http://0.0.0.0:8000
+tokenizer:
+  pretrained_model_name_or_path: Qwen/Qwen3-VL-8B-Instruct
+data:
+  type: visionarena
+  visionarena:
+    num_rows: 500
+    max_images_per_request: 1
+    insertion_point: 0.0
+load:
+  type: constant
+  stages:
+  - rate: 1.0
+    duration: 60
+  num_workers: 1
