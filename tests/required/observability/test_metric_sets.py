@@ -26,6 +26,7 @@ from prometheus_client import Counter, Gauge, Histogram  # noqa: TID251 (throwaw
 from prometheus_client.exposition import generate_latest
 
 from inference_perf.apis.base import (
+    CLIENT_CANCELLED_ERROR_TYPE,
     STAGE_TEARDOWN_CANCELLED_ERROR_TYPE,
     ErrorResponseInfo,
     InferenceInfo,
@@ -295,6 +296,15 @@ def test_cancelled_requests_are_their_own_status_and_not_errors() -> None:
         ("success", ""): 1.0,
     }
     assert STAGE_TEARDOWN_CANCELLED_ERROR_TYPE not in generate_latest(hub.registry).decode()
+
+
+# A request the client cancelled on purpose. Expects requests_total to count it as cancelled with an
+# empty error_type, as it counts a teardown cancellation.
+def test_client_cancelled_request_is_counted_as_cancelled() -> None:
+    hub = _streaming_hub()
+    hub.observe_request(_streamed(error=CLIENT_CANCELLED_ERROR_TYPE))
+
+    assert _requests_by_status(hub) == {("cancelled", ""): 1.0}
 
 
 # One success the client counts as 5 output tokens and the server as 8, then one with

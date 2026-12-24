@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 import numpy as np
 from pydantic import BaseModel, ValidationError, model_serializer
 
-from inference_perf.apis.base import is_stage_teardown_cancelled, parse_error_message
+from inference_perf.apis.base import CLIENT_CANCELLED_ERROR_TYPE, is_cancelled, parse_error_message
 from inference_perf.apis import (
     RequestLifecycleMetric,
     ResponseMetrics,
@@ -467,20 +467,26 @@ def summarize_retries(metrics: List[RequestLifecycleMetric], percentiles: List[f
 
 
 def summarize_cancelled(metrics: List[RequestLifecycleMetric], percentiles: List[float]) -> Optional[dict[str, Any]]:
-    """Roll up the requests the load generator cancelled at stage teardown.
+    """Roll up the requests cancelled in flight: at stage teardown, or by the client on purpose (ClientCancelled).
 
     Returns None when nothing was cancelled, so a stage that drained cleanly carries
     no block at all. ``in_flight_sec`` is how long each request had been waiting when
     it was cancelled: a lower bound on its latency, not a latency, which is why it is
     not called one and why these requests stay out of every latency distribution.
+    ``client_cancelled`` counts the ClientCancelled ones, and is only there when there
+    are some, so a run without client-side cancels serializes as before.
     """
     if not metrics:
         return None
-    return {
+    summary = {
         "count": len(metrics),
         "in_flight_sec": summarize([m.end_time - m.start_time for m in metrics], percentiles),
         "prompt_tokens": summarize_prompt_token_usage(metrics, percentiles),
     }
+    client_cancelled = sum(1 for m in metrics if m.error is not None and m.error.error_type == CLIENT_CANCELLED_ERROR_TYPE)
+    if client_cancelled:
+        summary["client_cancelled"] = client_cancelled
+    return summary
 
 
 class ResponsesSummary(BaseModel):
@@ -492,7 +498,7 @@ class ResponsesSummary(BaseModel):
     # request ever retried. A sibling of successes/failures rather than a key
     # inside either, because retried requests land on both sides.
     retries: Optional[dict[str, Any]] = None
-    # Requests cancelled in flight at stage teardown, or None when there were none.
+    # Requests cancelled in flight, at stage teardown or by the client on purpose, or None when there were none.
     # A third outcome beside successes and failures: the server neither answered
     # nor refused these, so counting them as failures would report a stage that
     # ended on schedule as if the server had broken.
@@ -1006,10 +1012,8 @@ def summarize_requests(
     stage_concurrency_expression: Optional[str] = None,
 ) -> ResponsesSummary:
     all_successful: List[RequestLifecycleMetric] = [x for x in metrics if x.error is None]
-    all_cancelled: List[RequestLifecycleMetric] = [x for x in metrics if is_stage_teardown_cancelled(x.error)]
-    all_failed: List[RequestLifecycleMetric] = [
-        x for x in metrics if x.error is not None and not is_stage_teardown_cancelled(x.error)
-    ]
+    all_cancelled: List[RequestLifecycleMetric] = [x for x in metrics if is_cancelled(x.error)]
+    all_failed: List[RequestLifecycleMetric] = [x for x in metrics if x.error is not None and not is_cancelled(x.error)]
 
     # The throughput window spans the requests that got an answer. A cancelled request's end_time is when the load
     # generator cancelled it, up to stage_teardown_grace_seconds after the stage ended, so counting it would stretch
@@ -2074,7 +2078,7 @@ class ReportGenerator:
                 )
                 # A cancellation is the stage's doing, not a server fault, so it
                 # never makes the session a failure.
-                if m.session_id not in error_by_session and m.error is not None and not is_stage_teardown_cancelled(m.error):
+                if m.session_id not in error_by_session and m.error is not None and not is_cancelled(m.error):
                     error_by_session[m.session_id] = m.error
                 if m.info.retries_attempted:
                     prev_attempted, prev_recovered = retry_by_session[m.session_id]

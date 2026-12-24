@@ -32,7 +32,7 @@ from inference_perf.apis import (
 )
 from inference_perf.apis.anthropic_messages import ANTHROPIC_VERSION, parse_anthropic_content
 from inference_perf.apis.response_errors import InvalidResponseError
-from inference_perf.apis.base import is_stage_teardown_cancelled, stage_teardown_cancelled_error
+from inference_perf.apis.base import cancelled_error, is_cancelled
 from inference_perf.apis.streaming_parser import StreamInterruptedError
 from inference_perf.apis.request_body import build_request_body
 from inference_perf.client.batch.client import BatchClient
@@ -564,7 +564,7 @@ class openAIModelServerClientSession(ModelServerClientSession):
         if not self.client.otel.enabled or span is None:
             return
 
-        cancelled = is_stage_teardown_cancelled(error)
+        cancelled = is_cancelled(error)
 
         if info:
             inner = info.response_metrics
@@ -981,12 +981,12 @@ class openAIModelServerClientSession(ModelServerClientSession):
                     caught_exception = e
                     log_message = "Request timed out:"
                     error = ErrorResponseInfo(error_msg="Request timed out", error_type="TimeoutError")
-                except asyncio.CancelledError:
+                except asyncio.CancelledError as cancel:
                     # Not an Exception, so nothing above sees it. Without this the
                     # request would leave no lifecycle metric and be missing from the
                     # report: sent to the server, then counted nowhere.
                     cancelled = True
-                    error = stage_teardown_cancelled_error()
+                    error = cancelled_error(cancel)
                 except Exception as e:
                     caught_exception = e
                     log_message = "Unexpected error during request processing:"
@@ -1007,12 +1007,12 @@ class openAIModelServerClientSession(ModelServerClientSession):
                     # against a server that is already shedding connections.
                     try:
                         await sleep(backoff * (0.5 + random.random()))
-                    except asyncio.CancelledError:
+                    except asyncio.CancelledError as cancel:
                         # Cancelled between attempts: the fault being retried is no
                         # longer what ended this request.
                         cancelled = True
                         caught_exception = None
-                        error = stage_teardown_cancelled_error()
+                        error = cancelled_error(cancel)
                         break
                     logger.warning(
                         f"Retrying request after {type(caught_exception).__name__} (attempt {attempt + 2}/{max_attempts})."

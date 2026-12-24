@@ -25,7 +25,7 @@ from inference_perf.apis import (
 from inference_perf.payloads import RequestMetrics, Text
 from .base import ModelServerClient
 from .metrics import BaseMetrics
-from inference_perf.apis.base import stage_teardown_cancelled_error
+from inference_perf.apis.base import cancelled_error
 from inference_perf.apis.request_body import build_request_body
 import asyncio
 import json
@@ -131,9 +131,9 @@ class MockModelServerClient(ModelServerClient):
                     scheduled_time=scheduled_time,
                 )
             )
-        except asyncio.CancelledError:
-            # Cancelled at stage teardown while in flight: record it, as the real
-            # client does, then let the cancellation through.
+        except asyncio.CancelledError as cancel:
+            # Cancelled in flight, by the client on purpose or at stage teardown: record it,
+            # as the real client does, then let the cancellation through.
             self.metrics_collector.record_metric(
                 RequestLifecycleMetric(
                     stage_id=stage_id,
@@ -141,7 +141,7 @@ class MockModelServerClient(ModelServerClient):
                     request_session_id=request_session_id,
                     request_data=request_data,
                     info=self._recorded_info(data, lora_adapter),
-                    error=stage_teardown_cancelled_error(),
+                    error=cancelled_error(cancel),
                     start_time=start,
                     end_time=time.perf_counter(),
                     scheduled_time=scheduled_time,

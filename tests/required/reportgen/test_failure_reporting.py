@@ -23,6 +23,7 @@ from inference_perf.apis.base import (
     ErrorResponseInfo,
     RequestLifecycleMetric,
     SessionLifecycleMetric,
+    client_cancelled_error,
     stage_teardown_cancelled_error,
 )
 from inference_perf.config.reportgen.config import ReportConfig
@@ -164,6 +165,24 @@ class TestRequestFailuresByLabel:
         cancelled = _req(error=stage_teardown_cancelled_error())
         summary = summarize_requests([cancelled, cancelled], PERCENTILES)
         assert summary.benchmark_time_seconds == 1.0
+
+    # A success, a request the client cancelled 2 s in and one cut off at teardown 5 s in.
+    # Expects 1 success, 0 failures, and both in cancelled: count 2, client_cancelled 1,
+    # in_flight_sec from 2 to 5.
+    def test_client_cancellations_are_reported_beside_teardown_cancellations(self) -> None:
+        client = _req(error=client_cancelled_error()).model_copy(update={"end_time": 2.0})
+        teardown = _req(error=stage_teardown_cancelled_error()).model_copy(update={"end_time": 5.0})
+        summary = summarize_requests([_req(), client, teardown], PERCENTILES)
+        assert (summary.successes["count"], summary.failures["count"]) == (1, 0)
+        assert summary.cancelled is not None
+        assert (summary.cancelled["count"], summary.cancelled["client_cancelled"]) == (2, 1)
+        assert (summary.cancelled["in_flight_sec"]["min"], summary.cancelled["in_flight_sec"]["max"]) == (2.0, 5.0)
+
+    # Teardown cancellations only: the cancelled block has no client_cancelled key, as before.
+    def test_no_client_cancelled_key_without_client_cancellations(self) -> None:
+        summary = summarize_requests([_req(), _req(error=stage_teardown_cancelled_error())], PERCENTILES)
+        assert summary.cancelled is not None
+        assert "client_cancelled" not in summary.cancelled
 
     def test_session_id_attached_to_messages(self) -> None:
         err = ErrorResponseInfo(error_type="HTTP Error 500", error_msg="boom")

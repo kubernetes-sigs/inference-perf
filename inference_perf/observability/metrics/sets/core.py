@@ -30,7 +30,7 @@ from typing import Any
 
 from prometheus_client import Counter, Gauge  # noqa: TID251 (declares each spec's metric_type)
 
-from inference_perf.apis.base import RequestLifecycleMetric, is_stage_teardown_cancelled
+from inference_perf.apis.base import RequestLifecycleMetric, is_cancelled
 from inference_perf.observability.context import RunContext, StageContext
 from inference_perf.observability.metrics.registry import MetricSpec, ObservedRequest
 from inference_perf.utils.numeric.expression.measured import PHASES
@@ -82,7 +82,7 @@ def _count_request(counter: Counter, request: ObservedRequest) -> None:
     # error_type is set for a failure only. A cancellation is the load generator's doing, not a server error.
     if error is None:
         status, error_type = "success", ""
-    elif is_stage_teardown_cancelled(error):
+    elif is_cancelled(error):
         status, error_type = "cancelled", ""
     else:
         status, error_type = "failure", error.error_type
@@ -186,7 +186,7 @@ CORE_SPECS: tuple[MetricSpec[Any], ...] = (
         name="inference_perf_requests",
         documentation=(
             "Request attempts that have completed, by stage and final status: success, failure, "
-            "or cancelled (still in flight when the stage's teardown grace ran out). "
+            "or cancelled (still in flight when the stage's teardown grace ran out, or cancelled by the client on purpose). "
             "A failure also carries its error class in error_type (the client's exception class or "
             "'HTTP Error <status>'); error_type is empty for the other two. "
             "Incremented when the attempt finishes, fails or is cancelled, not when it is sent."
