@@ -11,17 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for shared_prefix on api.type vllm_generate: prompts drawn as token ids, single and multi-turn."""
+"""Unit tests for shared_prefix prompts drawn as token ids: on api.type vllm_generate, single and multi-turn, and on
+completion, multi-turn with return_token_ids."""
 
 from itertools import islice
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, Type
 from unittest.mock import MagicMock
 
 import pytest
 
-from inference_perf.apis import InferenceAPIData, VLLMGenerateAPIData
+from inference_perf.apis import ChatCompletionAPIData, CompletionAPIData, InferenceAPIData, VLLMGenerateAPIData
 from inference_perf.apis.base import LazyLoadInferenceAPIData
-from inference_perf.apis.user_session import LocalTokenIdUserSession, LocalUserSession, UserSessionVLLMGenerateAPIData
+from inference_perf.apis.completion_token_ids import UserSessionTokenIdCompletionAPIData
+from inference_perf.apis.user_session import (
+    LocalTokenIdUserSession,
+    LocalUserSession,
+    UserSessionCompletionAPIData,
+    UserSessionVLLMGenerateAPIData,
+)
 from inference_perf.config import (
     APIConfig,
     APIType,
@@ -60,12 +67,14 @@ def _clear_sessions() -> Iterator[None]:
 
 
 # 2 groups of 2 prompts each: an 8-id prefix per group, 4 question ids per prompt, 6 output tokens, seed 7, sent
-# as api.type vllm_generate (or `api_type`), with `multimodal` on the prefix or on each request when given.
+# as api.type vllm_generate (or `api_type`), with `multimodal` on the prefix or on each request when given. With
+# `return_token_ids`, streamed, which the option needs.
 def _generator(
     enable_multi_turn_chat: bool = False,
     api_type: APIType = APIType.VLLMGenerate,
     prefix_multimodal: Optional[SyntheticMultimodalDatagenConfig] = None,
     payload_multimodal: Optional[SyntheticMultimodalDatagenConfig] = None,
+    return_token_ids: bool = False,
 ) -> SharedPrefixDataGenerator:
     shared_prefix = SharedPrefix(
         num_groups=2,
@@ -78,7 +87,8 @@ def _generator(
         multimodal=prefix_multimodal,
     )
     config = DataConfig(type=DataGenType.SharedPrefix, shared_prefix=shared_prefix, multimodal=payload_multimodal)
-    return SharedPrefixDataGenerator(APIConfig(type=api_type), config, _tokenizer())
+    api = APIConfig(type=api_type, streaming=return_token_ids, return_token_ids=return_token_ids)
+    return SharedPrefixDataGenerator(api, config, _tokenizer())
 
 
 # The first `n` requests the generator yields, loaded.
@@ -166,6 +176,40 @@ async def test_a_first_turn_sends_the_prefix_ids_then_the_question_ids() -> None
     body = await _requests(generator, 1)[0].to_request_body("m", 16, ignore_eos=False, streaming=False)
 
     assert body["token_ids"] == generator.prefix_ids[0] + generator.question_ids[0]
+
+
+# Multi-turn completion with return_token_ids -> the first turn of session 0 is a completion whose prompt is prompt 0's
+# 8 prefix ids, then its 4 question ids, asking for 6 tokens, and its session is a token-id session.
+async def test_a_completion_session_is_kept_in_token_ids_with_return_token_ids() -> None:
+    generator = _generator(enable_multi_turn_chat=True, api_type=APIType.Completion, return_token_ids=True)
+
+    request = _requests(generator, 1)[0]
+    body = await request.to_request_body("m", 16, ignore_eos=False, streaming=True)
+
+    assert isinstance(request, UserSessionTokenIdCompletionAPIData)
+    assert isinstance(LocalUserSession._instances[request.user_session_id], LocalTokenIdUserSession)
+    assert len(generator.prefix_ids[0]) == 8 and len(generator.question_ids[0]) == 4
+    assert body["prompt"] == generator.prefix_ids[0] + generator.question_ids[0]
+    assert body["max_tokens"] == 6
+
+
+# Without return_token_ids, with a single turn, or on chat, requests stay text. vllm_generate sessions keep their class.
+@pytest.mark.parametrize(
+    ("api_type", "return_token_ids", "enable_multi_turn_chat", "expected"),
+    [
+        (APIType.Completion, False, True, UserSessionCompletionAPIData),
+        (APIType.Completion, True, False, CompletionAPIData),
+        (APIType.Chat, True, False, ChatCompletionAPIData),
+        (APIType.VLLMGenerate, False, True, UserSessionVLLMGenerateAPIData),
+    ],
+    ids=["no-return-token-ids", "single-turn", "chat", "vllm-generate"],
+)
+def test_other_requests_keep_their_class(
+    api_type: APIType, return_token_ids: bool, enable_multi_turn_chat: bool, expected: Type[InferenceAPIData]
+) -> None:
+    generator = _generator(enable_multi_turn_chat, api_type, return_token_ids=return_token_ids)
+
+    assert type(_requests(generator, 1)[0]) is expected
 
 
 # Session 0 has a finished turn; a stage boundary then clears the registry -> session 0's next request gets a new

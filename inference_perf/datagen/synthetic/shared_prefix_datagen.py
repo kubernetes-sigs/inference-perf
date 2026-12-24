@@ -19,6 +19,7 @@ import numpy as np
 
 from inference_perf.apis.base import InferenceAPIData, LazyLoadInferenceAPIData
 from inference_perf.apis.completion import CompletionAPIData
+from inference_perf.apis.completion_token_ids import UserSessionTokenIdCompletionAPIData
 from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
 from inference_perf.apis.user_session import (
     LocalTokenIdUserSession,
@@ -134,6 +135,12 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
                 "shared_prefix multimodal is not supported with api.type vllm_generate, which takes token ids only"
             )
 
+        # With return_token_ids, which completion alone of the multi-turn types takes, sessions are kept in token ids too. As
+        # text, a reply is tokenized again on the next turn and can come out as other ids, which the prefix cache does not
+        # hold (#649).
+        if self.enable_multi_turn_chat and api_config.return_token_ids:
+            self.token_ids_only = True
+
         # Resolve each length field to the value to sample from
         system_prompt_spec = self._resolve_length(self.shared_prefix.system_prompt_len)
         question_spec = self._resolve_length(self.shared_prefix.question_len, self.shared_prefix.question_distribution)
@@ -174,7 +181,7 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         # requests in a group → server prefix-cache hits.
         self.prefix_specs_by_group: Dict[int, MultimodalSpec] = {}
 
-        # api.type vllm_generate only, in place of the texts: each prompt's prefix and question ids.
+        # With token_ids_only, in place of the texts: each prompt's prefix and question ids.
         self.prefix_ids: List[List[int]] = []
         self.question_ids: List[List[int]] = []
 
@@ -242,7 +249,9 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
                 LocalUserSession._instances[session.user_session_id] = session
 
             if self.token_ids_only:
-                return UserSessionVLLMGenerateAPIData(
+                completion = self.api_config.type == APIType.Completion
+                turn = UserSessionTokenIdCompletionAPIData if completion else UserSessionVLLMGenerateAPIData
+                return turn(
                     token_ids=self.question_ids[i],
                     max_tokens=output_len,
                     user_session_id=session.user_session_id,
@@ -342,9 +351,9 @@ class SharedPrefixDataGenerator(DataGenerator, LazyLoadDataMixin):
         )
 
     def _generate_prompt_ids(self) -> None:
-        """Draws each group's prefix and each prompt's question as token ids, for api.type vllm_generate.
+        """Draws each group's prefix and each prompt's question as token ids, when token_ids_only is set.
 
-        The route takes the ids as they are, so each length is exact and nothing is decoded or re-tokenized.
+        The server takes the ids as they are, so each length is exact and nothing is decoded or re-tokenized.
         """
         for group_id in range(self.num_groups):
             prefix_ids = self._generate_random_token_ids(self.system_prompt_lens_per_group[group_id])
