@@ -137,6 +137,10 @@ A stream that generates no tokens returns no ids either: it is a success with
 `usage.completion_tokens` counts tokens but that returns no ids fails with
 `TokenIdsMissingError`, since as a success it would record zero output tokens.
 
+A multi-turn `completion` session with `api.return_token_ids` is kept in the returned ids (see
+[data generation](config.md#data-generation)), so the same holds for its responses: `output_len` is the number of
+ids returned, and a response without ids fails instead of being re-tokenized.
+
 With `api.type: tgi_generate` every streamed response takes this path as well: TGI sends one
 event per generated token, the EOS included, and the timeline keeps one time per event, compared
 with `details.generated_tokens`. `output_len` stays the client's count of the visible text, so the

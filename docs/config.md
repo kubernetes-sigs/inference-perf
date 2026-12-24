@@ -51,6 +51,8 @@ Tool parameter schemas (from trace replay or agentic datagen) are sent to the se
 
 Set `return_token_ids: true` to send `return_token_ids` with every request. A server that supports it (vLLM) then returns the ids of the tokens each streamed chunk generated, and the token timeline is built from those ids instead of from re-tokenized text. See [token ids from the server](metrics.md#token-ids-from-the-server). It needs `streaming: true` and `type: chat` or `completion`. The first chunk of each response also carries the prompt's ids, so responses to long prompts get larger. A server that does not know the field may reject the request.
 
+With `type: completion` and `shared_prefix.enable_multi_turn_chat`, `return_token_ids` also keeps each session in token ids (see [data generation](#data-generation)).
+
 With `type: embeddings`, requests go to `/v1/embeddings`. Embeddings responses have no generated tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. Request options go under `embeddings`:
 
 ```yaml
@@ -192,6 +194,8 @@ that release the GIL, such as network and file I/O.
 With `enable_multi_turn_chat`, a shared-prefix `output_len` must leave room for a prompt within `max_model_len`. An expression needs a finite upper bound for that check (see [Value ranges](./expressions.md#value-ranges)): `floor(Min(Max(Normal(50, 10), 1), 99))` fits a 300-token context, `floor(Max(Normal(50, 10), 1))`, unbounded above, is rejected.
 
 With `api.type: vllm_generate`, a session is kept in token ids. A turn sends the session's ids so far, then its own question ids; when it completes, its own ids and the ids the server generated join the session. So turn N+1 sends exactly the ids turn N sent, then the ids generated for turn N, then its own: the server reads again exactly the ids it read and generated on turn N, with nothing decoded and re-tokenized in between. When a turn's ids and its `max_tokens` do not fit `max_model_len`, the oldest turns leave the session; the shared prefix and the turn's own ids are not cut. A turn that fails leaves the session as it was.
+
+With `api.type: completion` and `api.return_token_ids: true`, a session is kept in token ids in the same way: `prompt` is the list of ids, and a finished turn adds the ids its reply returned, the end token's included. vLLM needs no extra flag for this. A reply without ids, from a server that ignores the option, fails its turn with `TokenIdsMissingError`; the session does not fall back to text. Without `return_token_ids`, a turn appends the reply's text. The server tokenizes that text again, and from the first id that differs from the generated ones, its prefix cache misses the rest of the history.
 
 <!-- checked-example -->
 ```yaml

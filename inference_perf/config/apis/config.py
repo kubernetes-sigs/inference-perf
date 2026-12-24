@@ -217,7 +217,7 @@ class APIConfig(StrictBaseModel):
     )
     return_token_ids: bool = Field(
         default=False,
-        description="Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. Streaming chat and completion only. A server that does not know the field may reject the request.",
+        description="Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. With completion and shared_prefix multi-turn, also keeps each session in those ids. Streaming chat and completion only. A server that does not know the field may reject the request.",
     )
     # Response header carrying a server-assigned session token (e.g. x-session-token
     # from the llm-d-router session affinity plugin). When set, the token received in
