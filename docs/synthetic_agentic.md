@@ -108,7 +108,8 @@ turn the agent runs a *tool loop* (call a tool, read the result, repeat) then an
 
 Every distribution knob also accepts an [expression](./expressions.md) string. Counts are whole
 numbers, so their expressions must be too (see [Whole numbers](./expressions.md#whole-numbers)).
-`tool_call_latency_sec` and `user_think_time_sec` take fractional seconds. With
+`tool_call_latency_sec` and `user_think_time_sec` take fractional seconds, and their waits are
+replayed in full unless you set `max_wait_ms`, which cuts every wait in a session. With
 `max_model_len` set, each knob in the peak-request estimate needs a finite upper bound (see
 [Value ranges](./expressions.md#value-ranges)), so cap an unbounded expression with `Min(...)`.
 

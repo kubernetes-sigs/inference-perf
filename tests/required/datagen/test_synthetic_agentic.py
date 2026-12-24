@@ -614,6 +614,18 @@ def test_generator_builds_session_lazily() -> None:
     assert list(s1.graph.events.keys()) == list(s2.graph.events.keys())
 
 
+# A tool that takes 45s: the loop's two follow-up calls each wait 45000ms at replay, where an unset
+# max_wait_ms used to cut them to 15000ms. The first call has nothing to wait for.
+def test_tool_waits_above_15s_reach_the_schedule() -> None:
+    from inference_perf.config.datagen.config import DataConfig, DataGenType
+    from inference_perf.datagen.synthetic_agentic.synthetic_agentic_datagen import SyntheticAgenticDataGenerator
+
+    data = DataConfig(type=DataGenType.SyntheticAgentic, synthetic_agentic=_cfg(tool_call_latency_sec="45"))
+    gen = SyntheticAgenticDataGenerator(api_config=_min_api(), config=data, tokenizer=_word_tok(), num_workers=1)
+    gen._ensure_session_built(0)
+    assert [event.wait_ms for event in gen._session_events[0]] == [0, 45_000, 45_000]
+
+
 # --- main.py dispatch wiring -------------------------------------------
 
 
