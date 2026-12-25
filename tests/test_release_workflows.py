@@ -144,3 +144,16 @@ def test_publish_on_release_strips_v_prefix_for_pip_install(tmp_path: Path) -> N
     assert isinstance(body, str)
     assert "`pip install inference-perf==${{ env.PYTHON_VERSION }}`" in body
     assert "`${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }}`" in body
+
+
+# deploy/manifests.yaml and the live-test runner both default to :main so checkouts of main
+# do not run an older release image against newer config fields, and _TEMPLATE_IMAGE matches
+# the manifest image so runner.py can substitute custom --image values.
+def test_manifest_and_live_runner_use_main_image() -> None:
+    repo_root = WORKFLOWS_DIR.parents[1]
+    manifest = (repo_root / "deploy" / "manifests.yaml").read_text(encoding="utf-8")
+    runner = (repo_root / "tests" / "optional" / "harness" / "runner.py").read_text(encoding="utf-8")
+    expected = "quay.io/inference-perf/inference-perf:main"
+    assert f"image: {expected}" in manifest
+    assert f'DEFAULT_IMAGE = "{expected}"' in runner
+    assert f'_TEMPLATE_IMAGE = "{expected}"' in runner

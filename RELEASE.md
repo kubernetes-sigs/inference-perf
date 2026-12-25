@@ -33,7 +33,9 @@ compatibility contract:
 1. Review the commits merged since the previous tag and draft a short summary of features, metric
    or default-behavior changes, and deprecations.
 1. Merge a PR bumping `version` in `pyproject.toml` and `version` and `appVersion` in
-   `deploy/inference-perf/Chart.yaml` to `X.Y.Z`. Confirm the required SemVer bump from the
+   `deploy/inference-perf/Chart.yaml` to `X.Y.Z` (and pinning the image tag in
+   `deploy/manifests.yaml` to `vX.Y.Z` on the release branch, keeping `:main` on `main`).
+   Confirm the required SemVer bump from the
    commits and `kind/*` labels since the previous tag (automated calculation via
    `scripts/release_version.py plan` is planned under #1158) and include the scope summary in
    the PR body so the reviewer sees the version number right next to what is shipping.
