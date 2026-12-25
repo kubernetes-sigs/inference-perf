@@ -33,9 +33,12 @@ compatibility contract:
 1. Review the commits merged since the previous tag and draft a short summary of features, metric
    or default-behavior changes, and deprecations.
 1. Merge a PR bumping `version` in `pyproject.toml` and `version` and `appVersion` in
-   `deploy/inference-perf/Chart.yaml` to `X.Y.Z`. Run `python3 scripts/release_version.py plan`
-   to confirm the required SemVer bump and include the scope summary in the PR body so the
-   reviewer sees the version number right next to what is shipping.
+   `deploy/inference-perf/Chart.yaml` to `X.Y.Z` (and pinning the image tag in
+   `deploy/manifests.yaml` to `vX.Y.Z` on the release branch, keeping `:main` on `main`).
+   Confirm the required SemVer bump from the
+   commits and `kind/*` labels since the previous tag (automated calculation via
+   `scripts/release_version.py plan` is planned under #1158) and include the scope summary in
+   the PR body so the reviewer sees the version number right next to what is shipping.
 1. Confirm PRs since the previous tag carry canonical `kind/*` labels matching
    [`.github/changelog-config.json`](.github/changelog-config.json).
 1. Confirm the commit you will tag is green on the target branch (`main` for minors and majors,
@@ -57,22 +60,24 @@ git push upstream upstream/main:refs/heads/release-vX.Y   # minor branch for fut
 ```
 
 For a patch cut (`vX.Y.Z`, `Z > 0`), cherry-pick fixes onto `release-vX.Y` first and tag that
-branch instead of `main`. Push tags from git rather than publishing in the GitHub UI so
-`verify-tag` runs before the release becomes public.
+branch instead of `main`. Push tags from git rather than publishing in the GitHub UI (once
+`verify-tag` lands under #1158, pushing from git ensures it runs before the release becomes public).
 
 ## 3. What the automation does
 
-- `verify-tag` checks that `pyproject.toml` and `Chart.yaml` match the tag, patch tags come from
-  `release-vX.Y`, and the bump level matches the merged `kind/*` labels and `pyproject.toml` diffs.
+- `verify-tag` *(planned under #1158)* will check that `pyproject.toml` and `Chart.yaml` match
+  the tag, patch tags come from `release-vX.Y`, and the bump level matches the merged `kind/*`
+  labels and `pyproject.toml` diffs.
 - `build-and-publish` builds the changelog from labelled PRs since the previous tag and creates
   the GitHub Release.
-- `python-package` verifies `pyproject.toml` matches the tag, builds the package, and uploads it to PyPI.
+- `python-package` updates `version` in `pyproject.toml` from the tag, builds the package, and
+  uploads it to PyPI (verifying instead of rewriting `pyproject.toml` is planned under #1158).
 - `docker` builds `linux/amd64` and `linux/arm64` images natively on their
   respective runners and pushes each architecture by digest.
 - `docker-manifest` merges the per-architecture digests into the `vX.Y.Z` and
   `latest` manifest lists.
-- `helm-chart` packages `deploy/inference-perf` and pushes it to
-  `oci://quay.io/inference-perf/charts/inference-perf`.
+- `helm-chart` packages `deploy/inference-perf`, pushes it to
+  `oci://quay.io/inference-perf/charts/inference-perf`, and tags it as `latest`.
 
 Watch the run under Actions, "Release Processing". The release notes advertise every artifact, so
 fix and re-run any failed job before announcing.
