@@ -21,6 +21,7 @@ import csv
 import gzip
 import json
 import logging
+import re
 import time
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,8 @@ class AzurePublicDatasetReader(TraceReader):
             frac6 = frac_digits[:6].ljust(6, "0")
             ts_clean = f"{head}.{frac6}"
         else:
+            # Ignore a trailing ±HH:MM offset just as we do for fractional seconds.
+            ts = re.sub(r"[+-](?:[01]\d|2[0-3]):[0-5]\d$", "", ts)
             ts_clean = f"{ts}.000000"
         return datetime.strptime(ts_clean, self.timestamp_format).replace(tzinfo=timezone.utc).timestamp()
 
