@@ -225,6 +225,29 @@ class TestAzureTimestampPrecision:
             trace.write_text(content)
             assert AzurePublicDatasetReader().load_traces(trace) == [(0.0, 150, 20), (1.5, 300, 15)], name
 
+    # Whole seconds with different offsets keep the written clock times and their token counts.
+    def test_whole_second_offsets_preserve_trace_rows(self, tmp_path: Path) -> None:
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        trace = tmp_path / "trace.csv"
+        trace.write_text(
+            "TIMESTAMP,ContextTokens,GeneratedTokens\n"
+            "2024-05-12 00:35:41+00:00,301,111\n"
+            "2024-05-12 00:35:42-05:00,590,38\n"
+            "2024-05-12 00:35:43+05:30,438,42\n"
+        )
+        assert AzurePublicDatasetReader().load_traces(trace) == [(0.0, 301, 111), (1.0, 590, 38), (2.0, 438, 42)]
+
+    # An invalid offset must not turn a malformed whole-second timestamp into a valid one.
+    def test_invalid_whole_second_offsets(self) -> None:
+        import pytest
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        reader = AzurePublicDatasetReader()
+        for offset in ("+24:00", "-05:60", "+05:00junk"):
+            with pytest.raises(ValueError):
+                reader.parse_timestamp(f"2024-05-12 00:35:41{offset}")
+
     def test_timestamp_format_compatibility(self) -> None:
         from datetime import datetime, timezone
         from inference_perf.utils.trace_reader import AzurePublicDatasetReader
@@ -233,6 +256,8 @@ class TestAzureTimestampPrecision:
         base = datetime(2023, 1, 1, tzinfo=timezone.utc)
         for timestamp, microseconds in [
             ("2023-01-01 00:00:00", 0),
+            ("2023-01-01T00:00:00Z", 0),
+            ("2023-01-01 00:00:00.5 UTC", 500000),
             (' "2023-01-01T00:00:00.1Z" ', 100000),
             ("2023-01-01 00:00:00.12", 120000),
             ("2023-01-01T00:00:00.123Z", 123000),
