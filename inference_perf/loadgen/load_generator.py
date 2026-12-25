@@ -210,11 +210,6 @@ _NO_GRACE_POLL_SECONDS = 0.02
 # up to float rounding. A request scheduled within this many seconds past the end still belongs to the stage.
 _STAGE_END_TOLERANCE = 1e-6
 
-# A wait for a request's scheduled time logs its remaining time at debug level before each chunk longer than this.
-_WAIT_LOG_AFTER_SEC = 1.0
-# A request scheduled further ahead than this waits in chunks of this length, so a long wait logs again at this interval.
-_WAIT_LOG_INTERVAL_SEC = 60.0
-
 # Log-line verb for each terminal StageStatus; anything not listed reads as "failed".
 _STAGE_STATUS_LOG_VERB: dict[StageStatus, str] = {
     StageStatus.COMPLETED: "completed",
@@ -302,13 +297,10 @@ async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> 
     Returns True once the deadline has passed, or False as soon as cancel_event is set.
     uvloop timers count whole milliseconds and can wake up to about 1 ms early, so the clock is re-checked after each wake.
     uvloop also runs a delay of 0.5 ms or less at once, so each wait is rounded up to the next millisecond and never spins.
-    A wait longer than _WAIT_LOG_INTERVAL_SEC is split into chunks of that length.
-    A debug line gives the remaining time before each chunk when more than _WAIT_LOG_AFTER_SEC remains.
+    Nothing is logged here, since a worker runs one of these waits for every request it has prefetched.
     """
     while (remaining := deadline - time.perf_counter()) > 0:
-        if remaining > _WAIT_LOG_AFTER_SEC:
-            logger.debug("waiting %.1fs more for a request's scheduled time", remaining)
-        timeout = min(math.ceil(remaining * 1000.0) / 1000.0, _WAIT_LOG_INTERVAL_SEC)
+        timeout = math.ceil(remaining * 1000.0) / 1000.0
         if cancel_event is None:
             await sleep(timeout)
             continue
