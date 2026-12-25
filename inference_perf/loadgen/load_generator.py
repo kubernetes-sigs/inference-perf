@@ -3201,9 +3201,12 @@ class LoadGenerator:
         # Whatever ends one job, such as a refused call, a dropped connection, a timeout or a reply that is not
         # what the API documents, fails that job only: the stage's other batches go on, and so does the run.
         except Exception as e:
-            # Not its repr, which the reports must not hold: an aiohttp error's has the request's headers, API key included.
+            # Not its repr, which the reports and logs must not hold: an aiohttp error's has the request's headers, API key included.
             record.error = ErrorResponseInfo(error_type=type(e).__name__, error_msg=str(e))
-            logger.error("Stage %d batch %d failed: %r", stage_id, job_index, e)
+            detail = (
+                f"{record.error.error_type}: {record.error.error_msg}" if record.error.error_msg else record.error.error_type
+            )
+            logger.error("Stage %d batch %d failed: %s", stage_id, job_index, detail)
             return record
         record.result = result
         batch = result.batch

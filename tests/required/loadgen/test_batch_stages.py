@@ -714,3 +714,30 @@ async def test_the_api_key_of_a_failed_call_is_not_recorded() -> None:
     (record,) = loadgen.stage_runtime_info[0].batches
     assert record.error is not None and record.error.error_type == "TooManyRedirects"
     assert "http://gateway/v1/files" in record.error.error_msg and "sk-secret" not in record.error.error_msg
+
+
+# A call fails with an aiohttp error holding an Authorization header with an API key. The error log keeps the error's
+# type and URL for debugging, without logging the API key or Authorization header from repr(e).
+async def test_the_api_key_of_a_failed_call_is_not_logged(caplog: pytest.LogCaptureFixture) -> None:
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer sk-secret"}))
+    url = URL("http://gateway/v1/files")
+
+    async def redirect_loop(job: _Job) -> BatchJobResult:
+        raise aiohttp.TooManyRedirects(aiohttp.RequestInfo(url, "POST", headers, url), (), status=302, message="Found")
+
+    recorder = _JobRecorder()
+    recorder.answer = {"s0-b0.jsonl": redirect_loop}
+    loadgen = _load_generator([BatchLoadStage(batches=[BatchJobConfig(batch_size=1)])])
+
+    with caplog.at_level(logging.ERROR, logger="inference_perf.loadgen.load_generator"):
+        await _run(loadgen, recorder)
+
+    error_logs = [record.getMessage() for record in caplog.records if "Stage 0 batch 0 failed" in record.message]
+    assert error_logs
+    assert all(
+        "TooManyRedirects" in msg
+        and "http://gateway/v1/files" in msg
+        and "sk-secret" not in msg
+        and "Authorization" not in msg
+        for msg in error_logs
+    )
