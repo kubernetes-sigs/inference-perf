@@ -685,7 +685,7 @@ class SweepConfig(StrictBaseModel):
 
 class MultiLoRAConfig(StrictBaseModel):
     name: str = Field(description="Name of the LoRA adapter to send requests to.")
-    split: float = Field(description="Fraction of traffic sent to this adapter. All splits must sum to 1.0.")
+    split: float = Field(ge=0.0, le=1.0, description="Fraction of traffic sent to this adapter. All splits must sum to 1.0.")
 
 
 class TrafficClass(StrictBaseModel):
@@ -906,8 +906,8 @@ class LoadConfig(StrictBaseModel):
 
         # Validate multilora traffic split adds up to 1.0 if present
         if self.lora_traffic_split is not None:
-            total = sum(config.split for config in self.lora_traffic_split)
-            if total != 1.0:
+            total = math.fsum(config.split for config in self.lora_traffic_split)
+            if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-12):
                 raise ValueError("MultiLoRA traffic split in load config does not add up to 1.0")
 
         if self.type == LoadType.BATCH and self.traffic_classes is not None:
