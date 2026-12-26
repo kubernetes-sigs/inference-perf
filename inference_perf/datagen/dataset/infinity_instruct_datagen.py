@@ -85,8 +85,25 @@ class InfinityInstructDataGenerator(DataGenerator):
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
         self._ensure_dataset_loaded()
         if self.infinity_instruct_dataset is not None:
+            # The first pass can start partway through the rows, so only a pass
+            # that began at the first row can show that no row is usable.
+            full_pass = False
+            found_request = False
             while True:
-                data = next(self.infinity_instruct_dataset)
+                try:
+                    data = next(self.infinity_instruct_dataset)
+                except StopIteration:
+                    if full_pass and not found_request:
+                        raise ValueError(
+                            f"No usable conversation in {self.config.path}: every row is malformed, "
+                            "empty or outside the configured token length limits"
+                        ) from None
+                    # Reopen the files instead of retaining the rows in memory.
+                    self.infinity_instruct_dataset = self._load_dataset()
+                    full_pass = True
+                    found_request = False
+                    continue
+
                 if data is None or self.conversations_key not in data or data[self.conversations_key] is None:
                     continue
 
@@ -124,6 +141,7 @@ class InfinityInstructDataGenerator(DataGenerator):
                             ):
                                 continue
 
+                        found_request = True
                         yield CompletionAPIData(prompt=prompt, max_tokens=completion_tokens)
                     except (KeyError, TypeError) as e:
                         logger.warning(f"Skipping invalid completion data: {e}")
@@ -142,6 +160,7 @@ class InfinityInstructDataGenerator(DataGenerator):
                         if not messages:
                             continue
 
+                        found_request = True
                         yield ChatCompletionAPIData(messages=messages)
                     except (KeyError, TypeError) as e:
                         logger.warning(f"Skipping invalid chat data: {e}")

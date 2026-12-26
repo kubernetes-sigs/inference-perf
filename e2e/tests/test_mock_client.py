@@ -90,6 +90,33 @@ async def test_concurrent_stages_sending_fewer_requests_do_not_warn_about_rates(
     assert not any(w["check"] == "cross_report.stage_rates" for w in warnings), warnings
 
 
+# A two-row infinity_instruct file and a stage of 5 requests against the mock server. The rows are
+# sent again once they run out, so all 5 requests succeed and both prompts appear.
+@pytest.mark.asyncio
+async def test_infinity_instruct_stage_longer_than_the_dataset(tmp_path: Path) -> None:
+    data_file = tmp_path / "rows.json"
+    rows = [
+        {"conversations": [{"from": "human", "value": prompt}, {"from": "gpt", "value": "An answer."}]}
+        for prompt in ("What is a pod?", "What is a node?")
+    ]
+    data_file.write_text(json.dumps(rows), encoding="utf-8")
+    config = {
+        "data": {"type": "infinity_instruct", "path": data_file.as_posix()},
+        "load": {"type": "constant", "stages": [{"rate": 5, "duration": 1}], "num_workers": 1},
+        "api": {"type": "completion"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=120)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    assert result.reports["summary_lifecycle_metrics.json"]["successes"]["count"] == 5
+    prompts = {json.loads(entry["request"])["prompt"] for entry in result.reports["per_request_lifecycle_metrics.json"]}
+    assert prompts == {"What is a pod?", "What is a node?"}
+
+
 # OTel replay of the two sample chains (6 requests) against the mock server, with one span
 # attribute the traces carry and one they lack mapped to labels. Every per-request entry
 # records provider=openai and the missing attribute's fallback, tier=default.
