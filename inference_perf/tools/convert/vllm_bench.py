@@ -780,15 +780,7 @@ def _convert_lora(conversion: Conversion, ns: argparse.Namespace, present: Set[s
             "round-robin cycles the adapters in a fixed order, while lora_traffic_split draws one per request",
         )
         return None
-    count = len(modules)
-    split = 1.0 / count
-    if sum(split for _ in range(count)) != 1.0:
-        conversion.refuse(
-            "--lora-modules",
-            f"an equal split across {count} adapters does not sum to exactly 1.0 in floating point,"
-            " which load.lora_traffic_split validation rejects",
-        )
-        return None
+    split = 1.0 / len(modules)
     conversion.assume("vllm picks a LoRA module uniformly at random per request; mapped to an equal lora_traffic_split")
     return [MultiLoRAConfig(name=name, split=split) for name in modules]
 

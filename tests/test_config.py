@@ -228,6 +228,20 @@ def test_load_config_validation() -> None:
         )
 
 
+@pytest.mark.parametrize("weights", [[0.01, 0.29, 0.70], [0.5, 0.5], [0.0, 1.0]])
+def test_lora_traffic_split_accepts_valid_fractions(weights: list[float]) -> None:
+    config = LoadConfig(lora_traffic_split=[MultiLoRAConfig(name=str(i), split=weight) for i, weight in enumerate(weights)])
+    assert config.lora_traffic_split is not None
+    assert [adapter.split for adapter in config.lora_traffic_split] == weights
+
+
+@pytest.mark.parametrize("weights", [[-0.1, 1.1], [1.1, -0.1], [float("nan")], [float("inf")], [float("-inf")]])
+def test_lora_traffic_split_rejects_invalid_fractions(weights: list[float]) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        LoadConfig(lora_traffic_split=[MultiLoRAConfig(name=str(i), split=weight) for i, weight in enumerate(weights)])
+    assert all(error["loc"][-1:] == ("split",) for error in exc_info.value.errors())
+
+
 def test_prometheus_client_config_validation() -> None:
     import pytest
 

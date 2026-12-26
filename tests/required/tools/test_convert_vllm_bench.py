@@ -231,13 +231,14 @@ def test_metric_percentiles_map() -> None:
     assert conversion.config.report.request_lifecycle.percentiles == [50, 90, 99]
 
 
-def test_lora_split_that_cannot_sum_to_one_refuses() -> None:
-    # Left-fold float addition makes most equal splits sum to exactly 1.0
-    # (even 3), so the guard trips only where the validator itself would.
+def test_lora_modules_split_equally_despite_rounding() -> None:
     modules = [f"adapter{i}" for i in range(49)]
     conversion = convert(["--model", "m", "--lora-modules", *modules])
-    assert conversion.config is None
-    assert any("sum to exactly 1.0" in refusal for refusal in conversion.refusals)
+    assert conversion.config is not None
+    split = conversion.config.load.lora_traffic_split
+    assert split is not None
+    assert [adapter.name for adapter in split] == modules
+    assert [adapter.split for adapter in split] == [1.0 / len(modules)] * len(modules)
 
 
 def test_lora_modules_split_equally() -> None:
