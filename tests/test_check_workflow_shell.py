@@ -18,6 +18,7 @@ shell set it runs `bash -e`, and a step ending in `| tee` returns tee's status.
 """
 
 from pathlib import Path
+import re
 
 import pytest
 import yaml
@@ -84,3 +85,17 @@ def test_resolved_shells_precedence() -> None:
 # A workflow with no defaults at all. Its one run step resolves to None, which the bash check rejects.
 def test_resolved_shells_without_defaults() -> None:
     assert resolved_shells({"jobs": {"a": {"steps": [{"run": "true"}]}}}) == {"a[0]": None}
+
+
+def test_nightly_mutation_prepare_has_time_for_generation_and_stats() -> None:
+    path = next(p for p in WORKFLOWS if p.name == "nightly_mutation.yml")
+    workflow = yaml.safe_load(path.read_text())
+    job = workflow["jobs"]["mutation-prepare"]
+    step = next(s for s in job["steps"] if s.get("name") == "Collect whole-package mutation stats and weights")
+    budget = re.search(r"--budget-minutes (\d+)", step["run"])
+
+    assert budget is not None
+    # Mutant generation alone took about 27 minutes on a fast machine; the
+    # complete prepare exceeded 45 minutes before its serial stats pass ended.
+    assert int(budget.group(1)) >= 150
+    assert int(budget.group(1)) < step["timeout-minutes"] < job["timeout-minutes"] <= 360

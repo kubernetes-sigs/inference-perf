@@ -55,7 +55,7 @@ jobs:
     # so shards skip stats collection and balance loadgen functions by runtime.
     if: github.repository == 'kubernetes-sigs/inference-perf'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 320
     steps:
       - name: Checkout Code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -76,8 +76,10 @@ jobs:
       - name: Install dependencies
         run: pdm sync -d -G analysis -G otel
       - name: Collect whole-package mutation stats and weights
-        timeout-minutes: 50
-        run: pdm run test:mutation --prepare-stats mutation-stats.json --budget-minutes 45 2>&1 | tee mutation-prepare.log
+        # Full-package mutant generation alone exceeded 25 minutes on a fast
+        # machine; leave room for the serial stats pass and runner variance.
+        timeout-minutes: 310
+        run: pdm run test:mutation --prepare-stats mutation-stats.json --budget-minutes 300 2>&1 | tee mutation-prepare.log
       - name: Upload prepared stats
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
