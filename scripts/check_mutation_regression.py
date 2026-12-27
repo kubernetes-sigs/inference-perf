@@ -84,7 +84,8 @@ NOTHING_MATCHES = "nothing matches"
 SETUP_FAILURES = ("failed to collect stats", "Failed to run clean test")
 SPINNER = re.compile(r"^\s*[⠀-⣿] ")
 
-# Fixed per-mutant forkserver/pytest dispatch weight (seconds) added to estimated test time when balancing function shards.
+# Heuristic per-mutant forkserver/pytest dispatch weight (seconds), not measured
+# on CI yet. Revisit it using the nightly shard-timing table after enough runs.
 MUTANT_OVERHEAD_S = 0.05
 PREPARE_TIMINGS_PREFIX = "MUTATION_PREPARE_TIMINGS_JSON:"
 PREPARE_STATS_SOURCE = """
