@@ -136,6 +136,12 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
   `prompt_tokens`. The llm-d benchmark report partial counts them under `requests.incomplete`, not
   `requests.failures`. See
   [`stage_teardown_grace_seconds`](./otel_trace_replay.md#stage-timing-max_stage_duration-and-stage_teardown_grace_seconds).
+- **`cache_reuse_by_wait`**: (Only for session replay, when the server reports cached tokens) How much of a session's
+  previous turn was still in the server's prefix cache at the next one, grouped by the wait between the two.
+  `reusable_tokens` is the prompt and output of the previous turn, `reused_tokens` the part of them that this turn's
+  cached tokens cover. New text in a prompt does not count, so a lower `reused_percent` after longer waits means that
+  the server let go of the conversation while the agent was busy. Compare the groups with each other rather than with
+  100%: a chat template that renders an earlier turn differently costs reuse after any wait.
 - **`goodput_metrics`**: (Optional) Goodput statistics if constraints were configured.
 
 ### Token Counts
