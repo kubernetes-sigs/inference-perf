@@ -1,0 +1,15 @@
+# api.type responses (stateless /v1/responses) on vLLM, with ShareGPT conversations.
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+api:
+  type: responses
+  streaming: true
+data:
+  type: shareGPT
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

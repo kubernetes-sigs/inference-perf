@@ -257,9 +257,15 @@ class Config(StrictBaseModel):
         if conversation_config is None:
             raise ValueError("data.conversation_replay is required when data.type is 'conversation_replay'")
         for stage_index, stage in enumerate(self.load.stages):
-            if isinstance(stage, ConcurrentLoadStage) and stage.concurrency_level > conversation_config.num_conversations:
+            # An expression level must fit at its peak, not just where it starts.
+            if isinstance(stage, ConcurrentLoadStage) and stage.peak_concurrency > conversation_config.num_conversations:
+                level_desc = (
+                    f"{stage.concurrency_level}, peak {stage.peak_concurrency}"
+                    if isinstance(stage.concurrency_level, str)
+                    else f"{stage.concurrency_level}"
+                )
                 raise ValueError(
-                    f"load.stages[{stage_index}].concurrency_level ({stage.concurrency_level}) cannot exceed "
+                    f"load.stages[{stage_index}].concurrency_level ({level_desc}) cannot exceed "
                     f"data.conversation_replay.num_conversations ({conversation_config.num_conversations})"
                 )
         return self
@@ -273,6 +279,17 @@ class Config(StrictBaseModel):
         """
         if self.api.type == APIType.SGLangGenerate and self.load.lora_traffic_split:
             raise ValueError("load.lora_traffic_split is not supported with api.type 'sglang_generate'")
+        return self
+
+    @model_validator(mode="after")
+    def validate_tgi_generate_lora(self) -> "Config":
+        """Reject a LoRA traffic split on TGI's /generate, which would send every request to the base model.
+
+        TGI picks an adapter with parameters.adapter_id, not the model field the split sets, and this
+        API does not send adapter_id.
+        """
+        if self.api.type == APIType.TGIGenerate and self.load.lora_traffic_split:
+            raise ValueError("load.lora_traffic_split is not supported with api.type 'tgi_generate'")
         return self
 
     @model_validator(mode="after")

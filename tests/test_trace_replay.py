@@ -210,6 +210,21 @@ class TestAzureTimestampPrecision:
         # Epoch-sized float64 timestamps have sub-microsecond rounding error.
         assert actual == pytest.approx([0, 0.001, 0.008, 0.010, 0.010123, 1], abs=5e-7)
 
+    def test_offsets_start_at_the_first_row_that_parses(self, tmp_path: Path) -> None:
+        """A blank or malformed first row does not leave the send times as absolute epoch seconds."""
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        header = "TIMESTAMP,ContextTokens,GeneratedTokens\n"
+        rows = "2023-01-01 00:00:05.000000,150,20\n2023-01-01 00:00:06.500000,300,15\n"
+        trace = tmp_path / "trace.csv"
+        for name, content in {
+            "blank line after the header": header + "\n" + rows,
+            "blank first line, no header": "\n" + rows,
+            "malformed first timestamp": header + "N/A,100,10\n" + rows,
+        }.items():
+            trace.write_text(content)
+            assert AzurePublicDatasetReader().load_traces(trace) == [(0.0, 150, 20), (1.5, 300, 15)], name
+
     def test_timestamp_format_compatibility(self) -> None:
         from datetime import datetime, timezone
         from inference_perf.utils.trace_reader import AzurePublicDatasetReader
@@ -227,3 +242,51 @@ class TestAzureTimestampPrecision:
             ("2023-01-01 00:00:00.123456789", 123456),
         ]:
             assert reader.parse_timestamp(timestamp) == base.replace(microsecond=microseconds).timestamp()
+
+
+class TestAzureTraceCaching:
+    # Writes a trace CSV with the header and `rows` generated rows, and returns its path.
+    @staticmethod
+    def _write_trace(path: Path, rows: int) -> Path:
+        lines = ["TIMESTAMP,ContextTokens,GeneratedTokens"]
+        for i in range(rows):
+            lines.append(f"2023-01-01 00:00:0{i}.000000,{100 + i},{50 + i}")
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+    # A three-row trace, parsed once and then deleted: the second call must return the cached
+    # list rather than try to read the file again, which would raise FileNotFoundError.
+    def test_load_traces_parses_the_file_once(self, tmp_path: Path) -> None:
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        trace = self._write_trace(tmp_path / "trace.csv", rows=3)
+        reader = AzurePublicDatasetReader()
+        first = reader.load_traces(trace)
+        # A second parse would have to read the file, which is gone by then.
+        trace.unlink()
+        second = reader.load_traces(trace)
+        assert second is first
+        assert len(second) == 3
+
+    # A three-row file then a five-row file on one reader: the second call returns the five rows,
+    # so a reader handed another path parses that path instead of replaying the first one.
+    def test_load_traces_parses_a_different_file(self, tmp_path: Path) -> None:
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        first_trace = self._write_trace(tmp_path / "first.csv", rows=3)
+        second_trace = self._write_trace(tmp_path / "second.csv", rows=5)
+        reader = AzurePublicDatasetReader()
+        assert len(reader.load_traces(first_trace)) == 3
+        assert len(reader.load_traces(second_trace)) == 5
+        assert len(reader.load_traces(first_trace)) == 3
+
+    # A header with no rows parses to an empty list, which must still count as cached: the file is
+    # deleted before the second call, so a re-parse would raise instead of returning [].
+    def test_load_traces_caches_an_empty_trace(self, tmp_path: Path) -> None:
+        from inference_perf.utils.trace_reader import AzurePublicDatasetReader
+
+        trace = self._write_trace(tmp_path / "trace.csv", rows=0)
+        reader = AzurePublicDatasetReader()
+        assert reader.load_traces(trace) == []
+        trace.unlink()
+        assert reader.load_traces(trace) == []

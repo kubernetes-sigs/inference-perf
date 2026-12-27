@@ -741,18 +741,29 @@ def _convert_goodput(conversion: Conversion, ns: argparse.Namespace) -> Optional
     key_map = {"ttft": "ttft", "tpot": "tpot", "e2el": "request_latency"}
     constraints: Dict[str, float] = {}
     entries: List[str] = ns.goodput
+    refusals_before = len(conversion.refusals)
     for entry in entries:
         key, sep, value = entry.partition(":")
         if not sep:
             raise PeerUsageError(f"--goodput entry '{entry}' is not KEY:VALUE")
         if key not in key_map:
             conversion.refuse("--goodput", f"unknown goodput key '{key}' (ttft, tpot and e2el convert)")
-            return None
+            continue
         try:
             millis = float(value)
         except ValueError as exc:
             raise PeerUsageError(f"--goodput value '{value}' is not a number") from exc
-        constraints[key_map[key]] = millis / 1000.0
+        if millis < 0:
+            # vllm rejects a negative SLO itself; it accepts 0, nan and inf, which GoodputConfig cannot hold.
+            raise PeerUsageError(f"--goodput value '{value}' for '{key}' is negative")
+        # Checked after the conversion: a tiny positive value can underflow to 0 seconds.
+        seconds = millis / 1000.0
+        if not (seconds > 0 and math.isfinite(seconds)):
+            conversion.refuse("--goodput", f"goodput value '{value}' for '{key}' is not a positive, finite threshold")
+            continue
+        constraints[key_map[key]] = seconds
+    if len(conversion.refusals) > refusals_before:
+        return None
     conversion.assume("goodput thresholds are converted from vllm's milliseconds to seconds")
     return GoodputConfig(constraints=constraints)
 

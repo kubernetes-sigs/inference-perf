@@ -15,7 +15,7 @@ import logging
 from typing import Annotated, Dict, List, Optional
 
 from inference_perf.config.common import StrictBaseModel
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, field_validator, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -107,12 +107,26 @@ class BatchLifecycleReportConfig(StrictBaseModel):
     per_batch: bool = Field(default=True, description="Generate a report with per-batch details.")
 
 
+GOODPUT_CONSTRAINT_KEYS = ("ttft", "tpot", "itl", "ntpot", "request_latency")
+
+
 class GoodputConfig(StrictBaseModel):
-    constraints: Dict[str, float] = Field(
+    constraints: Dict[str, Annotated[float, Field(gt=0, allow_inf_nan=False)]] = Field(
         default={},
         description="SLO thresholds in seconds that a request must meet to count as good."
         " Keys: 'ttft', 'tpot', 'itl', 'ntpot', 'request_latency'.",
     )
+
+    @field_validator("constraints")
+    @classmethod
+    def _known_keys(cls, constraints: Dict[str, float]) -> Dict[str, float]:
+        # An unknown key would match no request metric, so every request would count as good.
+        unknown = sorted(set(constraints) - set(GOODPUT_CONSTRAINT_KEYS))
+        if unknown:
+            raise ValueError(
+                f"unknown goodput constraint key(s) {unknown}; valid keys are {', '.join(GOODPUT_CONSTRAINT_KEYS)}"
+            )
+        return constraints
 
 
 class ReportConfig(StrictBaseModel):

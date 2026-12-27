@@ -1503,6 +1503,7 @@ def _convert_goodput(conversion: Conversion, parsed: _Parsed, facts: AiperfProfi
     if not entries:
         return None
     constraints: Dict[str, float] = {}
+    refusals_before = len(conversion.refusals)
     for entry in entries:
         tag, sep, value = entry.partition(":")
         tag = _norm(tag)
@@ -1515,12 +1516,20 @@ def _convert_goodput(conversion: Conversion, parsed: _Parsed, facts: AiperfProfi
                 f"goodput tag '{tag}' has no GoodputConfig key"
                 " (time_to_first_token, inter_token_latency and request_latency convert)",
             )
-            return None
+            continue
         try:
             millis = float(value)
         except ValueError as exc:
             raise PeerUsageError(f"--goodput value '{value}' is not a number") from exc
-        constraints[target] = millis / 1000.0
+        # aiperf accepts any number here; GoodputConfig needs a positive, finite threshold.
+        # Checked after the conversion: a tiny positive value can underflow to 0 seconds.
+        seconds = millis / 1000.0
+        if not (seconds > 0 and math.isfinite(seconds)):
+            conversion.refuse("--goodput", f"goodput value '{value}' for '{tag}' is not a positive, finite threshold")
+            continue
+        constraints[target] = seconds
+    if len(conversion.refusals) > refusals_before:
+        return None
     conversion.assume("goodput thresholds are converted from aiperf's milliseconds to seconds")
     return GoodputConfig(constraints=constraints)
 

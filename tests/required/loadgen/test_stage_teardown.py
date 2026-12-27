@@ -34,7 +34,8 @@ import signal
 import sys
 import time
 from contextlib import suppress
-from typing import Any, Generator, List, Optional, Tuple
+from multiprocessing.synchronize import Event as SyncEvent
+from typing import Any, Awaitable, Callable, Concatenate, Generator, List, Optional, ParamSpec, Tuple
 
 import pytest
 
@@ -43,6 +44,7 @@ from inference_perf.apis.base import InferenceAPIData
 from inference_perf.apis.chat import ChatCompletionAPIData, ChatMessage
 from inference_perf.client.modelserver.base import ModelServerClient
 from inference_perf.client.modelserver.metrics import BaseMetrics
+from inference_perf.client.server_metrics.base import StageRuntimeInfo
 from inference_perf.config import (
     APIConfig,
     APIType,
@@ -62,6 +64,24 @@ from inference_perf.utils.mp_context import MP_CONTEXT
 from inference_perf.utils.request_queue import Drained, RequestQueue
 
 
+P = ParamSpec("P")
+
+
+# Wraps LoadGenerator.run_stage so a test sees each stage start and end:
+# before(0) runs as stage 0 starts, after(0) once it has returned.
+def _around_run_stage(
+    run_stage: Callable[Concatenate[int, P], Awaitable[None]],
+    before: Callable[[int], None],
+    after: Callable[[int], None],
+) -> Callable[Concatenate[int, P], Awaitable[None]]:
+    async def wrapped(stage_id: int, /, *args: P.args, **kwargs: P.kwargs) -> None:
+        before(stage_id)
+        await run_stage(stage_id, *args, **kwargs)
+        after(stage_id)
+
+    return wrapped
+
+
 class _TestClientBase(ModelServerClient):
     def __init__(self) -> None:
         super().__init__(APIConfig(type=APIType.Chat))
@@ -73,20 +93,26 @@ class _TestClientBase(ModelServerClient):
         raise NotImplementedError("not used in teardown tests")
 
 
-class CompletingSlowClient(_TestClientBase):
-    """Requests take a fixed time, longer than the stage timeout but shorter
-    than the teardown grace: they should complete during teardown. A completion
-    line is appended only when the request actually ran to the end, so a
-    teardown that cancels instead of waiting is detected."""
+class GatedCompletionClient(_TestClientBase):
+    """Hold requests after dispatch until the test releases them."""
 
-    def __init__(self, completion_log: str) -> None:
+    # Inputs: paths/events shared with the parent test. Output: a client that signals once two requests have started.
+    def __init__(self, completion_log: str, all_started: SyncEvent, release: SyncEvent) -> None:
         super().__init__()
         self.completion_log = completion_log
+        self.all_started = all_started
+        self.release = release
+        self.started = 0
 
+    # Each request signals entry before waiting; after release, it records a completion marker.
     async def process_request(
         self, data: InferenceAPIData, stage_id: int, scheduled_time: float, lora_adapter: Optional[str] = None
     ) -> None:
-        await asyncio.sleep(2.0)
+        self.started += 1
+        if self.started == 2:
+            self.all_started.set()
+        while not self.release.is_set():
+            await asyncio.sleep(0.01)
         with open(self.completion_log, "a") as f:
             f.write("completed\n")
 
@@ -162,7 +188,7 @@ class WedgedSyncClient(_TestClientBase):
 class DieOnceClient(_TestClientBase):
     """The first request ever dispatched kills the worker process abruptly
     (simulating an OOM kill). Requests served by the respawned worker behave
-    like CompletingSlowClient."""
+    like slow requests that record completion."""
 
     def __init__(self, death_marker: str, completion_log: str) -> None:
         super().__init__()
@@ -351,6 +377,21 @@ class _HeldWindDownWorker(Worker):
         await super()._wind_down_stage(tasks, draining)
 
 
+# A Worker that signals the parent as soon as _wind_down_stage starts, then runs
+# the real grace wait. Defined at module level so the forkserver child unpickles
+# this class; a monkeypatch in the parent never reaches the child.
+class _SignalingWindDownWorker(Worker):
+    wind_down_started: Optional[SyncEvent] = None
+
+    # Input: the in-flight tasks and the worker's draining event. Output: none;
+    # sets wind_down_started, then runs the real wind-down so the test releases
+    # held requests only after the worker has entered _wind_down_stage.
+    async def _wind_down_stage(self, tasks: List[asyncio.Task[None]], draining: asyncio.Event) -> None:
+        if self.wind_down_started is not None:
+            self.wind_down_started.set()
+        await super()._wind_down_stage(tasks, draining)
+
+
 def _line_count(path: str) -> int:
     if not os.path.exists(path):
         return 0
@@ -383,6 +424,7 @@ class _Harness:
         datagen: Optional[MockDataGenerator | SessionGenerator] = None,
         worker_max_concurrency: int = 4,
         hold_wind_down_until: Optional[str] = None,
+        wind_down_started: Optional[SyncEvent] = None,
     ) -> None:
         api_config = APIConfig(type=APIType.Chat)
         self.datagen = (
@@ -415,7 +457,14 @@ class _Harness:
         self.loadgen._stage_boundary_seq = self.stage_boundary_seq
         self.request_phase.set()
 
-        worker = (Worker if hold_wind_down_until is None else _HeldWindDownWorker)(
+        worker_cls: type[Worker]
+        if hold_wind_down_until is not None:
+            worker_cls = _HeldWindDownWorker
+        elif wind_down_started is not None:
+            worker_cls = _SignalingWindDownWorker
+        else:
+            worker_cls = Worker
+        worker = worker_cls(
             0,
             client,
             self.request_queue.get_channel(0),
@@ -437,6 +486,8 @@ class _Harness:
         )
         if isinstance(worker, _HeldWindDownWorker) and hold_wind_down_until is not None:
             worker.allow_wind_down_path = hold_wind_down_until
+        if isinstance(worker, _SignalingWindDownWorker) and wind_down_started is not None:
+            worker.wind_down_started = wind_down_started
         worker.start()
         self._await_worker_ready()
         self.loadgen.workers = [worker]
@@ -657,28 +708,56 @@ async def test_session_failure_while_waiting_for_permit_skips_request(tmp_path: 
         harness.shutdown()
 
 
-async def test_grace_lets_inflight_requests_complete(tmp_path: object) -> None:
-    """Requests in flight at stage timeout finish during the teardown grace
-    (proven by completion markers written at request end, which cancellation
-    would skip); teardown returns at completion, far below the grace bound."""
+# Two requests enter the client before the stage times out and remain blocked until the worker
+# enters wind-down. Expects both to complete during the grace, with no dropped work or worker replacement.
+async def test_grace_lets_inflight_requests_complete(tmp_path: object, monkeypatch: pytest.MonkeyPatch) -> None:
     completion_log = os.path.join(str(tmp_path), "completions.log")
-    harness = _Harness(CompletingSlowClient(completion_log), teardown_grace_seconds=15.0)
+    all_started = MP_CONTEXT.Event()
+    release = MP_CONTEXT.Event()
+    wind_down_started = MP_CONTEXT.Event()
+    harness = _Harness(
+        GatedCompletionClient(completion_log, all_started, release),
+        teardown_grace_seconds=15.0,
+        wind_down_started=wind_down_started,
+    )
+
+    def fixed_timer(_rate: float, _duration: float) -> LoadTimer:
+        return FixedScheduleTimer((0.0, 0.0))
+
+    monkeypatch.setattr(harness.loadgen, "get_timer", fixed_timer)
+    stage_task: Optional[asyncio.Task[float]] = None
     try:
         pids_before = harness.worker_pids()
-        elapsed = await harness.run_stage(0, timeout=1.0)
+        stage_task = asyncio.create_task(harness.run_stage(0, timeout=3.0))
+        assert await asyncio.to_thread(all_started.wait, 10.0), "both requests did not enter the client"
 
-        # Lower bound: requests dispatch at >= 1s and take 2s, so a teardown
-        # that really waits cannot return before ~3s. Upper bound: it must
-        # return at completion (~4s), not at grace + margin (30s).
-        assert 3.0 <= elapsed < 12.0, f"teardown window violated: {elapsed:.1f}s"
+        deadline = time.monotonic() + 10.0
+        while (
+            (not harness.cancel_signal.is_set() or harness.request_phase.is_set())
+            and not stage_task.done()
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.01)
+        assert harness.cancel_signal.is_set(), "stage teardown did not publish cancellation"
+        assert not harness.request_phase.is_set(), "stage teardown did not stop dispatch"
+        assert await asyncio.to_thread(wind_down_started.wait, 10.0), "worker did not enter wind-down"
+        assert not stage_task.done(), "teardown returned without waiting for in-flight requests"
+
+        release.set()
+        await asyncio.wait_for(stage_task, timeout=12.0)
+
         assert harness.loadgen.stage_runtime_info[0].status.name == "TIMED_OUT"
-        # Both requests (rate*duration = 2) ran to completion during the grace.
         assert _line_count(completion_log) == 2
         assert harness.finished_counter.value == 2
         assert harness.loadgen.stage_runtime_info[0].dropped_requests == 0
         assert harness.worker_pids() == pids_before, "worker should not be respawned"
         assert harness.loadgen.workers[0].is_alive()
     finally:
+        release.set()
+        if stage_task is not None and not stage_task.done():
+            stage_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stage_task
         harness.shutdown()
 
 
@@ -1002,9 +1081,13 @@ async def test_zero_request_stage_boundary_is_not_missed() -> None:
         harness.shutdown()
 
 
-async def test_multi_stage_happy_path_through_mp_run() -> None:
+async def test_multi_stage_happy_path_through_mp_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Normal multi-stage runs must be unaffected by the teardown rework: both
-    stages complete cleanly through the real mp_run worker lifecycle."""
+    stages complete cleanly through the real mp_run worker lifecycle.
+
+    Each stage's reports are written by the after_stage hook (#817), so the
+    hook must see every stage once, in order, with that stage's runtime info,
+    and must have returned before the next stage starts."""
     from inference_perf.client.modelserver import MockModelServerClient
     from inference_perf.metrics.request_collector.local import LocalRequestMetricCollector
 
@@ -1021,6 +1104,28 @@ async def test_multi_stage_happy_path_through_mp_run() -> None:
     loadgen = LoadGenerator(datagen, load_config)
     client = MockModelServerClient(LocalRequestMetricCollector(), api_config, mock_latency=0.05)
 
+    events: List[Tuple[str, int]] = []
+    hooked: List[StageRuntimeInfo] = []
+
+    async def after_stage(info: StageRuntimeInfo) -> None:
+        events.append(("hook started", info.stage_id))
+        hooked.append(info)
+        # Outlasts the 0.1s interval: a hook nobody waited for would still be
+        # running when the next stage starts.
+        await asyncio.sleep(0.3)
+        events.append(("hook finished", info.stage_id))
+
+    monkeypatch.setattr(
+        loadgen,
+        "run_stage",
+        _around_run_stage(
+            loadgen.run_stage,
+            lambda stage_id: events.append(("stage started", stage_id)),
+            lambda stage_id: events.append(("stage ended", stage_id)),
+        ),
+    )
+    loadgen.after_stage = after_stage
+
     start = time.perf_counter()
     await loadgen.run(client)
     elapsed = time.perf_counter() - start
@@ -1031,6 +1136,17 @@ async def test_multi_stage_happy_path_through_mp_run() -> None:
         assert loadgen.stage_runtime_info[1].status.name == "COMPLETED"
         assert loadgen.stage_runtime_info[0].dropped_requests == 0
         assert loadgen.stage_runtime_info[1].dropped_requests == 0
+        assert events == [
+            ("stage started", 0),
+            ("stage ended", 0),
+            ("hook started", 0),
+            ("hook finished", 0),
+            ("stage started", 1),
+            ("stage ended", 1),
+            ("hook started", 1),
+            ("hook finished", 1),
+        ]
+        assert hooked == [loadgen.stage_runtime_info[0], loadgen.stage_runtime_info[1]]
     finally:
         await loadgen.stop()
 
@@ -1051,6 +1167,12 @@ async def test_sweep_preprocess_timeout_is_bounded() -> None:
         stage_teardown_grace_seconds=1.0,
     )
     loadgen = LoadGenerator(datagen, load_config)
+    hooked: List[int] = []
+
+    async def after_stage(info: StageRuntimeInfo) -> None:
+        hooked.append(info.stage_id)
+
+    loadgen.after_stage = after_stage
 
     start = time.perf_counter()
     await loadgen.run(HangingAsyncClient())
@@ -1063,6 +1185,9 @@ async def test_sweep_preprocess_timeout_is_bounded() -> None:
         assert loadgen.stage_runtime_info[-1].status.name == "TIMED_OUT"
         # The preprocessing failure path waits for the workers to exit, so their metrics reach the collector (#1132).
         assert not any(w.is_alive() for w in loadgen.workers)
+        # The probe only sizes the real stages and its reports are filtered
+        # out, so it must never reach the stage-end report hook (#817).
+        assert hooked == []
     finally:
         await loadgen.stop()
 

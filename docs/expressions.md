@@ -19,6 +19,7 @@ Every checked table in this file is verified by `tests/required/docs/test_doc_ex
 | [`load.stages[].rate`](./config.md#rate-expressions) | yes | no | Nonnegative over the stage. Zero for the whole stage sends nothing. Works with `load.type: constant` (or omitted); rejected under `poisson` and `trace_replay`. |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (constant, poisson) | yes | no | A [condition](#conditions). |
 | [`load.stages[].stop_condition`](./config.md#stop-conditions) (trace_session_replay) | yes | no | A [condition](#conditions) without `_over_sent` windows. |
+| [`load.stages[].concurrency_level`](./config.md#concurrency-expressions) | yes | no | [Piecewise linear](#piecewise-linear-expressions), rounded (`floor`, `ceiling`, or whole-number steps), at least 1, bounded. |
 
 ## Grammar
 
@@ -246,6 +247,33 @@ A measured term is the system under test, so it cannot be solved like `t`. The t
 | `(t >= 600) \| (in_flight offset 30s > 100)` | `offset` applies to the counts `completed` and `errors`. |
 | `(t >= 600) \| (latency{status="success"} > 2)` | A series takes no selector. Read it through a window function. |
 | `(t >= 600) or (avg_over_last(ttft, 50) > 2)` | Combine comparisons with `\|` and `&`, not `or` and `and`. |
+
+## Piecewise-linear expressions
+
+Some fields hold a set point that the load generator changes at exact times, such as a concurrency level. They accept only piecewise-linear expressions: a straight line in `t` between breakpoints. The expression is split into its lines when the config loads, so every breakpoint, and every time the value crosses a threshold, is exact.
+
+Allowed: numbers, `t`, `+ -`, multiplying or dividing by a constant, `Min`, `Max`, `Abs`, `Heaviside`, and `Piecewise` whose conditions compare lines in `t`. A product of two terms in `t` is allowed where one of them is constant, so `t*Heaviside(t - 30)` (0, then `t`) is fine. Functions of constants are fine anywhere: `sqrt(2)*t` is a line.
+
+| Piecewise-linear expression | Breakpoints |
+| --- | --- |
+| `12` | 0 |
+| `Min(1 + t/6, 64)` | 0, 378 |
+| `Piecewise((8, t < 60), (32, True))` | 0, 60 |
+| `Max(1, Min(t/2, 120 - t/2))` | 0, 2, 120, 238 |
+| `4 * (1 + Heaviside(t - 30) + Heaviside(t - 60))` | 0, 30, 60 |
+| `64 - Abs(t - 60)` | 0, 60 |
+| `t*Heaviside(t - 30)` | 0, 30 |
+
+At a breakpoint the new line applies. What an expression does at the single instant of a jump (`Heaviside(0)` is 1/2) is ignored.
+
+| Rejected piecewise-linear expression | Why |
+| --- | --- |
+| `t**2` | A power of `t` bends the line. |
+| `1/t` | So does dividing by `t`. |
+| `sin(t)` | `sin` is not allowed on `t`. |
+| `t*Min(t, 5)` | `t` times `t` before `t = 5`. |
+| `Normal(10, 2)` | Random. A set point must be the same on every run. |
+| `Piecewise((8, t < 60))` | No value from `t = 60` on. End with a `True` branch. |
 
 ## Value ranges
 

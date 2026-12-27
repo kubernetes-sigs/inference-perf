@@ -63,9 +63,15 @@ class TGImodelServerClient(openAIModelServerClient):
             readiness_timeout_sec=readiness_timeout_sec,
         )
         self.metric_filters = additional_filters
+        # server.ignore_eos defaults to true, and TGI's native routes have no such parameter.
+        if ignore_eos and api_config.type == APIType.TGIGenerate:
+            logger.warning(
+                "server.ignore_eos is set, but TGI's /generate has no option to generate past the end-of-sequence token: "
+                "a response can stop before its max tokens (parameters.max_new_tokens)"
+            )
 
     def get_supported_apis(self) -> List[APIType]:
-        return [APIType.Completion, APIType.Chat]
+        return [APIType.Completion, APIType.Chat, APIType.TGIGenerate]
 
     def get_prometheus_metric_metadata(self) -> OpenAIMetrics:
         return OpenAIMetrics(

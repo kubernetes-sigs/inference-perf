@@ -79,7 +79,7 @@ class PerStageLifecycleValidator(ReportSetValidator):
             load = contents.get("load_summary")
             if not isinstance(load, dict):
                 continue
-            for key in ("requested_rate", "achieved_rate", "send_duration", "concurrency"):
+            for key in ("requested_rate", "achieved_rate", "send_duration", "concurrency", "peak_concurrency"):
                 value = load.get(key)
                 if is_number(value) and value < 0:
                     findings.append(

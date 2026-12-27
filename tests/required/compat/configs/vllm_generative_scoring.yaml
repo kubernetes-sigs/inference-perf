@@ -1,0 +1,18 @@
+# api.type vllm_generative_scoring (vLLM's /generative_scoring) on the synthetic generator.
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-0.6B
+  base_url: http://0.0.0.0:8000
+api:
+  type: vllm_generative_scoring
+  vllm_generative_scoring:
+    label_token_ids: [9454, 2753]
+    item_count: 10
+data:
+  type: synthetic
+  input_distribution: "floor(Uniform(16, 64))"
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

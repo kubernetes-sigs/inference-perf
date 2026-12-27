@@ -1,0 +1,23 @@
+# data.type conversation_replay on load.type concurrent (docs/conversation_replay.md).
+data:
+  type: conversation_replay
+  conversation_replay:
+    seed: 42
+    num_conversations: 8
+    shared_system_prompt_len: 1000
+    turns_per_conversation: "Min(1 + Poisson(29), 57)"
+    input_tokens_per_turn: "floor(Min(Max(LogNormal(7, 1), 1), 24000))"
+    output_tokens_per_turn: "floor(Uniform(62, 3600))"
+    tool_call_latency_sec: "Uniform(0.1, 0.4)"
+    max_model_len: 32768
+load:
+  type: concurrent
+  stages:
+  - num_requests: 200
+api:
+  type: completion
+  streaming: true
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000

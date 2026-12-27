@@ -1,0 +1,15 @@
+# data.type billsum_conversations, which requires data.path (a local file, not read when the config loads).
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000
+api:
+  type: chat
+data:
+  type: billsum_conversations
+  path: ./data/billsum_conversations.json
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

@@ -30,6 +30,13 @@ and can be consumed directly or merged with other partials. The emitted
 The stdout copy omits inline Prometheus time-series points; the saved YAML
 retains them.
 
+Each partial is written as soon as its stage ends, so the partials of the
+stages a run completed survive if it dies later (see
+[When reports are written](reports.md#when-reports-are-written)). With
+`report.prometheus.per_stage` or `report.prometheus.raw_time_series` on, the
+partials carry server metrics that are only queried at the end of the run, so
+they are written then instead.
+
 ## What inference-perf fills
 
 ```yaml
@@ -161,8 +168,8 @@ the stage itself:
 | `tool`, `tool_version` | `inference-perf` and its installed version (`unknown` when it is not installed) |
 | `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus (including `random` with a `Mooncake` trace, whose prompts are corpus text), `unknown` for `mock` |
 | `stage` | the stage index |
-| `input_seq_len` | `data.input_distribution` for `synthetic`, and for `random` without a trace; otherwise the mean input length of the stage's successful requests, as `other`. A `synthetic` request with several inputs (an `embeddings` batch, a `rerank` query and its documents) also reports that mean, since its length is a sum of draws |
-| `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `responses`, `sglang_generate`) and a server type other than `ollama` |
+| `input_seq_len` | `data.input_distribution` for `synthetic`, and for `random` without a trace; otherwise the mean input length of the stage's successful requests, as `other`. A `synthetic` request with several inputs (an `embeddings` batch, a `rerank` query and its documents, a `vllm_generative_scoring` query and its items) also reports that mean, since its length is a sum of draws |
+| `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `responses`, `sglang_generate`, `vllm_generate`) and a server type other than `ollama` |
 | `prefix` | `shared_prefix`: the system prompt length, the groups and the prompts per group, one prefix per group |
 | `multi_turn` | `conversation_replay`, with `max_turns` from `turns_per_conversation`, and `shared_prefix` with `enable_multi_turn_chat`, without `max_turns`: each prompt is its own session, and its turns follow the stage's request count. The other data types with sessions (`synthetic_agentic`, `billsum_conversations`, session trace replay) do not report it yet |
 | `rate_qps`, `concurrency` | the stage's rate for `constant` and `poisson` (left out at rate 0: the schema needs a positive rate), its concurrency level for `concurrent`; neither for the trace load types or `batch` |
@@ -220,5 +227,5 @@ The merged document validates against `BenchmarkReportV021` in
 The pydantic models come from the
 [`llmd-benchmark-report`](https://pypi.org/project/llmd-benchmark-report/)
 package, published from `llm-d/llm-d-benchmark`. inference-perf depends on
-`>=0.2.1,<0.3`. Releases within a minor line only add optional fields, so a
+`>=0.2.2,<0.3`. Releases within a minor line only add optional fields, so a
 partial that validates today keeps validating on every later 0.2.x.

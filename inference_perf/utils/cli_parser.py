@@ -16,9 +16,19 @@ import argparse
 import json
 import typing
 from enum import Enum
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 
 from inference_perf.analysis.analyze import RATE_CHOICES
+
+_BOOL_ADAPTER = TypeAdapter(bool)
+
+
+def parse_bool(value: str) -> bool:
+    """Read a boolean flag with the spellings pydantic takes in a config file, and refuse any other value."""
+    try:
+        return _BOOL_ADAPTER.validate_python(value)
+    except ValidationError as e:
+        raise argparse.ArgumentTypeError(f"invalid boolean value: {value!r} (use true or false)") from e
 
 
 def unwrap_type(annotation: typing.Any) -> typing.Tuple[typing.Any, bool]:
@@ -139,10 +149,9 @@ def add_pydantic_args(
             parser.add_argument(arg_name, type=str, help=arg_help, default=argparse.SUPPRESS)
             docs.append(f"| `{arg_name}` | str | {help_text} |")
         elif annotation is bool:
-            # We accept "true", "1", "yes" as true, anything else as false
             parser.add_argument(
                 arg_name,
-                type=lambda x: str(x).lower() in ["true", "1", "yes"],
+                type=parse_bool,
                 help=f"{arg_help} (true/false)",
                 default=argparse.SUPPRESS,
             )

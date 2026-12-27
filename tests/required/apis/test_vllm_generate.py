@@ -406,6 +406,18 @@ async def test_unary_response_with_completion_tokens_but_no_ids_is_an_error() ->
         await VLLMGenerateAPIData(token_ids=PROMPT_IDS).process_response(_unary(body), UNARY, _unused_tokenizer())
 
 
+# Text-only unary bodies, no ids, whose usage gives completion_tokens as true, "2" or 2.0 -> a zero-token success, not
+# TokenIdsMissingError: only an int that is not a bool is a count of tokens that came back without ids.
+@pytest.mark.parametrize("completion_tokens", [True, "2", 2.0], ids=["bool", "string", "float"])
+async def test_unary_completion_tokens_that_are_not_an_int_are_not_a_count(completion_tokens: object) -> None:
+    body = {"choices": [{"index": 0, "text": "Hi"}], "usage": {"prompt_tokens": 5, "completion_tokens": completion_tokens}}
+
+    info = await VLLMGenerateAPIData(token_ids=PROMPT_IDS).process_response(_unary(body), UNARY, _unused_tokenizer())
+
+    assert isinstance(info.response_metrics, UnaryResponseMetrics)
+    assert info.response_metrics.output_tokens == 0
+
+
 # A unary body whose usage says prompt_tokens: true -> the 5 ids sent as input tokens: a bool is not a count.
 async def test_bool_prompt_tokens_fall_back_to_the_ids_sent() -> None:
     body = {"choices": [_vllm_choice([11, 12], "length")], "usage": {"prompt_tokens": True, "completion_tokens": 2}}

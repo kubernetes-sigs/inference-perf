@@ -1,0 +1,14 @@
+# data.type cnn_dailymail, which serves the completion API.
+api:
+  type: completion
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000
+data:
+  type: cnn_dailymail
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

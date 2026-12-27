@@ -40,16 +40,19 @@ class AzurePublicDatasetReader(TraceReader):
 
     def __init__(self) -> None:
         self.timestamp_format = "%Y-%m-%d %H:%M:%S.%f"
-        self.traces = None
+        self.traces: Optional[List[Tuple[float, int, int]]] = None
+        # The file the cached traces were parsed from. A reader handed a second
+        # trace file parses that one rather than replaying the first file's requests.
+        self._traces_file: Optional[Path] = None
 
     def load_traces(self, file_path: Path) -> List[Tuple[float, int, int]]:
-        """Load traces from file into memory."""
-        if self.traces is not None:
+        """Load traces from file into memory, once per file."""
+        if self.traces is not None and self._traces_file == Path(file_path):
             return self.traces
         logger.info(f"Loading traces from {file_path}")
         traces = []
         start_line = 1
-        initial_timestamp: float = 0
+        initial_timestamp: Optional[float] = None
         before = time.time()
         with open(file_path, "r", encoding="utf-8") as f:
             if self.has_header(file_path):
@@ -60,13 +63,17 @@ class AzurePublicDatasetReader(TraceReader):
                     if line.strip():  # Skip empty lines
                         entry_data = line.split(",")
                         timestamp = self.parse_timestamp(entry_data[0])
-                        if line_num == start_line:
+                        if initial_timestamp is None:
                             initial_timestamp = timestamp
                         traces.append((timestamp - initial_timestamp, int(entry_data[1].strip()), int(entry_data[2].strip())))
                 except Exception as e:
                     logger.warning(f"Error processing line {line_num}: {e}")
         after = time.time()
         logger.info(f"Time taken to load traces: {after - before} seconds")
+        # Every stage of a trace replay run asks for the same file: keep the parsed
+        # traces so the later stages do not parse it again.
+        self.traces = traces
+        self._traces_file = Path(file_path)
         return traces
 
     def parse_timestamp(self, timestamp: str) -> float:

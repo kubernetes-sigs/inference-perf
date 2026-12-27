@@ -56,6 +56,7 @@ from inference_perf.metrics.request_collector.multiprocess import MultiprocessRe
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.base import ReportGenerator, _with_stage_stop
 
+from test_run_session_stage_duration import FailingSessionGenerator
 from test_stage_reporting import _InstantSessionGenerator, _StuckSessionGenerator
 
 
@@ -274,6 +275,63 @@ async def test_session_stage_that_runs_out_of_corpus_has_no_stop_reason() -> Non
     loadgen, collector = await _run(load_config, _InstantSessionGenerator(3))
     assert loadgen.stage_runtime_info[0].stop_reason is None
     metadata = await _session_stage_metadata(loadgen.stage_runtime_info[0])
+    assert "stop_reason" not in metadata
+    assert "met_at" not in metadata
+
+
+# A session stage stopped by a stop condition records stop_reason, met_at, and values_when_met
+# through run_session_stage and carries them into the session report's stage_metadata.
+@pytest.mark.timeout(60)
+async def test_session_stage_report_records_latched_stop_condition() -> None:
+    load_config = LoadConfig(
+        type=LoadType.TRACE_SESSION_REPLAY,
+        interval=0,
+        stages=[
+            TraceSessionReplayLoadStage(
+                concurrent_sessions=4,
+                stop_condition="(t >= 30) | (errors >= 1)",
+            )
+        ],
+        num_workers=1,
+        stage_teardown_grace_seconds=0.1,
+    )
+    datagen = FailingSessionGenerator(num_sessions=10, fail_on={"s1"})
+    sessions = SessionMetricsCollector()
+    loadgen = LoadGenerator(datagen, load_config, sessions)
+    datagen.loadgen = loadgen
+    collector = MultiprocessRequestMetricCollector()
+    collector.add_observer(loadgen.observe_result)
+    client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), mock_latency=0.01)
+    try:
+        async with collector.start():
+            await loadgen.run(client)
+    finally:
+        await loadgen.stop()
+    info = loadgen.stage_runtime_info[0]
+    assert info.stop_reason == "stop_condition"
+    assert info.stop_condition_met_at is not None
+    assert info.stop_condition_values_when_met["errors"] == 1.0
+    metadata = await _session_stage_metadata(info)
+    assert metadata["stop_reason"] == "stop_condition"
+    assert metadata["met_at"] == info.stop_condition_met_at
+    assert isinstance(metadata["values_when_met"], dict)
+    assert metadata["values_when_met"]["errors"] == 1.0
+
+
+# A count-bounded session stage (duration=None) finishes its sessions naturally, so stop_reason stays None
+# rather than being misreported as "duration".
+@pytest.mark.timeout(60)
+async def test_count_bounded_session_stage_has_no_stop_reason() -> None:
+    load_config = LoadConfig(
+        type=LoadType.TRACE_SESSION_REPLAY,
+        interval=0,
+        stages=[TraceSessionReplayLoadStage(concurrent_sessions=1, num_sessions=2)],
+        num_workers=1,
+    )
+    loadgen, _ = await _run(load_config, _InstantSessionGenerator(5))
+    info = loadgen.stage_runtime_info[0]
+    assert info.stop_reason is None
+    metadata = await _session_stage_metadata(info)
     assert "stop_reason" not in metadata
     assert "met_at" not in metadata
 

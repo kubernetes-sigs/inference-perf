@@ -17,11 +17,13 @@ no config written, 1 usage error. The emitted file must load back through
 ``read_config`` and carry the conversion record in its comment block.
 """
 
+import builtins
 from pathlib import Path
-from typing import List
+from typing import IO, List
 
 import pytest
 
+import inference_perf.tools.convert.cli as cli_module
 from inference_perf.config import read_config
 from inference_perf.tools.convert import run
 
@@ -83,6 +85,30 @@ def test_convert_writes_a_loadable_config(tmp_path: Path, capsys: pytest.Capture
     config = read_config(str(out))
     assert config.server is not None
     assert config.server.ignore_eos is True
+
+
+# cp1252_default_open("f", "w") opens f as cp1252, as text-mode open() does on most Windows hosts.
+# An explicit encoding= is passed through unchanged.
+def cp1252_default_open(file: str, mode: str = "r", encoding: str | None = None) -> IO[str]:
+    return builtins.open(file, mode, encoding=encoding or "cp1252")
+
+
+# --model "caf\u00e9-\u6771\u4eac/gemma-3-270m" reaches the file through the comment block, which echoes the
+# peer argv. With open() defaulting to cp1252, the file is still UTF-8: run() exits 0 and read_config
+# loads it. cp1252 would write "\u00e9" as a byte that is not valid UTF-8 and cannot encode the CJK text.
+def test_convert_writes_utf8_regardless_of_locale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli_module, "open", cp1252_default_open, raising=False)
+    model = "caf\u00e9-\u6771\u4eac/gemma-3-270m"
+    out = tmp_path / "converted.yaml"
+    argv = ["vllm-bench", "--peer-version", "v0.10.0", "-o", str(out), "--"]
+    argv += ["--model", model, "--dataset-name", "random", "--num-prompts", "600", "--request-rate", "40"]
+
+    assert run(argv) == 0
+
+    assert model in out.read_text(encoding="utf-8")
+    config = read_config(str(out))
+    assert config.server is not None
+    assert config.server.model_name == model
 
 
 def test_refusal_exits_2_and_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

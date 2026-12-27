@@ -1,0 +1,15 @@
+# server.type ollama with Ollama's native /api/chat.
+server:
+  type: ollama
+  model_name: llama3.2
+  base_url: http://0.0.0.0:11434
+api:
+  type: ollama_chat
+  streaming: true
+data:
+  type: mock
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

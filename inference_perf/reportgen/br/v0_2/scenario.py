@@ -17,7 +17,9 @@ The block comes from the run's config and the stage's runtime info, with one
 exception: the schema requires an input length, so a data type without an input
 distribution in its config, or with one written as an expression whose mean
 cannot be derived, reports the mean input length of the stage's successful
-requests.
+requests. So does ``synthetic`` data when a request carries several inputs (an
+embeddings batch, or a rerank query and its documents): the configured
+distribution describes one input, not the request.
 ``scenario.stack`` is never inference-perf's to write.
 """
 
@@ -77,7 +79,9 @@ _SOURCES = {
 
 # The API types whose requests carry ignore_eos (at the top level or in sampling_params). The others generate no
 # tokens or have no such option, so a configured output length is a cap there, not the length generated.
-_IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate})
+_IGNORE_EOS_APIS = frozenset(
+    {APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate, APIType.VLLMGenerate}
+)
 
 _SHAPES = {
     DistributionType.NORMAL: Shape.GAUSSIAN,
@@ -150,12 +154,16 @@ def _output_enforced(config: Config) -> bool:
 
 
 def _inputs_per_request(config: Config) -> int:
-    """How many inputs one request carries: an embeddings batch, or a rerank query and its documents."""
+    """How many inputs one request carries: an embeddings batch, a rerank query and its documents, or a
+    generative scoring query and its items."""
     api = config.api
     if api.type == APIType.Embeddings:
         return api.embeddings.batch_size if api.embeddings else 1
     if api.type == APIType.Rerank:
         return (api.rerank or RerankConfig()).document_count + 1
+    if api.type == APIType.VLLMGenerativeScoring:
+        # As in the synthetic generator, which draws item_count + 1 lengths per request.
+        return (api.vllm_generative_scoring.item_count if api.vllm_generative_scoring else 1) + 1
     return 1
 
 

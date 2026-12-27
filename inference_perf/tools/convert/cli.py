@@ -95,7 +95,9 @@ def run(argv: Optional[List[str]] = None) -> int:
 
     text = emit_yaml(conversion)
     if args.output:
-        with open(args.output, "w") as stream:
+        # read_config reads UTF-8. The comment block echoes the peer argv verbatim, so the locale
+        # encoding (cp1252 on Windows) would write a file that inference-perf cannot load.
+        with open(args.output, "w", encoding="utf-8") as stream:
             stream.write(text)
         logger.info("wrote %s", args.output)
     else:

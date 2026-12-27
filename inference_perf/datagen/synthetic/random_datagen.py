@@ -26,7 +26,7 @@ from inference_perf.apis import (
     ResponsesAPIData,
     VLLMGenerateAPIData,
 )
-from inference_perf.config import APIConfig, APIType, DataConfig, TraceFormat
+from inference_perf.config import APIConfig, APIType, DataConfig, Distribution, DistributionType, TraceFormat
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from ..base import DataGenerator, LazyLoadDataMixin
@@ -68,14 +68,16 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
             self.output_lengths = pregenerate_lengths(output_spec, total_count, self.rng)
         else:
             # let's read the trace file and get the input and output lengths
+            # Local, not stored on the generator: the reader caches the parsed trace, and keeping it
+            # here would pickle the whole trace into every worker that copies this generator.
             if self.trace.format == TraceFormat.AZURE_PUBLIC_DATASET:
-                self.trace_reader = AzurePublicDatasetReader()
+                trace_reader = AzurePublicDatasetReader()
             else:
                 raise ValueError(f"Unsupported trace format: {self.trace.format}")
 
             input_lengths_list: List[int] = []
             output_lengths_list: List[int] = []
-            for _, input_tokens, output_tokens in self.trace_reader.load_traces(Path(self.trace.file)):
+            for _, input_tokens, output_tokens in trace_reader.load_traces(Path(self.trace.file)):
                 input_lengths_list.append(input_tokens)
                 output_lengths_list.append(output_tokens)
 
@@ -89,7 +91,7 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.vocab_size, self.special_token_ids, self.valid_token_ids = init_vocab_sampling(self.tokenizer)
 
-        if api_config.type == APIType.VLLMGenerate and (min_input := int(self.input_lengths.min())) < 1:
+        if api_config.type == APIType.VLLMGenerate and (min_input := self._smallest_input_length(config)) < 1:
             raise ValueError(
                 f"Minimum input length ({min_input}) must be at least 1 with api.type: vllm_generate: "
                 "the route rejects an empty token_ids list."
@@ -141,6 +143,17 @@ class RandomDataGenerator(DataGenerator, LazyLoadDataMixin):
 
     def get_request_count(self) -> int:
         return min(len(self.input_lengths), len(self.output_lengths))
+
+    def _smallest_input_length(self, config: DataConfig) -> int:
+        """The smallest input length the config allows, not the smallest one this seed drew.
+
+        A Distribution's draws are clipped into [min, max], so a min below 1 allows an empty prompt on some seed;
+        fixed sends int(mean) and ignores the bounds. Expression strings and traces keep the smallest length drawn.
+        """
+        spec = config.input_distribution
+        if self.trace is None and isinstance(spec, Distribution):
+            return int(spec.mean) if spec.type == DistributionType.FIXED else spec.min
+        return int(self.input_lengths.min())
 
     def get_supported_apis(self) -> List[APIType]:
         return [APIType.Completion, APIType.Chat, APIType.VLLMGenerate, APIType.Responses]

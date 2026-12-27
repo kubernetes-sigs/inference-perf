@@ -32,6 +32,7 @@ from inference_perf.config import (
     LoadConfig,
     PrometheusClientConfig,
     MultiLoRAConfig,
+    GoodputConfig,
 )
 import os
 import tempfile
@@ -450,6 +451,24 @@ def test_goodput_config_parsing() -> None:
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+@pytest.mark.parametrize("key", ["e2el", "TTFT", "latency"])
+def test_goodput_config_rejects_unknown_key(key: str) -> None:
+    # An unknown key matched no metric, so every request counted as good (goodput 100%).
+    with pytest.raises(ValidationError, match="unknown goodput constraint key"):
+        GoodputConfig(constraints={key: 0.5})
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+def test_goodput_config_rejects_non_positive_or_non_finite_value(value: float) -> None:
+    with pytest.raises(ValidationError):
+        GoodputConfig(constraints={"ttft": value})
+
+
+def test_goodput_config_accepts_all_known_keys() -> None:
+    constraints = {"ttft": 0.5, "tpot": 0.05, "itl": 0.05, "ntpot": 0.05, "request_latency": 10.0}
+    assert GoodputConfig(constraints=constraints).constraints == constraints
 
 
 def test_multimodal_config_parsing() -> None:

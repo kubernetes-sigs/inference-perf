@@ -1,0 +1,15 @@
+# api.type anthropic_messages on the shareGPT dataset.
+api:
+  type: anthropic_messages
+  streaming: true
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000
+data:
+  type: shareGPT
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

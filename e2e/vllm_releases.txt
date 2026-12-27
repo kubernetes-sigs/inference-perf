@@ -4,7 +4,9 @@
 # -arm64 forms: they resolve to the same per-arch images, so one table serves
 # CI (ARM runners) and local repro on any host. The e2e-tests CI job starts a real server of every listed release
 # (via e2e/vllm_cpu_server.sh) and runs the full live-oracle slice
-# (e2e/tests/test_vllm_*.py) against each one, all merge-blocking.
+# (e2e/tests/test_vllm_*.py) against each one, all merge-blocking. The
+# pooling-models-e2e job serves a pooling model on the same releases and runs
+# e2e/tests/test_vllm_cpu_pooling.py, which skips on the text-only model.
 #
 # Add a release when it starts to matter to a deployment we care about;
 # prune entries aggressively once they stop mattering. latest floats

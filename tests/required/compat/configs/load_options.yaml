@@ -1,0 +1,58 @@
+# The load section docs/config.md documents: rate expressions, stop conditions, workers, retries,
+# LoRA split and traffic classes.
+load:
+  type: constant
+  interval: 1.0
+  stages:
+  - rate: "Min(5 + t/2, 40)"
+    stop_condition: "t >= 120"
+  - rate: "10 + 5*sin(2*pi*t/60)"
+    duration: 60
+  - rate: 20
+    stop_condition:
+      condition: "((t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)) | (t >= 600)"
+      hold: 3
+  - rate: 40
+    duration: 600
+    stop_conditions:
+    - name: ttft_slo_breach
+      condition: "(t >= 30) & (quantile_over_time(0.99, ttft[30s]) > 2)"
+      hold: 3
+    - name: stall_detected
+      condition: "(in_flight > 0) & (since_last_completion > 30)"
+    - name: error_limit
+      condition: "errors >= 10"
+  num_workers: 4
+  worker_max_concurrency: 10
+  worker_max_tcp_connections: 2500
+  request_timeout: 900
+  request_retries: 0
+  request_retry_backoff_sec: 0.5
+  base_seed: 12345
+  lora_traffic_split:
+  - name: adapter_1
+    split: 0.5
+  - name: adapter_2
+    split: 0.5
+  traffic_classes:
+  - weight: 0.2
+    headers:
+      x-llm-d-tenant: premium
+    labels:
+      tenant: premium
+  - weight: 0.8
+    headers:
+      x-llm-d-tenant: batch
+    labels:
+      tenant: batch
+api:
+  type: chat
+  streaming: true
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+data:
+  type: shareGPT
+  path: ./data/shareGPT/ShareGPT_V3_unfiltered_cleaned_split.json
+  load_timeout: 300.0
