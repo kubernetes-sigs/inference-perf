@@ -165,6 +165,7 @@ the stage itself:
 
 | Field | From |
 |---|---|
+| `metadata.cfg_id` | a SHA-256 of the `api`, `data` and `load` sections, without the fields at their default, `load.base_seed` and `load.num_workers`: runs of one workload share it, whatever server or model they went to |
 | `tool`, `tool_version` | `inference-perf` and its installed version (`unknown` when it is not installed) |
 | `source` | `random` for token ids drawn from the vocabulary (`random`, `shared_prefix`, `conversation_replay`), `sampled` for text from a dataset, a trace or a corpus (including `random` with a `Mooncake` trace, whose prompts are corpus text), `unknown` for `mock` |
 | `stage` | the stage index |

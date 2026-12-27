@@ -25,6 +25,8 @@ distribution describes one input, not the request.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from importlib.metadata import PackageNotFoundError, version
 from typing import Optional, Tuple, Union
@@ -113,7 +115,7 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
     if config.load.type in (LoadType.CONSTANT, LoadType.POISSON) and stage_info.rate > 0:
         rate_qps = stage_info.rate
     return Load(
-        metadata=LoadMetadata(),
+        metadata=LoadMetadata(cfg_id=_workload_id(config)),
         standardized=LoadStandardized(
             tool=WorkloadGenerator.INFERENCE_PERF,
             tool_version=_tool_version(),
@@ -128,6 +130,24 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
         ),
         native=LoadNative(config=redact(config.model_dump(mode="json", by_alias=True, exclude_none=True), Config)),
     )
+
+
+def _workload_id(config: Config) -> str:
+    """Hash of the configured workload, the same for every run of it whatever server or model it was sent to.
+
+    It covers ``api``, ``data`` and ``load`` without two fields whose defaults differ from run to run:
+    ``load.base_seed`` (the current time) and ``load.num_workers`` (the cores of the machine).
+    Fields at their default are left out, so a default written into the file, or a field added by a
+    later release, does not change the id. The digest is computed like llm-d-benchmark's ``cfg_id``.
+    """
+    workload = config.model_dump(
+        mode="json",
+        by_alias=True,
+        exclude_defaults=True,
+        include={"api", "data", "load"},
+        exclude={"load": {"base_seed", "num_workers"}},
+    )
+    return hashlib.sha256(json.dumps(redact(workload, Config), sort_keys=True).encode()).hexdigest()
 
 
 def _source(config: Config) -> LoadSource:
