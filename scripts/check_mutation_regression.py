@@ -2626,6 +2626,14 @@ def whole_package(args: argparse.Namespace) -> None:
                 if sep and "__mutmut_" in mutant:
                     if not wanted_fns or mutant.partition("__mutmut_")[0] in wanted_fns:
                         results[mutant] = status
+        if args.stats and not budget_note and not unreadable:
+            expected = {str(m) for fn in wanted_fns for m in functions_meta[fn].get("mutants", [])}
+            missing = expected - results.keys()
+            if missing:
+                raise MutationRunError(
+                    f"Prepared stats list {len(missing)} mutants absent from this run; "
+                    f"the stats bundle may be from another tree: {', '.join(sorted(missing)[:3])}"
+                )
     except MutationRunError as e:
         print(f"ERROR: {e}")
         report_error(str(e))

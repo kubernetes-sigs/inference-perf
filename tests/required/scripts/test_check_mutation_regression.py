@@ -2573,3 +2573,20 @@ def test_prepared_stats_shards_split_single_file_skip_stats_and_merge_with_real_
     assert "| 1/3 |" in merge_stdout
     assert "| 2/3 |" in merge_stdout
     assert "| 3/3 |" in merge_stdout
+
+    # A stats bundle from another tree must not silently omit mutants that
+    # mutmut cannot find in the current checkout.
+    missing_mutant = "inference_perf.big.x_f__mutmut_999999"
+    bundle["functions"]["inference_perf.big.x_f"]["mutants"].append(missing_mutant)
+    stats_out.write_text(json.dumps(bundle))
+    stale_out = tmp_path / "stale_shard.json"
+    stale_index = shard_fn_sets.index({"inference_perf.big.x_f"}) + 1
+    monkeypatch.setattr(
+        "sys.argv",
+        ["check", "--all", "--shard", f"{stale_index}/3", "--stats", str(stats_out), "--output", str(stale_out)],
+    )
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+    assert exited.value.code == 1
+    assert not stale_out.exists()
+    assert missing_mutant in capsys.readouterr().out
