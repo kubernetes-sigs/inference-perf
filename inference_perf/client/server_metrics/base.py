@@ -52,8 +52,8 @@ class StageRuntimeInfo(BaseModel):
     max_stage_duration: Optional[float] = None
 
     teardown_duration: Optional[float] = None
-    # Requests generated for the stage but never dispatched to the model
-    # server because the stage ended first; > 0 marks a truncated stage.
+    # Requests of the stage never dispatched to the model server because the
+    # stage ended first, generated or not; > 0 marks a truncated stage.
     dropped_requests: Optional[int] = None
     # False when the queue could not count every dropped request, which makes dropped_requests a lower bound.
     dropped_requests_exact: Optional[bool] = None

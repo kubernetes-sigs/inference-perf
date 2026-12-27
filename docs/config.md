@@ -461,7 +461,7 @@ load:
     stop_condition: "(t >= 1800) | (errors >= 10)"   # the tenth failure ends it, 1800s at the latest
 ```
 
-A `concurrent` stage takes `stop_condition` beside `num_requests`. The stage ends once `num_requests` have finished or the condition holds, whichever comes first, and is COMPLETED either way. When the condition ends it, requests in flight get `stage_teardown_grace_seconds` to finish and requests still queued are reported as dropped. `stop_conditions` is not accepted on these stages.
+A `concurrent` stage takes `stop_condition` beside `num_requests`. The stage ends once `num_requests` have finished or the condition holds, whichever comes first, and is COMPLETED either way. When the condition ends it, requests in flight get `stage_teardown_grace_seconds` to finish and requests not sent yet are reported as dropped. `stop_conditions` is not accepted on these stages.
 
 <!-- checked-example -->
 ```yaml

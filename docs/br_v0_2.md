@@ -141,7 +141,7 @@ See [reports.md](reports.md#prometheus-time-series-export) for the artifacts
 themselves.
 
 `results.observability.drop_rate` is the percent of the stage's requests that
-were generated but never dispatched because the stage ended first: dropped over
+were never dispatched because the stage ended first: dropped over
 recorded plus dropped. It is left out when the stage could only count a lower
 bound (`dropped_requests_exact: false`). Requests cancelled at teardown were
 dispatched, so they count under `requests.incomplete`, not here.

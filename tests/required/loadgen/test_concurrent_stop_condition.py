@@ -128,6 +128,13 @@ def _window(info: StageRuntimeInfo) -> float:
     return info.end_time - info.start_time - LEAD_IN_SEC
 
 
+# Fails unless the answered and dropped requests add up to all `planned` ones, less at most the one request each of
+# the two workers can be holding when the stage ends.
+def _assert_all_accounted_for(info: StageRuntimeInfo, answered: int, planned: int) -> None:
+    assert info.dropped_requests is not None and info.dropped_requests_exact
+    assert planned - 2 <= answered + info.dropped_requests <= planned, (answered, info.dropped_requests)
+
+
 # 2000 requests at 4 in flight, 50ms each, take 25s. 't >= 1.5' ends the stage at 1.5s instead: COMPLETED for the
 # reason 'duration', the requests never sent reported as dropped. The next stage still sends all 8 of its own.
 @pytest.mark.timeout(60)
@@ -172,26 +179,28 @@ async def test_measured_condition_ends_the_stage() -> None:
 
 
 # A generator that takes 20ms per request needs 8s to build all 400. 't >= 1' still ends the stage about 1s in,
-# with the rest never built, instead of after the last one is queued.
+# instead of after the last one is queued, and the requests never built count as dropped.
 @pytest.mark.timeout(60)
 async def test_time_bound_holds_while_requests_are_still_being_queued() -> None:
     datagen = _SlowDataGenerator(delay=0.02)
-    infos, _, reasons = await _run([_stage(400, "t >= 1")], datagen=datagen)
+    infos, results, reasons = await _run([_stage(400, "t >= 1")], datagen=datagen)
 
     assert infos[0].status.name == "COMPLETED"
     assert 0.9 <= _window(infos[0]) < 2.0, _window(infos[0])
     assert 0 < datagen.built <= 100, datagen.built
+    _assert_all_accounted_for(infos[0], results[0], 400)
     assert reasons == ["duration"]
 
 
 # The same slow generator under a constant stage of 400 requests over 1s with hard_stop, which shares the deadline
-# check: it too ends about 1s in, not after 8s of queuing.
+# check: it too ends about 1s in, not after 8s of queuing, and counts the requests never built as dropped.
 @pytest.mark.timeout(60)
 async def test_hard_stop_holds_while_requests_are_still_being_queued() -> None:
     datagen = _SlowDataGenerator(delay=0.02)
     stage = StandardLoadStage(rate=400, duration=1)
-    infos, _, _ = await _run([stage], load_type=LoadType.CONSTANT, hard_stop=True, datagen=datagen)
+    infos, results, _ = await _run([stage], load_type=LoadType.CONSTANT, hard_stop=True, datagen=datagen)
 
     assert infos[0].status.name == "COMPLETED"
     assert 0.9 <= _window(infos[0]) < 2.0, _window(infos[0])
     assert 0 < datagen.built <= 100, datagen.built
+    _assert_all_accounted_for(infos[0], results[0], 400)

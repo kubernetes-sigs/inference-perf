@@ -20,7 +20,7 @@ from inference_perf.datagen.base import BaseGenerator
 from inference_perf.utils.numeric.rate_schedule import RateSchedule
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from inference_perf.utils.trace_reader import MooncakeTraceReader, TraceReader
-from inference_perf.utils.request_queue import RequestQueue
+from inference_perf.utils.request_queue import Drained, RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
 from inference_perf.apis import ErrorResponseInfo, InferenceAPIData, RequestLifecycleMetric
@@ -1998,6 +1998,7 @@ class LoadGenerator:
         request_queue: RequestQueue[RequestQueueData],
         request_phase: SyncEvent,
         cancel_signal: Optional[SyncEvent],
+        never_queued: int = 0,
     ) -> TeardownResult:
         """Bounded stage teardown; always returns, so reports always generate.
 
@@ -2008,7 +2009,8 @@ class LoadGenerator:
         event loop is wedged) is terminated and respawned so subsequent stages
         run at full capacity. Returns clean=True when every worker wound down
         cleanly, clean=False when the stage had to be forced, plus the number
-        of never-dispatched requests dropped from the queue.
+        of never-dispatched requests: those dropped from the queue and the
+        never_queued ones the stage ended before queuing.
         """
         event_loop = get_event_loop()
         forced: Set[int] = set()
@@ -2067,7 +2069,8 @@ class LoadGenerator:
                 await sleep(0.25)
 
         # Nobody is pulling anymore: remove undispatched items left in the queue.
-        dropped = request_queue.drain()
+        drained = request_queue.drain()
+        dropped = Drained(removed=drained.removed + never_queued, exact=drained.exact)
         if dropped:
             logger.warning(
                 "Stage %d: dropped %s%d request(s) that were never dispatched to the model server",
@@ -2262,11 +2265,13 @@ class LoadGenerator:
         if stop_at_deadline:
             stop_after = duration
         deadline = start_time + stop_after if stop_after is not None else None
+        never_queued = 0
         try:
             for i in range(num_requests):
                 # Queuing blocks the event loop, so a stage that cannot queue every request by its
                 # deadline has to end here, not after the last one.
                 if deadline is not None and time.perf_counter() >= deadline:
+                    never_queued = num_requests - i
                     break
                 request_data = next(data_generator)
                 request_data.stage_id = stage_id
@@ -2354,7 +2359,7 @@ class LoadGenerator:
         # Bounded teardown: stop dispatching, give in-flight requests the
         # configured grace to complete, then force the stage boundary.
         teardown_start = time.perf_counter()
-        teardown = await self._teardown_stage(stage_id, request_queue, request_phase, cancel_signal)
+        teardown = await self._teardown_stage(stage_id, request_queue, request_phase, cancel_signal, never_queued)
         teardown_duration = time.perf_counter() - teardown_start
         if not teardown.clean and stage_status == StageStatus.COMPLETED:
             stage_status = StageStatus.FAILED

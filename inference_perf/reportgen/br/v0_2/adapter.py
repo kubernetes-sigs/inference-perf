@@ -106,9 +106,9 @@ def build_results(
     ``server_time_series`` and ``server_raw_paths`` map the same labels to
     ``time_series`` and ``raw_data_path``, independently of the summary.
 
-    ``dropped_requests`` is the stage's exact count of requests generated but
-    never dispatched. It fills ``observability.drop_rate`` as a percent of the
-    requests the stage generated: the recorded ones plus the dropped ones.
+    ``dropped_requests`` is the stage's exact count of requests never
+    dispatched. It fills ``observability.drop_rate`` as a percent of the
+    stage's requests: the recorded ones plus the dropped ones.
     ``None`` (not counted, or only a lower bound) leaves it out.
     """
     return Results(
