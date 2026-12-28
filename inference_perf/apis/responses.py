@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The OpenAI Responses API (``POST /v1/responses``), stateless.
+"""The OpenAI Responses API (``POST /v1/responses``).
 
-Every request carries the whole conversation as ``input`` and sets ``store: false``,
-so the server keeps nothing between turns and a run measures the same work the chat
-path does. Streamed text comes from ``response.output_text.delta`` events and
+``ResponsesAPIData`` is stateless: every request carries the whole conversation as
+``input`` and sets ``store: false``, so the server keeps nothing between turns and a
+run measures the same work the chat path does. ``UserSessionResponsesAPIData``
+(``user_session.py``) can also be stateful: it sets ``store: true`` and chains a turn
+on the last one. Streamed text comes from ``response.output_text.delta`` events and
 reasoning from ``response.reasoning_text.delta``; usage, status and the incomplete
 reason come from the terminal ``response.completed`` / ``response.incomplete``
 event, which is the only place the Responses stream reports them.
@@ -28,6 +30,7 @@ from dataclasses import dataclass
 from typing import Optional, TypedDict
 
 from aiohttp import ClientResponse
+from pydantic import PrivateAttr
 
 from inference_perf.apis.base import InferenceAPIData, InferenceInfo, StreamedResponseMetrics, UnaryResponseMetrics
 from inference_perf.apis.chat import ChatMessage
@@ -102,6 +105,12 @@ def _usage(response: Mapping[str, object]) -> Optional[dict[str, object]]:
     return {str(k): v for k, v in usage.items()} if isinstance(usage, dict) else None
 
 
+def usage_count(usage: Optional[Mapping[str, object]], key: str) -> Optional[int]:
+    """The count ``usage`` holds under ``key``, or None when it is missing or not an integer."""
+    count = usage.get(key) if usage else None
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+
 def _failed_payload(data: Mapping[str, object]) -> Optional[str]:
     """JSON text of an ``error`` event or of a response whose status is ``failed``, else None.
 
@@ -160,6 +169,8 @@ def _count_generated_tokens(tokenizer: CustomTokenizer, output_text: str, reason
 class ResponsesAPIData(InferenceAPIData):
     messages: list[ChatMessage]
     max_tokens: int = 0
+    # The response's id, which a stateful session (``UserSessionResponsesAPIData``) chains its next turn on.
+    _response_id: Optional[str] = PrivateAttr(default=None)
 
     def get_api_type(self) -> APIType:
         return APIType.Responses
@@ -178,7 +189,7 @@ class ResponsesAPIData(InferenceAPIData):
             "max_output_tokens": self.max_tokens,
             "ignore_eos": ignore_eos,
             "stream": streaming,
-            # Stateless: the server keeps no response to chain from (vLLM defaults store to true).
+            # The server keeps no response to chain from (vLLM defaults store to true). A stateful session sets it to true.
             "store": False,
         }
 
@@ -202,10 +213,8 @@ class ResponsesAPIData(InferenceAPIData):
         )
 
     def _input_tokens(self, usage: Optional[Mapping[str, object]], tokenizer: CustomTokenizer) -> int:
-        input_tokens = usage.get("input_tokens") if usage else None
-        if isinstance(input_tokens, int) and not isinstance(input_tokens, bool):
-            return input_tokens
-        return self._count_prompt_tokens(tokenizer)
+        input_tokens = usage_count(usage, "input_tokens")
+        return self._count_prompt_tokens(tokenizer) if input_tokens is None else input_tokens
 
     async def process_response(
         self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
@@ -216,6 +225,9 @@ class ResponsesAPIData(InferenceAPIData):
             if state.error is not None:
                 raise InBandError(state.error, parsed.raw_content)
             final = state.final or {}
+            # Taken from the terminal event on purpose, though response.created already carries the id (#765): vLLM stores
+            # a response right before its terminal event, so chaining on a stream that broke off earlier would get a 404.
+            self._response_id = str(final["id"]) if final.get("id") else None
             usage = _usage(final)
             if not parsed.output_text and not parsed.reasoning_text and usage is None:
                 raise EmptyResponseError(parsed.raw_content)
@@ -241,6 +253,7 @@ class ResponsesAPIData(InferenceAPIData):
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data) or _failed_payload(data)) is not None:
             raise InBandError(error_payload)
+        self._response_id = str(data["id"]) if data.get("id") else None
         output_text, reasoning_text = responses_output_text(data)
         usage = _usage(data)
         if not output_text and not reasoning_text and usage is None:

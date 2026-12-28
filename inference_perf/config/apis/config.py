@@ -116,6 +116,15 @@ class RerankConfig(StrictBaseModel):
         return self
 
 
+class ResponsesConfig(StrictBaseModel):
+    """Request options for the Responses API (type 'responses')."""
+
+    stateful: bool = Field(
+        default=False,
+        description="Experimental: chain each session's turns on the server (this key may change until #765 settles). A turn sends store true, previous_response_id and only its own message, instead of the whole conversation. Requires data.type shared_prefix with enable_multi_turn_chat. Not valid with server.type mock.",
+    )
+
+
 class VLLMGenerativeScoringConfig(StrictBaseModel):
     """Request options for vLLM's generative scoring API (type 'vllm_generative_scoring')."""
 
@@ -165,7 +174,7 @@ class APIConfig(StrictBaseModel):
     type: APIType = Field(
         default=APIType.Completion,
         description=(
-            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), "
+            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses, "
             "embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change "
             "until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, "
@@ -203,6 +212,9 @@ class APIConfig(StrictBaseModel):
     )
     rerank: Optional[RerankConfig] = Field(
         default=None, description="Rerank request options. Only valid when type is 'rerank'."
+    )
+    responses: Optional[ResponsesConfig] = Field(
+        default=None, description="Responses request options. Only valid when type is 'responses'."
     )
     vllm_generative_scoring: Optional[VLLMGenerativeScoringConfig] = Field(
         default=None,
@@ -260,6 +272,8 @@ class APIConfig(StrictBaseModel):
             raise ValueError("embeddings options are only valid when type is 'embeddings'")
         if self.type != APIType.Rerank and self.rerank is not None:
             raise ValueError("rerank options are only valid when type is 'rerank'")
+        if self.type != APIType.Responses and self.responses is not None:
+            raise ValueError("responses options are only valid when type is 'responses'")
         # /generative_scoring rejects a request without label_token_ids, and no default fits every model.
         if self.type == APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is None:
             raise ValueError("vllm_generative_scoring.label_token_ids is required when type is 'vllm_generative_scoring'")
