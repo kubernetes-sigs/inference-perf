@@ -16,8 +16,10 @@
 from typing import Any, Generator, List
 
 import asyncio
+import json
+import time
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 
 from inference_perf.config import (
@@ -32,9 +34,17 @@ from inference_perf.datagen.replay.conversation_replay_datagen import (
     ConversationReplayDataGenerator,
     _ConversationReplayAPIData,
 )
+from inference_perf.apis import CompletionAPIData, RequestLifecycleMetric, UnaryResponseMetrics
 from inference_perf.apis.base import InferenceInfo, LazyLoadInferenceAPIData
 from inference_perf.apis.user_session import LocalUserSession
 from inference_perf.payloads import RequestMetrics, Text
+from inference_perf.config.reportgen.config import PerRequestFieldsConfig
+from inference_perf.reportgen.base import (
+    build_per_request_lifecycle_entry,
+    compute_request_latency_metrics,
+    metric_from_per_request_entry,
+)
+from inference_perf.reportgen.br.v0_2.adapter import _per_request_latencies
 from inference_perf.utils.numeric.distribution import generate_distribution
 
 
@@ -1421,3 +1431,58 @@ class TestRolloverDoesNotOrphanWaiters:
         body = await data.to_request_body("model", 0, True, False)
         assert "earlier conversation history" not in body["prompt"]
         assert first.user_sessions[0] is earlier
+
+
+class TestToolCallLatencyIsNotRequestLatency:
+    """The simulated pause after a reply is not time the server took (#1348)."""
+
+    # _run(monkeypatch, 0.5) -> a metric whose end_time is at least 0.5 s after start_time,
+    # with 5 input and 10 output tokens. _run(monkeypatch, 0.0) -> end_time right after start_time.
+    @staticmethod
+    async def _run(monkeypatch: pytest.MonkeyPatch, pause: float) -> RequestLifecycleMetric:
+        """Process one 10-token reply the way the client does: end_time is read after process_response."""
+        reply = InferenceInfo(
+            request_metrics=RequestMetrics(text=Text(input_tokens=5)),
+            response_metrics=UnaryResponseMetrics(output_tokens=10),
+        )
+        monkeypatch.setattr(CompletionAPIData, "process_response", AsyncMock(return_value=reply))
+        LocalUserSession(user_session_id="conv_0", context="")
+        data = _ConversationReplayAPIData(prompt="hi", user_session_id="conv_0", target_round=0, tool_call_latency_sec=pause)
+        start = time.perf_counter()
+        info = await data.process_response(MagicMock(), MagicMock(), MagicMock())
+        end = time.perf_counter()
+        return RequestLifecycleMetric(
+            scheduled_time=start, start_time=start, end_time=end, request_data="", info=info, error=None
+        )
+
+    # An instant 10-token reply, then a 0.5 s pause -> request_latency under 0.25 s and NTPOT a
+    # tenth of it, in the native report and in BR v0.2, while end_time still covers the pause.
+    async def test_reports_leave_the_pause_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        pause = 0.5
+        metric = await self._run(monkeypatch, pause)
+
+        # The slot is held for the pause, so end_time still covers it.
+        assert metric.end_time - metric.start_time >= pause * 0.99
+
+        native = compute_request_latency_metrics(metric)
+        assert native["request_latency"] < pause / 2
+        assert native["normalized_time_per_output_token"] == pytest.approx(native["request_latency"] / 10)
+
+        request_latency, _, _, _, ntpot = _per_request_latencies([metric], None, False)
+        assert request_latency == [native["request_latency"]]
+        assert ntpot == [native["normalized_time_per_output_token"]]
+
+    # A 0.5 s pause, written to the per-request JSON and read back -> the same request_latency,
+    # so grouping saved requests by label does not bring the pause back.
+    async def test_the_pause_stays_out_after_reloading_the_report(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        metric = await self._run(monkeypatch, 0.5)
+        entry = json.loads(json.dumps(build_per_request_lifecycle_entry(metric, PerRequestFieldsConfig())))
+        reloaded = metric_from_per_request_entry(entry)
+        assert compute_request_latency_metrics(reloaded) == compute_request_latency_metrics(metric)
+
+    # tool_call_latency_sec=0 -> request_latency is exactly end_time - start_time, and the
+    # per-request JSON has no response_end_time key.
+    async def test_without_a_pause_latency_runs_to_end_time(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        metric = await self._run(monkeypatch, 0.0)
+        assert compute_request_latency_metrics(metric)["request_latency"] == metric.end_time - metric.start_time
+        assert "response_end_time" not in metric.info.model_dump()

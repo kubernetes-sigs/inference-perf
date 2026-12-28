@@ -29,7 +29,7 @@ import numpy as np
 
 from inference_perf.apis import RequestLifecycleMetric, SessionLifecycleMetric, StreamedResponseMetrics
 from inference_perf.apis.base import is_stage_teardown_cancelled
-from inference_perf.reportgen.base import effective_output_tokens, retokenize_output_token_times
+from inference_perf.reportgen.base import effective_output_tokens, request_latency_sec, retokenize_output_token_times
 from inference_perf.payloads import Audios, Images, Videos
 from inference_perf.client.modelserver.metrics import BaseMetrics, GaugeResult
 from inference_perf.client.server_metrics import ModelServerMetrics
@@ -493,14 +493,15 @@ def _per_request_latencies(
     ntpot: List[Optional[float]] = []
 
     for m in metrics:
-        request_latency.append(m.end_time - m.start_time)
+        latency = request_latency_sec(m)
+        request_latency.append(latency)
         token_times = _resolve_token_times(m, tokenizer)
         output_tokens = effective_output_tokens(m.info.response_metrics, use_server_output_tokens)
 
         # NTPOT is computed for every successful request, streaming or not,
         # but is not measurable without output tokens; skip those requests
         # rather than folding in a fabricated 0.0.
-        ntpot.append((m.end_time - m.start_time) / output_tokens if output_tokens > 0 else None)
+        ntpot.append(latency / output_tokens if output_tokens > 0 else None)
 
         ttft.append(token_times[0] - m.start_time if token_times else None)
         if any(t != token_times[0] for t in token_times):
