@@ -29,25 +29,33 @@ jobs:
       docker_tags: ${{ steps.get_version.outputs.DOCKER_TAGS }}
       chart_version: ${{ steps.get_version.outputs.CHART_VERSION }}
       app_version: ${{ steps.get_version.outputs.APP_VERSION }}
-      tag_latest: ${{ steps.get_version.outputs.TAG_LATEST }}
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
 
       - name: Determine Version and Tags
         id: get_version
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHART_VERSION: ${{ inputs.chart_version }}
         run: |
           # Check if this is a manual run AND a chart_version was provided
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.chart_version }}" != "" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_CHART_VERSION" ]]; then
             # --- MANUAL RELEASE VERSION ---
-            VERSION="${{ inputs.chart_version }}"
+            VERSION="$INPUT_CHART_VERSION"
+            if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+              echo "Error: invalid chart_version '$VERSION' (expected X.Y.Z or X.Y.Z-prerelease, never 'latest')." >&2
+              exit 1
+            fi
             echo "Workflow manually triggered for version: $VERSION"
 
-            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${VERSION},quay.io/inference-perf/inference-perf:latest"
+            # Reserve :latest for tagged releases in publish-on-release.yml.
+            DOCKER_TAGS="quay.io/inference-perf/inference-perf:${VERSION}"
             CHART_VERSION="${VERSION}"
             APP_VERSION="${VERSION}"
-            TAG_LATEST="true"
 
           else
             # --- PUSH-BASED DEV VERSION (or manual run without version) ---
@@ -60,13 +68,11 @@ jobs:
             DOCKER_TAGS="quay.io/inference-perf/inference-perf:${SHA_SHORT},quay.io/inference-perf/inference-perf:main"
             CHART_VERSION="${LATEST_VERSION}-${SHA_SHORT}"
             APP_VERSION="${SHA_SHORT}"
-            TAG_LATEST="false"
           fi
 
           echo "DOCKER_TAGS=$DOCKER_TAGS" >> $GITHUB_OUTPUT
           echo "CHART_VERSION=$CHART_VERSION" >> $GITHUB_OUTPUT
           echo "APP_VERSION=$APP_VERSION" >> $GITHUB_OUTPUT
-          echo "TAG_LATEST=$TAG_LATEST" >> $GITHUB_OUTPUT
 
   docker:
     needs: version
@@ -201,14 +207,7 @@ jobs:
           echo "${{ secrets.QUAY_PASSWORD }}" | helm registry login quay.io -u "${{ secrets.QUAY_USERNAME }}" --password-stdin
 
           OCI_BASE_URL="oci://quay.io/inference-perf/charts"
-          OCI_CHART_REPO="oci://quay.io/inference-perf/charts/inference-perf"
           CHART_VERSION="${{ needs.version.outputs.chart_version }}"
-          TAG_LATEST="${{ needs.version.outputs.tag_latest }}"
 
           echo "Pushing Helm chart ${CHART_VERSION} to ${OCI_BASE_URL}"
           helm push helm-releases/inference-perf-${CHART_VERSION}.tgz ${OCI_BASE_URL}
-
-          if [[ "$TAG_LATEST" == "true" ]]; then
-            echo "Tagging Helm chart ${CHART_VERSION} as latest..."
-            helm registry copy "${OCI_CHART_REPO}:${CHART_VERSION}" "${OCI_CHART_REPO}:latest"
-          fi

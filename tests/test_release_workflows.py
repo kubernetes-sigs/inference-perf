@@ -13,12 +13,19 @@
 # limitations under the License.
 """Checks for release and dev-publish GitHub Actions workflow tagging."""
 
+import ast
+import re
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 WORKFLOWS_DIR = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+REPO_ROOT = WORKFLOWS_DIR.parents[1]
+_ALLOWED_MANIFEST_IMAGE = re.compile(
+    r"^quay\.io/inference-perf/inference-perf:(main|v\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)$"
+)
 
 
 # Reads a workflow YAML file and returns the parsed top-level mapping.
@@ -28,8 +35,8 @@ def _load_workflow(name: str) -> dict[str, object]:
     return loaded
 
 
-# Returns the `run` script string of the named step inside the named job.
-def _step_run(workflow: dict[str, object], job_name: str, step_name: str) -> str:
+# Returns the named step mapping inside the named job.
+def _step(workflow: dict[str, object], job_name: str, step_name: str) -> dict[str, object]:
     jobs = workflow.get("jobs")
     assert isinstance(jobs, dict)
     job = jobs.get(job_name)
@@ -38,86 +45,171 @@ def _step_run(workflow: dict[str, object], job_name: str, step_name: str) -> str
     assert isinstance(steps, list)
     for step in steps:
         if isinstance(step, dict) and step.get("name") == step_name:
-            run = step.get("run")
-            assert isinstance(run, str)
-            return run
+            return step
     raise AssertionError(f"Step {step_name!r} not found in job {job_name!r}")
 
 
-# Runs the `Determine Version and Tags` bash script from publish-on-change.yml with
-# GitHub expressions replaced and returns the key/value pairs written to GITHUB_OUTPUT.
-def _run_get_version(tmp_path: Path, event_name: str, chart_version: str) -> dict[str, str]:
+# Returns the `run` script string of the named step inside the named job.
+def _step_run(workflow: dict[str, object], job_name: str, step_name: str) -> str:
+    run = _step(workflow, job_name, step_name).get("run")
+    assert isinstance(run, str)
+    return run
+
+
+# Runs the `Determine Version and Tags` bash script from publish-on-change.yml with inputs
+# supplied through environment variables and returns the CompletedProcess plus GITHUB_OUTPUT pairs.
+def _run_get_version(
+    tmp_path: Path,
+    event_name: str,
+    chart_version: str,
+    *,
+    check: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
     workflow = _load_workflow("publish-on-change.yml")
     script = _step_run(workflow, "version", "Determine Version and Tags")
-    script = script.replace("${{ github.event_name }}", event_name).replace("${{ inputs.chart_version }}", chart_version)
     output_file = tmp_path / "github_output"
     output_file.touch()
     # Stub git so the test never depends on repository tags or HEAD.
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     git_stub = bin_dir / "git"
     git_stub.write_text('#!/usr/bin/env bash\nif [[ "$1" == "rev-parse" ]]; then echo abc1234; else echo v0.7.1; fi\n')
     git_stub.chmod(0o755)
-    subprocess.run(
+    result = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", script],
-        check=True,
-        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_OUTPUT": str(output_file)},
+        check=check,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "GITHUB_OUTPUT": str(output_file),
+            "EVENT_NAME": event_name,
+            "INPUT_CHART_VERSION": chart_version,
+        },
     )
     pairs: dict[str, str] = {}
     for line in output_file.read_text(encoding="utf-8").splitlines():
         key, value = line.split("=", 1)
         pairs[key] = value
-    return pairs
+    return result, pairs
 
 
-# A push to main produces SHA and main Docker tags without :latest and sets TAG_LATEST=false.
+# Reads the string literal assigned to a module-level constant in a Python source file.
+def _module_str_constant(path: Path, name: str) -> str:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value
+    raise AssertionError(f"String constant {name!r} not found in {path}")
+
+
+# `Determine Version and Tags` receives workflow inputs via env vars instead of shell interpolation.
+def test_publish_on_change_uses_env_for_inputs() -> None:
+    workflow = _load_workflow("publish-on-change.yml")
+    step = _step(workflow, "version", "Determine Version and Tags")
+    step_env = step.get("env")
+    assert isinstance(step_env, dict)
+    assert step_env.get("EVENT_NAME") == "${{ github.event_name }}"
+    assert step_env.get("INPUT_CHART_VERSION") == "${{ inputs.chart_version }}"
+    run = step.get("run")
+    assert isinstance(run, str)
+    assert "${{ github.event_name }}" not in run
+    assert "${{ inputs.chart_version }}" not in run
+
+
+# A push to main produces SHA and main Docker tags without :latest and no TAG_LATEST output.
 def test_publish_on_change_push_does_not_tag_latest(tmp_path: Path) -> None:
-    out = _run_get_version(tmp_path, event_name="push", chart_version="")
+    _, out = _run_get_version(tmp_path, event_name="push", chart_version="")
     tags = out["DOCKER_TAGS"].split(",")
-    assert "quay.io/inference-perf/inference-perf:abc1234" in tags
-    assert "quay.io/inference-perf/inference-perf:main" in tags
-    assert "quay.io/inference-perf/inference-perf:latest" not in tags
+    assert tags == [
+        "quay.io/inference-perf/inference-perf:abc1234",
+        "quay.io/inference-perf/inference-perf:main",
+    ]
     assert out["CHART_VERSION"] == "0.7.1-abc1234"
-    assert out["TAG_LATEST"] == "false"
+    assert out["APP_VERSION"] == "abc1234"
+    assert "TAG_LATEST" not in out
 
 
 # A manual dispatch without chart_version behaves like a dev build and never moves :latest.
 def test_publish_on_change_dispatch_without_version_does_not_tag_latest(tmp_path: Path) -> None:
-    out = _run_get_version(tmp_path, event_name="workflow_dispatch", chart_version="")
+    _, out = _run_get_version(tmp_path, event_name="workflow_dispatch", chart_version="")
     assert "quay.io/inference-perf/inference-perf:latest" not in out["DOCKER_TAGS"].split(",")
-    assert out["TAG_LATEST"] == "false"
+    assert "TAG_LATEST" not in out
 
 
-# A manual dispatch with an explicit chart_version still tags Docker and Helm as :latest.
-def test_publish_on_change_dispatch_with_version_tags_latest(tmp_path: Path) -> None:
-    out = _run_get_version(tmp_path, event_name="workflow_dispatch", chart_version="1.2.3")
-    tags = out["DOCKER_TAGS"].split(",")
-    assert tags == [
-        "quay.io/inference-perf/inference-perf:1.2.3",
-        "quay.io/inference-perf/inference-perf:latest",
-    ]
-    assert out["CHART_VERSION"] == "1.2.3"
-    assert out["TAG_LATEST"] == "true"
+# A manual dispatch with a valid SemVer chart_version publishes only that version tag and never :latest.
+@pytest.mark.parametrize("version", ["1.2.3", "1.2.3-rc.1"])
+def test_publish_on_change_dispatch_with_version_does_not_tag_latest(tmp_path: Path, version: str) -> None:
+    _, out = _run_get_version(tmp_path, event_name="workflow_dispatch", chart_version=version)
+    assert out["DOCKER_TAGS"] == f"quay.io/inference-perf/inference-perf:{version}"
+    assert out["CHART_VERSION"] == version
+    assert out["APP_VERSION"] == version
+    assert "TAG_LATEST" not in out
 
 
-# The helm-chart job wires version.outputs.tag_latest and guards `helm registry copy ... :latest` behind it.
-def test_publish_on_change_helm_chart_guards_latest_copy() -> None:
+# Manual dispatch rejects literal "latest", v-prefixed tags, partial versions, build metadata, and shell input.
+@pytest.mark.parametrize("bad_version", ["latest", "v1.2.3", "main", "1.2", "1.2.3+meta", "1.2.3;echo injected"])
+def test_publish_on_change_rejects_invalid_chart_version(tmp_path: Path, bad_version: str) -> None:
+    result, out = _run_get_version(tmp_path, event_name="workflow_dispatch", chart_version=bad_version, check=False)
+    assert result.returncode != 0
+    assert "invalid chart_version" in result.stderr
+    assert out == {}
+
+
+# The version job fetches full git history so `git describe --tags --abbrev=0` finds release tags.
+def test_publish_on_change_version_checkout_fetches_full_history() -> None:
     workflow = _load_workflow("publish-on-change.yml")
-    jobs = workflow.get("jobs")
-    assert isinstance(jobs, dict)
-    version_job = jobs.get("version")
-    assert isinstance(version_job, dict)
-    outputs = version_job.get("outputs")
-    assert isinstance(outputs, dict)
-    assert outputs.get("tag_latest") == "${{ steps.get_version.outputs.TAG_LATEST }}"
-
-    helm_script = _step_run(workflow, "helm-chart", "Push Helm chart to OCI registry")
-    assert 'TAG_LATEST="${{ needs.version.outputs.tag_latest }}"' in helm_script
-    assert 'if [[ "$TAG_LATEST" == "true" ]]; then' in helm_script
+    step = _step(workflow, "version", "Checkout code")
+    step_with = step.get("with")
+    assert isinstance(step_with, dict)
+    assert step_with.get("fetch-depth") == 0
 
 
-# The release workflow strips the v prefix for pip install while keeping the v-prefixed tag for Docker images.
-def test_publish_on_release_strips_v_prefix_for_pip_install(tmp_path: Path) -> None:
+# Neither publishing workflow invokes the unsupported `helm registry copy` command.
+@pytest.mark.parametrize("name", ["publish-on-change.yml", "publish-on-release.yml"])
+def test_workflows_have_no_helm_registry_copy(name: str) -> None:
+    text = (WORKFLOWS_DIR / name).read_text(encoding="utf-8")
+    assert "helm registry copy" not in text
+
+
+# publish-on-change.yml carries no redundant TAG_LATEST / tag_latest wiring after removing the Helm copy step.
+def test_publish_on_change_has_no_tag_latest_wiring() -> None:
+    text = (WORKFLOWS_DIR / "publish-on-change.yml").read_text(encoding="utf-8")
+    assert "TAG_LATEST" not in text
+    assert "tag_latest" not in text
+
+
+# The helm-chart job in publish-on-change.yml pushes only the packaged chart version.
+def test_publish_on_change_helm_chart_pushes_versioned_chart_only(tmp_path: Path) -> None:
+    workflow = _load_workflow("publish-on-change.yml")
+    script = _step_run(workflow, "helm-chart", "Push Helm chart to OCI registry")
+    script = (
+        script.replace("${{ secrets.QUAY_PASSWORD }}", "dummy")
+        .replace("${{ secrets.QUAY_USERNAME }}", "dummy")
+        .replace("${{ needs.version.outputs.chart_version }}", "0.7.1-abc1234")
+    )
+    calls_file = tmp_path / "helm_calls"
+    calls_file.touch()
+    bin_dir = tmp_path / "helm_bin"
+    bin_dir.mkdir()
+    helm_stub = bin_dir / "helm"
+    helm_stub.write_text('#!/usr/bin/env bash\necho "$*" >> "$HELM_CALLS_FILE"\n')
+    helm_stub.chmod(0o755)
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script],
+        check=True,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HELM_CALLS_FILE": str(calls_file)},
+    )
+    calls = calls_file.read_text(encoding="utf-8").splitlines()
+    assert "push helm-releases/inference-perf-0.7.1-abc1234.tgz oci://quay.io/inference-perf/charts" in calls
+    assert not any(call.startswith("registry copy ") for call in calls)
+
+
+# The release workflow strips the v prefix for pip install and helm --version while keeping v-prefixed Docker tags.
+def test_publish_on_release_sets_pip_and_helm_versions(tmp_path: Path) -> None:
     workflow = _load_workflow("publish-on-release.yml")
     set_env_script = _step_run(workflow, "build-and-publish", "Set env variable for tag name")
     env_file = tmp_path / "github_env"
@@ -130,30 +222,42 @@ def test_publish_on_release_strips_v_prefix_for_pip_install(tmp_path: Path) -> N
     env_pairs = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
     assert env_pairs["RELEASE_VERSION"] == "v0.7.1"
     assert env_pairs["PYTHON_VERSION"] == "0.7.1"
+    assert env_pairs["CHART_VERSION"] == "0.7.1"
 
-    jobs = workflow.get("jobs")
-    assert isinstance(jobs, dict)
-    release_job = jobs.get("build-and-publish")
-    assert isinstance(release_job, dict)
-    steps = release_job.get("steps")
-    assert isinstance(steps, list)
-    release_step = next(s for s in steps if isinstance(s, dict) and s.get("name") == "Create GitHub Release")
+    release_step = _step(workflow, "build-and-publish", "Create GitHub Release")
     step_with = release_step.get("with")
     assert isinstance(step_with, dict)
     body = step_with.get("body")
     assert isinstance(body, str)
-    assert "`pip install inference-perf==${{ env.PYTHON_VERSION }}`" in body
     assert "`${{ env.IMAGE_NAME }}:${{ env.RELEASE_VERSION }}`" in body
+    assert "`pip install inference-perf==${{ env.PYTHON_VERSION }}`" in body
+    assert (
+        "`helm install inference-perf oci://quay.io/inference-perf/charts/inference-perf --version ${{ env.CHART_VERSION }}`"
+        in body
+    )
 
 
-# deploy/manifests.yaml and the live-test runner both default to :main so checkouts of main
-# do not run an older release image against newer config fields, and _TEMPLATE_IMAGE matches
-# the manifest image so runner.py can substitute custom --image values.
-def test_manifest_and_live_runner_use_main_image() -> None:
-    repo_root = WORKFLOWS_DIR.parents[1]
-    manifest = (repo_root / "deploy" / "manifests.yaml").read_text(encoding="utf-8")
-    runner = (repo_root / "tests" / "optional" / "harness" / "runner.py").read_text(encoding="utf-8")
-    expected = "quay.io/inference-perf/inference-perf:main"
-    assert f"image: {expected}" in manifest
-    assert f'DEFAULT_IMAGE = "{expected}"' in runner
-    assert f'_TEMPLATE_IMAGE = "{expected}"' in runner
+# deploy/manifests.yaml and runner.py's DEFAULT_IMAGE and _TEMPLATE_IMAGE must stay identical and
+# point either to :main (on main) or a pinned :vX.Y.Z tag (on a release branch), never :latest.
+def test_manifest_and_live_runner_use_compatible_matching_image() -> None:
+    manifest = yaml.safe_load((REPO_ROOT / "deploy" / "manifests.yaml").read_text(encoding="utf-8"))
+    assert isinstance(manifest, dict)
+    spec = manifest.get("spec")
+    assert isinstance(spec, dict)
+    template = spec.get("template")
+    assert isinstance(template, dict)
+    pod_spec = template.get("spec")
+    assert isinstance(pod_spec, dict)
+    containers = pod_spec.get("containers")
+    assert isinstance(containers, list) and len(containers) == 1
+    container = containers[0]
+    assert isinstance(container, dict)
+    manifest_image = container.get("image")
+    assert isinstance(manifest_image, str)
+
+    runner_path = REPO_ROOT / "tests" / "optional" / "harness" / "runner.py"
+    default_image = _module_str_constant(runner_path, "DEFAULT_IMAGE")
+    template_image = _module_str_constant(runner_path, "_TEMPLATE_IMAGE")
+
+    assert manifest_image == default_image == template_image
+    assert _ALLOWED_MANIFEST_IMAGE.match(manifest_image), f"unexpected image tag: {manifest_image}"
