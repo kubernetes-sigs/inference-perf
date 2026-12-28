@@ -65,7 +65,7 @@ from inference_perf.apis.image_parts import base64_size, image_bytes, is_image_p
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.payloads import Image, Images, RequestMetrics, Text
 from inference_perf.apis.streaming_parser import finish_reason_of, parse_sse_stream
-from inference_perf.apis.unary_response import ChatCompletionResponse
+from inference_perf.apis.unary_response import AnthropicMessagesResponse, ChatCompletionResponse
 from inference_perf.config import APIConfig, APIType, DataConfig, SessionReplayConfig
 from inference_perf.config.datagen.replay import (
     BadToolCallHandling,
@@ -1504,11 +1504,24 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
             # A 200 whose body is an error payload is that error, not a success.
             if (error_payload := in_band_error(data)) is not None:
                 raise InBandError(error_payload)
+            # As in AnthropicMessagesAPIData: a body without the Messages shape fails here, and a body with no text, no
+            # thinking, no valid tool call, no usage and no stop reason is not a response, so the turn fails instead of
+            # replying "".
+            validated = AnthropicMessagesResponse.model_validate(data)
             usage = data.get("usage") or {}
             finish_reason = finish_reason_of(data)
             output_text, output_message = parse_anthropic_content(data.get("content"))
+            thinking_text = parse_anthropic_thinking(data.get("content"))
+            if (
+                not output_text
+                and not thinking_text
+                and not chat_tool_calls(output_message)
+                and validated.usage is None
+                and finish_reason is None
+            ):
+                raise EmptyResponseError()
             input_tokens = anthropic_prompt_tokens(usage)
-            output_len = count_anthropic_output_tokens(tokenizer, output_text, parse_anthropic_thinking(data.get("content")))
+            output_len = count_anthropic_output_tokens(tokenizer, output_text, thinking_text)
             output_len += count_tool_tokens(tokenizer, message_tool_texts(output_message))
             base_info = InferenceInfo(
                 request_metrics=RequestMetrics(

@@ -18,9 +18,10 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
-from inference_perf.apis import AnthropicMessagesAPIData, ChatMessage
-from inference_perf.apis.response_errors import InBandError
+from inference_perf.apis import AnthropicMessagesAPIData, ChatMessage, InferenceInfo
+from inference_perf.apis.response_errors import EmptyResponseError, InBandError
 from inference_perf.config import APIConfig, APIType
 from inference_perf.datagen.replay.replay_graph_session_datagen import (
     EventOutputRegistry,
@@ -429,3 +430,79 @@ async def test_input_tokens_include_cached_prompt_tokens(
     assert info.request_metrics.text.input_tokens == expected
     assert info.response_metrics is not None
     assert info.response_metrics.server_usage == usage
+
+
+# A direct or a replayed request for one unary Messages body, which may be any JSON value.
+async def _process_unary(body: object, replayed: bool) -> InferenceInfo:
+    data = _replayed_request() if replayed else AnthropicMessagesAPIData(messages=[ChatMessage(role="user", content="hello")])
+    response = MagicMock()
+    response.json = AsyncMock(return_value=body)
+    return await data.process_response(
+        response=response, config=APIConfig(type=APIType.AnthropicMessages), tokenizer=_mock_tokenizer()
+    )
+
+
+# A direct or a replayed unary 200 whose body is not a Messages response: no content, usage without content, content
+# that is not a list, a block without a type, usage that is not an object, a body that is not an object. Each raises
+# ValidationError instead of returning a zero-token success.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replayed", [False, True], ids=["direct", "replay"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"usage": {"input_tokens": 3, "output_tokens": 2}},
+        {"content": "hi"},
+        {"content": [{"text": "hi"}]},
+        {"content": [], "usage": 3},
+        [1, 2],
+    ],
+    ids=[
+        "no content",
+        "usage without content",
+        "content not a list",
+        "block without a type",
+        "usage not an object",
+        "not an object",
+    ],
+)
+async def test_unary_body_without_the_messages_shape_raises(body: object, replayed: bool) -> None:
+    with pytest.raises(ValidationError):
+        await _process_unary(body, replayed)
+
+
+# A direct or a replayed unary body with no text, no thinking, no tool call, no usage and no stop reason ->
+# EmptyResponseError, so the request fails and a replayed session does not go on with "" as the reply.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replayed", [False, True], ids=["direct", "replay"])
+@pytest.mark.parametrize(
+    "body",
+    [{"content": []}, {"content": [{"type": "text", "text": ""}]}, {"content": [{"type": "text"}]}],
+    ids=["no blocks", "empty text", "text block without text"],
+)
+async def test_unary_body_with_nothing_generated_raises(body: object, replayed: bool) -> None:
+    with pytest.raises(EmptyResponseError):
+        await _process_unary(body, replayed)
+
+
+# A direct or a replayed unary body with only one of text, thinking, a tool call, usage or a stop reason -> a success:
+# each one alone makes the body a response (a refusal can come with no content). Output tokens, one per word: 1 for
+# the text or the thinking, 2 for the tool call's name and arguments, 0 for usage or a stop reason alone.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replayed", [False, True], ids=["direct", "replay"])
+@pytest.mark.parametrize(
+    "body, output_tokens",
+    [
+        ({"content": [{"type": "text", "text": "hi"}]}, 1),
+        ({"content": [{"type": "thinking", "thinking": "hmm"}]}, 1),
+        ({"content": [{"type": "tool_use", "id": "t1", "name": "get_weather", "input": {}}]}, 2),
+        ({"content": [], "usage": {"input_tokens": 3, "output_tokens": 0}}, 0),
+        ({"content": [], "stop_reason": "refusal"}, 0),
+    ],
+    ids=["text", "thinking", "tool call", "usage", "stop reason"],
+)
+async def test_unary_body_with_one_kind_of_output_is_a_response(body: object, output_tokens: int, replayed: bool) -> None:
+    info = await _process_unary(body, replayed)
+
+    assert info.response_metrics is not None
+    assert info.response_metrics.output_tokens == output_tokens
