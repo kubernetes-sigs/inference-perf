@@ -55,6 +55,7 @@ def mock_client() -> MagicMock:
     client = MagicMock()
     client.uri = "http://test-uri"
     client.api_config = MagicMock()
+    client.api_config.route = None
     client.api_config.headers = {}
     client.api_config.response_format = None
     client.api_config.streaming = False

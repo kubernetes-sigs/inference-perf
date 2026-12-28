@@ -41,6 +41,33 @@ def test_api_config_defaults() -> None:
     assert cfg.response_format is None
 
 
+# Selecting /invocations keeps the requested API type for all three supported request bodies.
+@pytest.mark.parametrize("api_type", [APIType.Chat, APIType.Completion, APIType.Embeddings])
+def test_invocations_route_from_cli(api_type: APIType) -> None:
+    parser = ArgumentParser()
+    add_pydantic_args(parser, Config)
+    args = parser.parse_args(["--api.type", api_type.value, "--api.route", "/invocations"])
+    config = read_config(cli_overrides=unflatten_dict(vars(args)))
+    assert config.api.type == api_type
+    assert config.api.route == "/invocations"
+
+
+# With rerank, responses, native generate or pooling, api.route /invocations raises a validation error.
+@pytest.mark.parametrize(
+    "api_type", [APIType.Rerank, APIType.Responses, APIType.SGLangGenerate, APIType.TGIGenerate, APIType.Pooling]
+)
+def test_invocations_rejects_other_api_types(api_type: APIType) -> None:
+    with pytest.raises(ValidationError, match="api.route is only supported for chat, completion and embeddings"):
+        APIConfig(type=api_type, route="/invocations")
+
+
+# A typo or an arbitrary URL must fail validation before the client sends a request.
+@pytest.mark.parametrize("route", ["invocations", "/other", "https://example.org/invocations"])
+def test_api_route_rejects_unknown_aliases(route: str) -> None:
+    with pytest.raises(ValidationError, match="/invocations"):
+        APIConfig.model_validate({"type": "chat", "route": route})
+
+
 def test_response_format_json_schema_is_default() -> None:
     fmt = ResponseFormat(json_schema={"type": "object"})
     assert fmt.type == ResponseFormatType.JSON_SCHEMA

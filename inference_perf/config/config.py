@@ -325,6 +325,8 @@ def _validate_batch_load(config: Config) -> Config:
         raise ValueError("load.type 'batch' needs api.streaming false: a batch returns each response whole")
     if config.api.async_polling is not None:
         raise ValueError("load.type 'batch' does not support api.async_polling: a batch run polls its batches, not requests")
+    if config.api.route is not None:
+        raise ValueError("api.route is not supported with load.type 'batch'")
     if config.load.lora_traffic_split:
         raise ValueError("load.lora_traffic_split is not supported with load.type 'batch'")
     # Refused here rather than when the run starts, after the tokenizer and the data have loaded.

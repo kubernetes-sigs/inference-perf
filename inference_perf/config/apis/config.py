@@ -13,7 +13,7 @@
 # limitations under the License.
 import math
 from enum import Enum
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Literal, Optional, Tuple
 
 from inference_perf.config.common import StrictBaseModel
 from pydantic import Field, NonNegativeInt, model_validator
@@ -195,6 +195,10 @@ class APIConfig(StrictBaseModel):
             "or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream)."
         ),
     )
+    route: Optional[Literal["/invocations"]] = Field(
+        default=None,
+        description="Use '/invocations' for chat, completion or embeddings POSTs. Unset keeps the API's default route.",
+    )
     streaming: bool = Field(
         default=False, description="Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics."
     )
@@ -253,6 +257,10 @@ class APIConfig(StrictBaseModel):
         default=None,
         description="Response header carrying a server-assigned session token, replayed as a request header on later requests of the same session to keep router session affinity.",
     )
+
+    @model_validator(mode="after")
+    def validate_route(self) -> "APIConfig":
+        return _validate_route(self)
 
     @model_validator(mode="after")
     def validate_no_generation_options(self) -> "APIConfig":
@@ -319,3 +327,9 @@ class APIConfig(StrictBaseModel):
                     f"api.headers {name}: invalid {label} SLO value {value!r}; expected a positive number or 'default'"
                 ) from None
         return self
+
+
+def _validate_route(config: APIConfig) -> APIConfig:
+    if config.route is not None and config.type not in (APIType.Chat, APIType.Completion, APIType.Embeddings):
+        raise ValueError("api.route is only supported for chat, completion and embeddings")
+    return config
