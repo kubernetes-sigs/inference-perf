@@ -486,7 +486,9 @@ def summarize_cancelled(metrics: List[RequestLifecycleMetric], percentiles: List
     Returns None when nothing was cancelled, so a stage that drained cleanly carries
     no block at all. ``in_flight_sec`` is how long each request had been waiting when
     it was cancelled: a lower bound on its latency, not a latency, which is why it is
-    not called one and why these requests stay out of every latency distribution.
+    not called one and why these requests stay out of every latency distribution. It is
+    not a bound for a request cancelled in the simulated pause of conversation_replay:
+    that reply was already complete, and the pause is counted here.
     """
     if not metrics:
         return None

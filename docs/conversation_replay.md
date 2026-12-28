@@ -199,6 +199,8 @@ than `concurrency_level` while tools are running.
 The sleep does not count towards `request_latency` or `normalized_time_per_output_token`. In the
 per-request report, `end_time` still includes it, because that is when the slot comes free, and
 `info.response_end_time` (absent with `per_request_fields.info: false`) is when the reply was complete.
+Throughput and the goodput rates (`request_goodput`, `token_goodput`, `output_token_goodput`) still
+include it: they are divided by `benchmark_time_seconds`, which runs to the last `end_time`.
 
 Omit `tool_call_latency_sec` (or set it to a `fixed` distribution with `mean: 0`) to measure
 pure back-to-back GPU throughput.
