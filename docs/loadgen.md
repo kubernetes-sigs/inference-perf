@@ -207,7 +207,7 @@ load:
 ```
 
 **Key requirements:**
-- The `split` values across all adapters must sum to exactly 1.0
+- Each `split` must be between 0 and 1, inclusive. The splits must sum to 1.0 within a floating-point tolerance of `1e-12`.
 - Each adapter `name` should match the LoRA adapter name configured on your inference server
 - Works with all load types: `constant`, `poisson`, `concurrent`, and `trace_replay`
 
