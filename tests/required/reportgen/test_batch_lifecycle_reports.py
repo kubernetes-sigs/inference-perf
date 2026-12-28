@@ -478,3 +478,19 @@ async def test_a_batch_run_writes_its_batch_reports() -> None:
     summary = reports[0].contents
     assert summary["makespan_sec"] == {"mean": 100.0, "min": 100.0, "max": 100.0, "p90": 100.0}
     assert summary["line_failures"] == {"oops": {"count": 2, "messages": [{"message": "one"}]}}
+
+
+# A batch stage that failed, with stop_reason 'failed' recorded: its stage report's stage_metadata carries
+# stop_reason 'failed' after the stage's status.
+def test_a_failed_batch_stage_report_carries_its_stop_reason() -> None:
+    stage = _stage(0, RAISED).model_copy(update={"status": StageStatus.FAILED, "stop_reason": "failed"})
+
+    report = _reports(stage)["stage_0_batch_lifecycle_metrics"]
+
+    assert isinstance(report, dict)
+    assert report["stage_metadata"] == {
+        "stage_id": 0,
+        "status": "FAILED",
+        "actual_duration": 130.0,
+        "stop_reason": "failed",
+    }

@@ -15,6 +15,7 @@ import asyncio
 import heapq
 import logging
 import json
+import math
 import re
 from collections import defaultdict
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union, TYPE_CHECKING
@@ -1339,6 +1340,33 @@ def metric_from_per_request_entry(entry: Mapping[str, object]) -> RequestLifecyc
     return RequestLifecycleMetric.model_validate(fields)
 
 
+def _values_when_met(stage_info: StageRuntimeInfo) -> dict[str, Optional[float]]:
+    """The readings of the stop condition that held, as a report writes them.
+
+    A term with no reading yet, such as avg_over_last before its window fills, reads NaN. JSON has no
+    NaN, so such a reading is written as null and the file stays valid JSON.
+    """
+    return {term: value if math.isfinite(value) else None for term, value in stage_info.stop_condition_values_when_met.items()}
+
+
+def _with_stage_stop(contents: object, stage_info: Optional[StageRuntimeInfo]) -> object:
+    """A stage's request report with why the stage ended in front of it.
+
+    ``stop_reason`` is what ended the stage, as ``inference_perf_stage_stops_total`` counts it; it is
+    left out when nothing the stage was configured with ended it. ``met_at`` and ``values_when_met``
+    are added only when a stop condition held.
+    """
+    if stage_info is None or not isinstance(contents, dict):
+        return contents
+    stop: dict[str, object] = {}
+    if stage_info.stop_reason is not None:
+        stop["stop_reason"] = stage_info.stop_reason
+    if stage_info.stop_condition_met_at is not None:
+        stop["met_at"] = stage_info.stop_condition_met_at
+        stop["values_when_met"] = _values_when_met(stage_info)
+    return {**stop, **contents}
+
+
 def _copy_for_stage_report(metric: RequestLifecycleMetric) -> RequestLifecycleMetric:
     """Copy a metric deep enough that correcting its token timings leaves the original as it was."""
     response_metrics = metric.info.response_metrics
@@ -1787,17 +1815,20 @@ class ReportGenerator:
         lifecycle_config = report_config.request_lifecycle
         return ReportFile(
             name=f"stage_{stage_id}_lifecycle_metrics",
-            contents=summarize_requests(
-                metrics,
-                lifecycle_config.percentiles,
-                stage_info.rate,
-                stage_info.concurrency_level,
-                goodput_config=report_config.goodput,
-                tokenizer=tokenizer,
-                use_server_output_tokens=lifecycle_config.use_server_output_tokens,
-                max_error_messages=lifecycle_config.max_error_messages,
-                stage_concurrency_expression=stage_info.concurrency_expression,
-            ).model_dump(),
+            contents=_with_stage_stop(
+                summarize_requests(
+                    metrics,
+                    lifecycle_config.percentiles,
+                    stage_info.rate,
+                    stage_info.concurrency_level,
+                    goodput_config=report_config.goodput,
+                    tokenizer=tokenizer,
+                    use_server_output_tokens=lifecycle_config.use_server_output_tokens,
+                    max_error_messages=lifecycle_config.max_error_messages,
+                    stage_concurrency_expression=stage_info.concurrency_expression,
+                ).model_dump(),
+                stage_info,
+            ),
         )
 
     def _adapter_stage_lifecycle_report(
@@ -2342,6 +2373,13 @@ class ReportGenerator:
                 "concurrent_sessions": stage_info.concurrency_level,
                 "session_rate": stage_info.rate if stage_info.rate > 0 else None,
             }
+
+            # Only a stage that a stop condition, its duration or an abnormal end ended has one.
+            if stage_info.stop_reason is not None:
+                stage_metadata["stop_reason"] = stage_info.stop_reason
+            if stage_info.stop_condition_met_at is not None:
+                stage_metadata["met_at"] = stage_info.stop_condition_met_at
+                stage_metadata["values_when_met"] = _values_when_met(stage_info)
 
             # Insert stage_metadata as first key
             stage_summary = {"stage_metadata": stage_metadata, **stage_summary}

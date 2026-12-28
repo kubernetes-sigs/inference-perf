@@ -8,6 +8,7 @@ By default, reports are saved in a directory named `reports-YYYYMMDD-HHMMSS/`. T
 
 - **`summary_lifecycle_metrics.json`**: Aggregated metrics for the entire benchmark run.
 - **`stage_N_lifecycle_metrics.json`**: Metrics for a specific load stage (where N is the stage index).
+  A stage that a stop condition, its duration or an abnormal end ended starts this file with `stop_reason`, the same reason `inference_perf_stage_stops_total` counts it under: the name of the `stop_conditions` entry that held, `stop_condition` for a single `stop_condition`, `duration`, or `failed`, `timed_out` or `interrupted`. When a stop condition held, `met_at` (the stage second it held at) and `values_when_met` (the value of each term it read, or `null` when a term has no reading yet) follow it. See [stop conditions](config.md#stop-conditions).
 - **`per_request_lifecycle_metrics.json`**: Raw data for every single request, including timestamps and token counts.
 - **`config.yaml`**: A copy of the configuration used for the run, with credentials redacted (see [Credentials](config.md#credentials)).
 
@@ -158,7 +159,9 @@ or `null` when response metrics are absent.
 ## Session Reports
 
 Session replay runs (for example OTel trace replay) additionally produce session
-lifecycle reports, where a session is a graph of dependent requests. Alongside
+lifecycle reports, where a session is a graph of dependent requests. Per-stage session
+reports (`stage_N_session_lifecycle_metrics.json`) carry `stop_reason` (and `met_at`
+and `values_when_met` when a stop condition held) in `stage_metadata`. Alongside
 `num_sessions_succeeded` and `num_sessions_failed`, the summary carries a
 `failures` section with the same shape as the request-level one:
 
@@ -221,7 +224,7 @@ Batch API says when a batch was done, not when each of its lines was, so they ha
 
 - **`summary_batch_lifecycle_metrics.json`**: All the run's batches together.
 - **`stage_N_batch_lifecycle_metrics.json`**: The same for the batches of one stage, after a `stage_metadata` block
-  with the stage's status and wall-clock duration.
+  with the stage's status, wall-clock duration, and `stop_reason` when the stage failed or was interrupted.
 - **`per_batch_lifecycle_metrics.json`**: One entry per batch.
 
 `report.batch_lifecycle.summary`, `.per_stage` and `.per_batch` turn each of them off. Like the batch load type, these
