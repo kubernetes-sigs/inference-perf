@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 from abc import abstractmethod
 from dataclasses import dataclass
@@ -180,6 +181,32 @@ def is_stage_teardown_cancelled(error: Optional[ErrorResponseInfo]) -> bool:
     splits requests into successes and failures keeps it out of both.
     """
     return error is not None and error.error_type == STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
+
+
+# Error type of a request the client cancelled on purpose while it was in flight, as a user
+# who stops a chat would. Part of the load, so it is reported beside StageTeardownCancelled,
+# not as a failure.
+CLIENT_CANCELLED_ERROR_TYPE = "ClientCancelled"
+CLIENT_CANCELLED_ERROR_MSG = "Cancelled by the client while in flight, as part of the load: not a server error or a timeout."
+# The message a deliberate client-side cancel passes to Task.cancel(); asyncio hands it to
+# the CancelledError the client sees. A cancel without it is the stage's teardown.
+CLIENT_CANCEL_MESSAGE = "client cancel"
+
+
+def client_cancelled_error() -> ErrorResponseInfo:
+    return ErrorResponseInfo(error_type=CLIENT_CANCELLED_ERROR_TYPE, error_msg=CLIENT_CANCELLED_ERROR_MSG)
+
+
+def cancelled_error(cancelled: asyncio.CancelledError) -> ErrorResponseInfo:
+    """The error to record for a request cancelled in flight: the client's on purpose, else the stage's teardown."""
+    if cancelled.args == (CLIENT_CANCEL_MESSAGE,):
+        return client_cancelled_error()
+    return stage_teardown_cancelled_error()
+
+
+def is_cancelled(error: Optional[ErrorResponseInfo]) -> bool:
+    """Cancelled at stage teardown or by the client on purpose: neither a success nor a failure."""
+    return error is not None and error.error_type in (STAGE_TEARDOWN_CANCELLED_ERROR_TYPE, CLIENT_CANCELLED_ERROR_TYPE)
 
 
 class RequestLifecycleMetric(BaseModel):

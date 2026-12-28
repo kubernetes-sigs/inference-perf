@@ -27,7 +27,7 @@ from inference_perf.apis import (
     VLLMGenerateAPIData,
     VLLMGenerativeScoringAPIData,
 )
-from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
+from inference_perf.apis.base import CLIENT_CANCEL_MESSAGE, CLIENT_CANCELLED_ERROR_TYPE, STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
 from inference_perf.apis.user_session import LocalUserSession, UserSessionCompletionAPIData
 from inference_perf.client.modelserver.mock_client import MockModelServerClient
 from inference_perf.config import APIConfig, APIType, VLLMGenerativeScoringConfig
@@ -53,6 +53,25 @@ async def test_cancelled_in_flight_request_is_recorded_then_reraised() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.stage_id == 2
     assert metric.error.error_type == STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
+
+
+# The same request cancelled with the client-cancel message, as a client-side cancel sends it.
+# Expects one metric recorded as ClientCancelled, not StageTeardownCancelled, and the cancellation re-raised.
+@pytest.mark.asyncio
+async def test_request_the_client_cancels_is_recorded_as_client_cancelled() -> None:
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.Completion), mock_latency=60)
+    data = MagicMock()
+    data.to_request_body = AsyncMock(return_value={"prompt": "x"})
+
+    task = asyncio.create_task(client.process_request(data, stage_id=2, scheduled_time=0.0))
+    await asyncio.sleep(0.05)
+    task.cancel(CLIENT_CANCEL_MESSAGE)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    collector.record_metric.assert_called_once()
+    assert collector.record_metric.call_args[0][0].error.error_type == CLIENT_CANCELLED_ERROR_TYPE
 
 
 # A mock request whose data carries labels {"tenant": "a"} and completes at once.

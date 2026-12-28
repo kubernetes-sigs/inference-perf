@@ -30,7 +30,7 @@ from collections import defaultdict, deque
 from typing import Deque, DefaultDict, Dict, List, Mapping, Optional, Sequence
 
 from inference_perf.apis import RequestLifecycleMetric
-from inference_perf.apis.base import is_stage_teardown_cancelled
+from inference_perf.apis.base import is_cancelled
 from inference_perf.config.loadgen.config import SINGLE_STOP_REASON, StopRule
 from inference_perf.reportgen.base import series_values
 from inference_perf.utils.numeric.expression import MeasuredState, Observation, Predicate
@@ -131,8 +131,8 @@ class StopConditionMonitor:
                 failed=metric.error is not None,
                 values=series_values(metric, self.use_server_output_tokens),
                 sent_index=positions.popleft() if positions else None,
-                # the load generator cut it off at teardown: neither a success nor a failure
-                cancelled=is_stage_teardown_cancelled(metric.error),
+                # cut off at teardown or cancelled by the client on purpose: neither a success nor a failure
+                cancelled=is_cancelled(metric.error),
             ),
             now - self._started_at,
         )

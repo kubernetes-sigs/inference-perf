@@ -30,7 +30,7 @@ from inference_perf.apis import (
     SessionLifecycleMetric,
     StreamedResponseMetrics,
 )
-from inference_perf.apis.base import stage_teardown_cancelled_error
+from inference_perf.apis.base import client_cancelled_error, stage_teardown_cancelled_error
 from inference_perf.payloads import RequestMetrics, Text
 from inference_perf.reportgen.br.v0_2 import build_partial_report, generate_experiment_eid, generate_run_uid
 from inference_perf.reportgen.br.v0_2.partial_report import without_inline_time_series
@@ -246,6 +246,20 @@ def test_partial_counts_a_teardown_cancel_as_incomplete_not_failed() -> None:
 
     requests = partial["results"]["request_performance"]["aggregate"]["requests"]
     assert (requests["total"], requests["failures"], requests["incomplete"]) == (3, 1, 1)
+
+
+# One success and one request the client cancelled on purpose. Expects requests.total=2, no
+# failures and incomplete=1, as for a teardown cancel.
+def test_partial_counts_a_client_cancel_as_incomplete_not_failed() -> None:
+    now = time.time()
+    cancelled = _metric(now + 0.2, now + 0.3).model_copy(update={"error": client_cancelled_error()})
+
+    partial = build_partial_report(
+        [_metric(now, now + 0.1), cancelled], tokenizer=None, run_uid="uid", stage_start=now, stage_end=now + 1.0
+    )
+
+    requests = partial["results"]["request_performance"]["aggregate"]["requests"]
+    assert (requests["total"], requests.get("failures", 0), requests["incomplete"]) == (2, 0, 1)
 
 
 # One success and one HTTP 500, nothing cancelled. Expects no requests.incomplete key, so

@@ -31,7 +31,7 @@ from inference_perf.apis import (
     StreamedResponseMetrics,
     UnaryResponseMetrics,
 )
-from inference_perf.apis.base import stage_teardown_cancelled_error
+from inference_perf.apis.base import client_cancelled_error, stage_teardown_cancelled_error
 from inference_perf.config import NamedStopCondition, StandardLoadStage
 from inference_perf.loadgen.stop_condition import StopConditionMonitor
 from inference_perf.payloads import RequestMetrics, Text
@@ -292,6 +292,20 @@ def test_cancelled_result_is_not_an_error() -> None:
     for second in (101.0, 102.0, 103.0):
         errors.observe(_cancelled(), now=second)
         cancelled.observe(_cancelled(), now=second)
+    assert errors.met_at is None
+    assert cancelled.met_at == 3.0
+
+
+# Three results the client cancelled on purpose, observed at clock 101, 102, 103. Expects them counted
+# as cancelled (the second monitor's condition holds at 3.0) and not as errors, as teardown cancels are.
+def test_client_cancelled_result_is_not_an_error() -> None:
+    errors = _monitor("(t >= 300) | (errors >= 3)")
+    cancelled = _monitor('(t >= 300) | (completed{status="cancelled"} >= 3)')
+    for second in (101.0, 102.0, 103.0):
+        for monitor in (errors, cancelled):
+            result = _result()
+            result.error = client_cancelled_error()
+            monitor.observe(result, now=second)
     assert errors.met_at is None
     assert cancelled.met_at == 3.0
 

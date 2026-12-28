@@ -45,7 +45,7 @@ from inference_perf.apis import (
     StreamedResponseMetrics,
 )
 from inference_perf.apis.anthropic_messages import ANTHROPIC_VERSION
-from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
+from inference_perf.apis.base import CLIENT_CANCEL_MESSAGE, CLIENT_CANCELLED_ERROR_TYPE, STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
 from inference_perf.config import APIConfig, APIType
 from inference_perf.payloads import RequestMetrics, Text
 
@@ -1652,6 +1652,47 @@ async def test_otel_does_not_mark_failed_request_cancelled(mock_client: MagicMoc
 
     assert recorded["error"] is not None
     assert recorded["cancelled"] is False
+
+
+# A POST that never returns, cancelled 50ms in with the client-cancel message. Expects one metric
+# recorded as ClientCancelled, the span marked cancelled rather than failed, and the cancellation raised.
+@pytest.mark.asyncio
+async def test_request_the_client_cancels_in_flight_is_client_cancelled(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    recorded = _capture_otel_record(mock_client)
+    session = _retrying_session(mock_client, retries=0)
+    hanging = MagicMock()
+    hanging.__aenter__ = AsyncMock(side_effect=_hang)
+    hanging.__aexit__ = AsyncMock(return_value=None)
+    _post(session).return_value = hanging
+
+    task = asyncio.create_task(session.process_request(mock_data, stage_id=0, scheduled_time=0.0))
+    await asyncio.sleep(0.05)
+    task.cancel(CLIENT_CANCEL_MESSAGE)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    mock_client.metrics_collector.record_metric.assert_called_once()
+    assert mock_client.metrics_collector.record_metric.call_args[0][0].error.error_type == CLIENT_CANCELLED_ERROR_TYPE
+    assert recorded["cancelled"] is True
+
+
+# A first POST that fails with a connection reset, cancelled with the client-cancel message during the
+# 60s retry backoff. Expects one metric, recorded as ClientCancelled rather than as the reset.
+@pytest.mark.asyncio
+async def test_request_the_client_cancels_during_retry_backoff_is_client_cancelled(
+    mock_client: MagicMock, mock_data: MagicMock
+) -> None:
+    session = _retrying_session(mock_client, retries=3, backoff=60.0)
+    _post(session).return_value = _failing_ctx(aiohttp.ServerDisconnectedError("reset"))
+
+    task = asyncio.create_task(session.process_request(mock_data, stage_id=0, scheduled_time=0.0))
+    await asyncio.sleep(0.05)
+    task.cancel(CLIENT_CANCEL_MESSAGE)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    mock_client.metrics_collector.record_metric.assert_called_once()
+    assert mock_client.metrics_collector.record_metric.call_args[0][0].error.error_type == CLIENT_CANCELLED_ERROR_TYPE
 
 
 # Unary 200 with a custom seconds-unit deadline header attaches request_latency_slo_sec
