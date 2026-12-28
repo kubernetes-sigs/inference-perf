@@ -26,6 +26,9 @@ from inference_perf.config import (
     EmbeddingsEncodingFormat,
     VLLMGenerativeScoringConfig,
     ModelServerType,
+    PoolingConfig,
+    PoolingEmbedDType,
+    PoolingEncodingFormat,
     RerankConfig,
     ResponseFormat,
     ResponseFormatType,
@@ -203,6 +206,20 @@ def test_pooling_rejects_streaming() -> None:
 def test_pooling_rejects_response_format() -> None:
     with pytest.raises(ValidationError, match="response_format is not supported for the pooling API"):
         APIConfig(type=APIType.Pooling, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
+# api.pooling with encoding_format base64 and embed_dtype fp8_e4m3 -> accepted for type pooling.
+def test_pooling_options_accepted() -> None:
+    cfg = APIConfig.model_validate({"type": "pooling", "pooling": {"encoding_format": "base64", "embed_dtype": "fp8_e4m3"}})
+    assert cfg.pooling == PoolingConfig(encoding_format=PoolingEncodingFormat.BASE64, embed_dtype=PoolingEmbedDType.FP8_E4M3)
+
+
+# api.pooling on another type, and an encoding vLLM does not accept -> rejected.
+def test_pooling_options_rejected() -> None:
+    with pytest.raises(ValidationError, match="pooling options are only valid when type is 'pooling'"):
+        APIConfig(type=APIType.Embeddings, pooling=PoolingConfig())
+    with pytest.raises(ValidationError):
+        APIConfig.model_validate({"type": "pooling", "pooling": {"encoding_format": "npy"}})
 
 
 def test_rerank_config_defaults() -> None:

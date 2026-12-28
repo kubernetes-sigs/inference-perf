@@ -11,17 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for vLLM's /pooling route: the request body, the vector count and size, and latency-only reporting."""
+"""Unit tests for vLLM's /pooling route: the request body, the output record of each encoding, and latency-only reporting."""
 
+import base64
+import struct
 from typing import List, Mapping, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from inference_perf.apis import PoolingAPIData, PoolingResponseMetrics, RequestLifecycleMetric
-from inference_perf.apis.pooling import vector_shape
 from inference_perf.apis.response_errors import InBandError
-from inference_perf.config import APIConfig, APIType
+from inference_perf.config import APIConfig, APIType, PoolingConfig, PoolingEmbedDType, PoolingEncodingFormat
 from inference_perf.reportgen.base import compute_request_latency_metrics
 
 CONFIG = APIConfig(type=APIType.Pooling)
@@ -76,6 +77,16 @@ async def test_request_body_is_model_and_input() -> None:
     assert body == {"model": "my-model", "input": "hello world"}
 
 
+# api.pooling with encoding_format base64 and embed_dtype float16 -> both in the body.
+async def test_request_body_carries_the_configured_encoding() -> None:
+    options = PoolingConfig(encoding_format=PoolingEncodingFormat.BASE64, embed_dtype=PoolingEmbedDType.FLOAT16)
+    data = PoolingAPIData.from_text("hello world", options)
+
+    body = await data.to_request_body("my-model", 16, ignore_eos=True, streaming=False)
+
+    assert body == {"model": "my-model", "input": "hello world", "encoding_format": "base64", "embed_dtype": "float16"}
+
+
 # A sequence-level response (embed) with one 384-value vector -> 1 vector of size 384, 6 prompt tokens from
 # usage, no output tokens.
 async def test_sequence_level_response() -> None:
@@ -83,18 +94,37 @@ async def test_sequence_level_response() -> None:
 
     metrics = info.response_metrics
     assert isinstance(metrics, PoolingResponseMetrics)
-    assert (metrics.vector_count, metrics.vector_size) == (1, 384)
+    assert (metrics.outputs, metrics.shapes, metrics.elements, metrics.bytes) == (1, [[384]], 384, None)
+    assert (metrics.encoding, metrics.embed_dtype) == (None, None)
     assert metrics.output_tokens == 0
     assert metrics.server_usage == USAGE
     assert info.input_tokens == 6
 
 
-# A token-level response (token_embed) with six 4-value vectors for one input -> 6 vectors of size 4.
+# A token-level response (token_embed) with six 4-value vectors for one input -> 1 output of shape [6, 4], 24 values.
 async def test_token_level_response() -> None:
     info = await PoolingAPIData(input="a b").process_response(_unary(_pooling_body(TOKEN_VECTORS)), CONFIG, _tokenizer())
 
     assert isinstance(info.response_metrics, PoolingResponseMetrics)
-    assert (info.response_metrics.vector_count, info.response_metrics.vector_size) == (6, 4)
+    assert (info.response_metrics.outputs, info.response_metrics.shapes, info.response_metrics.elements) == (1, [[6, 4]], 24)
+
+
+# base64 'AACAPwAAAEA=' (float32 1.0 and 2.0, as encode_pooling_output_base64 writes them) -> 8 bytes and 2 values
+# with the server's default dtype or float32, 4 values in a 2-byte dtype and 8 in a 1-byte one.
+@pytest.mark.parametrize(
+    "embed_dtype, elements",
+    [(None, 2), *zip(PoolingEmbedDType, (2, 4, 4, 8, 8), strict=True)],
+)
+async def test_base64_elements_follow_the_requested_dtype(embed_dtype: Optional[PoolingEmbedDType], elements: int) -> None:
+    assert base64.b64encode(struct.pack("<2f", 1.0, 2.0)) == b"AACAPwAAAEA="
+    data = PoolingAPIData(input="a b", encoding_format=PoolingEncodingFormat.BASE64, embed_dtype=embed_dtype)
+
+    info = await data.process_response(_unary(_pooling_body("AACAPwAAAEA=")), CONFIG, _tokenizer())
+
+    metrics = info.response_metrics
+    assert isinstance(metrics, PoolingResponseMetrics)
+    assert (metrics.encoding, metrics.embed_dtype) == ("base64", embed_dtype and embed_dtype.value)
+    assert (metrics.bytes, metrics.elements) == (8, elements)
 
 
 # A response with no usage -> the input "x y z" counted client-side as 3 tokens.
@@ -106,7 +136,7 @@ async def test_response_without_usage_counts_the_input_client_side() -> None:
     assert info.input_tokens == 3
     assert isinstance(info.response_metrics, PoolingResponseMetrics)
     assert info.response_metrics.server_usage is None
-    assert (info.response_metrics.vector_count, info.response_metrics.vector_size) == (1, 2)
+    assert (info.response_metrics.outputs, info.response_metrics.shapes) == (1, [[2]])
 
 
 # usage.prompt_tokens of true is not a count -> the input "x y z" counted client-side as 3 tokens, not 1.
@@ -126,26 +156,33 @@ async def test_error_payload_is_an_error() -> None:
         await PoolingAPIData(input="a").process_response(_unary(body), CONFIG, _tokenizer())
 
 
-# Vector counts and sizes over the shapes /pooling returns: vectors and token matrices, one or several
-# entries, a base64 string (size unknown), lengths that differ, and bodies with no vectors.
+# Outputs, shapes, elements and bytes over the bodies /pooling returns: float outputs of rank 1, 2 and 3 (the rank
+# vector_count and vector_size could not describe), several entries, lengths that differ, base64 strings with no,
+# one and two padding characters, and entries that state neither a shape nor a size.
 @pytest.mark.parametrize(
     "entries, expected",
     [
-        ([{"data": [0.5, 0.5, 0.5]}], (1, 3)),
-        ([{"data": [0.5, 0.5, 0.5]}, {"data": [0.1, 0.2, 0.3]}], (2, 3)),
-        ([{"data": [[0.5, 0.5], [0.1, 0.2], [0.3, 0.4]]}], (3, 2)),
-        ([{"data": [[0.5, 0.5]]}, {"data": [[0.1, 0.2], [0.3, 0.4]]}], (3, 2)),
-        ([{"data": "AACAPwAAAEA="}], (1, None)),
-        ([{"data": [0.5, 0.5]}, {"data": [0.5]}], (2, None)),
-        ([{"data": []}], (1, 0)),
-        ([{"index": 0}], (0, None)),
-        (["not an entry"], (0, None)),
-        ([], (0, None)),
-        (None, (0, None)),
+        ([{"data": [0.5, 0.5, 0.5]}], (1, [[3]], 3, None)),
+        ([{"data": [[0.5, 0.5], [0.1, 0.2], [0.3, 0.4]]}], (1, [[3, 2]], 6, None)),
+        ([{"data": [[[0.5] * 4] * 3] * 2}], (1, [[2, 3, 4]], 24, None)),
+        ([{"data": [0.5, 0.5]}, {"data": [0.5]}], (2, [[2], [1]], 3, None)),
+        ([{"data": []}], (1, [[0]], 0, None)),
+        ([{"data": "AACAPwAAAEAAAEBA"}], (1, None, 3, 12)),
+        ([{"data": "AACAPwAAAEA="}, {"data": "AACAPw=="}], (2, None, 3, 12)),
+        ([{"data": "AACAPw=="}, {"data": [0.5]}], (2, None, None, None)),
+        ([{"data": 0.5}], (1, None, None, None)),
+        ([{"index": 0}], (0, None, None, None)),
+        (["not an entry"], (0, None, None, None)),
+        ([], (0, None, None, None)),
+        (None, (0, None, None, None)),
     ],
 )
-def test_vector_shape(entries: object, expected: tuple[int, Optional[int]]) -> None:
-    assert vector_shape(entries) == expected
+async def test_output_record(entries: object, expected: tuple[int, object, Optional[int], Optional[int]]) -> None:
+    info = await PoolingAPIData(input="a").process_response(_unary({"data": entries}), CONFIG, _tokenizer())
+
+    metrics = info.response_metrics
+    assert isinstance(metrics, PoolingResponseMetrics)
+    assert (metrics.outputs, metrics.shapes, metrics.elements, metrics.bytes) == expected
 
 
 # A pooling request that took 0.4 s -> request latency 0.4 s; TTFT, TPOT, ITL and NTPOT unset, also with the
@@ -164,13 +201,13 @@ async def test_reports_request_latency_only(use_server_output_tokens: bool) -> N
         assert latency[key] is None
 
 
-# The per-request record of a token-level response -> vector_count 6 and vector_size 4 under response_metrics.
-async def test_vector_count_and_size_are_in_the_per_request_record() -> None:
+# The per-request record of a token-level response -> 1 output of shape [6, 4] under response_metrics.
+async def test_output_record_is_in_the_per_request_record() -> None:
     info = await PoolingAPIData(input="a b").process_response(_unary(_pooling_body(TOKEN_VECTORS)), CONFIG, _tokenizer())
 
     dumped = info.model_dump()["response_metrics"]
 
-    assert (dumped["vector_count"], dumped["vector_size"]) == (6, 4)
+    assert (dumped["outputs"], dumped["shapes"]) == (1, [[6, 4]])
 
 
 # A request sent for LoRA adapter "a" -> the result names adapter "a".

@@ -260,7 +260,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             length = self.input_lengths[n % len(self.input_lengths)]
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
-            return PoolingAPIData(input=prompt_text)
+            return PoolingAPIData.from_text(prompt_text, self.api_config.pooling)
         elif self.api_config.type == APIType.Embeddings:
             batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
             start = (n % batch_count) * self.embeddings_batch_size
