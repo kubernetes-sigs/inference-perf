@@ -969,3 +969,21 @@ def test_num_dataset_entries_counts_kept_traces(tmp_path: Path, monkeypatch: pyt
     # scans deeper to fill the quota from accepted traces
     assert load(3, "lambda x: x['max_tokens'] < 200") == ["t0", "t2", "t4"]
     assert len(load(99, "lambda x: x['max_tokens'] < 200")) == 5
+
+
+# Two turns 30s apart, the first one taking 0.5s: the second waits 29500ms under the default 60s gap cap,
+# where the inherited max_wait_ms used to cut it to 15000ms. With ignore_trace_delays it does not wait.
+@pytest.mark.parametrize(("ignore_trace_delays", "expected_ms"), [(False, 29_500), (True, 0)])
+def test_weka_gap_above_15s_reaches_the_schedule(tmp_path: Path, ignore_trace_delays: bool, expected_ms: int) -> None:
+    turn = {"type": "n", "model": "m", "in": 4, "out": 2, "api_time": 0.5}
+    requests = [{**turn, "t": 0.0, "hash_ids": [1, 2]}, {**turn, "t": 30.0, "hash_ids": [1, 2, 3]}]
+    trace_file = tmp_path / "gap.json"
+    trace_file.write_text(json.dumps({"id": "gap", "models": ["m"], "block_size": 2, "requests": requests}))
+    weka_cfg = WekaTraceReplayConfig(trace_files=[str(trace_file)], datagen_workers=1, ignore_trace_delays=ignore_trace_delays)
+    gen = WekaTraceReplayDataGenerator(
+        api_config=APIConfig(type=APIType.Chat, streaming=False),
+        config=DataConfig(type=DataGenType.WekaTraceReplay, weka_trace_replay=weka_cfg),
+        tokenizer=_mock_tokenizer(),
+        num_workers=1,
+    )
+    assert [event.wait_ms for event in gen._session_events[0]] == [0, expected_ms]

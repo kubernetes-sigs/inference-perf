@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union, cast
 
@@ -239,7 +240,7 @@ class SessionReplayConfig(StrictBaseModel):
     max_wait_ms: int = Field(
         15000,
         ge=0,
-        description="Maximum inter-event wait time in milliseconds. Caps the delay between predecessor completion and event dispatch to avoid reproducing unusually long tool/agent execution times from the original trace.",
+        description="Maximum inter-event wait time in milliseconds. Caps the delay between predecessor completion and event dispatch to avoid reproducing unusually long tool/agent execution times from the original trace. When unset, Weka, TraceLab and synthetic_agentic raise it to the longest wait their own settings allow.",
     )
     predecessor_wait_timeout_sec: float = Field(
         3600.0,
@@ -271,6 +272,17 @@ class SessionReplayConfig(StrictBaseModel):
             "into the recorded role:tool successor unchanged."
         ),
     )
+
+    def _raise_unset_max_wait_ms(self, longest_wait_sec: float) -> None:
+        """Raise an unset max_wait_ms to the longest wait this config asks for.
+
+        ReplayGraphSessionGeneratorBase cuts every event wait to max_wait_ms without reporting it,
+        so the inherited 15s default would shorten longer waits. ``math.inf`` means no limit. An
+        explicit max_wait_ms is kept.
+        """
+        if "max_wait_ms" not in self.model_fields_set:
+            longest_wait_ms = UNCAPPED_WAIT_MS if math.isinf(longest_wait_sec) else int(longest_wait_sec * 1000.0)
+            self.max_wait_ms = max(self.max_wait_ms, longest_wait_ms)
 
     @model_validator(mode="after")
     def validate_static_model(self) -> "SessionReplayConfig":
@@ -445,7 +457,12 @@ class WekaTraceReplayConfig(SessionReplayConfig):
             "Security: Filter expressions use eval() and should only contain trusted input."
         ),
     )
-    trace_idle_gap_cap_seconds: float = Field(60.0, description="Cap idle timing gaps between turns in seconds")
+    trace_idle_gap_cap_seconds: float = Field(
+        60.0,
+        description=(
+            "Cap idle timing gaps between turns in seconds. <= 0 disables the cap. max_wait_ms, when unset, is raised to match."
+        ),
+    )
     ignore_trace_delays: bool = Field(False, description="Ignore delays/delays from original trace and run back-to-back")
     use_think_time_only: bool = Field(False, description="Only use think_time attribute instead of timestamps")
     default_block_size: int = Field(64, description="Default block size if not specified in trace")
@@ -480,6 +497,12 @@ class WekaTraceReplayConfig(SessionReplayConfig):
             raise ValueError(
                 "Cannot specify multiple trace sources; choose one of: trace_directory, trace_files, or hf_dataset_path"
             )
+        if self.ignore_trace_delays:
+            self.max_wait_ms = 0
+        else:
+            # The generator reads a cap <= 0 as no cap.
+            cap = self.trace_idle_gap_cap_seconds
+            self._raise_unset_max_wait_ms(cap if cap > 0 else math.inf)
         return self
 
 
@@ -567,17 +590,10 @@ class TraceLabTraceReplayConfig(SessionReplayConfig):
                 "Cannot specify multiple trace sources; choose one of: trace_directory, trace_files, or hf_dataset_path"
             )
 
-        # Reconcile the two timing knobs. ReplayGraphSessionGeneratorBase
-        # clamps every event wait to max_wait_ms, whose default (15s) would
-        # silently truncate the 60s gap cap (or any larger explicit cap).
-        if "max_wait_ms" not in self.model_fields_set:
-            if self.trace_idle_gap_cap_seconds is not None and self.trace_idle_gap_cap_seconds > 0:
-                self.max_wait_ms = max(self.max_wait_ms, int(self.trace_idle_gap_cap_seconds * 1000.0))
-            else:
-                # Uncapped: raise the runtime clamp out of the way instead of
-                # reinterpreting max_wait_ms=0 (which other replay types use to
-                # mean "no waiting at all").
-                self.max_wait_ms = UNCAPPED_WAIT_MS
+        # A disabled cap (null or <= 0) replays recorded gaps in full. That is a missing limit,
+        # not max_wait_ms=0, which means no waiting at all.
+        cap = self.trace_idle_gap_cap_seconds
+        self._raise_unset_max_wait_ms(cap if cap is not None and cap > 0 else math.inf)
         return self
 
 
@@ -841,6 +857,18 @@ class SyntheticAgenticConfig(SessionReplayConfig):
         return self
 
     @model_validator(mode="after")
+    def raise_unset_max_wait_ms(self) -> "SyntheticAgenticConfig":
+        from inference_perf.utils.numeric.distribution import value_ceiling
+
+        longest = 0.0
+        for knob in (self.tool_call_latency_sec, self.user_think_time_sec):
+            # An omitted knob falls back to a fixed 1s or 10s, below the inherited 15s.
+            ceiling = 0.0 if knob is None else value_ceiling(knob)
+            longest = max(longest, math.inf if ceiling is None else ceiling)
+        self._raise_unset_max_wait_ms(longest)
+        return self
+
+    @model_validator(mode="after")
     def validate_theme_mix(self) -> "SyntheticAgenticConfig":
         if not self.theme_mix:
             raise ValueError("theme_mix must be non-empty (at least one theme name -> weight)")
@@ -873,8 +901,6 @@ class SyntheticAgenticConfig(SessionReplayConfig):
         # by value, not import, to avoid a config -> datagen circular import).
         if self.max_model_len is None:
             return self
-
-        import math
 
         from inference_perf.utils.numeric.distribution import value_ceiling
 
