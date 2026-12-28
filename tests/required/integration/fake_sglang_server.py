@@ -43,9 +43,10 @@ class ServedGenerate:
 
 
 class FakeSGLangServer:
-    """Serves POST /generate, streamed or unary, and GET /v1/models (the
-    readiness probe of the sglang client). Use as an async context manager;
-    ``base_url`` is the server root."""
+    """Serves POST /generate, streamed or unary, and GET /v1/models.
+    Leaving /ready unregistered exercises the SGLang client's 404 fallback.
+    Use as an async context manager with ``base_url`` as the server root.
+    """
 
     def __init__(
         self,

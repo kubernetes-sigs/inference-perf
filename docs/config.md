@@ -694,20 +694,32 @@ servers that serve exactly one model need no model identifier at all. The lookup
 The same `/v1/models` lookup validates LoRA adapter names when
 `load.lora_traffic_split` is configured.
 
-`server.wait_for` sets what the client waits for before the first request. The wait
-polls the profile's readiness route (`/health` for vLLM, `/v1/models` for SGLang,
-TGI and Ollama) once a second for up to `server.wait_timeout` seconds, 600 by default:
+`server.wait_for` sets what the client waits for before the first request. The client
+polls once a second for up to `server.wait_timeout` seconds (600 by default).
 
-- `ready` (default): until the route answers 200. A 404 means the route is not served
-  there, and the run starts without waiting.
-- `reachable`: until the route gives any HTTP response. A gateway in front of a pool
-  that has scaled to zero answers 503, and the run's first requests are what bring the
-  servers up. A probe that connects and then gets no response within 5 seconds also
+- `ready` (default) waits for HTTP 200 from `/health` on vLLM, `/ready` on SGLang,
+  or `/v1/models` on TGI and Ollama. If SGLang returns 404 on `/ready`, the client
+  immediately switches to `/v1/models` using the time left in `server.wait_timeout`.
+  A 404 on any other probe route ends the wait. A 401 or 403 fails the run immediately.
+- `reachable` accepts any HTTP response from `/health` on vLLM or `/v1/models` on
+  SGLang, TGI and Ollama. A gateway in front of a pool that has scaled to zero
+  answers 503, and the run's first requests bring the servers up.
+  A probe that connects and then gets no response within 5 seconds also
   counts, since such a gateway may hold it until a backend exists.
-- `none`: no wait.
+- `none` skips the probe.
 
-With `ready`, a route that answers anything other than 200, 404, 401 or 403 is polled for
-the whole budget, and the run then fails. Lower `server.wait_timeout` to fail sooner.
+With `ready`, other responses such as a 503 during startup keep the client polling
+the same route. If the wait times out, the run fails. Lower `server.wait_timeout`
+to fail sooner.
+
+SGLang can serve `/ready` without checking the API key. If you set
+`server.model_name` and the client needs no tokenizer `root` lookup or LoRA
+adapter check, a 200 from `/ready` ends the wait without a call to `/v1/models`.
+An invalid key may then go undetected until the first inference request.
+
+An SGLang gateway that exposes only `/v1/*` may return 403 on `/ready`. This stops
+the run before the client tries `/v1/models`. Allow `/ready` through the gateway,
+or set `server.model_name` and use `wait_for: reachable` or `wait_for: none`.
 
 The `reachable` probe is itself a request to the gateway. A gateway that scales up on
 any request starts the cold start at the probe rather than at the first measured
