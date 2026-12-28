@@ -947,8 +947,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
                                 # is the evidence, so keep it as the response.
                                 elif isinstance(read_error, InvalidResponseError) and read_error.raw_content:
                                     response_content = read_error.raw_content
+                                # str() of a TimeoutError is empty, so use the message a timeout before the headers gets.
+                                timed_out = isinstance(original_error, asyncio.TimeoutError)
                                 error = ErrorResponseInfo(
-                                    error_msg=str(original_error),
+                                    error_msg="Request timed out" if timed_out else str(original_error),
                                     error_type=type(original_error).__name__,
                                 )
                                 info = await data.process_failure(
