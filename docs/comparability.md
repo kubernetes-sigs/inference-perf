@@ -160,6 +160,10 @@ a converted config still needs reading:
 - **Warmup is counted in requests or duration by the peers and in a stage here.** AIPerf's warmup
   requests and vLLM's `--num-warmups` are sent and dropped; inference-perf drops a whole stage
   marked `warmup: true`, so size that stage to cover the peer's warmup count or duration.
+  `inference-perf-convert vllm-bench` at v0.34.0 writes that stage for `--num-warmups` and
+  `--ready-check-timeout-sec`: the same number of requests, at most the measured stage's
+  concurrency, or at that count per second for one second on a rate run. vLLM repeats the first
+  prompt for them; the stage draws its prompts from the dataset.
 - **Sampling parameters are not configurable here** for synthetic workloads, so runs take the
   server's defaults while both peers can pin greedy decoding. Pin the peer to whatever the
   server defaults to, and say which that was.
