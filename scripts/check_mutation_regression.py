@@ -301,6 +301,35 @@ CANARY_RANGE = 10**9
 # tests are seen to collect with the mutant off.
 COLLECTION_FAILURE_CODES = (2, 4)
 
+# mutmut's exit code for a mutant whose test run raised, which it lists as a timeout. Its fork server raises when
+# pytest exits 4 because a test id it was given does not exist
+RUN_RAISED = 255
+# The status of such a mutant when it is not what lost the test id: no test ran against it
+NEVER_RAN = "never ran"
+# Writes the test ids pytest has once it collects the same files a second time in one process. mutmut's fork server
+# runs every mutant that way: it collects the suite to warm up, and each child it forks collects again. An id with a
+# newline in it does not survive that, since pytest escapes the newline again
+RECOLLECT_SOURCE = """
+import json
+import sys
+
+import pytest
+
+
+class Ids:
+    def pytest_collection_modifyitems(self, items):
+        self.ids = [item.nodeid for item in items]
+
+
+for _ in range(2):
+    collected = Ids()
+    pytest.main(["--collect-only", *sys.argv[2:]], plugins=[collected])
+with open(sys.argv[1], "w") as out:
+    json.dump(collected.ids, out)
+"""
+# Fits between the nightly run's budget and the step timeout above it
+RECOLLECT_TIMEOUT_S = 180
+
 # pytest reads these module-level names itself, so an assignment to one changes every test in the file
 PYTEST_MODULE_NAMES = frozenset({"pytestmark", "pytest_plugins", "collect_ignore", "collect_ignore_glob"})
 
@@ -1337,13 +1366,19 @@ def strip_no_mutate_pragmas(tree: Path) -> int:
     return stripped
 
 
-def tests_covering(tree: Path, names: list[str]) -> list[str]:
-    """Test ids mutmut's stats map to any of `names`."""
+def tests_by_function(tree: Path) -> dict[str, list[str]]:
+    """Test ids by the function they run, from mutmut's stats."""
     stats = tree / "mutants" / "mutmut-stats.json"
     if not stats.exists():
-        return []
-    by_function: dict[str, list[str]] = json.loads(stats.read_text())["tests_by_mangled_function_name"]
-    return sorted({test for name in names for test in by_function.get(name, [])})
+        return {}
+    found: dict[str, list[str]] = json.loads(stats.read_text())["tests_by_mangled_function_name"]
+    return found
+
+
+def tests_covering(tree: Path, names: list[str]) -> list[str]:
+    """Test ids mutmut's stats map to any of `names`."""
+    by_name = tests_by_function(tree)
+    return sorted({test for name in names for test in by_name.get(name, [])})
 
 
 def rerun_timeout(tree: Path, tests: list[str]) -> float:
@@ -1430,6 +1465,58 @@ def run_mutmut(side: Side, globs: list[str], max_children: int, pytest_args: lis
     raise MutationRunError(f"mutmut run failed in {side.tree} (exit {run.returncode}):\n{detail[-3000:]}")
 
 
+class NeverRan(NamedTuple):
+    mutants: list[str]
+    # the tests whose ids were lost
+    tests: list[str]
+
+    def describe(self, where: str = "") -> str:
+        lost = ", ".join(f"`{test}`" for test in self.tests[:3]) + (", ..." if len(self.tests) > 3 else "")
+        return (
+            f"No test ran against {len(self.mutants)} mutants{where}, e.g. `{self.mutants[0]}`. mutmut lists them as "
+            f"timeouts, but pytest cannot find {lost} when it collects the same files a second time in one process, "
+            "as mutmut's fork server does. Give the test plain single-line ids."
+        )
+
+
+def lost_tests(side: Side, tests: list[str], pytest_args: list[str]) -> set[str]:
+    """Those of `tests` that pytest does not find in mutmut's fork server, with every mutant off.
+
+    All of them when collecting twice fails or hangs, since nothing then says that any of them ran.
+    """
+    found = side.tree / ".mutation-recollected.json"
+    found.unlink(missing_ok=True)
+    env = {**os.environ, "MUTANT_UNDER_TEST": canary_id("recollect", set())}
+    command = [sys.executable, "-c", RECOLLECT_SOURCE, str(found), "--rootdir=.", *pytest_args, *test_files_of(tests)]
+    try:
+        run_bounded(command, side.tree / "mutants", env, RECOLLECT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        pass
+    return set(tests) - set(json.loads(found.read_text()) if found.exists() else [])
+
+
+def mutants_never_run(side: Side, results: dict[str, str], pytest_args: list[str]) -> NeverRan | None:
+    """The mutants in `results` that ended without a test running against them, or None.
+
+    The exit code alone does not tell: a mutant that changes what a test is parametrized over loses test ids as well,
+    and that is a kill. So only a function with a covering test that is lost with every mutant off counts.
+    """
+    raised: list[str] = []
+    for meta in sorted((side.tree / "mutants" / SOURCE_PREFIX).rglob("*.meta")):
+        try:
+            exit_codes: dict[str, int | None] = json.loads(meta.read_text())["exit_code_by_key"]
+        except ValueError:
+            continue  # a budget stop can land in the middle of a write
+        raised += [m for m, code in exit_codes.items() if code == RUN_RAISED and m in results]
+    if not raised:
+        return None
+    covering = tests_by_function(side.tree)
+    tests = {function: covering.get(function, []) for function in by_function(raised)}
+    lost = lost_tests(side, sorted({t for found in tests.values() for t in found}), pytest_args)
+    mutants = [m for m in raised if not lost.isdisjoint(tests[m.partition("__mutmut_")[0]])]
+    return NeverRan(mutants, sorted(lost)) if mutants else None
+
+
 def run_side(
     tree: Path,
     names: list[str],
@@ -1463,6 +1550,9 @@ def run_side(
     unchecked = sorted(m for m, s in side.results.items() if s == "not checked")
     if unchecked:
         raise MutationRunError(f"mutmut left {len(unchecked)} mutants unchecked in {tree}, e.g. {unchecked[0]}")
+    never_ran = mutants_never_run(side, side.results, pytest_args)
+    if never_ran:
+        raise MutationRunError(never_ran.describe(f" in {tree}"))
     if uncovered:
         side.note = "no unit test runs these functions"
     elif canary and side.results:
@@ -2225,6 +2315,9 @@ def merge_shards(args: argparse.Namespace) -> None:
             continue
         if any(status == "not checked" for status in shard.values()):
             problems.append(f"`{path}` stopped before checking every mutant")
+        never_ran = sum(1 for status in shard.values() if status == NEVER_RAN)
+        if never_ran:
+            problems.append(f"`{path}` has {never_ran} mutants no test ran against")
         results.update(shard)
     if len(args.merge) < args.expect_shards:
         problems.append(f"{args.expect_shards - len(args.merge)} of {args.expect_shards} shards wrote no results")
@@ -2294,6 +2387,11 @@ def whole_package(args: argparse.Namespace) -> None:
             mutant, sep, status = line.strip().rpartition(": ")
             if sep and "__mutmut_" in mutant:
                 results[mutant] = status
+        BUDGET = Budget(None)  # collecting again has its own limit
+        never_ran = mutants_never_run(side, results, [str(a) for a in config.get("pytest_add_cli_args", [])])
+        if never_ran:
+            results.update(dict.fromkeys(never_ran.mutants, NEVER_RAN))
+            budget_note = f"{budget_note} {never_ran.describe()}".strip()
     except MutationRunError as e:
         print(f"ERROR: {e}")
         report_error(str(e))

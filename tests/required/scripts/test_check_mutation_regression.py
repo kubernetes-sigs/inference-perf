@@ -2253,6 +2253,113 @@ def test_run_changed_tests_with_none_on_the_side(cmr: Any, tmp_path: Path, monke
     assert cmr.run_changed_tests(tmp_path, ["inference_perf.m.x_f"], tests, {}, 1, 0, False) is None
 
 
+# Two functions whose mutants all end with exit code 255 in mutmut's fork server. The id of f's test has a newline in it,
+# which pytest escapes again when the process collects a second time, so no mutant of f is ever tested. cases() decides
+# what its own test is parametrized over, so a mutant that changes the list loses the id it was to run: a kill.
+LOST_IDS = {
+    "pyproject.toml": '[tool.mutmut]\nsource_paths = ["inference_perf"]\nprocess_isolation = "forkserver"\n',
+    "inference_perf/__init__.py": "",
+    "inference_perf/m.py": "def f(x):\n    return x > 1\n\n\ndef cases():\n    return [1]\n",
+    "tests/test_f.py": (
+        "import pytest\n"
+        "from inference_perf.m import f\n\n\n"
+        '@pytest.mark.parametrize("doc", ["load:\\n  type: x"], ids=str)\n'
+        "def test_f(doc):\n"
+        "    assert f(2)\n"
+    ),
+    "tests/test_cases.py": (
+        "from inference_perf.m import cases\n\n\n"
+        "def pytest_generate_tests(metafunc):\n"
+        '    if "n" in metafunc.fixturenames:\n'
+        '        metafunc.parametrize("n", cases())\n\n\n'
+        "def test_cases(n):\n"
+        "    assert n in cases()\n"
+    ),
+}
+LOST_ID = "tests/test_f.py::test_f[load:\\n  type: x]"
+
+
+# The PR run, with the pinned mutmut. It stops on f and names the test, since counting f's mutants as timeouts would pass
+# them as caught. cases() alone passes: its test is found again with every mutant off, so the timeout is a kill.
+def test_run_side_stops_when_no_test_ran_against_a_mutant(cmr: ModuleType, tmp_path: Path) -> None:
+    write_tree(tmp_path, LOST_IDS)
+    config = tomllib.loads(LOST_IDS["pyproject.toml"])["tool"]["mutmut"]
+
+    with pytest.raises(cmr.MutationRunError) as stopped:
+        cmr.run_side(tmp_path, ["inference_perf.m.x_f", "inference_perf.m.x_cases"], config, 2, 0)
+    message = str(stopped.value)
+    assert f"No test ran against 2 mutants in {tmp_path}, e.g. `inference_perf.m.x_f__mutmut_1`" in message
+    assert f"`{LOST_ID}`" in message
+    assert "test_cases" not in message
+
+    assert cmr.run_side(tmp_path, ["inference_perf.m.x_cases"], config, 2, 0).results == {
+        "inference_perf.m.x_cases__mutmut_1": "timeout"
+    }
+
+
+# The nightly run over the same repo. f's mutants leave as `never ran` instead of `timeout`, the report names the test
+# and carries no delta, and the run exits 1, so it does not become the next night's baseline.
+def test_whole_package_reports_mutants_no_test_ran_against(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    write_tree(repo, LOST_IDS)
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    monkeypatch.chdir(repo)
+    previous, output = tmp_path / "previous.json", tmp_path / "mutation.json"
+    previous.write_text(json.dumps({"inference_perf.m.x_f__mutmut_1": "survived"}))
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--output", str(output), "--previous-results", str(previous)])
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert json.loads(output.read_text()) == {
+        "inference_perf.m.x_f__mutmut_1": "never ran",
+        "inference_perf.m.x_f__mutmut_2": "never ran",
+        "inference_perf.m.x_cases__mutmut_1": "timeout",
+    }
+    out = capsys.readouterr().out
+    assert "No test ran against 2 mutants, e.g. `inference_perf.m.x_f__mutmut_1`" in out
+    assert f"`{LOST_ID}`" in out
+    assert "(previous run:" not in out
+
+
+# Collecting twice hangs or dies before it writes its ids: nothing says the tests ran, so all of them count as lost.
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("python", 1), None])
+def test_lost_tests_are_all_of_them_when_collecting_twice_fails(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: subprocess.TimeoutExpired | None
+) -> None:
+    def run_bounded(command: list[str], *a: object) -> subprocess.CompletedProcess[str]:
+        if failure:
+            raise failure
+        return subprocess.CompletedProcess(command, 1, "", "ImportError")
+
+    monkeypatch.setattr(cmr, "run_bounded", run_bounded)
+    tests = ["tests/test_a.py::t", "tests/test_b.py::t[1]"]
+    assert cmr.lost_tests(cmr.Side(tree=tmp_path), tests, []) == set(tests)
+
+
+# A shard that finished, with mutants no test ran against, makes the night partial and the merge names it.
+def test_merge_names_a_shard_with_mutants_no_test_ran_against(
+    cmr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    first = shard_results(tmp_path, "shard-1", {"inference_perf.a.x_f__mutmut_1": "survived"})
+    second = shard_results(
+        tmp_path, "shard-2", {"inference_perf.b.x_g__mutmut_1": "never ran", "inference_perf.b.x_g__mutmut_2": "killed"}
+    )
+    monkeypatch.setattr("sys.argv", ["check", "--all", "--merge", first, second, "--expect-shards", "2"])
+
+    with pytest.raises(SystemExit) as exited:
+        cmr.main()
+
+    assert exited.value.code == 1
+    assert f"Partial night: `{second}` has 1 mutants no test ran against." in capsys.readouterr().out
+
+
 # Builds `mutmut show` output for a mutant of f whose diff has `body` after the header.
 def shown(mutant: str, body: str) -> str:
     return f"# {mutant}: survived\n--- inference_perf/m.py\n+++ inference_perf/m.py\n{body}"
