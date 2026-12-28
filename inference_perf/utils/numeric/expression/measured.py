@@ -58,7 +58,7 @@ class Series:
 SERIES: Dict[str, Series] = {
     s.name: s
     for s in (
-        Series("latency", "request_latency", "s", "Every successful request: end minus start."),
+        Series("latency", "request_latency", "s", "Every successful request: end of the reply minus start."),
         Series("ttft", "time_to_first_token", "s", "Successful streamed requests."),
         Series("tpot", "time_per_output_token", "s", "Successful streamed requests with more than one output token."),
         Series("ntpot", "normalized_time_per_output_token", "s", "Successful requests with output tokens."),

@@ -100,6 +100,10 @@ class InferenceInfo(BaseModel):
     # retry happened, so RequestLifecycleMetric.start_time stays the single definition
     # of when the request was dispatched.
     retry_wasted_sec: Optional[float] = None
+    # When the reply was complete, on the clock of RequestLifecycleMetric.end_time. Set
+    # only when the client then held the request open for time that is not the server's,
+    # such as the simulated tool call of conversation_replay. None means end_time.
+    response_end_time: Optional[float] = None
 
     @model_serializer(mode="wrap")
     def _omit_retry_fields_when_absent(self, handler: Any) -> dict[str, Any]:
@@ -109,7 +113,7 @@ class InferenceInfo(BaseModel):
         `retries_recovered: false` and `retry_wasted_sec: null` on every entry of a run
         that hit no transport faults. `retries_attempted` is the discriminator: the
         client always sets it, and it is non-zero on exactly the requests the other two
-        fields describe.
+        fields describe. `response_end_time` is dropped too when it is not set.
         """
         dumped: dict[str, Any] = handler(self)
         if not dumped.get("retries_attempted"):
@@ -117,6 +121,8 @@ class InferenceInfo(BaseModel):
                 dumped.pop(key, None)
         elif dumped.get("retry_wasted_sec") is None:
             dumped.pop("retry_wasted_sec", None)
+        if dumped.get("response_end_time") is None:
+            dumped.pop("response_end_time", None)
         return dumped
 
     # DEPRECATED: mirror of request_metrics.text.input_tokens kept at the top

@@ -43,6 +43,7 @@ of one run) to avoid context accumulating across concurrency levels.
 import asyncio
 import hashlib
 import logging
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Generator, List, Optional, Union
@@ -129,6 +130,8 @@ class _ConversationReplayAPIData(UserSessionCompletionAPIData):
         # The next turn of this conversation cannot start until the sleep
         # completes; other conversations' turns run freely during the wait.
         if self.tool_call_latency_sec > 0:
+            # The reply ends here. The sleep is not time the server took.
+            inference_info.response_end_time = time.perf_counter()
             await asyncio.sleep(self.tool_call_latency_sec)
 
         # Release the session lock by updating context (allows next turn).

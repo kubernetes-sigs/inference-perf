@@ -138,7 +138,7 @@ A condition can read what the stage measures, so it can become true on a latency
 
 | Series | Report field | Unit | Samples | Labels | Runtime metric |
 | --- | --- | --- | --- | --- | --- |
-| `latency` | `request_latency` | s | Every successful request: end minus start. | none | `inference_perf_request_latency_seconds` |
+| `latency` | `request_latency` | s | Every successful request: end of the reply minus start. | none | `inference_perf_request_latency_seconds` |
 | `ttft` | `time_to_first_token` | s | Successful streamed requests. | none | `inference_perf_time_to_first_token_seconds` |
 | `tpot` | `time_per_output_token` | s | Successful streamed requests with more than one output token. | none | `inference_perf_time_per_output_token_seconds` |
 | `ntpot` | `normalized_time_per_output_token` | s | Successful requests with output tokens. | none | `inference_perf_normalized_time_per_output_token_seconds` |

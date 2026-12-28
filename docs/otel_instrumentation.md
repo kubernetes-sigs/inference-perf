@@ -149,7 +149,7 @@ The following GenAI semantic convention attributes are captured:
 - `gen_ai.output.text`: Generated text
 - `gen_ai.usage.prompt_tokens`: Number of input tokens
 - `gen_ai.usage.completion_tokens`: Number of output tokens
-- `gen_ai.response.total_latency`: Total request latency
+- `gen_ai.response.total_latency`: Total request latency, including the simulated pause of `conversation_replay`
 - `gen_ai.response.time_to_first_token`: Time to first token (TTFT)
 - `gen_ai.response.time_per_output_token`: Time per output token (TPOT)
 - `gen_ai.response.finish_reason`: Reason for completion

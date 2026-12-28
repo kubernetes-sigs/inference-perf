@@ -927,6 +927,16 @@ def first_output_token_time(response_metrics: StreamedResponseMetrics) -> Option
     return min((t for t in candidates if t in token_times), default=None)
 
 
+def request_latency_sec(m: RequestLifecycleMetric) -> float:
+    """Seconds from dispatch until the reply was complete.
+
+    Shorter than ``end_time - start_time`` when the client held the request open after
+    the reply. ``end_time`` keeps that wait: it is when the slot came free.
+    """
+    reply_end = getattr(m.info, "response_end_time", None)
+    return (reply_end if isinstance(reply_end, float) else m.end_time) - m.start_time
+
+
 def compute_request_latency_metrics(m: RequestLifecycleMetric, use_server_output_tokens: bool = False) -> dict[str, Any]:
     """Compute per-request latency metrics for a single successful request.
 
@@ -936,10 +946,10 @@ def compute_request_latency_metrics(m: RequestLifecycleMetric, use_server_output
     metrics call this during the run on the raw chunk times: TTFT, TPOT and
     NTPOT come out the same either way, ITL does not.
     """
-    request_latency = m.end_time - m.start_time
+    request_latency = request_latency_sec(m)
     response_metrics = m.info.response_metrics
 
-    # NTPOT: (End - Start) / Output Tokens. Not measurable without output tokens
+    # NTPOT: Request Latency / Output Tokens. Not measurable without output tokens
     # (e.g. embeddings), so None rather than a fabricated 0.0, matching the
     # llm-d benchmark report (reportgen/br/v0_2/adapter.py).
     tpot_output_tokens = effective_output_tokens(response_metrics, use_server_output_tokens)
