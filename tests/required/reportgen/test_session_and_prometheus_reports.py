@@ -34,6 +34,7 @@ from inference_perf.client.modelserver.metrics import BaseMetrics
 from inference_perf.client.modelserver.metrics.counter.base import CounterResult
 from inference_perf.client.modelserver.metrics.gauge.base import GaugeResult
 from inference_perf.client.modelserver.metrics.histogram.base import HistogramResult
+from inference_perf.client.modelserver.tgi_client import TGImodelServerClient
 from inference_perf.client.server_metrics.base import (
     ModelServerMetrics,
     PerfRuntimeParameters,
@@ -41,6 +42,7 @@ from inference_perf.client.server_metrics.base import (
     StageStatus,
 )
 from inference_perf.client.server_metrics.prometheus_client.base import PrometheusMetricsClient
+from inference_perf.config import APIConfig, APIType
 from inference_perf.config.client.modelserver.config import ModelServerType
 from inference_perf.config.client.server_metrics.config import PrometheusClientConfig
 from inference_perf.config.reportgen.config import (
@@ -688,7 +690,7 @@ class TestSummarizePrometheusMetricsMissing:
 
         assert summary["prefix_cache_hit_percent"] == {"mean": None}
 
-    # Zero queries or undeclared counters (defaulting to total=0.0) produce null hit percent.
+    # Zero queries produce null hit percent.
     def test_zero_cache_queries_yields_null_hit_percent(self) -> None:
         summary = summarize_prometheus_metrics(
             ModelServerMetrics(
@@ -725,6 +727,67 @@ class TestSummarizePrometheusMetricsMissing:
         ).model_dump()["successes"]
 
         assert summary["request_latency"] == {"mean": 0.5, "median": None, "p90": 0.9, "p99": 1.1}
+
+
+class TestUndeclaredServerMetricsInReport:
+    """TGI declares neither time_to_first_token nor inter_token_latency, so neither is ever queried (#1086)."""
+
+    # TGI's six declared metrics, every query returning 0.0 -> the report's successes dict.
+    def _tgi_successes(self) -> Dict[str, object]:
+        """The summary report's successes for TGI's own metadata, with every query measuring 0.0."""
+        with (
+            patch("inference_perf.client.modelserver.openai_client.CustomTokenizer"),
+            patch("inference_perf.client.modelserver.openai_client.openAIModelServerClient.wait_until_ready"),
+        ):
+            server = TGImodelServerClient(
+                metrics_collector=Mock(),
+                api_config=APIConfig(type=APIType.Completion),
+                uri="http://localhost:8000",
+                model_name="m",
+                tokenizer_config=None,
+                max_tcp_connections=1,
+                additional_filters=[],
+            )
+        runtime = _runtime({})
+        runtime.model_server_metrics = server.get_prometheus_metric_metadata()
+
+        with (
+            patch.object(PrometheusMetricsClient, "wait"),
+            patch.object(PrometheusMetricsClient, "execute_query", return_value=0.0),
+        ):
+            [report] = _make_generator(metrics_client=_prometheus_client()).generate_prometheus_metrics_report(
+                runtime, PrometheusMetricsReportConfig(summary=True, per_stage=False)
+            )
+        successes: Dict[str, object] = report.contents["successes"]
+        return successes
+
+    # TGI never declares time_to_first_token -> {"mean": None, "median": None, "p90": None, "p99": None}.
+    def test_metrics_the_engine_does_not_declare_are_null(self) -> None:
+        successes = self._tgi_successes()
+
+        missing = {"mean": None, "median": None, "p90": None, "p99": None}
+        assert successes["time_to_first_token"] == missing
+        assert successes["inter_token_latency"] == missing
+        assert successes["kv_cache_usage_percentage"] == missing
+        assert successes["num_requests_running"] == {"mean": None}
+        assert successes["num_preemptions_total"] == {"mean": None}
+        assert successes["request_success_count"] is None
+
+    # No field given, e.g. iteration_tokens -> every one of its values is None, for all fields.
+    def test_every_field_defaults_to_missing(self) -> None:
+        metrics = ModelServerMetrics()
+        assert [name for name in ModelServerMetrics.model_fields if not getattr(metrics, name).is_missing()] == []
+
+    # TGI declares request_latency and its queries return 0.0 -> mean, median, p90 and p99 are 0.0.
+    def test_a_measured_zero_stays_zero(self) -> None:
+        successes = self._tgi_successes()
+
+        zero = {"mean": 0.0, "median": 0.0, "p90": 0.0, "p99": 0.0}
+        assert successes["count"] == 0.0
+        assert successes["prompt_len"] == {"mean": 0.0, "rate": 0.0}
+        assert successes["queue_len"] == {"mean": 0.0}
+        assert successes["request_latency"] == zero
+        assert successes["time_per_output_token"] == zero
 
 
 # ---------------------------------------------------------------------------

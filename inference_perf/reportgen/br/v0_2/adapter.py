@@ -209,8 +209,7 @@ def _window_points(stream: PrometheusRangeSeries, start: float, end: float) -> l
 
 
 def _build_resource_metrics(metrics: ModelServerMetrics) -> Optional[ResourceMetrics]:
-    # Only the metrics the server declares are queried. The rest keep
-    # ModelServerMetrics' 0.0 defaults, which are not measurements.
+    # Only the metrics the server declares are queried, so the rest are left out.
     declared = metrics.model_fields_set
     preemptions = metrics.num_preemptions_total.total if "num_preemptions_total" in declared else None
     hits = metrics.prefix_cache_hits.total if "prefix_cache_hits" in declared else None
@@ -222,7 +221,7 @@ def _build_resource_metrics(metrics: ModelServerMetrics) -> Optional[ResourceMet
         ),
         waiting_requests=_gauge_statistics(metrics.queue_length, Units.COUNT) if "queue_length" in declared else None,
         preemptions=_scalar_statistics(preemptions, Units.COUNT) if preemptions is not None else None,
-        # No cache queries (0, or the 0.0 default when undeclared) means no hit rate, rather than 0%.
+        # No cache queries (0, or missing when undeclared) means no hit rate, rather than 0%.
         cache_hit_rate=_scalar_statistics(hits / queries * 100, Units.PERCENT) if hits is not None and queries else None,
     )
     return aggregate if aggregate.model_dump(exclude_none=True) else None

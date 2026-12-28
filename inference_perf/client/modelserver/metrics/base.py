@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, FrozenSet, Generic, Iterator, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, Dict, FrozenSet, Generic, Iterator, List, Optional, Self, Sequence, Tuple, TypeVar
 from pydantic import BaseModel
 
 
@@ -23,6 +23,11 @@ class MetricResult(BaseModel):
     instead of a real-looking zero (#822); the 0.0 defaults are kept so
     directly-constructed results still read as zeros.
     """
+
+    @classmethod
+    def missing(cls) -> Self:
+        """A result with no measured value: what a metric nobody queried reports."""
+        return cls.model_validate(dict.fromkeys(cls.model_fields))
 
     def is_missing(self) -> bool:
         """True when no query behind this result produced a value."""

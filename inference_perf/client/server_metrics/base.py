@@ -99,57 +99,60 @@ class PerfRuntimeParameters:
 
 
 class ModelServerMetrics(BaseModel):
+    # A field the server does not declare is never queried, so every default is missing
+    # (None value fields) instead of a real-looking zero (#1086).
+
     # --- Common to every real model server; defaulted so a client that declares no metrics
-    # (e.g. the mock client's empty BaseMetrics) still validates and reports zeros ---
+    # (e.g. the mock client's empty BaseMetrics) still validates ---
     # prompt/output tokens are a counter on vllm/sglang but a histogram on tgi; only avg/per_second are read.
     # A failed Prometheus query is reported as missing inside the result (None
     # value fields) instead of a real-looking zero (#822).
-    prompt_tokens: CounterResult | HistogramResult = Field(default_factory=CounterResult)
-    output_tokens: CounterResult | HistogramResult = Field(default_factory=CounterResult)
-    requests: CounterResult = Field(default_factory=CounterResult)
-    request_latency: HistogramResult = Field(default_factory=HistogramResult)
-    queue_length: GaugeResult = Field(default_factory=GaugeResult)
-    time_per_output_token: HistogramResult = Field(default_factory=HistogramResult)
+    prompt_tokens: CounterResult | HistogramResult = Field(default_factory=CounterResult.missing)
+    output_tokens: CounterResult | HistogramResult = Field(default_factory=CounterResult.missing)
+    requests: CounterResult = Field(default_factory=CounterResult.missing)
+    request_latency: HistogramResult = Field(default_factory=HistogramResult.missing)
+    queue_length: GaugeResult = Field(default_factory=GaugeResult.missing)
+    time_per_output_token: HistogramResult = Field(default_factory=HistogramResult.missing)
 
     # --- Server-specific: optional (only some model servers expose these) ---
     # Latency
-    time_to_first_token: HistogramResult = Field(default_factory=HistogramResult)
-    inter_token_latency: HistogramResult = Field(default_factory=HistogramResult)
+    time_to_first_token: HistogramResult = Field(default_factory=HistogramResult.missing)
+    inter_token_latency: HistogramResult = Field(default_factory=HistogramResult.missing)
 
     # Gauges
-    num_requests_running: GaugeResult = Field(default_factory=GaugeResult)
-    kv_cache_usage: GaugeResult = Field(default_factory=GaugeResult)
+    num_requests_running: GaugeResult = Field(default_factory=GaugeResult.missing)
+    kv_cache_usage: GaugeResult = Field(default_factory=GaugeResult.missing)
 
     # Tally counters: only the windowed total (.total) is read.
-    num_requests_swapped: CounterResult = Field(default_factory=CounterResult)
-    num_preemptions_total: CounterResult = Field(default_factory=CounterResult)
-    prefix_cache_hits: CounterResult = Field(default_factory=CounterResult)
-    prefix_cache_queries: CounterResult = Field(default_factory=CounterResult)
-    request_success_count: CounterResult = Field(default_factory=CounterResult)
-    prompt_tokens_cached: CounterResult = Field(default_factory=CounterResult)
-    external_prefix_cache_hits: CounterResult = Field(default_factory=CounterResult)
-    external_prefix_cache_queries: CounterResult = Field(default_factory=CounterResult)
-    mm_cache_hits: CounterResult = Field(default_factory=CounterResult)
-    mm_cache_queries: CounterResult = Field(default_factory=CounterResult)
-    corrupted_requests: CounterResult = Field(default_factory=CounterResult)
+    num_requests_swapped: CounterResult = Field(default_factory=CounterResult.missing)
+    num_preemptions_total: CounterResult = Field(default_factory=CounterResult.missing)
+    prefix_cache_hits: CounterResult = Field(default_factory=CounterResult.missing)
+    prefix_cache_queries: CounterResult = Field(default_factory=CounterResult.missing)
+    request_success_count: CounterResult = Field(default_factory=CounterResult.missing)
+    prompt_tokens_cached: CounterResult = Field(default_factory=CounterResult.missing)
+    external_prefix_cache_hits: CounterResult = Field(default_factory=CounterResult.missing)
+    external_prefix_cache_queries: CounterResult = Field(default_factory=CounterResult.missing)
+    mm_cache_hits: CounterResult = Field(default_factory=CounterResult.missing)
+    mm_cache_queries: CounterResult = Field(default_factory=CounterResult.missing)
+    corrupted_requests: CounterResult = Field(default_factory=CounterResult.missing)
 
     # Request lifecycle histograms
-    request_queue_time: HistogramResult = Field(default_factory=HistogramResult)
-    request_inference_time: HistogramResult = Field(default_factory=HistogramResult)
-    request_prefill_time: HistogramResult = Field(default_factory=HistogramResult)
-    request_decode_time: HistogramResult = Field(default_factory=HistogramResult)
-    request_prompt_tokens: HistogramResult = Field(default_factory=HistogramResult)
-    request_generation_tokens: HistogramResult = Field(default_factory=HistogramResult)
-    request_max_num_generation_tokens: HistogramResult = Field(default_factory=HistogramResult)
-    request_params_n: HistogramResult = Field(default_factory=HistogramResult)
-    request_params_max_tokens: HistogramResult = Field(default_factory=HistogramResult)
-    iteration_tokens: HistogramResult = Field(default_factory=HistogramResult)
+    request_queue_time: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_inference_time: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_prefill_time: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_decode_time: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_prompt_tokens: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_generation_tokens: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_max_num_generation_tokens: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_params_n: HistogramResult = Field(default_factory=HistogramResult.missing)
+    request_params_max_tokens: HistogramResult = Field(default_factory=HistogramResult.missing)
+    iteration_tokens: HistogramResult = Field(default_factory=HistogramResult.missing)
 
     # KV block stats
-    request_prefill_kv_computed_tokens: HistogramResult = Field(default_factory=HistogramResult)
-    kv_block_idle_before_evict: HistogramResult = Field(default_factory=HistogramResult)
-    kv_block_lifetime: HistogramResult = Field(default_factory=HistogramResult)
-    kv_block_reuse_gap: HistogramResult = Field(default_factory=HistogramResult)
+    request_prefill_kv_computed_tokens: HistogramResult = Field(default_factory=HistogramResult.missing)
+    kv_block_idle_before_evict: HistogramResult = Field(default_factory=HistogramResult.missing)
+    kv_block_lifetime: HistogramResult = Field(default_factory=HistogramResult.missing)
+    kv_block_reuse_gap: HistogramResult = Field(default_factory=HistogramResult.missing)
 
 
 class ServerMetricsClient(ABC):
