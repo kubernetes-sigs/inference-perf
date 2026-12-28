@@ -23,6 +23,7 @@ from inference_perf.utils.mp_context import MP_CONTEXT, start_forkserver
 from typing import Callable, List, Optional, Sequence
 from inference_perf.client.modelserver.tgi_client import TGImodelServerClient
 from inference_perf.client.modelserver.ollama_client import OllamaModelServerClient
+from inference_perf.client.modelserver.triton_client import TritonModelServerClient
 from inference_perf.datagen.base import BaseGenerator
 from inference_perf.loadgen import LoadGenerator
 from inference_perf.metrics import SessionMetricsCollector
@@ -410,6 +411,27 @@ def main_cli() -> None:
                 readiness_timeout_sec=config.server.wait_timeout,
             )
             # the tokenizer comes from tokenizer.pretrained_model_name_or_path or the model name
+            tokenizer = model_server_client.tokenizer
+        if config.server.type == ModelServerType.TRITON:
+            model_server_client = TritonModelServerClient(
+                reportgen.get_metrics_collector(),
+                api_config=config.api,
+                uri=config.server.base_url,
+                model_name=config.server.model_name,
+                tokenizer_config=config.tokenizer,
+                ignore_eos=config.server.ignore_eos,
+                max_tcp_connections=config.load.worker_max_tcp_connections,
+                additional_filters=config.metrics.prometheus.filters if config.metrics and config.metrics.prometheus else [],
+                api_key=api_key,
+                timeout=config.load.request_timeout,
+                request_retries=config.load.request_retries,
+                request_retry_backoff_sec=config.load.request_retry_backoff_sec,
+                cert_path=config.server.cert_path,
+                key_path=config.server.key_path,
+                lora_config=config.load.lora_traffic_split,
+                wait_for=config.server.wait_for,
+                readiness_timeout_sec=config.server.wait_timeout,
+            )
             tokenizer = model_server_client.tokenizer
         if config.server.type == ModelServerType.MOCK:
             model_server_client = MockModelServerClient(

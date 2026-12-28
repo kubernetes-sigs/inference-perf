@@ -194,6 +194,8 @@ class MockModelServerClient(ModelServerClient):
             APIType.VLLMGenerativeScoring,
             APIType.TGIGenerate,
             APIType.Pooling,
+            APIType.KServeV2Infer,
+            APIType.KServeV2Generate,
         ]
 
     def get_prometheus_metric_metadata(self) -> BaseMetrics:

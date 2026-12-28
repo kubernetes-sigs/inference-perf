@@ -34,6 +34,8 @@ class APIType(Enum):
     VLLMGenerativeScoring = "vllm_generative_scoring"
     TGIGenerate = "tgi_generate"
     Pooling = "pooling"
+    KServeV2Infer = "kserve_v2_infer"
+    KServeV2Generate = "kserve_v2_generate"
 
 
 class EmbeddingsEncodingFormat(Enum):
@@ -116,6 +118,106 @@ class RerankConfig(StrictBaseModel):
         return self
 
 
+class KServeV2DataType(Enum):
+    """Tensor datatypes defined by the KServe Open Inference Protocol v2."""
+
+    BOOL = "BOOL"
+    UINT8 = "UINT8"
+    UINT16 = "UINT16"
+    UINT32 = "UINT32"
+    UINT64 = "UINT64"
+    INT8 = "INT8"
+    INT16 = "INT16"
+    INT32 = "INT32"
+    INT64 = "INT64"
+    FP16 = "FP16"
+    FP32 = "FP32"
+    FP64 = "FP64"
+    BF16 = "BF16"
+    BYTES = "BYTES"
+
+
+_KSERVE_V2_PROMPT_INPUT_DATATYPES = frozenset(
+    {
+        KServeV2DataType.BYTES,
+        KServeV2DataType.INT32,
+        KServeV2DataType.INT64,
+        KServeV2DataType.UINT32,
+        KServeV2DataType.UINT64,
+    }
+)
+
+
+class KServeV2InferConfig(StrictBaseModel):
+    """Request options for KServe v2 HTTP inference (type 'kserve_v2_infer')."""
+
+    input_name: str = Field(
+        default="text_input",
+        min_length=1,
+        description="Name of the primary input tensor sent in the KServe v2 'inputs' list.",
+    )
+    input_datatype: KServeV2DataType = Field(
+        default=KServeV2DataType.BYTES,
+        description="KServe v2 datatype of the primary input tensor: 'BYTES' for text or an integer type ('INT32', 'INT64', 'UINT32', 'UINT64') for token IDs.",
+    )
+    output_name: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Optional output tensor name requested in 'outputs' and read from the response. Unset reads the first output tensor.",
+    )
+    output_datatype: Optional[KServeV2DataType] = Field(
+        default=None,
+        description="Optional expected KServe v2 datatype of the output tensor. When set, responses with another datatype fail validation.",
+    )
+    model_version: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Optional model version segment sent to /v2/models/{model}/versions/{version}/infer.",
+    )
+    max_tokens_input_name: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Optional name of an extra scalar INT32 input tensor carrying max_tokens (e.g. Triton TensorRT-LLM).",
+    )
+    parameters: Optional[dict[str, object]] = Field(
+        default=None,
+        description="Optional top-level KServe v2 request 'parameters' object merged into every infer payload.",
+    )
+
+    @model_validator(mode="after")
+    def validate_config(self) -> "KServeV2InferConfig":
+        if self.input_datatype not in _KSERVE_V2_PROMPT_INPUT_DATATYPES:
+            raise ValueError(
+                f"kserve_v2_infer.input_datatype '{self.input_datatype.value}' is not supported for text prompts: "
+                "use 'BYTES' for text or one of INT32, INT64, UINT32, UINT64 for token IDs"
+            )
+        if self.max_tokens_input_name is not None and self.max_tokens_input_name == self.input_name:
+            raise ValueError("kserve_v2_infer.max_tokens_input_name must differ from input_name")
+        if self.model_version is not None and "/" in self.model_version:
+            raise ValueError("kserve_v2_infer.model_version must not contain '/'")
+        return self
+
+
+class KServeV2GenerateConfig(StrictBaseModel):
+    """Request options for Triton's KServe v2 generate endpoints (type 'kserve_v2_generate')."""
+
+    model_version: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Optional model version segment sent to /v2/models/{model}/versions/{version}/generate[_stream].",
+    )
+    parameters: Optional[dict[str, object]] = Field(
+        default=None,
+        description="Optional extra fields merged into the request 'parameters' object.",
+    )
+
+    @model_validator(mode="after")
+    def validate_config(self) -> "KServeV2GenerateConfig":
+        if self.model_version is not None and "/" in self.model_version:
+            raise ValueError("kserve_v2_generate.model_version must not contain '/'")
+        return self
+
+
 class VLLMGenerativeScoringConfig(StrictBaseModel):
     """Request options for vLLM's generative scoring API (type 'vllm_generative_scoring')."""
 
@@ -169,7 +271,8 @@ class APIConfig(StrictBaseModel):
             "embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change "
             "until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, "
-            "or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream)."
+            "TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream), "
+            "KServe v2 /v2/models/{model}/infer, or Triton KServe v2 /v2/models/{model}/generate and /generate_stream."
         ),
     )
     streaming: bool = Field(
@@ -208,6 +311,14 @@ class APIConfig(StrictBaseModel):
         default=None,
         description="Generative scoring request options. Required when type is 'vllm_generative_scoring' and only valid then.",
     )
+    kserve_v2_infer: Optional[KServeV2InferConfig] = Field(
+        default=None,
+        description="KServe v2 infer request options (tensor names, datatypes, model version). Only valid when type is 'kserve_v2_infer'.",
+    )
+    kserve_v2_generate: Optional[KServeV2GenerateConfig] = Field(
+        default=None,
+        description="Triton KServe v2 generate request options (model version, extra parameters). Only valid when type is 'kserve_v2_generate'.",
+    )
     session_id_header_key: Optional[str] = Field(
         default=None, description="Header used to send the session ID with each request in multi-turn benchmarks."
     )
@@ -230,7 +341,7 @@ class APIConfig(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_no_generation_options(self) -> "APIConfig":
-        if self.type in _NO_GENERATION_API_TYPES or self.type in _AUDIO_API_TYPES:
+        if self.type in _NO_GENERATION_API_TYPES or self.type in _AUDIO_API_TYPES or self.type == APIType.KServeV2Infer:
             if self.streaming:
                 raise ValueError(f"streaming is not supported for the {self.type.value} API")
             if self.response_format is not None:
@@ -238,7 +349,7 @@ class APIConfig(StrictBaseModel):
         # SGLang's /generate and vLLM's /inference/v1/generate take structured output inside sampling_params
         # and TGI's as parameters.grammar, not as response_format, which vLLM's route would ignore.
         if (
-            self.type in (APIType.SGLangGenerate, APIType.VLLMGenerate, APIType.TGIGenerate)
+            self.type in (APIType.SGLangGenerate, APIType.VLLMGenerate, APIType.TGIGenerate, APIType.KServeV2Generate)
             and self.response_format is not None
         ):
             raise ValueError(f"response_format is not supported for the {self.type.value} API")
@@ -265,4 +376,8 @@ class APIConfig(StrictBaseModel):
             raise ValueError("vllm_generative_scoring.label_token_ids is required when type is 'vllm_generative_scoring'")
         if self.type != APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is not None:
             raise ValueError("vllm_generative_scoring options are only valid when type is 'vllm_generative_scoring'")
+        if self.type != APIType.KServeV2Infer and self.kserve_v2_infer is not None:
+            raise ValueError("kserve_v2_infer options are only valid when type is 'kserve_v2_infer'")
+        if self.type != APIType.KServeV2Generate and self.kserve_v2_generate is not None:
+            raise ValueError("kserve_v2_generate options are only valid when type is 'kserve_v2_generate'")
         return self

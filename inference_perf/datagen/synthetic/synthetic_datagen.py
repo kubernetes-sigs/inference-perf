@@ -32,9 +32,12 @@ from inference_perf.apis import (
     PoolingAPIData,
     RerankAPIData,
     ResponsesAPIData,
+    KServeV2GenerateAPIData,
+    KServeV2InferAPIData,
     SGLangGenerateAPIData,
     TGIGenerateAPIData,
 )
+from inference_perf.apis.kserve_v2 import is_integer_input_datatype
 from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from ..base import DataGenerator, LazyLoadDataMixin
@@ -137,6 +140,8 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             APIType.VLLMGenerativeScoring,
             APIType.TGIGenerate,
             APIType.Pooling,
+            APIType.KServeV2Infer,
+            APIType.KServeV2Generate,
         ]
 
     def is_io_distribution_supported(self) -> bool:
@@ -261,6 +266,31 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return PoolingAPIData(input=prompt_text)
+        elif self.api_config.type == APIType.KServeV2Infer:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            infer_options = self.api_config.kserve_v2_infer
+            prompt_token_ids: Optional[List[int]] = None
+            if infer_options is not None and is_integer_input_datatype(infer_options.input_datatype):
+                if self.tokenizer is None:
+                    raise ValueError("Tokenizer is required when kserve_v2_infer.input_datatype is an integer type.")
+                prompt_token_ids = list(self.tokenizer.get_tokenizer().encode(prompt_text))
+            return KServeV2InferAPIData.from_prompt(
+                prompt=prompt_text,
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+                options=infer_options,
+                prompt_token_ids=prompt_token_ids,
+            )
+        elif self.api_config.type == APIType.KServeV2Generate:
+            length = self.input_lengths[n % len(self.input_lengths)]
+            prompt_text = self._generate_exact_length_text(length)
+            self._log_progress()
+            return KServeV2GenerateAPIData.from_prompt(
+                prompt=prompt_text,
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+                options=self.api_config.kserve_v2_generate,
+            )
         elif self.api_config.type == APIType.Embeddings:
             batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
             start = (n % batch_count) * self.embeddings_batch_size

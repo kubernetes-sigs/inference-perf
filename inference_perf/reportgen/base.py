@@ -39,6 +39,7 @@ from inference_perf.apis import (
 )
 from inference_perf.apis.anthropic_messages import anthropic_prompt_tokens
 from inference_perf.apis.chat import reasoning_field
+from inference_perf.apis.kserve_v2 import extract_generate_stream_text as kserve_v2_output_text
 from inference_perf.apis.ollama import output_text as ollama_output_text, reasoning_text as ollama_reasoning_text
 from inference_perf.apis.response_errors import InBandError
 from inference_perf.payloads import Audios, Images, Videos
@@ -739,6 +740,8 @@ def _chunk_content(data: Any) -> Optional[str]:
         # A chunk that is only its new text, as sglang_generate records its chunks.
         return text
     elif text := ollama_output_text(data):
+        return text
+    elif text := kserve_v2_output_text(data):
         return text
     return None
 

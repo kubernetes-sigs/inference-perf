@@ -23,6 +23,7 @@ class ModelServerType(Enum):
     SGLANG = "sglang"
     TGI = "tgi"
     OLLAMA = "ollama"
+    TRITON = "triton"
     MOCK = "mock"
 
 

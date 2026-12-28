@@ -12,7 +12,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
 | `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring, tgi_generate, pooling) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream). |
+| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring, tgi_generate, pooling, kserve_v2_infer, kserve_v2_generate) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream), KServe v2 /v2/models/{model}/infer, or Triton KServe v2 /v2/models/{model}/generate and /generate_stream. |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
@@ -35,6 +35,15 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.rerank.top_n` | int | Optional top_n sent to the server to limit the number of results returned. 0 means all results. |
 | `--api.vllm_generative_scoring.item_count` | int | Number of items scored against the query in each request. |
 | `--api.vllm_generative_scoring.label_token_ids` | JSON | Token ids whose next-token probabilities score each item; the score is the first one's. vLLM requires at least one. |
+| `--api.kserve_v2_infer.input_name` | str | Name of the primary input tensor sent in the KServe v2 'inputs' list. |
+| `--api.kserve_v2_infer.input_datatype` | Enum (BOOL, UINT8, UINT16, UINT32, UINT64, INT8, INT16, INT32, INT64, FP16, FP32, FP64, BF16, BYTES) | KServe v2 datatype of the primary input tensor: 'BYTES' for text or an integer type ('INT32', 'INT64', 'UINT32', 'UINT64') for token IDs. |
+| `--api.kserve_v2_infer.output_name` | str | Optional output tensor name requested in 'outputs' and read from the response. Unset reads the first output tensor. |
+| `--api.kserve_v2_infer.output_datatype` | Enum (BOOL, UINT8, UINT16, UINT32, UINT64, INT8, INT16, INT32, INT64, FP16, FP32, FP64, BF16, BYTES) | Optional expected KServe v2 datatype of the output tensor. When set, responses with another datatype fail validation. |
+| `--api.kserve_v2_infer.model_version` | str | Optional model version segment sent to /v2/models/{model}/versions/{version}/infer. |
+| `--api.kserve_v2_infer.max_tokens_input_name` | str | Optional name of an extra scalar INT32 input tensor carrying max_tokens (e.g. Triton TensorRT-LLM). |
+| `--api.kserve_v2_infer.parameters` | JSON | Optional top-level KServe v2 request 'parameters' object merged into every infer payload. |
+| `--api.kserve_v2_generate.model_version` | str | Optional model version segment sent to /v2/models/{model}/versions/{version}/generate[_stream]. |
+| `--api.kserve_v2_generate.parameters` | JSON | Optional extra fields merged into the request 'parameters' object. |
 | `--api.session_id_header_key` | str | Header used to send the session ID with each request in multi-turn benchmarks. |
 | `--api.clean_tool_schemas` | boolean | Rewrite tool parameter schemas into the subset strict servers accept (e.g. vLLM with xgrammar): drop keys such as 'default' and 'title', collapse anyOf/oneOf, coerce object-valued additionalProperties to false. Changes the prompt; use only when the server rejects the recorded schemas. |
 | `--api.return_token_ids` | boolean | Ask the server for the token ids of each streamed chunk (vLLM 'return_token_ids') and build the token timeline from them instead of re-tokenizing the text. Makes the client/server token count check exact, tool turns included. Streaming chat and completion only. A server that does not know the field may reject the request. |
@@ -571,7 +580,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--storage.simple_storage_service.endpoint_url` | str | Custom endpoint URL, for S3-compatible object stores. |
 | `--storage.simple_storage_service.region_name` | str | AWS region of the bucket. |
 | `--storage.simple_storage_service.addressing_style` | string | S3 addressing style: 'auto', 'virtual' (bucket in hostname) or 'path'. |
-| `--server.type` | Enum (vllm, sglang, tgi, ollama, mock) | Type of model server being benchmarked. |
+| `--server.type` | Enum (vllm, sglang, tgi, ollama, triton, mock) | Type of model server being benchmarked. |
 | `--server.model_name` | str | Model name sent in each request. Auto-detected from the server if unset. |
 | `--server.base_url` | str | Base URL of the model server, e.g. 'http://localhost:8000'. |
 | `--server.ignore_eos` | boolean | Ask the server to keep generating past the end-of-sequence token so outputs hit the requested length. |
