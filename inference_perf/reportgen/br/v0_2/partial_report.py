@@ -23,8 +23,9 @@ of the stage), ``scenario.load`` (the load the stage sent), and the
 is left absent so a downstream composer can merge another producer's partial
 on top with ``yq '. * load("other.yaml")'`` and have no inference-perf field
 silently overwrite the composer's data. ``producer`` is the exception that
-is filled in: ``validate()`` always requires it, and a composer that sets
-``producer`` in the overlay replaces this one.
+is filled in: ``validate()`` always requires a name and a version. The merge
+is key by key, so a composer replaces this producer only by setting both
+``producer.name`` and ``producer.version``.
 
 Convention: emitted maps omit ``None`` values entirely (``exclude_none=True``)
 so a deep-merge never overwrites a real value with ``null``. Datetimes are
@@ -131,7 +132,8 @@ def build_partial_report(
 
     ``producer`` is always set to inference-perf and this package's version.
     ``BenchmarkReportV02.validate()`` reports ``producer-missing`` when it is
-    absent. A composer merged on top replaces it by setting its own.
+    absent. A composer merged on top replaces it only by setting both
+    ``name`` and ``version``.
     """
     run = Run(uid=run_uid, eid=run_eid, time=_build_run_time(stage_start, stage_end))
     # A constant or Poisson stage that sent nothing still has to pass validate().

@@ -17,9 +17,9 @@ llm-d-inference-sim, and merges cleanly with a downstream-supplied partial
 into a full BR0.2 document.
 
 Inference-perf is always responsible for the inference-perf-owned slice of a
-BR0.2 report (``version``, ``run.uid``, ``run.eid``, ``run.time``,
-``scenario.load``, ``results``); a composer adds ``scenario.stack`` and run
-metadata. This test pins both halves of that contract.
+BR0.2 report (``version``, ``producer``, ``run.uid``, ``run.eid``, ``run.time``,
+``scenario.load``, ``results``); a composer adds ``scenario.stack``, run
+metadata, and both ``producer`` fields. This test pins both halves of that contract.
 """
 
 import shutil
