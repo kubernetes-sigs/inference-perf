@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 from aiohttp import ClientResponse
 from inference_perf.apis import InferenceAPIData, InferenceInfo, UnaryResponseMetrics
 from inference_perf.apis.response_errors import InBandError, in_band_error
+from inference_perf.apis.unary_response import RerankResponse
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig, APIType, RerankConfig
@@ -84,7 +85,8 @@ class RerankAPIData(InferenceAPIData):
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data)) is not None:
             raise InBandError(error_payload)
-        server_usage = data.get("usage")
+        # A body with no results fails here instead of counting as a success.
+        server_usage = RerankResponse.model_validate(data).usage
         # Scores and document indices are not kept: only latency and token counts
         # are measured. With no generated tokens there are no token timestamps, so
         # TTFT, TPOT and ITL stay unset in the reports.
