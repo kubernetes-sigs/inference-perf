@@ -24,6 +24,9 @@ from ..base import DataGenerator
 
 logger = logging.getLogger(__name__)
 
+# The dataset's speaker names and the chat API roles they stand for. Any other name is sent as it is.
+BILLSUM_CHAT_ROLE_MAP = {"human": "user", "gpt": "assistant"}
+
 
 class BillsumConversationsDataGenerator(DataGenerator):
     def __init__(
@@ -137,7 +140,8 @@ class BillsumConversationsDataGenerator(DataGenerator):
                     assert self.tokenizer is not None
                     messages = []
                     for conversation in data[self.data_key]:
-                        role = conversation[self.role_key]
+                        speaker = conversation[self.role_key]
+                        role = BILLSUM_CHAT_ROLE_MAP.get(speaker, speaker)
                         content = conversation[self.content_key]
                         messages.append(ChatMessage(role=role, content=content))
                     yield ChatCompletionAPIData(messages=messages)
