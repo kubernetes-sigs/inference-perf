@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import bisect
 import heapq
 import logging
 import json
@@ -407,6 +408,55 @@ def summarize_output_token_usage(metrics: List[RequestLifecycleMetric], percenti
     if distribution := summarize(per_request, percentiles):
         result.update(distribution)
     return result
+
+
+# How long a session waited before a turn: the upper end of each group in seconds, and the group's name.
+CACHE_WAIT_GROUPS = ((1.0, "<1s"), (5.0, "1-5s"), (15.0, "5-15s"), (60.0, "15-60s"), (float("inf"), ">=60s"))
+
+
+def summarize_cache_reuse_by_wait(metrics: List[RequestLifecycleMetric]) -> Optional[dict[str, dict[str, float]]]:
+    """How much of a session's previous turn its next turn still finds in the server's prefix cache, by the wait between them.
+
+    The previous turn is the last request of the same conversation that had ended when this one was
+    sent. Its prompt and output are what this turn could reuse, and ``reused_percent`` is the share of
+    them that this turn's cached tokens cover. The part of the prompt that is new this turn is left out,
+    so the number falls only when the cache lost something or the prompt was rendered differently. None
+    when no session has a second turn with cache information.
+    """
+    conversations: dict[str, List[RequestLifecycleMetric]] = defaultdict(list)
+    for metric in metrics:
+        if (conversation := metric.request_session_id or metric.session_id) is not None:
+            conversations[conversation].append(metric)
+
+    reuse: dict[str, List[tuple[int, int]]] = defaultdict(list)
+    for turns in conversations.values():
+        turns.sort(key=lambda turn: turn.end_time)
+        ends = [turn.end_time for turn in turns]
+        for turn in turns:
+            ended = bisect.bisect_right(ends, turn.start_time)
+            cache_usage = extract_cached_prompt_tokens(
+                turn.info.response_metrics.server_usage if turn.info.response_metrics else None
+            )
+            if ended == 0 or cache_usage is None:
+                continue
+            previous = turns[ended - 1]
+            reusable = previous.info.request_metrics.text.input_tokens
+            reusable += reported_output_tokens(previous.info.response_metrics) or 0
+            wait = turn.start_time - previous.end_time
+            group = next(name for end, name in CACHE_WAIT_GROUPS if wait < end)
+            reuse[group].append((min(cache_usage[0], reusable), reusable))
+
+    summary: dict[str, dict[str, float]] = {}
+    for _, group in CACHE_WAIT_GROUPS:
+        if reusable := sum(tokens for _, tokens in reuse[group]):
+            reused = sum(tokens for tokens, _ in reuse[group])
+            summary[group] = {
+                "requests": len(reuse[group]),
+                "reusable_tokens": reusable,
+                "reused_tokens": reused,
+                "reused_percent": 100.0 * reused / reusable,
+            }
+    return summary or None
 
 
 def effective_output_tokens(response_metrics: Optional[ResponseMetrics], use_server_output_tokens: bool) -> int:
@@ -1195,6 +1245,8 @@ def summarize_requests(
         "output_shortfalls": output_shortfalls,
         "ignore_eos_shortfalls": ignore_eos_shortfalls,
     }
+    if cache_reuse := summarize_cache_reuse_by_wait(all_successful):
+        successes_dict["cache_reuse_by_wait"] = cache_reuse
     if goodput_metrics:
         successes_dict["goodput_metrics"] = goodput_metrics
     # Response media is reported only when some response returned it, so a text
