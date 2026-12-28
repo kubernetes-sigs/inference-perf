@@ -141,6 +141,22 @@ def test_usage_error_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
     assert "error:" in capsys.readouterr().err
 
 
+# The converter's own usage errors exit 1 as well: no --peer-version, an unknown tool, an unknown flag.
+@pytest.mark.parametrize(
+    "argv, message",
+    [
+        (["vllm-bench"], "the following arguments are required: --peer-version"),
+        (["wrk", "--peer-version", "v0.34.0"], "argument tool: invalid choice: 'wrk'"),
+        (["vllm-bench", "--peer-version", "v0.34.0", "--model", "m"], "unrecognized arguments: --model m"),
+    ],
+)
+def test_own_usage_error_exits_1(argv: List[str], message: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        run(argv)
+    assert error.value.code == 1
+    assert message in capsys.readouterr().err
+
+
 def test_aiperf_stdout_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     argv = [
         "aiperf-profile",

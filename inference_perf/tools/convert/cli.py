@@ -27,7 +27,7 @@ line on stderr and no config written; 1 usage or internal error.
 import argparse
 import logging
 import sys
-from typing import List, Optional
+from typing import List, NoReturn, Optional
 
 from inference_perf.tools.convert.aiperf_profile import convert_aiperf_profile
 from inference_perf.tools.convert.emit import emit_yaml
@@ -46,8 +46,15 @@ _FRONTENDS = {
 }
 
 
+class _Parser(argparse.ArgumentParser):
+    # argparse exits 2 on a usage error, and 2 means refused here.
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="inference-perf-convert",
         description="Convert a peer benchmarking tool's arguments into an inference-perf config."
         " Refuses rather than guesses where the mapping is lossy (#755).",

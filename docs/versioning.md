@@ -65,6 +65,14 @@ Only the surfaces listed below carry a `1.x` compatibility promise:
 | **Model server types** (`server.type`, per #931) | Verified server types remain selectable for the current major version. | Marking a server type deprecated with a load-time warning, reason, and target removal release; adding a new type. | Removing a deprecated server type (for example, TGI deprecated in `v1.0.0` and removed in `v2.0.0`). |
 | **Runtime Prometheus metrics** (`/metrics`, per [runtime_metrics.md](./runtime_metrics.md)) | Per-metric `ALPHA`, `BETA`, and `STABLE` levels. `STABLE` metric names, types, and label names stay fixed for the current major version. | Promoting a metric (`ALPHA` to `BETA`, `BETA` to `STABLE`), adding new metrics, or changing `ALPHA` metrics. | Removing a `STABLE` metric. |
 
+### Exit codes
+
+| Exit code | `inference-perf` | `inference-perf-convert` |
+|---|---|---|
+| 0 | The run finished, also when requests failed, or `--analyze` wrote its analysis. | The arguments were converted. |
+| 1 | The run or the analysis did not finish, for example because the config does not load. | The converter's own arguments or the peer tool's are not valid. |
+| 2 | The command line is not valid, for example an unknown flag. | The conversion is refused and no config is written. |
+
 ### Model server support tiers
 
 A model server type listed as verified must have an end-to-end test running in CI and a
