@@ -96,11 +96,13 @@ from inference_perf.config.observability import (
 from inference_perf.config.reportgen import (
     BatchLifecycleReportConfig,
     GoodputConfig,
+    MetricTimeSeriesReportConfig,
     PerRequestFieldsConfig,
     PrometheusMetricsReportConfig,
     ReportConfig,
     RequestLifecycleMetricsReportConfig,
     SessionLifecycleReportConfig,
+    StackRecordReportConfig,
 )
 from inference_perf.config.utils import CustomTokenizerConfig
 
@@ -132,6 +134,7 @@ __all__ = [
     "LoadStage",
     "LoadType",
     "MediaDatagenConfig",
+    "MetricTimeSeriesReportConfig",
     "MetricsClientConfig",
     "MetricsClientType",
     "MetricsSpec",
@@ -154,6 +157,7 @@ __all__ = [
     "ResponsesConfig",
     "RuntimeMetricsConfig",
     "SessionLifecycleReportConfig",
+    "StackRecordReportConfig",
     "SessionReplayConfig",
     "SharedPrefix",
     "SimpleStorageServiceConfig",
