@@ -41,8 +41,8 @@ class Cluster:
     manifest_path: Path
 
 
-DEFAULT_IMAGE = "quay.io/inference-perf/inference-perf:latest"
-_TEMPLATE_IMAGE = "quay.io/inference-perf/inference-perf:latest"
+DEFAULT_IMAGE = "quay.io/inference-perf/inference-perf:main"
+_TEMPLATE_IMAGE = "quay.io/inference-perf/inference-perf:main"
 _CONFIG_MAP = "inference-perf-config"
 _JOB = "inference-perf"
 _JOB_TIMEOUT = "600s"

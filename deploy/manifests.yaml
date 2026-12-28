@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
         - name: inference-perf
-          image: quay.io/inference-perf/inference-perf:latest
+          image: quay.io/inference-perf/inference-perf:main
           imagePullPolicy: Always
           command: ["inference-perf"]
           # config.yml is also the laptop quickstart, which serves no metrics, so the Job turns them on here.
