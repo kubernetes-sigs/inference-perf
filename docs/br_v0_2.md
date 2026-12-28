@@ -7,12 +7,19 @@ llm-d-benchmark CLI, wrapper scripts, ad-hoc `yq` merges) layer their own
 partials on top to produce a complete BR0.2 document.
 
 inference-perf only writes the fields it can speak to truthfully from the
-run itself: the schema `version`, the `run.uid`, `run.eid`, and `run.time`
-window, `scenario.load`, and the entire `results` block. Everything else
-(`scenario.stack`, `run.{cid, pid, user, description, keywords}`,
-observability beyond what inference-perf measures) is left absent so a
-composer can merge another producer's partial on top without any
-inference-perf field silently overwriting their data.
+run itself: the schema `version`, `producer` (name `inference-perf` and this
+package's version), the `run.uid`, `run.eid`, and, when the stage window is
+known, `run.time`, `scenario.load` when an input length can be derived, and
+the entire `results` block. Everything else (`scenario.stack`,
+`run.{cid, pid, user, description, keywords}`, observability beyond what
+inference-perf measures) is left absent so a composer can merge another
+producer's partial on top without any inference-perf field silently
+overwriting their data. `producer` is written because `validate()` always
+requires a name and a version. `yq '. * load(...)'` merges maps key by key,
+so a composer replaces inference-perf only by setting both `producer.name`
+and `producer.version`. Setting just one keeps the other from this partial.
+A composer that sets neither leaves the finished report attributed to
+inference-perf.
 
 ## Output
 
@@ -24,11 +31,17 @@ inference-perf.partial.stage_1.yaml
 ```
 
 alongside the native reports. Each file is a valid BR0.2 document on its
-own (required schema fields are populated; optional sections are absent)
-and can be consumed directly or merged with other partials. The emitted
-`version` is `0.2.1`, the current point release of the BR0.2 schema family.
-The stdout copy omits inline Prometheus time-series points; the saved YAML
-retains them.
+own when the stage window is known (required schema fields are populated;
+optional sections are absent) and can be consumed directly or merged with
+other partials. The emitted `version` is `0.2.1`, the revision
+`llmd-benchmark-report` 0.2.2 still declares. The package release is 0.2.2.
+A document that says `version: "0.2.2"` must also set `kind: benchmark-report`.
+Reports at `0.2` and `0.2.1` may omit `kind`. Downstream validators still
+pinned to `llmd-benchmark-report` 0.2.1 reject these partials: that release
+has no `producer` field and forbids unknown keys, so a validator needs
+`>=0.2.2`. `import_inference_perf` in 0.2.1 is unaffected, because it reads
+the YAML fields directly. The stdout copy omits inline Prometheus
+time-series points; the saved YAML retains them.
 
 Each partial is written as soon as its stage ends, so the partials of the
 stages a run completed survive if it dies later (see
@@ -41,6 +54,9 @@ they are written then instead.
 
 ```yaml
 version: "0.2.1"
+producer:
+  name: inference-perf
+  version: "0.7.1"
 run:
   uid: inference-perf-stage-0-a1b2c3d4
   eid: inference-perf-experiment-e5f6a7b8
@@ -220,12 +236,22 @@ merged = deep_merge(a, b)
 ```
 
 The merged document validates against `BenchmarkReportV021` in
-`inference_perf/reportgen/br/v0_2/schema.py`.
+`inference_perf/reportgen/br/v0_2/schema.py`. `validate(complete=True)`
+accepts it when the partial has `run.time`, `producer`, request or session
+results, and `scenario.load`, and the composer sets `scenario.stack` plus
+both `producer.name` and `producer.version`. A partial built without the
+stage's wall-clock window omits `run.time` and fails `run-time-missing`. A
+stage with no derivable input length and no successful request has no
+`scenario.load`, so the merged report still fails `incomplete-scenario-load`
+until that is filled in. `scenario.stack` stays the composer's.
 
 ## Schema source
 
 The pydantic models come from the
 [`llmd-benchmark-report`](https://pypi.org/project/llmd-benchmark-report/)
 package, published from `llm-d/llm-d-benchmark`. inference-perf depends on
-`>=0.2.2,<0.3`. Releases within a minor line only add optional fields, so a
-partial that validates today keeps validating on every later 0.2.x.
+`>=0.2.2,<0.3`. `0.2.2` adds `BenchmarkReportV02.validate()` and keeps
+`llmd_benchmark_report.schema_v0_2` as a deprecated alias until 0.3. The
+schema `version` inference-perf writes stays `0.2.1`. Releases within a minor
+line only add optional fields, so a partial that validates today keeps
+validating on every later 0.2.x.

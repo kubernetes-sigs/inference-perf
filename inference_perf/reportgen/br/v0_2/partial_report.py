@@ -14,14 +14,18 @@
 """Emit inference-perf's slice of a BR0.2 benchmark report.
 
 Inference-perf only speaks to the sections of a BR0.2 report it can fill
-truthfully from a run: the schema ``version``, the ``run`` block (a generated
-``uid``, an ``eid`` shared by every stage of the invocation, and the
-wall-clock ``time`` window of the stage), ``scenario.load`` (the load the
-stage sent), and the ``results`` block built from the actual request
-metrics. Everything else (the stack, observability beyond what we measure,
-user/cid/pid/description) is left absent so a downstream composer can merge
-another producer's partial on top with ``yq '. * load("other.yaml")'`` and
-have no inference-perf field silently overwrite the composer's data.
+truthfully from a run: the schema ``version``, ``producer`` (this tool's name
+and package version), the ``run`` block (a generated ``uid``, an ``eid``
+shared by every stage of the invocation, and the wall-clock ``time`` window
+of the stage), ``scenario.load`` (the load the stage sent), and the
+``results`` block built from the actual request metrics. Everything else
+(the stack, observability beyond what we measure, user/cid/pid/description)
+is left absent so a downstream composer can merge another producer's partial
+on top with ``yq '. * load("other.yaml")'`` and have no inference-perf field
+silently overwrite the composer's data. ``producer`` is the exception that
+is filled in: ``validate()`` always requires a name and a version. The merge
+is key by key, so a composer replaces this producer only by setting both
+``producer.name`` and ``producer.version``.
 
 Convention: emitted maps omit ``None`` values entirely (``exclude_none=True``)
 so a deep-merge never overwrites a real value with ``null``. Datetimes are
@@ -38,11 +42,11 @@ from typing import Any, Dict, List, Mapping
 from inference_perf.apis import RequestLifecycleMetric, SessionLifecycleMetric
 from inference_perf.client.server_metrics import ModelServerMetrics
 from inference_perf.client.server_metrics.base import StageRuntimeInfo
-from inference_perf.config import Config
+from inference_perf.config import Config, LoadType
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 from .adapter import build_results
-from .scenario import build_load
+from .scenario import _tool_version, build_load
 from .schema import VERSION, Run, RunTime, Scenario, TimeSeriesResourceMetrics
 
 
@@ -125,8 +129,26 @@ def build_partial_report(
     ``config`` is the run's config and ``stage_info`` the stage's runtime
     info. Together they fill ``scenario.load``; without both the partial has
     no ``scenario``.
+
+    ``producer`` is always set to inference-perf and this package's version.
+    ``BenchmarkReportV02.validate()`` reports ``producer-missing`` when it is
+    absent. A composer merged on top replaces it only by setting both
+    ``name`` and ``version``.
     """
     run = Run(uid=run_uid, eid=run_eid, time=_build_run_time(stage_start, stage_end))
+    # A constant or Poisson stage that sent nothing still has to pass validate().
+    # Stranded-session stages keep request_performance absent: their session
+    # block is what satisfies the results rule.
+    zero_request_rate_stage = (
+        not stage_metrics
+        and not session_metrics
+        and sessions_not_completed == 0
+        and config is not None
+        and stage_info is not None
+        and config.load.type in (LoadType.CONSTANT, LoadType.POISSON)
+        and stage_info.stage_id >= 0
+        and stage_info.concurrency_level is None
+    )
     results = build_results(
         stage_metrics,
         tokenizer,
@@ -137,6 +159,7 @@ def build_partial_report(
         dropped_requests=dropped_requests,
         server_time_series=server_time_series,
         server_raw_paths=server_raw_paths,
+        zero_request_rate_stage=zero_request_rate_stage,
     )
     load = build_load(config, stage_info, results) if config is not None and stage_info is not None else None
     scenario = (
@@ -145,6 +168,7 @@ def build_partial_report(
 
     return {
         "version": VERSION,
+        "producer": {"name": "inference-perf", "version": _tool_version()},
         "run": run.model_dump(mode="json", by_alias=True, exclude_none=True),
         **scenario,
         "results": results.model_dump(mode="json", by_alias=True, exclude_none=True),

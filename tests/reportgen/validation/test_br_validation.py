@@ -54,6 +54,18 @@ def test_no_partials_is_skipped_silently() -> None:
     assert not result.all_errors() and not result.all_warnings()
 
 
+# Dropping producer from an otherwise valid partial is the upstream
+# producer-missing rule. Expects one br_partial.rules error naming that rule.
+def test_missing_producer_is_a_rules_error() -> None:
+    reports, contents = tampered(make_report_set(), PARTIAL_0_FILE)
+    del contents["producer"]
+
+    errors = _errors_for_check(_validate(reports), "br_partial.rules")
+    assert len(errors) == 1
+    assert "producer-missing" in errors[0].message
+    assert errors[0].report == PARTIAL_0_FILE
+
+
 def test_schema_invalid_partial_is_an_error() -> None:
     reports, contents = tampered(make_report_set(), PARTIAL_0_FILE)
     contents["run"] = "not-a-run-block"

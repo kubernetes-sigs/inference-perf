@@ -42,11 +42,25 @@
     },
     "inference-perf.partial.stage_0.yaml": {
       "warnings": [],
-      "errors": []
+      "errors": [
+        {
+          "check": "br_partial.rules",
+          "severity": "error",
+          "message": "producer-missing at producer: producer name and version are not set",
+          "report": "inference-perf.partial.stage_0.yaml"
+        }
+      ]
     },
     "inference-perf.partial.stage_1.yaml": {
       "warnings": [],
-      "errors": []
+      "errors": [
+        {
+          "check": "br_partial.rules",
+          "severity": "error",
+          "message": "producer-missing at producer: producer name and version are not set",
+          "report": "inference-perf.partial.stage_1.yaml"
+        }
+      ]
     }
   }
 }

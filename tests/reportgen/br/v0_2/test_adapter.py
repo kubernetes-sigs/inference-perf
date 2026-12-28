@@ -144,6 +144,18 @@ def test_build_results_no_metrics_returns_empty_request_performance() -> None:
     assert results.request_performance is None
 
 
+# A constant or Poisson stage that sent nothing counts zero requests and leaves
+# latency and throughput unset. Expects total 0, failures 0, and no other aggregate fields.
+def test_build_results_zero_request_rate_stage_counts_zero_requests() -> None:
+    results = build_results([], zero_request_rate_stage=True)
+
+    assert results.request_performance is not None and results.request_performance.aggregate is not None
+    requests = results.request_performance.aggregate.requests
+    assert requests is not None and (requests.total, requests.failures) == (0, 0)
+    assert results.request_performance.aggregate.latency is None
+    assert results.request_performance.aggregate.throughput is None
+
+
 def _unary_metric(
     start: float, end: float, output_tokens: int, server_completion_tokens: Optional[int] = None
 ) -> RequestLifecycleMetric:

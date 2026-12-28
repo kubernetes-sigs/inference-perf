@@ -77,12 +77,17 @@ def build_results(
     dropped_requests: Optional[int] = None,
     server_time_series: Optional[Mapping[str, TimeSeriesResourceMetrics]] = None,
     server_raw_paths: Optional[Mapping[str, str]] = None,
+    zero_request_rate_stage: bool = False,
 ) -> Results:
     """Build a BR0.2 ``Results`` from inference-perf request metrics.
 
     Pure function: no I/O, no config dependency. Empty input yields an empty
-    ``Results`` (all sub-fields ``None``) — the merge step still produces a
-    valid BR0.2 report in that case.
+    ``Results`` (all sub-fields ``None``), except a constant or Poisson stage
+    that sent no requests (``zero_request_rate_stage``): that stage gets
+    ``request_performance.aggregate.requests`` with ``total`` 0 and
+    ``failures`` 0, and no latency, throughput, or token-length statistics, so
+    ``validate()`` does not report ``results-missing``. A stage whose only
+    record is stranded sessions still omits ``request_performance``.
 
     ``use_server_output_tokens`` must match the value used for the native
     lifecycle reports so both reports of the same run agree on token counts.
@@ -112,7 +117,9 @@ def build_results(
     ``None`` (not counted, or only a lower bound) leaves it out.
     """
     return Results(
-        request_performance=_build_request_performance(request_metrics, tokenizer, use_server_output_tokens),
+        request_performance=_build_request_performance(
+            request_metrics, tokenizer, use_server_output_tokens, zero_request_rate_stage=zero_request_rate_stage
+        ),
         session_performance=_build_session_performance(session_metrics or [], sessions_not_completed),
         observability=_build_observability(
             server_metrics or {}, len(request_metrics), dropped_requests, server_time_series or {}, server_raw_paths or {}
@@ -243,9 +250,13 @@ def _build_request_performance(
     metrics: List[RequestLifecycleMetric],
     tokenizer: Optional["CustomTokenizer"],
     use_server_output_tokens: bool,
+    *,
+    zero_request_rate_stage: bool = False,
 ) -> Optional[RequestPerformance]:
     if not metrics:
-        return None
+        if not zero_request_rate_stage:
+            return None
+        return RequestPerformance(aggregate=AggregateRequestPerformance(requests=AggregateRequests(total=0, failures=0)))
     return RequestPerformance(aggregate=_build_aggregate(metrics, tokenizer, use_server_output_tokens))
 
 

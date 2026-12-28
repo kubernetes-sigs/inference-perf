@@ -28,10 +28,9 @@ from llmd_benchmark_report import BenchmarkReportV02, load_benchmark_report
 
 FinishedRun = Tuple[subprocess.CompletedProcess[str], Path]
 
-# validate() rules the partials do not meet yet. llmd-benchmark-report 0.2.2 added a top-level producer
-# block (tool name and version) and checks it; inference-perf does not write one. Once it does, the rule stops
-# firing and test_partial_passes_validate fails until the entry is removed.
-NOT_YET_MET = frozenset({"producer-missing"})
+# validate() rules the partials do not meet yet. Empty: a partial names its producer and carries a run
+# window, so the sanity rules pass.
+NOT_YET_MET: frozenset[str] = frozenset()
 
 
 # Loads every BR0.2 partial of the finished run through llmd-benchmark-report, e.g. inference-perf.partial.stage_0.yaml.

@@ -59,7 +59,7 @@ Engine-agnostic request encoding and async HTTP (`aiohttp`) transport allow appl
 After load completes, `ReportGenerator` aggregates client metrics, session metrics, and server-side Prometheus queries into structured outputs:
 
 - **Native Lifecycle Reports (JSON)**: Summary, per-stage, optional per-request (with configurable fields and computed metrics), per-adapter / per-adapter-stage, session lifecycle, batch lifecycle, goodput SLO compliance, Prometheus server summaries, and redacted `config.yaml` (see [reports.md](./reports.md)).
-- **Standardized BR0.2 Partials (YAML)**: Always-emitted `llmd-benchmark-report` v0.2.1 per-stage partial files (`inference-perf.partial.stage_N.yaml`) designed for clean composition with infrastructure metadata (see [br_v0_2.md](./br_v0_2.md)).
+- **Standardized BR0.2 Partials (YAML)**: Always-emitted `llmd-benchmark-report` 0.2.2 per-stage partial files (`inference-perf.partial.stage_N.yaml`, schema `version` `0.2.1`) designed for clean composition with infrastructure metadata (see [br_v0_2.md](./br_v0_2.md)).
 - **Automated Validation**: Runs per-stage, summary, session, per-request, BR0.2, and cross-report sanity checks (e.g., token-count agreement, `ignore_eos` output shortfalls, cold/zero cache warnings) written to `validation.json`.
 - **Storage Backends**: Saves reports to the local filesystem, Google Cloud Storage (GCS), or Amazon S3 / S3-compatible object storage.
 
