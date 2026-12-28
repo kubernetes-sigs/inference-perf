@@ -428,6 +428,12 @@ def test_batch_load_rejects_streaming() -> None:
         Config.model_validate({"api": {"type": "chat", "streaming": True}, "load": _BATCH_LOAD})
 
 
+# load.type batch with api.async_polling, every key at its default -> rejected: a batch run sends no request to poll.
+def test_batch_load_rejects_async_polling() -> None:
+    with pytest.raises(ValueError, match="load.type 'batch' does not support api.async_polling"):
+        Config.model_validate({"api": {"type": "chat", "async_polling": {}}, "load": _BATCH_LOAD})
+
+
 # load.type batch with server.type mock -> rejected when the config loads, before the tokenizer and the data do:
 # the mock server type has no Batch API.
 def test_batch_load_rejects_the_mock_server_type() -> None:

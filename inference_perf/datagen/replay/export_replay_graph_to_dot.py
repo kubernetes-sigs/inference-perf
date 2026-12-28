@@ -23,8 +23,16 @@ Usage:
 Then visualize at: https://viz-js.com/
 """
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict
+
+
+def source_file_name(source_file: str) -> str:
+    """Last component of a graph's source path, whichever of / and \\ separates it.
+
+    A graph JSON keeps the path as it was typed, so a graph built on Windows carries backslashes.
+    """
+    return PureWindowsPath(source_file).name
 
 
 def escape_label(text: str) -> str:
@@ -49,7 +57,7 @@ def export_to_dot(graph_data: Dict[str, Any], output_file: str) -> None:
     # Add title as a label
     title = f"Replay Graph\\n{len(events)} events"
     if source_file:
-        title += f"\\nSource: {source_file.split('/')[-1]}"
+        title += f"\\nSource: {source_file_name(source_file)}"
     lines.append('    labelloc="t";')
     lines.append(f'    label="{escape_label(title)}";')
     lines.append("    fontsize=16;")

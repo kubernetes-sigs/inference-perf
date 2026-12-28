@@ -90,6 +90,32 @@ async def test_concurrent_stages_sending_fewer_requests_do_not_warn_about_rates(
     assert not any(w["check"] == "cross_report.stage_rates" for w in warnings), warnings
 
 
+# A billsum_conversations file whose turns are from "human" and "gpt", sent as chat to the mock server.
+# Both requests carry the bill as "user" and the summary as "assistant", the roles chat templates know.
+@pytest.mark.asyncio
+async def test_billsum_chat_sends_api_roles(tmp_path: Path) -> None:
+    data_file = tmp_path / "rows.json"
+    row = {"conversations": [{"from": "human", "value": "A bill."}, {"from": "gpt", "value": "A summary."}]}
+    data_file.write_text(json.dumps([row, row]), encoding="utf-8")
+    config = {
+        "data": {"type": "billsum_conversations", "path": data_file.as_posix()},
+        "load": {"type": "constant", "stages": [{"rate": 2, "duration": 1}], "num_workers": 1},
+        "api": {"type": "chat"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+        "report": {"request_lifecycle": {"summary": True, "per_stage": True, "per_request": True}},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=120)
+
+    assert result.success, f"Benchmark failed (rc={result.return_code}, timed_out={result.timed_out}).\n{result.stdout}"
+    entries = result.reports["per_request_lifecycle_metrics.json"]
+    assert len(entries) == 2
+    for entry in entries:
+        messages = json.loads(entry["request"])["messages"]
+        assert [(m["role"], m["content"]) for m in messages] == [("user", "A bill."), ("assistant", "A summary.")]
+
+
 # OTel replay of the two sample chains (6 requests) against the mock server, with one span
 # attribute the traces carry and one they lack mapped to labels. Every per-request entry
 # records provider=openai and the missing attribute's fallback, tier=default.

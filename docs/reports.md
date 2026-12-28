@@ -8,6 +8,7 @@ By default, reports are saved in a directory named `reports-YYYYMMDD-HHMMSS/`. T
 
 - **`summary_lifecycle_metrics.json`**: Aggregated metrics for the entire benchmark run.
 - **`stage_N_lifecycle_metrics.json`**: Metrics for a specific load stage (where N is the stage index).
+  A stage that a stop condition, its duration or an abnormal end ended starts this file with `stop_reason`, the same reason `inference_perf_stage_stops_total` counts it under: the name of the `stop_conditions` entry that held, `stop_condition` for a single `stop_condition`, `duration`, or `failed`, `timed_out` or `interrupted`. When a stop condition held, `met_at` (the stage second it held at) and `values_when_met` (the value of each term it read, or `null` when a term has no reading yet) follow it. See [stop conditions](config.md#stop-conditions).
 - **`per_request_lifecycle_metrics.json`**: Raw data for every single request, including timestamps and token counts.
 - **`config.yaml`**: A copy of the configuration used for the run, with credentials redacted (see [Credentials](config.md#credentials)).
 
@@ -25,7 +26,7 @@ failed and cancelled requests too, so goodput can be recomputed from this file, 
 
 ### When reports are written
 
-Each stage's own reports are written as soon as the stage ends, before the next stage starts: the enabled ones among `stage_N_lifecycle_metrics.json`, `adapter_<name>_stage_N_lifecycle_metrics.json` and `stage_N_session_lifecycle_metrics.json`, the BR0.2 partial `inference-perf.partial.stage_N.yaml` (see [BR0.2](br_v0_2.md)) unless `report.prometheus.per_stage` or `report.prometheus.raw_time_series` is on, and `config.yaml`. If the run dies later, for example because it is OOM-killed, the reports of the stages it completed are kept.
+Each stage's own reports are written as soon as the stage ends, before the next stage starts: the enabled ones among `stage_N_lifecycle_metrics.json`, `adapter_<name>_stage_N_lifecycle_metrics.json` and `stage_N_session_lifecycle_metrics.json`, the BR0.2 partial `inference-perf.partial.stage_N.yaml` (see [BR0.2](br_v0_2.md)) unless `report.prometheus.per_stage` or `report.prometheus.raw_time_series` is on, and `config.yaml`. A [warmup stage](config.md#warmup-stages) has no reports, so nothing is written when it ends. If the run dies later, for example because it is OOM-killed, the reports of the stages it completed are kept.
 
 Reports that cover the whole run are written once, at the end: the summaries, the per-request, per-session and per-adapter reports, the Prometheus reports (including the per-stage ones and the [time-series export](#prometheus-time-series-export), which are queried after the scrape that covers the end of the stage, and with them the BR0.2 partials, which then carry each stage's server metrics), the [batch reports](#batch-reports) (including `stage_N_batch_lifecycle_metrics.json`) and `validation.json`. The end-of-run pass writes the stage reports again, with the same contents; Google Cloud Storage and S3 keep the copy written when the stage ended, since they skip files that already exist. If some of a stage's metrics have still not reached the main process 10 seconds after the last one arrived (a warning is logged), that stage's reports are written only at the end.
 
@@ -43,17 +44,20 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
       "request_latency": {
         "mean": 3.31,
         "median": 2.11,
-        "p90": 5.94
+        "p90": 5.94,
+        "count": 480
       },
       "time_to_first_token": {
         "mean": 0.80,
         "median": 0.20,
-        "p90": 2.26
+        "p90": 2.26,
+        "count": 480
       },
       "time_to_first_output_token": {
         "mean": 0.80,
         "median": 0.20,
-        "p90": 2.26
+        "p90": 2.26,
+        "count": 480
       }
     },
     "throughput": {
@@ -116,7 +120,7 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
 ### Key Sections
 
 - **`load_summary`**: Details about the requested vs achieved load.
-- **`successes`**: Metrics for successful requests. Three fields describe whether those requests ran to the output length they asked for:
+- **`successes`**: Metrics for successful requests. Each `latency` distribution carries `count`, the number of samples it summarizes. The counts differ: `time_to_first_token` counts the streamed requests, `time_per_output_token` the streamed requests with more than one output token, and `inter_token_latency` the gaps between tokens, so `successes.count` is not the sample size behind every percentile. Three fields describe whether those requests ran to the output length they asked for:
   - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`; TGI `/generate` `details.finish_reason`: `length`, `eos_token`, `stop_sequence`; Responses `status`, or `incomplete_details.reason` for an incomplete response). `length`, `max_tokens` and `max_output_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
   - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.
   - `ignore_eos_shortfalls`: how many of those shortfalls came from requests whose wire payload carried `ignore_eos: true` (Anthropic, Ollama and TGI `/generate` requests never send `ignore_eos`, and replay turns that override `ignore_eos: false` per request are excluded). When this count is non-zero, `validation.json` emits a `summary.output_shortfalls` (and per-stage `per_stage.output_shortfalls`) warning and logs it, flagging that the server stopped early, ignored `ignore_eos`, or hit a context cap. Each per-request entry also records `max_tokens` and `ignore_eos` when carried by the request body, alongside `info.response_metrics.finish_reason`.
@@ -158,7 +162,9 @@ or `null` when response metrics are absent.
 ## Session Reports
 
 Session replay runs (for example OTel trace replay) additionally produce session
-lifecycle reports, where a session is a graph of dependent requests. Alongside
+lifecycle reports, where a session is a graph of dependent requests. Per-stage session
+reports (`stage_N_session_lifecycle_metrics.json`) carry `stop_reason` (and `met_at`
+and `values_when_met` when a stop condition held) in `stage_metadata`. Alongside
 `num_sessions_succeeded` and `num_sessions_failed`, the summary carries a
 `failures` section with the same shape as the request-level one:
 
@@ -221,7 +227,7 @@ Batch API says when a batch was done, not when each of its lines was, so they ha
 
 - **`summary_batch_lifecycle_metrics.json`**: All the run's batches together.
 - **`stage_N_batch_lifecycle_metrics.json`**: The same for the batches of one stage, after a `stage_metadata` block
-  with the stage's status and wall-clock duration.
+  with the stage's status, wall-clock duration, and `stop_reason` when the stage failed or was interrupted.
 - **`per_batch_lifecycle_metrics.json`**: One entry per batch.
 
 `report.batch_lifecycle.summary`, `.per_stage` and `.per_batch` turn each of them off. Like the batch load type, these

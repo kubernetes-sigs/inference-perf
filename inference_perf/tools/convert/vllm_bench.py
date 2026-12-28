@@ -895,6 +895,9 @@ def convert_vllm_bench(argv: List[str], peer_version: str) -> Conversion:
             raise PeerUsageError(
                 f"--metric-percentiles '{ns.metric_percentiles}' is not a comma-separated number list"
             ) from exc
+        if not all(0 <= p <= 100 for p in percentiles):
+            # vllm fails on these too, in np.percentile once the benchmark has run.
+            raise PeerUsageError(f"--metric-percentiles '{ns.metric_percentiles}' has a value outside 0 to 100")
         conversion.assume(
             "--metric-percentiles replaces the default percentile list and applies to every reported metric,"
             " not only the --percentile-metrics selection"
