@@ -48,6 +48,7 @@ class APIType(Enum):
     VLLMGenerativeScoring = "vllm_generative_scoring"
     TGIGenerate = "tgi_generate"
     Pooling = "pooling"
+    VLLMBatchChat = "vllm_batch_chat"
 
 
 class EmbeddingsEncodingFormat(Enum):
@@ -139,6 +140,12 @@ class ResponsesConfig(StrictBaseModel):
     )
 
 
+class VLLMBatchChatConfig(StrictBaseModel):
+    """Options for a single POST to /v1/chat/completions/batch."""
+
+    batch_size: int = Field(default=2, ge=1, description="Number of independent conversations per batch chat request.")
+
+
 class VLLMGenerativeScoringConfig(StrictBaseModel):
     """Request options for vLLM's generative scoring API (type 'vllm_generative_scoring')."""
 
@@ -192,6 +199,7 @@ class APIConfig(StrictBaseModel):
             "embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change "
             "until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, "
+            "vLLM's /v1/chat/completions/batch, "
             "or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream)."
         ),
     )
@@ -229,6 +237,9 @@ class APIConfig(StrictBaseModel):
     )
     responses: Optional[ResponsesConfig] = Field(
         default=None, description="Responses request options. Only valid when type is 'responses'."
+    )
+    vllm_batch_chat: Optional[VLLMBatchChatConfig] = Field(
+        default=None, description="Batch chat request options. Only valid when type is 'vllm_batch_chat'."
     )
     vllm_generative_scoring: Optional[VLLMGenerativeScoringConfig] = Field(
         default=None,
@@ -295,6 +306,10 @@ class APIConfig(StrictBaseModel):
             raise ValueError("vllm_generative_scoring options are only valid when type is 'vllm_generative_scoring'")
         return self
 
+    @model_validator(mode="after")
+    def validate_batch_chat_options(self) -> "APIConfig":
+        return _validate_batch_chat_options(self)
+
     def slo_headers(self) -> List[Tuple[str, str]]:
         """Each per-request SLO threshold with the lower-cased name of the header that carries it."""
         unit = self.slo_unit or "ms"
@@ -319,3 +334,14 @@ class APIConfig(StrictBaseModel):
                     f"api.headers {name}: invalid {label} SLO value {value!r}; expected a positive number or 'default'"
                 ) from None
         return self
+
+
+def _validate_batch_chat_options(api: APIConfig) -> APIConfig:
+    if api.type == APIType.VLLMBatchChat:
+        if api.streaming:
+            raise ValueError("streaming is not supported for the vllm_batch_chat API")
+        if api.async_polling is not None:
+            raise ValueError("async_polling is not supported for the vllm_batch_chat API")
+    elif api.vllm_batch_chat is not None:
+        raise ValueError("vllm_batch_chat options are only valid when type is 'vllm_batch_chat'")
+    return api

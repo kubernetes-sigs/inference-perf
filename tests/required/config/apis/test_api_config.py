@@ -462,3 +462,37 @@ def test_api_headers_accept_valid_slo_values() -> None:
         "x-routing-strategy": "fast",
     }
     assert APIConfig(headers=headers).headers == headers
+
+
+# Parse the endpoint and three conversations per request through the same nested flags as main_cli.
+def test_vllm_batch_chat_cli() -> None:
+    parser = ArgumentParser()
+    base_args = add_global_args(parser)
+    add_pydantic_args(parser, Config)
+    args = parser.parse_args(["--api.type", "vllm_batch_chat", "--api.vllm_batch_chat.batch_size", "3"])
+    cfg = read_config(args.config_file, unflatten_dict({k: v for k, v in vars(args).items() if k not in base_args}))
+    assert cfg.api.type == APIType.VLLMBatchChat
+    assert cfg.api.streaming is False
+    assert cfg.api.vllm_batch_chat is not None
+    assert cfg.api.vllm_batch_chat.batch_size == 3
+
+
+# Batch chat needs a positive number of conversations and returns one synchronous JSON body.
+@pytest.mark.parametrize(
+    ("options", "field"),
+    [
+        ({"vllm_batch_chat": {"batch_size": 0}}, "batch_size"),
+        ({"streaming": True}, "streaming"),
+        ({"async_polling": {}}, "async_polling"),
+        ({"return_token_ids": True}, "return_token_ids"),
+    ],
+)
+def test_vllm_batch_chat_rejects_incompatible_options(options: dict[str, object], field: str) -> None:
+    with pytest.raises(ValidationError, match=field):
+        APIConfig.model_validate({"type": "vllm_batch_chat", **options})
+
+
+# Regular chat cannot silently accept a batch size and send just one conversation.
+def test_chat_rejects_batch_chat_options() -> None:
+    with pytest.raises(ValidationError, match="vllm_batch_chat options are only valid"):
+        APIConfig.model_validate({"type": "chat", "vllm_batch_chat": {"batch_size": 2}})

@@ -414,9 +414,9 @@ def test_batch_load_accepts_api_types_with_a_batch_endpoint(api_type: str) -> No
     assert config.load.type == LoadType.BATCH
 
 
-# load.type batch with api.type rerank, anthropic_messages or sglang_generate -> rejected, naming the api.type:
-# the Batch API has no endpoint for them.
-@pytest.mark.parametrize("api_type", ["rerank", "anthropic_messages", "sglang_generate"])
+# load.type batch with rerank, anthropic_messages, sglang_generate or vllm_batch_chat is rejected.
+# The error names the unsupported api.type because /v1/batches has no endpoint for it.
+@pytest.mark.parametrize("api_type", ["rerank", "anthropic_messages", "sglang_generate", "vllm_batch_chat"])
 def test_batch_load_rejects_api_types_without_a_batch_endpoint(api_type: str) -> None:
     with pytest.raises(ValueError, match=f"load.type 'batch' does not support api.type '{api_type}'"):
         Config.model_validate({"api": {"type": api_type}, "load": _BATCH_LOAD})

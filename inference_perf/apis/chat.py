@@ -79,7 +79,7 @@ def reasoning_field(fields: dict[str, Any]) -> Optional[str]:
     return str(reasoning) if reasoning else None
 
 
-def _count_generated_tokens(tokenizer: CustomTokenizer, output_text: str, reasoning_text: str) -> int:
+def count_generated_tokens(tokenizer: CustomTokenizer, output_text: str, reasoning_text: str) -> int:
     """Client-side output token count: content plus reasoning, as the server's completion_tokens counts both (#559)."""
     total = tokenizer.count_tokens(output_text, add_special_tokens=False)
     if reasoning_text:
@@ -152,6 +152,23 @@ class ChatMessage(BaseModel):
             msg["reasoning_content"] = self.reasoning_content
             msg["reasoning"] = self.reasoning_content
         return msg
+
+
+def count_message_tokens(tokenizer: CustomTokenizer, messages: list[ChatMessage]) -> int:
+    """Approximate prompt tokens from the text parts when the server omits usage."""
+    return sum(
+        tokenizer.count_tokens(
+            msg.content
+            if isinstance(msg.content, str)
+            else "".join(
+                part.get("text", "")
+                for part in msg.content
+                if isinstance(part, dict) and part.get("type") in ["text", "input_text"]
+            )
+        )
+        for msg in messages
+        if msg.content
+    )
 
 
 def _encode_image(width: int, height: int, representation: ImageRepresentation, rng: np.random.Generator) -> Tuple[bytes, str]:
@@ -500,19 +517,7 @@ class ChatCompletionAPIData(InferenceAPIData):
         # them as part of the prompt, unless api.clean_tool_schemas is on,
         # in which case the server gets the cleaned ones.
         total = tokenizer.count_tokens(self.prefix_text) if self.prefix_text else 0
-        total += sum(
-            tokenizer.count_tokens(
-                msg.content
-                if isinstance(msg.content, str)
-                else "".join(
-                    part.get("text", "")
-                    for part in msg.content
-                    if isinstance(part, dict) and part.get("type") in ["text", "input_text"]
-                )
-            )
-            for msg in self.messages
-            if msg.content
-        )
+        total += count_message_tokens(tokenizer, self.messages)
         if self.tool_definitions:
             total += tokenizer.count_tokens(json.dumps(self.tool_definitions, ensure_ascii=False))
         return total
@@ -543,7 +548,7 @@ class ChatCompletionAPIData(InferenceAPIData):
             # Generated text is a continuation, not a sequence start: counting it
             # with special tokens would add a BOS the server's completion_tokens
             # never contains. Reasoning counts too, as it does in completion_tokens.
-            output_len = _count_generated_tokens(tokenizer, parsed.output_text, parsed.reasoning_text)
+            output_len = count_generated_tokens(tokenizer, parsed.output_text, parsed.reasoning_text)
             output_len += count_tool_tokens(tokenizer, [*parsed.tool_names, *parsed.tool_arguments])
             return InferenceInfo(
                 request_metrics=self._build_request_metrics(prompt_len, output_len),
@@ -591,7 +596,7 @@ class ChatCompletionAPIData(InferenceAPIData):
                 request_metrics=self._build_request_metrics(prompt_len, 0),
                 lora_adapter=lora_adapter,
             )
-        output_len = _count_generated_tokens(tokenizer, output_text, reasoning_text)
+        output_len = count_generated_tokens(tokenizer, output_text, reasoning_text)
         output_len += sum(count_tool_tokens(tokenizer, message_tool_texts(message)) for message in messages)
         return InferenceInfo(
             request_metrics=self._build_request_metrics(prompt_len, output_len),

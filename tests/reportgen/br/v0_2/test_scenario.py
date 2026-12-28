@@ -176,6 +176,23 @@ def test_a_request_of_several_inputs_reports_the_sent_input_length(api: Dict[str
     assert _standardized({"data": data, "api": api})["input_seq_len"] == expected
 
 
+# A batch draws three independent prompts but shares one output length. Report the observed mean input
+# of 200 tokens and three times the shared output budget, including the distribution's spread.
+def test_batch_chat_lengths_are_per_request() -> None:
+    api = {"type": "vllm_batch_chat", "vllm_batch_chat": {"batch_size": 3}}
+    data = {**_RANDOM, "type": "synthetic", "output_distribution": _RANDOM["input_distribution"]}
+    standardized = _standardized({"api": api, "data": data, "server": _SERVER})
+
+    assert standardized["input_seq_len"] == {"distribution": "other", "value": 200.0}
+    assert standardized["output_seq_len"] == {
+        "distribution": "gaussian",
+        "value": 1536,
+        "std_dev": 192,
+        "min": 384,
+        "max": 3072,
+    }
+
+
 # Token ids drawn from the vocabulary are "random", text from a dataset or corpus is
 # "sampled", and the fixed mock prompts are "unknown".
 @pytest.mark.parametrize(

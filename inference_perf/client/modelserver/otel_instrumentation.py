@@ -277,7 +277,9 @@ class OTelInstrumentation:
                     span.set_attribute(SpanAttributes.LLM_SYSTEM, "openai_compatible")
                     span.set_attribute(SpanAttributes.LLM_REQUEST_MODEL, model_name)
                     # Map operation name to GenAI semantic convention operation types
-                    operation_type = "chat" if operation_name == "chat.completions" else "text_completion"
+                    operation_type = (
+                        "chat" if operation_name in ("chat.completions", "chat.completions.batch") else "text_completion"
+                    )
                     span.set_attribute(SpanAttributes.LLM_REQUEST_TYPE, operation_type)
 
                     # Add request-specific attributes if available

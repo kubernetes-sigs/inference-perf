@@ -40,6 +40,7 @@ from inference_perf.config import (
     ModelServerType,
     RerankConfig,
     TraceFormat,
+    VLLMBatchChatConfig,
 )
 from inference_perf.config.redaction import redact
 from inference_perf.utils.numeric.expression import Expression
@@ -80,7 +81,7 @@ _SOURCES = {
 # The API types whose requests carry ignore_eos (at the top level or in sampling_params). The others generate no
 # tokens or have no such option, so a configured output length is a cap there, not the length generated.
 _IGNORE_EOS_APIS = frozenset(
-    {APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate, APIType.VLLMGenerate}
+    {APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate, APIType.VLLMGenerate, APIType.VLLMBatchChat}
 )
 
 _SHAPES = {
@@ -107,6 +108,16 @@ def build_load(config: Config, stage_info: StageRuntimeInfo, results: Results) -
     # The schema records an output length only where it is enforced.
     if configured_output is not None and _output_enforced(config):
         output_seq_len = _sequence_length(configured_output)
+        if config.api.type == APIType.VLLMBatchChat and output_seq_len is not None:
+            # All conversations share one sampled cap, so the request length scales by the batch size.
+            size = _inputs_per_request(config)
+            output_seq_len = output_seq_len.model_copy(
+                update={
+                    key: value * size
+                    for key, value in output_seq_len.model_dump(exclude_none=True).items()
+                    if key in ("value", "min", "max", "std_dev")
+                }
+            )
     rate_qps = None
     # The schema needs a positive rate. A stage at rate 0, or a rate expression whose mean over an early-stopped stage
     # is 0, sent no paced load to describe.
@@ -154,8 +165,8 @@ def _output_enforced(config: Config) -> bool:
 
 
 def _inputs_per_request(config: Config) -> int:
-    """How many inputs one request carries: an embeddings batch, a rerank query and its documents, or a
-    generative scoring query and its items."""
+    """Count each input in an embeddings or chat batch, a rerank query and its documents,
+    or a generative scoring query and its items."""
     api = config.api
     if api.type == APIType.Embeddings:
         return api.embeddings.batch_size if api.embeddings else 1
@@ -164,6 +175,8 @@ def _inputs_per_request(config: Config) -> int:
     if api.type == APIType.VLLMGenerativeScoring:
         # As in the synthetic generator, which draws item_count + 1 lengths per request.
         return (api.vllm_generative_scoring.item_count if api.vllm_generative_scoring else 1) + 1
+    if api.type == APIType.VLLMBatchChat:
+        return (api.vllm_batch_chat or VLLMBatchChatConfig()).batch_size
     return 1
 
 
