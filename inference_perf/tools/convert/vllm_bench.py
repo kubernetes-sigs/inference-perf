@@ -467,22 +467,49 @@ def _sampling_note(facts: VllmBenchFacts, backend: str) -> Optional[str]:
     return None
 
 
-def _warmup_note(facts: VllmBenchFacts, ns: argparse.Namespace) -> Optional[str]:
+def _warmup_note(facts: VllmBenchFacts) -> Optional[str]:
+    if facts.warmup_tunable:
+        return None
+    return (
+        f"warmup: vllm bench always sends {facts.warmup_requests} untunable test request before the run;"
+        " inference-perf measures every request it sends"
+    )
+
+
+def _warmup_stage(
+    conversion: Conversion,
+    ns: argparse.Namespace,
+    facts: VllmBenchFacts,
+    standard_stage: Optional[StandardLoadStage],
+    concurrent_stage: Optional[ConcurrentLoadStage],
+) -> Optional[Union[StandardLoadStage, ConcurrentLoadStage]]:
+    """A first stage marked warmup that sends the requests the warmup flags make vllm bench send before its run."""
     if not facts.warmup_tunable:
-        return (
-            f"warmup: vllm bench always sends {facts.warmup_requests} untunable test request before the run;"
-            " inference-perf measures every request it sends"
-        )
+        return None
     probing = ns.ready_check_timeout_sec > 0
     count = facts.warmup_requests + max(0, ns.num_warmups) + (1 if probing else 0)
     if count == 0:
         return None
+    requests = f"{count} request{'s' if count != 1 else ''}"
     # The ready check retries every 5 seconds until the endpoint answers, so its count is a floor.
-    return (
-        f"warmup: vllm bench sends {'at least ' if probing else ''}{count} unmeasured"
-        f" request{'s' if count != 1 else ''} before the run (the --ready-check-timeout-sec probe and"
-        " --num-warmups copies of the first prompt); inference-perf measures every request it sends"
+    floor = "; the probe retries until the endpoint answers, so vllm can send more" if probing else ""
+    stage: Union[StandardLoadStage, ConcurrentLoadStage]
+    if concurrent_stage is not None:
+        level = min(count, concurrent_stage.concurrency_level)
+        stage = ConcurrentLoadStage(num_requests=count, concurrency_level=level, warmup=True)
+        shape = f"concurrency_level {level}"
+    else:
+        assert standard_stage is not None
+        # vllm sends its warmups together; one second at that rate is the shortest stage that sends them all.
+        stage = StandardLoadStage(rate=float(count), duration=1, warmup=True)
+        shape = f"rate {count} for 1 second, where vllm sends them together"
+    conversion.assume(
+        f"stages[0] is a warmup stage (warmup: true, left out of the reports) of {requests} for the unmeasured"
+        " requests vllm bench sends before the run (the --ready-check-timeout-sec probe and --num-warmups copies"
+        f" of the first prompt){floor}: {shape}; vllm repeats the first prompt, the warmup stage draws its prompts"
+        " from the dataset"
     )
+    return stage
 
 
 def _convert_load(
@@ -833,7 +860,7 @@ def convert_vllm_bench(argv: List[str], peer_version: str) -> Conversion:
     present = mirror.present_dests(argv)
 
     # Standing annotations: they hold for every conversion at this tag.
-    for note in (_sampling_note(facts, _selected_backend(ns, facts)), _warmup_note(facts, ns)):
+    for note in (_sampling_note(facts, _selected_backend(ns, facts)), _warmup_note(facts)):
         if note is not None:
             conversion.no_equivalent(note)
 
@@ -884,6 +911,9 @@ def convert_vllm_bench(argv: List[str], peer_version: str) -> Conversion:
     api = _convert_api(conversion, ns, facts)
     data = _convert_data(conversion, ns, present, facts)
     load_type, standard_stage, concurrent_stage = _convert_load(conversion, ns, present, facts)
+    warmup_stage = None
+    if load_type is not None:
+        warmup_stage = _warmup_stage(conversion, ns, facts, standard_stage, concurrent_stage)
     goodput = _convert_goodput(conversion, ns)
     lora = _convert_lora(conversion, ns, present)
 
@@ -947,6 +977,8 @@ def convert_vllm_bench(argv: List[str], peer_version: str) -> Conversion:
     else:
         assert concurrent_stage is not None
         stages = [concurrent_stage]
+    if warmup_stage is not None:
+        stages.insert(0, warmup_stage)
     load_kwargs: Dict[str, object] = {"type": load_type, "stages": stages, "base_seed": ns.seed}
     if lora is not None:
         load_kwargs["lora_traffic_split"] = lora

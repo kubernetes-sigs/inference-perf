@@ -477,20 +477,30 @@ def test_standing_notes_per_tag() -> None:
     assert chat.no_equivalents == []
 
 
-# v0.34.0 counts warmups from its flags: --num-warmups 2 is 2 requests, a ready check
-# is at least 1 (it retries until the endpoint answers), and both together at least 3.
+# v0.34.0 turns its warmup flags into a first stage marked warmup: --num-warmups 2 is 2 requests,
+# a ready check is 1 (vllm retries it until the endpoint answers), and both together 3. No
+# warmup line is left among the no-equivalents.
 @pytest.mark.parametrize(
-    ("extra", "text"),
+    ("extra", "count"),
     [
-        (["--num-warmups", "2"], "sends 2 unmeasured requests before"),
-        (["--ready-check-timeout-sec", "60"], "sends at least 1 unmeasured request before"),
-        (["--ready-check-timeout-sec", "60", "--num-warmups", "2"], "sends at least 3 unmeasured requests before"),
+        (["--num-warmups", "2"], 2),
+        (["--ready-check-timeout-sec", "60"], 1),
+        (["--ready-check-timeout-sec", "60", "--num-warmups", "2"], 3),
     ],
 )
-def test_pin_warmup_count_follows_flags(extra: List[str], text: str) -> None:
+def test_pin_warmup_count_follows_flags(extra: List[str], count: int) -> None:
     conversion = convert(["--model", "m", *extra], PIN)
     assert conversion.refusals == []
-    assert any(item.startswith("warmup:") and text in item for item in conversion.no_equivalents), conversion.no_equivalents
+    assert conversion.config is not None
+    warmup, measured = conversion.config.load.stages
+    assert isinstance(warmup, ConcurrentLoadStage) and warmup.warmup
+    assert (warmup.num_requests, warmup.concurrency_level) == (count, count)
+    assert not measured.warmup
+    assert not any(item.startswith("warmup:") for item in conversion.no_equivalents), conversion.no_equivalents
+    lines = [item for item in conversion.assumptions if item.startswith("stages[0] is a warmup stage")]
+    assert len(lines) == 1 and lines[0].startswith(
+        f"stages[0] is a warmup stage (warmup: true, left out of the reports) of {count} request"
+    ), lines
 
 
 # Without --ignore-eos, v0.10.0 sends no ignore_eos, so the config pins it false. v0.34.0
@@ -946,8 +956,8 @@ def test_mirror_surface_is_pinned(version: str) -> None:
 
 
 # A v0.34.0 chat run with every mapped or dropped v0.34.0 row at once: --input-len 64,
-# --output-len 32, a JSON ratio, 2 warmups plus a ready check, 2 LoRA adapters,
-# --max-concurrency 4 and the reporting flags. Every recorded line is pinned word for word.
+# --output-len 32, a JSON ratio, 2 warmups plus a ready check (a 3-request warmup stage), 2 LoRA
+# adapters, --max-concurrency 4 and the reporting flags. Every recorded line is pinned word for word.
 def test_pin_mapped_run_records_every_line() -> None:
     argv = [
         "--model",
@@ -1008,6 +1018,10 @@ def test_pin_mapped_run_records_every_line() -> None:
         "--max-concurrency is a plain semaphore at v0.34.0, the same closed-loop meaning as concurrency_level",
         "the worker pool must cover the concurrency level: load.num_workers x load.worker_max_concurrency"
         " (defaults: cpu count x 100) must be at least 4",
+        "stages[0] is a warmup stage (warmup: true, left out of the reports) of 3 requests for the unmeasured"
+        " requests vllm bench sends before the run (the --ready-check-timeout-sec probe and --num-warmups copies of"
+        " the first prompt); the probe retries until the endpoint answers, so vllm can send more: concurrency_level 3;"
+        " vllm repeats the first prompt, the warmup stage draws its prompts from the dataset",
         "vllm picks a LoRA module uniformly at random per request; mapped to an equal lora_traffic_split",
         "load.base_seed: 0 from --seed; seeds are tool-local, so this pins reproducibility of the converted run,"
         " not identical prompt text",
@@ -1025,17 +1039,16 @@ def test_pin_mapped_run_records_every_line() -> None:
         "--hf-name (inert with the random dataset at v0.34.0)",
         "--no-stream (HF dataset loading mode, not response streaming; inert with the random dataset)",
     ]
-    assert conversion.no_equivalents == [
-        "warmup: vllm bench sends at least 3 unmeasured requests before the run (the --ready-check-timeout-sec"
-        " probe and --num-warmups copies of the first prompt); inference-perf measures every request it sends"
-    ]
+    assert conversion.no_equivalents == []
     config = conversion.config
     assert config is not None
     assert config.api.type == APIType.Chat
     assert config.server is not None
     assert config.server.model_name == "s"
-    stage = config.load.stages[0]
-    assert isinstance(stage, ConcurrentLoadStage)
+    warmup, stage = config.load.stages
+    assert isinstance(warmup, ConcurrentLoadStage) and warmup.warmup
+    assert (warmup.num_requests, warmup.concurrency_level) == (3, 3)
+    assert isinstance(stage, ConcurrentLoadStage) and not stage.warmup
     assert (stage.num_requests, stage.concurrency_level) == (1000, 4)
     input_dist = config.data.input_distribution
     output_dist = config.data.output_distribution
@@ -1169,27 +1182,73 @@ def test_pin_refusal_text(argv: List[str], refusals: List[str]) -> None:
     assert convert(["--model", "m", *argv], PIN).refusals == refusals
 
 
-# The v0.34.0 warmup line from its two flags. -1 warmups and no ready check is none at
-# all, a 1 second ready check is at least 1 request, 1 warmup alone is exactly 1 request.
+# The v0.34.0 warmup stage line from its two flags. -1 warmups and no ready check is no stage
+# and no line, a 1 second ready check is 1 request that vllm may repeat, 1 warmup alone is
+# exactly 1 request.
 @pytest.mark.parametrize(
-    ("extra", "note"),
+    ("extra", "line"),
     [
         (["--num-warmups", "-1"], None),
         (
             ["--ready-check-timeout-sec", "1"],
-            "warmup: vllm bench sends at least 1 unmeasured request before the run (the --ready-check-timeout-sec"
-            " probe and --num-warmups copies of the first prompt); inference-perf measures every request it sends",
+            "stages[0] is a warmup stage (warmup: true, left out of the reports) of 1 request for the unmeasured"
+            " requests vllm bench sends before the run (the --ready-check-timeout-sec probe and --num-warmups copies"
+            " of the first prompt); the probe retries until the endpoint answers, so vllm can send more:"
+            " concurrency_level 1; vllm repeats the first prompt, the warmup stage draws its prompts from the dataset",
         ),
         (
             ["--num-warmups", "1"],
-            "warmup: vllm bench sends 1 unmeasured request before the run (the --ready-check-timeout-sec probe and"
-            " --num-warmups copies of the first prompt); inference-perf measures every request it sends",
+            "stages[0] is a warmup stage (warmup: true, left out of the reports) of 1 request for the unmeasured"
+            " requests vllm bench sends before the run (the --ready-check-timeout-sec probe and --num-warmups copies"
+            " of the first prompt): concurrency_level 1; vllm repeats the first prompt, the warmup stage draws its"
+            " prompts from the dataset",
         ),
     ],
 )
-def test_pin_warmup_line(extra: List[str], note: Optional[str]) -> None:
-    notes = [item for item in convert(["--model", "m", *extra], PIN).no_equivalents if item.startswith("warmup:")]
-    assert notes == ([] if note is None else [note])
+def test_pin_warmup_line(extra: List[str], line: Optional[str]) -> None:
+    conversion = convert(["--model", "m", *extra], PIN)
+    assert conversion.config is not None
+    lines = [item for item in conversion.assumptions if item.startswith("stages[0] is a warmup stage")]
+    assert lines == ([] if line is None else [line])
+    assert [stage.warmup for stage in conversion.config.load.stages] == ([False] if line is None else [True, False])
+    assert not any(item.startswith("warmup:") for item in conversion.no_equivalents)
+
+
+# A finite --request-rate run: 600 prompts at 40/s and --num-warmups 5. vllm sends the 5
+# warmups together; the warmup stage sends them at rate 5 for 1 second, then the 15 s stage.
+def test_warmup_stage_on_a_rate_run() -> None:
+    argv = ["--model", "m", "--num-prompts", "600", "--request-rate", "40", "--num-warmups", "5"]
+    conversion = convert(argv, PIN)
+    assert conversion.refusals == []
+    assert conversion.config is not None
+    assert conversion.config.load.type == LoadType.CONSTANT
+    warmup, measured = conversion.config.load.stages
+    assert isinstance(warmup, StandardLoadStage) and warmup.warmup
+    assert (warmup.rate, warmup.duration) == (5.0, 1)
+    assert isinstance(measured, StandardLoadStage) and not measured.warmup
+    assert (measured.rate, measured.duration) == (40, 15)
+    assert any("rate 5 for 1 second, where vllm sends them together" in item for item in conversion.assumptions)
+
+
+# --max-concurrency 4 with --num-warmups 10: vllm caps its warmups at --max-concurrency
+# too, so the warmup stage runs 10 requests at concurrency_level 4, not 10.
+def test_warmup_stage_keeps_the_concurrency_cap() -> None:
+    conversion = convert(["--model", "m", "--max-concurrency", "4", "--num-warmups", "10"], PIN)
+    assert conversion.config is not None
+    warmup, measured = conversion.config.load.stages
+    assert isinstance(warmup, ConcurrentLoadStage) and warmup.warmup
+    assert (warmup.num_requests, warmup.concurrency_level) == (10, 4)
+    assert isinstance(measured, ConcurrentLoadStage)
+    assert (measured.num_requests, measured.concurrency_level) == (1000, 4)
+
+
+# v0.10.0 has no warmup flags: its one untunable test request keeps the no-equivalent line,
+# and the run has a single measured stage.
+def test_untunable_test_request_adds_no_stage() -> None:
+    conversion = convert(["--model", "m"], "v0.10.0")
+    assert conversion.config is not None
+    assert [stage.warmup for stage in conversion.config.load.stages] == [False]
+    assert any(item.startswith("warmup: vllm bench always sends 1") for item in conversion.no_equivalents)
 
 
 # A JSON ratio whose value is not a number ("wide", null) is a usage error at v0.34.0,
