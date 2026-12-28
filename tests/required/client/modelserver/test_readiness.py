@@ -13,11 +13,9 @@
 # limitations under the License.
 """Server readiness wait before the run contacts the server (#979).
 
-Client construction always polls a readiness route until it answers 200, before model
-auto-detection: the profile's own route when it names one (vLLM: ``/health``), otherwise
-``/v1/models``. A 404 means the route is not served, so the run carries on; a 401 or 403
-fails at once (#1034); anything else is polled until ``readiness_timeout_sec`` runs out. No network: ``requests.get`` and the
-clock are faked.
+With wait_for=ready, the client polls the profile's route before model detection.
+On 404 it switches to the profile's fallback if present, otherwise the wait ends.
+A 401 or 403 fails at once (#1034). All probes share one readiness deadline.
 """
 
 import logging
@@ -28,7 +26,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from backend_client_suite import BASE_URI, MODEL, StubTokenizer
+from backend_client_suite import BASE_URI, MODEL, FakeUnaryResponse, StubTokenizer, make_session, recorded_metric
+from inference_perf.apis import CompletionAPIData
 from inference_perf.client.modelserver.openai_client import (
     _READINESS_PROBE_TIMEOUT_SEC,
     openAIModelServerClient,
@@ -39,10 +38,11 @@ from inference_perf.client.modelserver.vllm_client import vLLMModelServerClient
 from inference_perf.config import APIConfig, APIType, CustomTokenizerConfig, MultiLoRAConfig, WaitFor
 
 HEALTH_URL = f"{BASE_URI}/health"
+READY_URL = f"{BASE_URI}/ready"
 MODELS_URL = f"{BASE_URI}/v1/models"
 
 
-# A clock that only moves when the code under test sleeps: sleep(1.0) at t=0 -> monotonic() == 1.0.
+# A clock that records sleeps and lets a fake request advance time without sleeping.
 class FakeClock:
     # Starts at t=0 with no sleeps recorded.
     def __init__(self) -> None:
@@ -74,6 +74,8 @@ def _build(
     client_cls: Type[openAIModelServerClient] = vLLMModelServerClient,
     model_name: Optional[str] = MODEL,
     timeout_sec: float = 10.0,
+    headers: Optional[dict[str, str]] = None,
+    uri: str = BASE_URI,
     **kwargs: Any,
 ) -> openAIModelServerClient:
     with (
@@ -84,8 +86,8 @@ def _build(
     ):
         return client_cls(
             metrics_collector=MagicMock(),
-            api_config=APIConfig(type=APIType.Completion, streaming=False),
-            uri=BASE_URI,
+            api_config=APIConfig(type=APIType.Completion, streaming=False, headers=headers),
+            uri=uri,
             model_name=model_name,
             tokenizer_config=None,
             max_tcp_connections=4,
@@ -94,10 +96,10 @@ def _build(
         )
 
 
-# vLLM profile -> "/health"; SGLang and TGI profiles -> None, so they probe "/v1/models".
+# vLLM probes /health, SGLang probes /ready, and TGI uses the default /v1/models.
 def test_readiness_route_per_profile() -> None:
     assert vLLMModelServerClient.readiness_route == "/health"
-    assert SGlangModelServerClient.readiness_route is None
+    assert SGlangModelServerClient.readiness_route == "/ready"
     assert TGImodelServerClient.readiness_route is None
 
 
@@ -171,13 +173,103 @@ def test_waits_before_model_auto_detection() -> None:
     assert client.model_name == MODEL
 
 
-# SGLang (no readiness route) with /v1/models answering 200 -> one probe to /v1/models, construction succeeds.
+# TGI has no readiness route. A 200 from /v1/models ends the wait after one probe.
 def test_profile_without_route_probes_models(caplog: pytest.LogCaptureFixture) -> None:
     mock_get = MagicMock(return_value=_response(200))
-    _build(mock_get, FakeClock(), client_cls=SGlangModelServerClient)
+    _build(mock_get, FakeClock(), client_cls=TGImodelServerClient)
     mock_get.assert_called_once()
     assert mock_get.call_args.args == (MODELS_URL,)
     assert "does not serve" not in caplog.text
+
+
+# A pinned SGLang model still waits through a 503 on /ready. A 200 starts the run without a model lookup.
+def test_sglang_waits_for_ready() -> None:
+    mock_get = MagicMock(side_effect=[_response(503), _response(200)])
+    clock = FakeClock()
+    _build(mock_get, clock, client_cls=SGlangModelServerClient)
+    assert [call.args[0] for call in mock_get.call_args_list] == [READY_URL, READY_URL]
+    assert clock.sleeps == [1.0]
+
+
+# With a pinned model and no metadata lookups, public /ready returns 200 even with a wrong key.
+# The first protected inference request then records HTTP 401.
+async def test_sglang_public_ready_defers_auth_failure_to_inference() -> None:
+    mock_get = MagicMock(return_value=_response(200))
+    client = _build(mock_get, FakeClock(), client_cls=SGlangModelServerClient, model_name=MODEL, api_key="wrong")
+    mock_get.assert_called_once()
+    assert mock_get.call_args.args == (READY_URL,)
+    assert mock_get.call_args.kwargs["headers"]["Authorization"] == "Bearer wrong"
+
+    session = await make_session(client, FakeUnaryResponse('{"error":"Unauthorized"}', status=401))
+    await session.process_request(CompletionAPIData(prompt="Hello"), stage_id=0, scheduled_time=0.0)
+    assert isinstance(session.session, MagicMock)
+    session.session.post.assert_called_once()
+    assert session.session.post.call_args.kwargs["headers"]["Authorization"] == "Bearer wrong"
+    metric = recorded_metric(client)
+    assert metric.error is not None
+    assert metric.error.error_type == "HTTP Error 401"
+
+
+# SGLang without a model name still looks it up on /v1/models after /ready succeeds.
+def test_sglang_detects_model_after_ready() -> None:
+    mock_get = MagicMock(side_effect=[_response(200), _response(200, {"data": [{"id": MODEL}]})])
+    client = _build(mock_get, FakeClock(), client_cls=SGlangModelServerClient, model_name=None)
+    assert [call.args[0] for call in mock_get.call_args_list] == [READY_URL, MODELS_URL]
+    assert client.model_name == MODEL
+
+
+# A 404 on /gateway/ready immediately probes /gateway/v1/models with the same credentials.
+# A 200 or a second 404 ends the wait.
+@pytest.mark.parametrize("status", [200, 404])
+def test_sglang_falls_back_to_models_on_404(status: int) -> None:
+    mock_get = MagicMock(side_effect=[_response(404), _response(status)])
+    clock = FakeClock()
+    uri = f"{BASE_URI}/gateway"
+    _build(
+        mock_get,
+        clock,
+        client_cls=SGlangModelServerClient,
+        uri=uri,
+        api_key="k",
+        headers={"X-Tenant": "test"},
+        cert_path="/tmp/c.crt",
+        key_path="/tmp/c.key",
+    )
+    assert [call.args[0] for call in mock_get.call_args_list] == [f"{uri}/ready", f"{uri}/v1/models"]
+    assert clock.sleeps == []
+    for call in mock_get.call_args_list:
+        assert call.kwargs["headers"]["Authorization"] == "Bearer k"
+        assert call.kwargs["headers"]["X-Tenant"] == "test"
+        assert call.kwargs["cert"] == ("/tmp/c.crt", "/tmp/c.key")
+
+
+# After one second on /ready, its 404 leaves 1.5 s for /v1/models. Only the latter is retried until the deadline.
+def test_sglang_fallback_shares_the_readiness_deadline() -> None:
+    mock_get = MagicMock(side_effect=[_response(503), _response(404), _response(503), _response(503)])
+    clock = FakeClock()
+    with pytest.raises(Exception, match=rf"{MODELS_URL} did not answer 200 within 2.5s \(last: HTTP 503\)"):
+        _build(mock_get, clock, client_cls=SGlangModelServerClient, readiness_timeout_sec=2.5)
+    assert [call.args[0] for call in mock_get.call_args_list] == [READY_URL, READY_URL, MODELS_URL, MODELS_URL]
+    assert [call.kwargs["timeout"] for call in mock_get.call_args_list] == [2.5, 1.5, 1.5, 0.5]
+    assert clock.sleeps == [1.0, 1.0, 0.5]
+
+
+# A 404 at the deadline leaves no time to probe /v1/models, so the timeout still names /ready.
+def test_sglang_does_not_start_fallback_after_deadline() -> None:
+    clock = FakeClock()
+
+    # The /ready response arrives at t=1 without a polling sleep.
+    def slow_404(url: str, **kwargs: object) -> MagicMock:
+        clock.now += 1.0
+        return _response(404)
+
+    mock_get = MagicMock(side_effect=slow_404)
+    with pytest.raises(Exception) as exc:
+        _build(mock_get, clock, client_cls=SGlangModelServerClient, readiness_timeout_sec=1.0)
+    assert str(exc.value) == f"Server not ready: {READY_URL} did not answer 200 within 1.0s (last: HTTP 404 from {READY_URL})"
+    mock_get.assert_called_once()
+    assert mock_get.call_args.args == (READY_URL,)
+    assert clock.sleeps == []
 
 
 # vLLM's /health answers 404 -> the route is not served here, the wait ends after one probe and the run starts.
@@ -200,14 +292,27 @@ def test_auth_failure_is_not_waited_for(status: int) -> None:
     assert clock.sleeps == []
 
 
-# SGLang (no readiness route) with a wrong api_key: /v1/models answers 401 -> raises at once, not after 600 s.
+# TGI with a wrong api_key fails on the first 401 from /v1/models.
 def test_auth_failure_on_models_fallback_route() -> None:
     mock_get = MagicMock(return_value=_response(401))
     clock = FakeClock()
     with pytest.raises(Exception, match=rf"{MODELS_URL} answered HTTP 401"):
-        _build(mock_get, clock, client_cls=SGlangModelServerClient, api_key="wrong")
+        _build(mock_get, clock, client_cls=TGImodelServerClient, api_key="wrong")
     mock_get.assert_called_once()
     assert clock.now == 0.0
+
+
+# A 401 or 403 on /ready or its fallback fails immediately and names the route that refused the probe.
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("urls", [[READY_URL], [READY_URL, MODELS_URL]])
+def test_sglang_auth_failure_stops_probing(status: int, urls: List[str]) -> None:
+    responses = [_response(404)] if len(urls) == 2 else []
+    mock_get = MagicMock(side_effect=[*responses, _response(status)])
+    clock = FakeClock()
+    with pytest.raises(Exception, match=rf"{urls[-1]} answered HTTP {status}"):
+        _build(mock_get, clock, client_cls=SGlangModelServerClient, api_key="wrong")
+    assert [call.args[0] for call in mock_get.call_args_list] == urls
+    assert clock.sleeps == []
 
 
 # /health answers 503, then 403 -> the wait ends on the 403 after one sleep instead of polling to the budget.
@@ -230,8 +335,8 @@ def test_404_ends_the_wait_after_earlier_failures() -> None:
 
 
 # --- server.wait_for (#1065) ---------------------------------------------
-# reachable waits for any HTTP response from the same route; none does not wait. Neither asks the
-# server anything else before the run. The last two tests probe a local socket, not a faked requests.get.
+# reachable accepts any HTTP response. Neither reachable nor none looks up server metadata.
+# The socket tests below probe a local port.
 
 
 # wait_for=reachable and /health answers 503, as a gateway does for a pool scaled to zero -> one probe, no sleep,
@@ -302,19 +407,21 @@ def test_reachable_zero_budget_raises_without_probing() -> None:
     mock_get.assert_not_called()
 
 
-# SGLang (no readiness route) with wait_for=reachable -> probes /v1/models, the same route the ready wait uses.
-def test_reachable_profile_without_route_probes_models() -> None:
+# SGLang and TGI with wait_for=reachable keep probing /v1/models and accept the first 503.
+@pytest.mark.parametrize("client_cls", [SGlangModelServerClient, TGImodelServerClient])
+def test_reachable_probes_models(client_cls: Type[openAIModelServerClient]) -> None:
     mock_get = MagicMock(return_value=_response(503))
-    _build(mock_get, FakeClock(), client_cls=SGlangModelServerClient, wait_for=WaitFor.REACHABLE)
+    _build(mock_get, FakeClock(), client_cls=client_cls, wait_for=WaitFor.REACHABLE)
     mock_get.assert_called_once()
     assert mock_get.call_args.args == (MODELS_URL,)
 
 
-# wait_for=none -> no request at all before the run, and no sleep.
-def test_none_sends_no_request() -> None:
+# wait_for=none -> no request at all before the run, and no sleep, even on profiles with a readiness route.
+@pytest.mark.parametrize("client_cls", [vLLMModelServerClient, SGlangModelServerClient])
+def test_none_sends_no_request(client_cls: Type[openAIModelServerClient]) -> None:
     mock_get = MagicMock()
     clock = FakeClock()
-    client = _build(mock_get, clock, wait_for=WaitFor.NONE)
+    client = _build(mock_get, clock, client_cls=client_cls, wait_for=WaitFor.NONE)
     mock_get.assert_not_called()
     assert clock.sleeps == []
     assert client.model_name == MODEL

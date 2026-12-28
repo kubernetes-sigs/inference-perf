@@ -578,7 +578,7 @@ Security: Filter expressions use eval() and should only contain trusted input. |
 | `--server.api_key` | str | API key sent as a bearer token with each request. Redacted in the logged and saved config. |
 | `--server.cert_path` | str | Path to a client TLS certificate file. |
 | `--server.key_path` | str | Path to the private key for the client TLS certificate. |
-| `--server.wait_for` | Enum (ready, reachable, none) | What to wait for before the first request: 'ready' (the readiness route answers 200 or 404), 'reachable' (any HTTP response) or 'none'. 'reachable' and 'none' require model_name and skip the /v1/models lookups. |
+| `--server.wait_for` | Enum (ready, reachable, none) | What to wait for before the first inference request. 'ready' waits for HTTP 200 and fails immediately on 401 or 403. On 404, SGLang switches from /ready to /v1/models within the same timeout. Other 404s end the wait. If a public /ready is the only startup check, an invalid API key may first fail at inference. 'reachable' accepts any HTTP response. 'none' skips the probe. Both require model_name and skip model discovery, LoRA adapter name checks and the tokenizer root lookup. |
 | `--server.wait_timeout` | float | Seconds the wait_for wait may last before the run fails. Applies to 'ready' and 'reachable'. Defaults to 600. |
 | `--tokenizer.pretrained_model_name_or_path` | str | HuggingFace model name or local path of the tokenizer to load. |
 | `--tokenizer.trust_remote_code` | boolean | Allow the tokenizer to execute code from its repository when loading. |

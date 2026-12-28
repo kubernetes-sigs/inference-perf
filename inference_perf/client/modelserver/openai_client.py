@@ -67,7 +67,7 @@ _SUPPORTED_MODELS_TIMEOUT_SEC = 30.0
 _READINESS_POLL_INTERVAL_SEC = 1.0
 _READINESS_PROBE_TIMEOUT_SEC = 5.0
 # Probed when a profile names no readiness route of its own.
-_READINESS_FALLBACK_ROUTE = "/v1/models"
+_DEFAULT_PROBE_ROUTE = "/v1/models"
 
 
 class OpenAIMetrics(BaseMetrics):
@@ -103,9 +103,12 @@ class OpenAIMetrics(BaseMetrics):
 class openAIModelServerClient(ModelServerClient):
     _session: "Optional[openAIModelServerClientSession]" = None
     _session_lock = asyncio.Lock()
-    # Route that answers 200 once the server can take requests. A profile without one
-    # probes _READINESS_FALLBACK_ROUTE instead.
+    # Route that answers 200 once the server can take requests. Defaults to /v1/models.
     readiness_route: Optional[str] = None
+    # On 404, switch to this route for the remainder of the wait if set.
+    readiness_fallback_route: Optional[str] = None
+    # The reachability probe defaults to the primary readiness route.
+    reachable_route: Optional[str] = None
     # Budget for the readiness wait. Profiles override it when their boot takes longer,
     # and server.wait_timeout overrides it for one run.
     readiness_timeout_sec: float = 600.0
@@ -307,7 +310,7 @@ class openAIModelServerClient(ModelServerClient):
         raise NotImplementedError
 
     def wait_until_reachable(self) -> None:
-        """Poll the server's readiness route until it gives any HTTP response.
+        """Poll the server until it gives any HTTP response.
 
         For a server that answers 503 until the run's first requests bring a backend up, such
         as a gateway in front of a pool scaled to zero. A refused connection, a DNS failure
@@ -316,7 +319,9 @@ class openAIModelServerClient(ModelServerClient):
         gateway holding the request until a backend exists. The first failed probe is logged
         at info, the rest at debug.
         """
-        route = self.readiness_route if self.readiness_route is not None else _READINESS_FALLBACK_ROUTE
+        route = self.reachable_route if self.reachable_route is not None else self.readiness_route
+        if route is None:
+            route = _DEFAULT_PROBE_ROUTE
         url = f"{self.uri}{route}"
         headers = _build_request_headers(self.api_config, self.api_key)
         cert = (self.cert_path, self.key_path) if self.cert_path and self.key_path else None
@@ -347,15 +352,16 @@ class openAIModelServerClient(ModelServerClient):
     def wait_until_ready(self) -> None:
         """Poll the server's readiness route until it answers 200.
 
-        A profile without a readiness route probes ``/v1/models`` instead. A 404 means the
-        route is not served here, so the run carries on without waiting. A 401 or 403 means the
-        credentials are wrong and will not fix themselves, so it raises at once. Any other status
-        and any transport error count as not ready yet, for at most
-        ``readiness_timeout_sec``; the first of them is logged at info, the rest at debug, and
-        the error raised at the deadline names the last one seen.
+        A profile without a readiness route probes ``/v1/models`` instead. On a 404, switch
+        once to the profile's fallback route within the same deadline, or end the wait if
+        there is no fallback. A 401 or 403 fails immediately. Retry other statuses and
+        transport errors for up to ``readiness_timeout_sec`` seconds. Log the first at info
+        and the rest at debug, and include the last one in the timeout error.
         """
-        route = self.readiness_route if self.readiness_route is not None else _READINESS_FALLBACK_ROUTE
+        route = self.readiness_route if self.readiness_route is not None else _DEFAULT_PROBE_ROUTE
+        fallback_route = self.readiness_fallback_route
         url = f"{self.uri}{route}"
+        last_url = url
         headers = _build_request_headers(self.api_config, self.api_key)
         cert = (self.cert_path, self.key_path) if self.cert_path and self.key_path else None
         timeout = self.readiness_timeout_sec
@@ -365,13 +371,20 @@ class openAIModelServerClient(ModelServerClient):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise Exception(f"Server not ready: {url} did not answer 200 within {timeout}s (last: {last_seen})")
+                raise Exception(f"Server not ready: {last_url} did not answer 200 within {timeout}s (last: {last_seen})")
+            last_url = url
             try:
                 response = requests.get(url, headers=headers, timeout=min(remaining, _READINESS_PROBE_TIMEOUT_SEC), cert=cert)
                 if response.status_code == 200:
                     logger.info(f"Server ready: {url} answered 200")
                     return
                 if response.status_code == 404:
+                    if fallback_route is not None:
+                        last_seen = f"HTTP 404 from {url}"
+                        logger.info(f"Server does not serve {url}, trying {fallback_route}")
+                        url = f"{self.uri}{fallback_route}"
+                        fallback_route = None
+                        continue
                     logger.info(f"Server does not serve {url}, starting without waiting for it")
                     return
                 if response.status_code in (401, 403):

@@ -52,8 +52,11 @@ class ModelServerClientConfig(StrictBaseModel):
     key_path: Optional[str] = Field(default=None, description="Path to the private key for the client TLS certificate.")
     wait_for: WaitFor = Field(
         default=WaitFor.READY,
-        description="What to wait for before the first request: 'ready' (the readiness route answers 200 or 404), "
-        "'reachable' (any HTTP response) or 'none'. 'reachable' and 'none' require model_name and skip the /v1/models lookups.",
+        description="What to wait for before the first inference request. 'ready' waits for HTTP 200 and fails immediately "
+        "on 401 or 403. On 404, SGLang switches from /ready to /v1/models within the same timeout. Other 404s end the wait. "
+        "If a public /ready is the only startup check, an invalid API key may first fail at inference. "
+        "'reachable' accepts any HTTP response. 'none' skips the probe. Both require model_name and skip model discovery, "
+        "LoRA adapter name checks and the tokenizer root lookup.",
     )
     wait_timeout: Optional[float] = Field(
         default=None,

@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 
 
 class SGlangModelServerClient(openAIModelServerClient):
+    # /ready answers 503 while loading. Keep the model list for reachability and older servers.
+    readiness_route = "/ready"
+    readiness_fallback_route = reachable_route = "/v1/models"
+
     def __init__(
         self,
         metrics_collector: RequestMetricCollector,
