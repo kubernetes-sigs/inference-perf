@@ -163,7 +163,7 @@ def test_underscored_metric_query_preserves_label_values() -> None:
 
 
 def test_get_model_server_metrics_empty_metadata_returns_defaults() -> None:
-    """A client that declares no metrics (the mock model server) yields an all-zeros result, not a crash.
+    """A client that declares no metrics (the mock model server) yields an all-missing result, not a crash.
 
     Regression test: report generation runs after the load has been sent, so a ValidationError
     here would have cost the user every report of a completed run (mock server + Prometheus

@@ -291,6 +291,12 @@ The summary and the stage reports give the `lines`, `tokens` and `line_failures`
 The distributions have the percentiles of `report.request_lifecycle.percentiles`, and `line_failures` keeps up to
 `report.request_lifecycle.max_error_messages` messages per label, as the request reports do.
 
+## Prometheus summary reports
+
+In `summary_prometheus_metrics.json` and `stage_N_prometheus_metrics.json`, `null` means that the metric
+was not measured: the server's client does not declare it, or its query failed or returned nothing.
+A measured zero is `0.0`. A cache hit percentage is also `null` when there were no cache queries.
+
 ## Prometheus time-series export
 
 With a Prometheus metrics client configured, enable `report.prometheus.raw_time_series`
