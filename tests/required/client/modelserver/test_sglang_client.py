@@ -35,7 +35,7 @@ from backend_client_suite import (
     sse_stream,
 )
 
-from inference_perf.apis import EmbeddingsAPIData, SGLangGenerateAPIData, StreamedResponseMetrics
+from inference_perf.apis import ClassifyAPIData, EmbeddingsAPIData, SGLangGenerateAPIData, StreamedResponseMetrics
 from inference_perf.client.modelserver.sglang_client import SGlangModelServerClient
 from inference_perf.config import APIConfig, APIType
 
@@ -196,6 +196,7 @@ BACKEND = Backend(
         APIType.Completion,
         APIType.Chat,
         APIType.Embeddings,
+        APIType.Classify,
         APIType.SGLangGenerate,
         APIType.AudioTranscription,
         APIType.AudioTranslation,
@@ -270,6 +271,50 @@ def generate_stream(incremental: bool) -> list[dict[str, object]]:
 
 class TestSGLangClient(BackendClientSuite):
     backend = BACKEND
+
+    # SGLang's multi-label text classifier returns independent probabilities and one top label
+    # per input. Preserve both vectors in the response and keep predictions separate from workload labels.
+    async def test_classify_request(self) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.Classify))
+        inputs = ["local sports", "local news"]
+        body = {
+            "id": "classify-456",
+            "object": "list",
+            "model": MODEL,
+            "created": 1750000000,
+            "data": [
+                {"index": 0, "label": "sports", "probs": [0.84, 0.92], "num_classes": 2},
+                {"index": 1, "label": "local", "probs": [0.95, 0.27], "num_classes": 2},
+            ],
+            "usage": {"prompt_tokens": 8, "total_tokens": 8, "completion_tokens": 0, "prompt_tokens_details": None},
+        }
+        session = await make_session(client, FakeUnaryResponse(json.dumps(body)))
+        data = ClassifyAPIData(input=inputs, labels={"source": "news"})
+        await session.process_request(data, stage_id=0, scheduled_time=0.0)
+
+        assert isinstance(session.session, MagicMock)
+        call = session.session.post.call_args
+        assert call.args[0] == f"{BASE_URI}/v1/classify"
+        assert json.loads(call.kwargs["data"]) == {"model": MODEL, "input": inputs}
+        metric = recorded_metric(client)
+        assert metric.error is None
+        assert metric.info.input_tokens == 8
+        assert metric.info.response_metrics.output_tokens == 0
+        assert metric.info.labels == {"source": "news"}
+        assert metric.info.extra_info["classification_labels"] == ["sports", "local"]
+        assert json.loads(metric.response_data) == body
+
+    # A 200 body without classification data fails validation and remains available for diagnosis.
+    async def test_classify_missing_data(self) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.Classify))
+        body = json.dumps(self.backend.error_response)
+        session = await make_session(client, FakeUnaryResponse(body))
+
+        await session.process_request(ClassifyAPIData(input="text"), stage_id=0, scheduled_time=0.0)
+
+        metric = recorded_metric(client)
+        assert metric.error.error_type == "ValidationError"
+        assert metric.response_data == body
 
     @pytest.mark.asyncio
     async def test_embeddings_request(self) -> None:

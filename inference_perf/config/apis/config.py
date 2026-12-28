@@ -38,6 +38,7 @@ class APIType(Enum):
     AnthropicMessages = "anthropic_messages"
     Responses = "responses"
     Embeddings = "embeddings"
+    Classify = "classify"
     Rerank = "rerank"
     SGLangGenerate = "sglang_generate"
     OllamaGenerate = "ollama_generate"
@@ -98,6 +99,12 @@ class EmbeddingsConfig(StrictBaseModel):
     encoding_format: Optional[EmbeddingsEncodingFormat] = Field(
         default=None, description="Format of the returned embeddings: 'float' or 'base64'. Unset uses the server's default."
     )
+
+
+class ClassifyConfig(StrictBaseModel):
+    """Request options for text classification."""
+
+    batch_size: int = Field(default=1, ge=1, description="Number of input strings sent in each classify request.")
 
 
 class RerankConfig(StrictBaseModel):
@@ -178,7 +185,13 @@ class AsyncPollingConfig(StrictBaseModel):
 
 # API types that return a single JSON body with no generated text, and so can
 # neither stream nor constrain output to a schema.
-_NO_GENERATION_API_TYPES = (APIType.Embeddings, APIType.Rerank, APIType.VLLMGenerativeScoring, APIType.Pooling)
+_NO_GENERATION_API_TYPES = (
+    APIType.Embeddings,
+    APIType.Classify,
+    APIType.Rerank,
+    APIType.VLLMGenerativeScoring,
+    APIType.Pooling,
+)
 # Audio multipart endpoints: non-streaming in v1, and OpenAI's audio
 # response_format is a format string rather than a JSON-schema object.
 _AUDIO_API_TYPES = (APIType.AudioTranscription, APIType.AudioTranslation)
@@ -189,8 +202,10 @@ class APIConfig(StrictBaseModel):
         default=APIType.Completion,
         description=(
             "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses, "
-            "embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change "
-            "until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
+            "embeddings, text classification (the report field info.extra_info.classification_labels is experimental), "
+            "rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: "
+            "its output fields may change until #1219 settles), SGLang's native /generate, "
+            "Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, "
             "or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream)."
         ),
@@ -224,6 +239,9 @@ class APIConfig(StrictBaseModel):
     embeddings: Optional[EmbeddingsConfig] = Field(
         default=None, description="Embeddings request options. Only valid when type is 'embeddings'."
     )
+    classify: Optional[ClassifyConfig] = Field(
+        default=None, description="Text classification options. Only valid when type is 'classify'."
+    )
     rerank: Optional[RerankConfig] = Field(
         default=None, description="Rerank request options. Only valid when type is 'rerank'."
     )
@@ -254,6 +272,12 @@ class APIConfig(StrictBaseModel):
         description="Response header carrying a server-assigned session token, replayed as a request header on later requests of the same session to keep router session affinity.",
     )
 
+    @property
+    def text_batch_size(self) -> int:
+        """Number of independent texts per embeddings or classify request."""
+        options = self.embeddings or self.classify
+        return options.batch_size if options else 1
+
     @model_validator(mode="after")
     def validate_no_generation_options(self) -> "APIConfig":
         if self.type in _NO_GENERATION_API_TYPES or self.type in _AUDIO_API_TYPES:
@@ -282,17 +306,18 @@ class APIConfig(StrictBaseModel):
                 raise ValueError("return_token_ids requires streaming")
         if self.async_polling is not None and self.streaming:
             raise ValueError("streaming is not supported when async_polling is configured")
-        if self.type != APIType.Embeddings and self.embeddings is not None:
-            raise ValueError("embeddings options are only valid when type is 'embeddings'")
-        if self.type != APIType.Rerank and self.rerank is not None:
-            raise ValueError("rerank options are only valid when type is 'rerank'")
-        if self.type != APIType.Responses and self.responses is not None:
-            raise ValueError("responses options are only valid when type is 'responses'")
+        for api_type, options in (
+            (APIType.Embeddings, self.embeddings),
+            (APIType.Classify, self.classify),
+            (APIType.Rerank, self.rerank),
+            (APIType.Responses, self.responses),
+            (APIType.VLLMGenerativeScoring, self.vllm_generative_scoring),
+        ):
+            if self.type != api_type and options is not None:
+                raise ValueError(f"{api_type.value} options are only valid when type is '{api_type.value}'")
         # /generative_scoring rejects a request without label_token_ids, and no default fits every model.
         if self.type == APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is None:
             raise ValueError("vllm_generative_scoring.label_token_ids is required when type is 'vllm_generative_scoring'")
-        if self.type != APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is not None:
-            raise ValueError("vllm_generative_scoring options are only valid when type is 'vllm_generative_scoring'")
         return self
 
     def slo_headers(self) -> List[Tuple[str, str]]:

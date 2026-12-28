@@ -109,6 +109,8 @@ class openAIModelServerClient(ModelServerClient):
     # Budget for the readiness wait. Profiles override it when their boot takes longer,
     # and server.wait_timeout overrides it for one run.
     readiness_timeout_sec: float = 600.0
+    # Profiles serving classification at a different path override the record's route.
+    classify_route: Optional[str] = None
 
     def __init__(
         self,
@@ -786,6 +788,7 @@ class openAIModelServerClientSession(ModelServerClientSession):
         requested_ignore_eos = data.requested_ignore_eos(payload)
 
         # Determine operation name based on API type
+        route_override = None
         if self.client.api_config.type == APIType.Chat:
             operation_name = "chat.completions"
         elif self.client.api_config.type == APIType.AnthropicMessages:
@@ -794,6 +797,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
             operation_name = "responses"
         elif self.client.api_config.type == APIType.Embeddings:
             operation_name = "embeddings"
+        elif self.client.api_config.type == APIType.Classify:
+            operation_name = "classify"
+            route_override = self.client.classify_route
         elif self.client.api_config.type == APIType.Rerank:
             operation_name = "rerank"
         elif self.client.api_config.type == APIType.AudioTranscription:
@@ -861,7 +867,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
                     post_data: Union[str, aiohttp.FormData] = (
                         _build_multipart_form(payload, multipart_files) if multipart_files is not None else request_data
                     )
-                    async with self.session.post(self.client.uri + data.get_route(), headers=headers, data=post_data) as resp:
+                    url = self.client.uri + (route_override or data.get_route())
+                    async with self.session.post(url, headers=headers, data=post_data) as resp:
                         response = resp
                         if session_id and session_token_header:
                             received_token = resp.headers.get(session_token_header)

@@ -12,7 +12,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--analyze-latency-stat` | str | Latency statistic in the analysis charts: mean, median, min, max or a percentile such as p90 or p99 (default: mean) |
 | `--analyze-group-by-labels` | list of str | Group the requests of each --analyze report directory by request label and summarize each group. Each value is one grouping of comma-separated labels: 'tenant tenant,priority' summarizes per tenant and per (tenant, priority) pair. Needs the per-request report of the run |
 | `--log-level` | Enum (DEBUG, INFO, WARNING, ERROR, CRITICAL) | Logging level (default: INFO) |
-| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring, tgi_generate, pooling) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses, embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream). |
+| `--api.type` | Enum (completion, chat, anthropic_messages, responses, embeddings, classify, rerank, sglang_generate, ollama_generate, ollama_chat, audio_transcription, audio_translation, vllm_generate, vllm_generative_scoring, tgi_generate, pooling) | API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses, embeddings, text classification (the report field info.extra_info.classification_labels is experimental), rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, or TGI's native /generate and /generate_stream (experimental: TGI is in maintenance mode upstream). |
 | `--api.streaming` | boolean | Stream responses instead of waiting for the full response. Enables TTFT and TPOT metrics. |
 | `--api.headers` | JSON | Additional HTTP headers to send with every request. |
 | `--api.slo_unit` | str | Time unit for SLO header values: 's', 'ms' or 'us'. Defaults to 'ms'. |
@@ -28,6 +28,7 @@ These command line flags are automatically generated from the CLI parser. The gl
 | `--api.embeddings.batch_size` | int | Number of input strings sent in each embeddings request. |
 | `--api.embeddings.dimensions` | int | Embedding size requested from the server. Unset uses the model's default. |
 | `--api.embeddings.encoding_format` | Enum (float, base64) | Format of the returned embeddings: 'float' or 'base64'. Unset uses the server's default. |
+| `--api.classify.batch_size` | int | Number of input strings sent in each classify request. |
 | `--api.rerank.document_count` | int | Number of documents scored against the query in each request. |
 | `--api.rerank.route` | str | Request path for the rerank endpoint. |
 | `--api.rerank.query_field` | str | Request field name carrying the query text. |

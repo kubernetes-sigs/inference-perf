@@ -22,6 +22,7 @@ import numpy as np
 from inference_perf.apis import (
     ChatCompletionAPIData,
     ChatMessage,
+    ClassifyAPIData,
     CompletionAPIData,
     EmbeddingsAPIData,
     VLLMGenerativeScoringAPIData,
@@ -65,29 +66,29 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         # hold expression strings.
         input_spec = config.input_distribution
         output_spec = config.output_distribution
-        # Embeddings, rerank, generative scoring and pooling requests generate no output, so they take no output lengths.
-        is_embeddings = api_config.type == APIType.Embeddings
+        # Non-generative requests need only input lengths.
+        is_text_batch = api_config.type in (APIType.Embeddings, APIType.Classify)
         is_rerank = api_config.type == APIType.Rerank
         is_scoring = api_config.type == APIType.VLLMGenerativeScoring
         is_pooling = api_config.type == APIType.Pooling
         if (
             input_spec is None
-            or (output_spec is None and not (is_embeddings or is_rerank or is_scoring or is_pooling))
+            or (output_spec is None and not (is_text_batch or is_rerank or is_scoring or is_pooling))
             or self.tokenizer is None
         ):
             raise ValueError("IODistribution and tokenizer are required for SyntheticDataGenerator")
 
         self.rng: np.random.Generator = np.random.default_rng(seed)
 
-        # total_count counts requests. An embeddings request carries batch_size inputs; a
+        # total_count counts requests. An embeddings or classify request carries batch_size inputs. A
         # rerank request carries one query plus document_count documents. Each input has
         # its own length drawn from input_distribution.
-        self.embeddings_batch_size = api_config.embeddings.batch_size if api_config.embeddings else 1
+        self.text_batch_size = api_config.text_batch_size
         self.rerank_document_count = (api_config.rerank or RerankConfig()).document_count
         # A generative scoring request carries one query plus item_count items.
         self.scoring_item_count = api_config.vllm_generative_scoring.item_count if api_config.vllm_generative_scoring else 1
-        if is_embeddings:
-            inputs_per_request = self.embeddings_batch_size
+        if is_text_batch:
+            inputs_per_request = self.text_batch_size
         elif is_rerank:
             inputs_per_request = self.rerank_document_count + 1
         elif is_scoring:
@@ -130,6 +131,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             APIType.Chat,
             APIType.Responses,
             APIType.Embeddings,
+            APIType.Classify,
             APIType.Rerank,
             APIType.SGLangGenerate,
             APIType.OllamaGenerate,
@@ -261,12 +263,14 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             prompt_text = self._generate_exact_length_text(length)
             self._log_progress()
             return PoolingAPIData(input=prompt_text)
-        elif self.api_config.type == APIType.Embeddings:
-            batch_count = max(1, len(self.input_lengths) // self.embeddings_batch_size)
-            start = (n % batch_count) * self.embeddings_batch_size
-            lengths = self.input_lengths[start : start + self.embeddings_batch_size]
+        elif self.api_config.type in (APIType.Embeddings, APIType.Classify):
+            batch_count = max(1, len(self.input_lengths) // self.text_batch_size)
+            start = (n % batch_count) * self.text_batch_size
+            lengths = self.input_lengths[start : start + self.text_batch_size]
             texts = [self._generate_exact_length_text(length) for length in lengths]
             self._log_progress()
+            if self.api_config.type == APIType.Classify:
+                return ClassifyAPIData.from_texts(texts)
             return EmbeddingsAPIData.from_texts(texts, self.api_config.embeddings)
         elif self.api_config.type == APIType.Rerank:
             inputs_per_request = self.rerank_document_count + 1
