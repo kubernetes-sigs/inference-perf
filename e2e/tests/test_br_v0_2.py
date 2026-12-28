@@ -40,11 +40,12 @@ TEST_MODEL_TARBALL = "e2e/testdata/models/google_gemma-3-270m.tar.gz"
 
 def _composer_partial(model_name: str) -> Dict[str, Any]:
     """The slice a downstream composer (e.g. llm-d-benchmark CLI) would
-    contribute: ``scenario.stack`` and run metadata, which inference-perf
-    cannot speak to. Merged on top of inference-perf's partial to produce a
-    full BR0.2.
+    contribute: ``scenario.stack``, run metadata, and both producer fields.
+    Setting only one of ``producer.name`` and ``producer.version`` would keep
+    the other from inference-perf, because the merge is key by key.
     """
     return {
+        "producer": {"name": "llm-d-benchmark", "version": "0.2.2"},
         "run": {
             "eid": "br-v0-2-e2e",
             "description": "br_v0_2 e2e",
@@ -160,16 +161,17 @@ async def test_br_v0_2_partial_emitted_and_mergeable() -> None:
         assert partial["scenario"]["load"]["native"]["config"]["load"]["type"] == "constant"
         assert "stack" not in partial["scenario"], f"{name}: inference-perf wrote scenario.stack"
 
-        # Partial alone validates as a BR0.2 document (run.uid, scenario.load
-        # and results populated).
-        BenchmarkReportV021.model_validate(partial)
+        # Partial alone passes the sanity rules. complete=True is the merged report.
+        assert BenchmarkReportV021.model_validate(partial).validate() == []
 
-        # Merging the composer's partial on top produces a complete BR0.2
-        # with both producers' fields preserved. validate(complete=True) is the
-        # check a finished report has to pass; the partial alone does not.
+        # Merging the composer's partial on top produces a complete BR0.2.
+        # The composer sets both producer fields, so the finished report names
+        # the composer rather than inference-perf.
         merged = _deep_merge(partial, composer_partial)
         parsed = BenchmarkReportV021.model_validate(merged)
         assert parsed.validate(complete=True) == []
+        assert parsed.producer is not None
+        assert (parsed.producer.name, parsed.producer.version) == ("llm-d-benchmark", "0.2.2")
         assert parsed.run.uid == partial["run"]["uid"]
         # The composer's own eid wins the merge over the generated one.
         assert parsed.run.eid == "br-v0-2-e2e"
@@ -182,6 +184,10 @@ async def test_br_v0_2_partial_emitted_and_mergeable() -> None:
         assert merged["scenario"]["load"] == partial["scenario"]["load"]
         assert parsed.results.request_performance is not None
         assert parsed.results.request_performance.aggregate is not None
+
+    validation = result.reports["validation.json"]
+    assert validation["global"]["errors"] == []
+    assert all(not group["errors"] for group in validation["reports"].values())
 
 
 @pytest.mark.asyncio
@@ -223,4 +229,7 @@ async def test_br_v0_2_partial_carries_server_component(prometheus_server) -> No
     # Gauges the sim always exports.
     assert component["aggregate"]["running_requests"]["units"] == "count"
     assert component["aggregate"]["waiting_requests"]["units"] == "count"
-    BenchmarkReportV021.model_validate(partial)
+    assert BenchmarkReportV021.model_validate(partial).validate() == []
+    validation = result.reports["validation.json"]
+    assert validation["global"]["errors"] == []
+    assert all(not group["errors"] for group in validation["reports"].values())

@@ -253,10 +253,12 @@ def test_composer_producer_replaces_inference_perf_when_merged_on_top() -> None:
         [_metric(now, now + 0.5)], tokenizer=None, run_uid="ip-uid", stage_start=now, stage_end=now + 0.6
     )
 
+    assert ip_partial["producer"]["name"] == "inference-perf"
     merged = _deep_merge(ip_partial, {"producer": {"name": "llm-d-benchmark", "version": "9.9.9"}})
 
     assert merged["producer"] == {"name": "llm-d-benchmark", "version": "9.9.9"}
     assert merged["run"]["uid"] == "ip-uid"
+    BenchmarkReportV02.model_validate(merged)
 
 
 # Three requests: one success, one HTTP 500, one cancelled at stage teardown. Expects

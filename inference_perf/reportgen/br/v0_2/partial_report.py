@@ -41,7 +41,7 @@ from typing import Any, Dict, List, Mapping
 from inference_perf.apis import RequestLifecycleMetric, SessionLifecycleMetric
 from inference_perf.client.server_metrics import ModelServerMetrics
 from inference_perf.client.server_metrics.base import StageRuntimeInfo
-from inference_perf.config import Config
+from inference_perf.config import Config, LoadType
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
 from .adapter import build_results
@@ -134,6 +134,19 @@ def build_partial_report(
     absent. A composer merged on top replaces it by setting its own.
     """
     run = Run(uid=run_uid, eid=run_eid, time=_build_run_time(stage_start, stage_end))
+    # A constant or Poisson stage that sent nothing still has to pass validate().
+    # Stranded-session stages keep request_performance absent: their session
+    # block is what satisfies the results rule.
+    zero_request_rate_stage = (
+        not stage_metrics
+        and not session_metrics
+        and sessions_not_completed == 0
+        and config is not None
+        and stage_info is not None
+        and config.load.type in (LoadType.CONSTANT, LoadType.POISSON)
+        and stage_info.stage_id >= 0
+        and stage_info.concurrency_level is None
+    )
     results = build_results(
         stage_metrics,
         tokenizer,
@@ -144,6 +157,7 @@ def build_partial_report(
         dropped_requests=dropped_requests,
         server_time_series=server_time_series,
         server_raw_paths=server_raw_paths,
+        zero_request_rate_stage=zero_request_rate_stage,
     )
     load = build_load(config, stage_info, results) if config is not None and stage_info is not None else None
     scenario = (

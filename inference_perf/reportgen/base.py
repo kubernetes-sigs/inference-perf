@@ -1630,7 +1630,7 @@ class ReportGenerator:
                 if stage_runtime_info.sessions_not_completed_active or stage_runtime_info.sessions_not_completed_pending:
                     session_stage_ids.add(stage_id)
 
-        # a rate stage that sent nothing gets a partial too: its window, and no results
+        # a rate stage that sent nothing gets a partial too: its window, and a zero request count
         rate_stage_ids = set(self._rate_stage_ids(runtime_parameters))
         if request_metrics or session_stage_ids or rate_stage_ids:
             # Always emit the inference-perf slice of a BR0.2 report per stage,
@@ -1752,8 +1752,8 @@ class ReportGenerator:
             if _corrected_before_br_partial(m, lifecycle_config):
                 correct_streamed_response_metrics(m, tokenizer)
 
-        # A rate stage that sent nothing still gets its stage report and BR
-        # partial, as in the end-of-run pass.
+        # A rate stage that sent nothing still gets its stage report and a BR
+        # partial with a zero request count, as in the end-of-run pass.
         rate_stage = self._is_rate_stage(stage_id, stage_info)
         reports: List[ReportFile] = []
         if lifecycle_config.per_stage and (request_metrics or rate_stage):

@@ -29,7 +29,7 @@ def test_schema_version() -> None:
 
 # Loads the package's example report and validates it through the facade.
 # Expects version "0.2.1", the example's run uid and stack length, and no
-# findings from BenchmarkReportV02.validate().
+# findings from validate() or validate(complete=True).
 def test_package_example_validates_through_facade() -> None:
     data = yaml.safe_load(EXAMPLE.read_text())
     report = BenchmarkReportV021.model_validate(data)
@@ -38,3 +38,4 @@ def test_package_example_validates_through_facade() -> None:
     assert report.scenario is not None and report.scenario.stack is not None
     assert len(report.scenario.stack) == len(data["scenario"]["stack"])
     assert report.validate() == []
+    assert report.validate(complete=True) == []

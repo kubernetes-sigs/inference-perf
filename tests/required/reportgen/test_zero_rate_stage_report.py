@@ -149,13 +149,16 @@ async def test_stage_that_rounds_down_to_zero_requests_reports_a_count_of_zero()
     assert [group["errors"] for group in validation["reports"].values() if group["errors"]] == []
 
 
-# A stage that sent nothing gets a BR0.2 partial too. For stages at rate 4, 0, 4 the partial of
-# stage 1 carries its 3s window (3s to 6s) and empty results, it is validated as a BR0.2 document
-# with no errors, and the other two partials still carry request results.
-async def test_stage_that_sent_nothing_gets_a_partial() -> None:
-    reports = await _reports({0: _stage_info(0, 4.0), 1: _stage_info(1, 0.0), 2: _stage_info(2, 4.0)}, [0, 2])
+# A stage that sent nothing gets a BR0.2 partial too. For stages at rate 4, 0, 4, under constant
+# and Poisson, the partial of stage 1 carries its 3s window (3s to 6s) and a zero request count,
+# it is validated as a BR0.2 document with no errors, and the other two partials still carry request results.
+@pytest.mark.parametrize("load_type", [LoadType.CONSTANT, LoadType.POISSON])
+async def test_stage_that_sent_nothing_gets_a_partial(load_type: LoadType) -> None:
+    reports = await _reports(
+        {0: _stage_info(0, 4.0), 1: _stage_info(1, 0.0), 2: _stage_info(2, 4.0)}, [0, 2], load_type=load_type
+    )
     partial = reports["inference-perf.partial.stage_1"].get_contents()
-    assert partial["results"] == {}
+    assert partial["results"] == {"request_performance": {"aggregate": {"requests": {"total": 0, "failures": 0}}}}
     assert partial["run"]["time"]["duration"] == "PT3.000S"
     assert "request_performance" in reports["inference-perf.partial.stage_0"].get_contents()["results"]
     validation = reports["validation"].get_contents()
@@ -185,7 +188,9 @@ async def test_run_of_only_a_zero_rate_stage() -> None:
     reports = await _reports({0: _stage_info(0, 0.0)}, [])
     assert reports["stage_0_lifecycle_metrics"].get_contents()["load_summary"]["count"] == 0
     assert "summary_lifecycle_metrics" not in reports
-    assert reports["inference-perf.partial.stage_0"].get_contents()["results"] == {}
+    assert reports["inference-perf.partial.stage_0"].get_contents()["results"] == {
+        "request_performance": {"aggregate": {"requests": {"total": 0, "failures": 0}}}
+    }
 
 
 # Non-rate load types (BATCH, TRACE_REPLAY, TRACE_SESSION_REPLAY, CONCURRENT) must not get

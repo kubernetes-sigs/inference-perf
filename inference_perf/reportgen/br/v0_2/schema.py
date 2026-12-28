@@ -14,7 +14,9 @@
 
 # Public surface for the BR0.2 pydantic models from llmd-benchmark-report.
 # 0.2.2 keeps llmd_benchmark_report.schema_v0_2 as a deprecated alias of
-# artifacts.benchmark_report.v0_2.schema until 0.3. Import from this module
+# llmd_benchmark_report.artifacts.benchmark_report.v0_2.schema until 0.3.
+# llmd_benchmark_report.base and llmd_benchmark_report.schema_v0_2_components
+# are the same kind of alias and are removed in 0.3. Import from this module
 # rather than the package so a schema bump only touches this file.
 # BenchmarkReportV021 is the 0.2.1 name; it is the same class as
 # BenchmarkReportV02.
