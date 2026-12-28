@@ -363,19 +363,35 @@ def test_a_chunk_without_meta_info_keeps_the_earlier_counts() -> None:
     assert state.meta_info == {"prompt_tokens": 3}
 
 
-# meta_info with each count alone, or with non-int counts, or not a dict -> only the int counts, or None.
+# meta_info with each count alone, with the cached split by tier, or with non-int counts, or not a dict
+# -> only the int counts, or None.
 @pytest.mark.parametrize(
     "meta_info, expected",
     [
         ({"prompt_tokens": 3}, {"prompt_tokens": 3}),
         ({"completion_tokens": 2}, {"completion_tokens": 2}),
         ({"cached_tokens": 1}, {"prompt_tokens_details": {"cached_tokens": 1}}),
+        (
+            {"cached_tokens": 5, "cached_tokens_details": {"device": 3, "host": 2, "storage_backend": "file"}},
+            {"prompt_tokens_details": {"cached_tokens": 5, "cached_tokens_details": {"device": 3, "host": 2}}},
+        ),
+        ({"cached_tokens": 1, "cached_tokens_details": None}, {"prompt_tokens_details": {"cached_tokens": 1}}),
         ({"prompt_tokens": "3", "completion_tokens": None, "cached_tokens": 1.0}, None),
         ({}, None),
         (None, None),
         ([3], None),
     ],
-    ids=["prompt", "completion", "cached", "non-int counts", "empty", "none", "not a dict"],
+    ids=[
+        "prompt",
+        "completion",
+        "cached",
+        "cached by tier",
+        "null tier split",
+        "non-int counts",
+        "empty",
+        "none",
+        "not a dict",
+    ],
 )
 def test_server_usage(meta_info: object, expected: object) -> None:
     assert server_usage(meta_info) == expected
