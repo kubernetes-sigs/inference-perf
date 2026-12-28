@@ -861,7 +861,9 @@ class openAIModelServerClientSession(ModelServerClientSession):
                     post_data: Union[str, aiohttp.FormData] = (
                         _build_multipart_form(payload, multipart_files) if multipart_files is not None else request_data
                     )
-                    async with self.session.post(self.client.uri + data.get_route(), headers=headers, data=post_data) as resp:
+                    route = self.client.api_config.route
+                    url = self.client.uri + data.get_route() if route is None else self.client.uri.rstrip("/") + route
+                    async with self.session.post(url, headers=headers, data=post_data) as resp:
                         response = resp
                         if session_id and session_token_header:
                             received_token = resp.headers.get(session_token_header)

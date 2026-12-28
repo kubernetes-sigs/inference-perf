@@ -45,6 +45,34 @@ api:
   return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
 ```  
 
+For a SageMaker container that accepts OpenAI-compatible requests at `POST /invocations`,
+set `api.route` to `/invocations` or pass `--api.route /invocations`. Keep `api.type` set to
+`chat`, `completion` or `embeddings` to select the request body and response parser.
+Omitting `api.route` keeps the respective defaults of `/v1/chat/completions`,
+`/v1/completions` and `/v1/embeddings`.
+
+```yaml
+api:
+  type: chat
+  route: /invocations
+server:
+  type: vllm
+  base_url: http://localhost:8080
+  model_name: my-model
+```
+
+The alias changes only the inference POST. Readiness checks and model discovery keep
+their usual paths. The default readiness check lets the run start if the probe
+returns 404. If the container has no `/v1/models` endpoint, set `server.model_name`
+and supply `tokenizer.pretrained_model_name_or_path` if the tokenizer cannot load
+from that name. Use `server.wait_for: none` with an explicit model name only when
+you need to skip startup probes and have already verified readiness separately.
+
+If the server does not expose `/invocations`, the benchmark records the request as
+failed without retrying it on the default route. With `server.type: mock`, the client
+sends no HTTP requests, so it cannot test the alias. AWS request signing and
+`load.type: batch` are unsupported.
+
 `type: responses` sends each request to `/v1/responses` with the whole conversation as `input` and `store: false`, so the server keeps no state between requests. Streamed text comes from `response.output_text.delta` events and reasoning from `response.reasoning_text.delta`; usage and the finish reason come from the terminal `response.completed` or `response.incomplete` event (`max_output_tokens` when the output budget ran out). It works with the `random`, `synthetic`, `shared_prefix`, `shareGPT` and `mock` data generators, on the `vllm` and `mock` server types. It sends text only, so `data.multimodal` and the `multimodal` block of `shared_prefix` are not supported for it, and neither is `response_format`.
 
 With `shared_prefix.enable_multi_turn_chat`, `api.responses.stateful: true` keeps each conversation on the server: a turn sends `store: true`, `previous_response_id` and only its own message. This key is experimental: it may change until [#765](https://github.com/kubernetes-sigs/inference-perf/issues/765) settles. It is not supported with `server.type: mock`, which returns no response to chain on. The default, `false`, resends the conversation every turn, so two runs that differ only in this flag compare the two modes. The resent conversation holds the answers without their reasoning. vLLM's Python frontend skips stored reasoning too when it chains, but another server may keep it, and then its stateful run reads more tokens. In both modes, a conversation that would outgrow `shared_prefix.max_model_len` starts over from the shared prefix, and a failed turn leaves it at the last answered one. A chained turn fails when the response has no `usage.input_tokens`, the only count of a conversation the server keeps. vLLM stores responses only when started with `VLLM_ENABLE_RESPONSES_API_STORE=1`; otherwise every turn after the first fails with a 404. Its store is per replica, so behind a router set `api.session_id_header_key` for session affinity.
@@ -55,7 +83,7 @@ The value of an SLO header must be a positive number (in `slo_unit`) or `default
 
 Set `return_token_ids: true` to send `return_token_ids` with every request. A server that supports it (vLLM) then returns the ids of the tokens each streamed chunk generated, and the token timeline is built from those ids instead of from re-tokenized text. See [token ids from the server](metrics.md#token-ids-from-the-server). It needs `streaming: true` and `type: chat` or `completion`. The first chunk of each response also carries the prompt's ids, so responses to long prompts get larger. A server that does not know the field may reject the request.
 
-With `type: embeddings`, requests go to `/v1/embeddings`. Embeddings responses have no generated tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. Request options go under `embeddings`:
+With `type: embeddings`, requests go to `/v1/embeddings` by default. Embeddings responses have no generated tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. Request options go under `embeddings`:
 
 ```yaml
 api:
@@ -654,7 +682,7 @@ complete is marked failed. The run writes [batch reports](reports.md#batch-repor
 reports, because a batch gives its lines no timings of their own.
 
 - `api.type` must be `completion`, `chat` or `embeddings`, `api.streaming` must be `false`, and
-  `api.async_polling` must be unset.
+  both `api.async_polling` and `api.route` must be unset.
 - A line's body is the one the HTTP path would send for the record, `api.response_format` and
   `api.clean_tool_schemas` included.
 - `server.type` must be an OpenAI-compatible type (`vllm`, `sglang` or `tgi`). The run sends to its base URL
