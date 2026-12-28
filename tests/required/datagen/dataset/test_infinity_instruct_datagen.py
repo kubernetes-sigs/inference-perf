@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for InfinityInstructDataGenerator loading, filtering, and emission."""
 
+import itertools
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -224,6 +225,54 @@ def test_get_data_chat_maps_roles_and_skips_empty_or_malformed(
     assert isinstance(item, ChatCompletionAPIData)
     assert item.messages == [ChatMessage(role="user", content="hello"), ChatMessage(role="assistant", content="world")]
     assert "Skipping invalid chat data" in caplog.text
+
+
+# Three rows, five requests: the first pass starts at "b" because "a" primes the iterator, and the
+# rows then start over from the first one, so the prompts are b, c, a, b, c.
+@pytest.mark.parametrize("api_type", [APIType.Completion, APIType.Chat])
+def test_get_data_starts_over_after_the_last_row(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_type: APIType) -> None:
+    rows: list[object] = [
+        {"conversations": [{"from": "human", "value": prompt}, {"from": "gpt", "value": "reply"}]} for prompt in "abc"
+    ]
+    gen = _make_generator(monkeypatch, tmp_path, rows, api_type=api_type)
+
+    prompts = []
+    for item in itertools.islice(gen.get_data(), 5):
+        if isinstance(item, ChatCompletionAPIData):
+            prompts.append(item.messages[0].content)
+        else:
+            assert isinstance(item, CompletionAPIData)
+            prompts.append(item.prompt)
+
+    assert prompts == ["b", "c", "a", "b", "c"]
+
+
+# A one-row file: the only row primes the iterator, and is still the first request.
+def test_get_data_reads_a_single_row_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    rows: list[object] = [{"conversations": [{"from": "human", "value": "only"}, {"from": "gpt", "value": "reply"}]}]
+    gen = _make_generator(monkeypatch, tmp_path, rows)
+
+    item = next(gen.get_data())
+
+    assert isinstance(item, CompletionAPIData)
+    assert item.prompt == "only"
+
+
+# Two rows with one-word prompts and a minimum input length of 5: no row can become a request, so
+# get_data raises a ValueError after one full pass instead of rereading the file forever.
+def test_get_data_raises_when_no_row_is_usable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    rows: list[object] = [
+        {"conversations": [{"from": "human", "value": prompt}, {"from": "gpt", "value": "reply"}]} for prompt in "ab"
+    ]
+    gen = _make_generator(
+        monkeypatch,
+        tmp_path,
+        rows,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=5, max=5, mean=5, std_dev=0),
+    )
+
+    with pytest.raises(ValueError, match="No usable conversation in .*infinity.json"):
+        next(gen.get_data())
 
 
 # get_data raises an Exception if api_config.type is changed to an unsupported APIType after initialization.
