@@ -204,6 +204,7 @@ BACKEND = Backend(
         APIType.VLLMGenerate,
         APIType.VLLMGenerativeScoring,
         APIType.Pooling,
+        APIType.VLLMBatchChat,
     ],
     expected_metric_filters=[f"model_name='{MODEL}'"],
     queue_metric_name="vllm:num_requests_waiting",

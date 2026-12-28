@@ -80,6 +80,7 @@ class vLLMModelServerClient(openAIModelServerClient):
             APIType.VLLMGenerate,
             APIType.VLLMGenerativeScoring,
             APIType.Pooling,
+            APIType.VLLMBatchChat,
         ]
 
     def get_prometheus_metric_metadata(self) -> OpenAIMetrics:

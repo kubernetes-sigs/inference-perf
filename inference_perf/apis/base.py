@@ -25,8 +25,9 @@ from inference_perf.config import APIConfig, APIType
 
 # Undecorated so mutation testing reaches it: mutmut skips the body of the
 # decorated serializer that calls this.
-def _drop_absent_media(dumped: dict[str, object]) -> dict[str, object]:
-    return {key: value for key, value in dumped.items() if value is not None or key not in ("image", "video", "audio")}
+def _drop_absent_fields(dumped: dict[str, object]) -> dict[str, object]:
+    optional = ("image", "video", "audio", "completions")
+    return {key: value for key, value in dumped.items() if value is not None or key not in optional}
 
 
 class ResponseMetrics(BaseModel):
@@ -47,17 +48,21 @@ class ResponseMetrics(BaseModel):
     finish_reason: Optional[str] = None
 
     @model_serializer(mode="wrap")
-    def _omit_absent_media(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
-        """Drop the media fields from a response that returned no media.
+    def _omit_absent_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Keep ordinary text responses free of null media and batch fields."""
+        return _drop_absent_fields(handler(self))
 
-        Keeps per_request_lifecycle_metrics.json byte-identical for text runs,
-        which would otherwise carry three nulls on every request.
-        """
-        return _drop_absent_media(handler(self))
+
+class CompletionMetrics(BaseModel):
+    """One conversation's result within a request. Timing and usage belong to the request."""
+
+    index: int
+    output_tokens: int
+    finish_reason: Optional[str] = None
 
 
 class UnaryResponseMetrics(ResponseMetrics):
-    pass
+    completions: Optional[list[CompletionMetrics]] = None
 
 
 class StreamedResponseMetrics(ResponseMetrics):

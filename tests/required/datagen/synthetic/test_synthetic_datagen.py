@@ -22,6 +22,7 @@ from inference_perf.apis import (
     ChatCompletionAPIData,
     CompletionAPIData,
     EmbeddingsAPIData,
+    VLLMBatchChatAPIData,
     VLLMGenerativeScoringAPIData,
     LazyLoadInferenceAPIData,
     OllamaChatAPIData,
@@ -40,6 +41,7 @@ from inference_perf.config import (
     DataGenType,
     DistributionType,
     EmbeddingsConfig,
+    VLLMBatchChatConfig,
     VLLMGenerativeScoringConfig,
     RerankConfig,
 )
@@ -217,6 +219,53 @@ def test_synthetic_datagen_rerank_batches_without_output_distribution() -> None:
     assert isinstance(data, RerankAPIData)
     assert tokenizer.count_tokens(data.query) == generator.input_lengths[4]
     assert [tokenizer.count_tokens(doc) for doc in data.documents] == list(generator.input_lengths[5:8])
+
+
+# Two requests of three conversations draw six inputs and two shared output budgets.
+# Request index 3 wraps to the second group of three, with the second cap.
+def test_synthetic_batch_chat_draws_lengths_per_conversation_and_budget_per_request() -> None:
+    api = APIConfig(type=APIType.VLLMBatchChat, vllm_batch_chat=VLLMBatchChatConfig(batch_size=3))
+    data = DataConfig(type=DataGenType.Synthetic, input_distribution="5", output_distribution="4")
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(api, data, tokenizer, total_count=2)
+    assert len(generator.input_lengths) == 6
+    assert len(generator.output_lengths) == 2
+    generator.input_lengths[:] = [1, 2, 3, 4, 5, 6]
+    generator.output_lengths[:] = [7, 8]
+    batch = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=3))
+
+    assert isinstance(batch, VLLMBatchChatAPIData)
+    assert batch.max_tokens == 8
+    assert len(batch.conversations) == 3
+    for conversation, length in zip(batch.conversations, [4, 5, 6], strict=True):
+        (message,) = conversation
+        assert message.role == "user"
+        assert isinstance(message.content, str)
+        assert tokenizer.count_tokens(message.content) == length
+
+
+# Fixed output lengths of 0 and -1 fail at startup before a zero cap can select the client's default.
+@pytest.mark.parametrize("length", [0, -1])
+def test_synthetic_batch_chat_rejects_nonpositive_output_lengths(length: int) -> None:
+    data = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution="5",
+        output_distribution=Distribution(type=DistributionType.FIXED, mean=length),
+    )
+    error = rf"Minimum output length \({length}\) must be at least 1 with api\.type: vllm_batch_chat"
+    with pytest.raises(ValueError, match=error):
+        SyntheticDataGenerator(APIConfig(type=APIType.VLLMBatchChat), data, DummyCustomTokenizer(), total_count=2)
+
+
+# The minimum valid cap of 1 reaches both conversations unchanged even when the client defaults to 30.
+async def test_synthetic_batch_chat_preserves_one_token_cap() -> None:
+    api = APIConfig(type=APIType.VLLMBatchChat)
+    data = DataConfig(type=DataGenType.Synthetic, input_distribution="5", output_distribution="1")
+    generator = SyntheticDataGenerator(api, data, DummyCustomTokenizer(), total_count=1)
+    batch = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
+    assert isinstance(batch, VLLMBatchChatAPIData)
+    body = await batch.to_request_body("model", max_tokens=30, ignore_eos=True, streaming=False)
+    assert body["max_tokens"] == 1
 
 
 # api.type vllm_generative_scoring with 3 items, no output_distribution -> accepted, as scoring generates no text.

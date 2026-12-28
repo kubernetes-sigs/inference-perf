@@ -191,6 +191,26 @@ def _capture_spans(otel: OTelInstrumentation) -> "InMemorySpanExporter":
     return exporter
 
 
+# Only the two chat operations export a chat span. A plain completion and an unknown suffix use text_completion.
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        ("chat.completions", "chat"),
+        ("chat.completions.batch", "chat"),
+        ("completions", "text_completion"),
+        ("chat.completions.other", "text_completion"),
+    ],
+)
+def test_trace_llm_request_exports_request_type(operation: str, expected: str) -> None:
+    otel = OTelInstrumentation(service_name="test-service", enabled=True)
+    exporter = _capture_spans(otel)
+    with otel.trace_llm_request(operation_name=operation, model_name="test-model"):
+        pass
+
+    (finished,) = exporter.get_finished_spans()
+    assert dict(finished.attributes or {})["llm.request.type"] == expected
+
+
 # A request cancelled at stage teardown, recorded with its error text and cancelled=True.
 # Expects status UNSET, inference_perf.request.cancelled=True, and no error.message.
 def test_record_response_metrics_cancelled_leaves_status_unset() -> None:

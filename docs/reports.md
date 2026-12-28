@@ -121,8 +121,8 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
 
 - **`load_summary`**: Details about the requested vs achieved load.
 - **`successes`**: Metrics for successful requests. Each `latency` distribution carries `count`, the number of samples it summarizes. The counts differ: `time_to_first_token` counts the streamed requests, `time_per_output_token` the streamed requests with more than one output token, and `inter_token_latency` the gaps between tokens, so `successes.count` is not the sample size behind every percentile. Three fields describe whether those requests ran to the output length they asked for:
-  - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`; TGI `/generate` `details.finish_reason`: `length`, `eos_token`, `stop_sequence`; Responses `status`, or `incomplete_details.reason` for an incomplete response). `length`, `max_tokens` and `max_output_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted.
-  - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.
+  - `finish_reasons`: how many successful requests ended with each reason the server reported, verbatim (OpenAI `finish_reason`: `stop`, `length`, `tool_calls`, ...; Anthropic `stop_reason`: `end_turn`, `max_tokens`, ...; SGLang `/generate` `meta_info.finish_reason.type`; Ollama `done_reason`; TGI `/generate` `details.finish_reason`: `length`, `eos_token`, `stop_sequence`; Responses `status`, or `incomplete_details.reason` for an incomplete response). `length`, `max_tokens` and `max_output_tokens` mean the requested budget was reached; anything else means the server halted on its own. Requests whose server reported no reason are not counted. [Batch chat](#batch-chat-results) counts each reported reason per conversation.
+  - `output_shortfalls`: how many successful requests delivered fewer output tokens than their requested `max_tokens` (using server-reported `usage.completion_tokens` / `usage.output_tokens` when present, else the client-side count). [Batch chat](#batch-chat-results) compares the combined output with `batch_size × max_tokens`. Short HTTP 200 completions stay in `successes` so measured throughput and latency reflect what the server actually generated.
   - `ignore_eos_shortfalls`: how many of those shortfalls came from requests whose wire payload carried `ignore_eos: true` (Anthropic, Ollama and TGI `/generate` requests never send `ignore_eos`, and replay turns that override `ignore_eos: false` per request are excluded). When this count is non-zero, `validation.json` emits a `summary.output_shortfalls` (and per-stage `per_stage.output_shortfalls`) warning and logs it, flagging that the server stopped early, ignored `ignore_eos`, or hit a context cap. Each per-request entry also records `max_tokens` and `ignore_eos` when carried by the request body, alongside `info.response_metrics.finish_reason`.
 - **`failures`**: Metrics for failed requests, including the per-label error breakdown. A request fails on a non-200 status, on a transport error, or on a 200 whose body is not a completion: a body or stream frame carrying a top-level `error` (label `inbanderror`, `error_msg` is the JSON of that body or frame), a unary body whose `choices` or `usage` is not shaped like a completion's (label `validationerror`, for example a choice with no `message` or `text`), or one with neither completion content nor `usage` (label `emptyresponseerror`). The body is kept as `response` in the per-request report in every case.
 
@@ -141,6 +141,38 @@ Here is an example snippet from a `summary_lifecycle_metrics.json` report:
   `requests.failures`. See
   [`stage_teardown_grace_seconds`](./otel_trace_replay.md#stage-timing-max_stage_duration-and-stage_teardown_grace_seconds).
 - **`goodput_metrics`**: (Optional) Goodput statistics if constraints were configured.
+
+### Batch chat results
+
+With [`api.type: vllm_batch_chat`](config.md#api-configuration), a successful POST with
+two conversations adds one to `successes.count`, two to `successes.completions.count`
+and one sample to `successes.latency.request_latency`. The throughput block reports
+both `requests_per_sec` and `completions_per_sec` over the same time window.
+
+Each conversation must have exactly one choice with its zero-based integer index.
+Choices can arrive out of order. A missing, repeated or unexpected index fails the
+whole request, with no partial completions. The completion fields appear only when
+there are successful batch chat results.
+
+Each choice must include a `message` object. With batch `usage`, null, empty or
+omitted content counts as zero tokens unless the message contains reasoning.
+Without `usage`, a reply with neither content nor reasoning fails the whole POST.
+The server reports only batch totals, so `usage` cannot establish the length or
+validity of an individual reply.
+
+Per-request `info.response_metrics.completions` contains each result's `index`,
+`output_tokens` and `finish_reason` in conversation order. The client tokenizes
+each reply separately, including reasoning. `successes.completions.output_len`
+summarizes those individual lengths and `successes.finish_reasons` counts each
+reported reason. The usual request-level token totals include the server's combined
+`usage` only once. Normalized time per output token divides request latency by
+the total output tokens across all conversations.
+
+The per-request `max_tokens` field keeps the limit sent for **each conversation**.
+For `output_shortfalls`, the report compares the total delivered tokens with
+`batch_size × max_tokens` and counts at most one shortfall per POST. For example,
+two conversations with `max_tokens: 4` have a combined budget of eight tokens.
+Seven delivered tokens count as one shortfall. Eight count as none.
 
 ### Token Counts
 

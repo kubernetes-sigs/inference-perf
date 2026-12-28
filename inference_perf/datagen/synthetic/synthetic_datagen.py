@@ -24,6 +24,7 @@ from inference_perf.apis import (
     ChatMessage,
     CompletionAPIData,
     EmbeddingsAPIData,
+    VLLMBatchChatAPIData,
     VLLMGenerativeScoringAPIData,
     InferenceAPIData,
     LazyLoadInferenceAPIData,
@@ -35,7 +36,7 @@ from inference_perf.apis import (
     SGLangGenerateAPIData,
     TGIGenerateAPIData,
 )
-from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
+from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig, VLLMBatchChatConfig
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from ..base import DataGenerator, LazyLoadDataMixin
 from ..datagen_utils import converge_to_exact_length_text, pregenerate_lengths
@@ -79,9 +80,9 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
 
         self.rng: np.random.Generator = np.random.default_rng(seed)
 
-        # total_count counts requests. An embeddings request carries batch_size inputs; a
-        # rerank request carries one query plus document_count documents. Each input has
-        # its own length drawn from input_distribution.
+        # total_count counts requests. Embeddings and batch chat carry batch_size inputs.
+        # A rerank request carries one query plus document_count documents. Each input
+        # has its own length drawn from input_distribution.
         self.embeddings_batch_size = api_config.embeddings.batch_size if api_config.embeddings else 1
         self.rerank_document_count = (api_config.rerank or RerankConfig()).document_count
         # A generative scoring request carries one query plus item_count items.
@@ -92,12 +93,17 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             inputs_per_request = self.rerank_document_count + 1
         elif is_scoring:
             inputs_per_request = self.scoring_item_count + 1
+        elif api_config.type == APIType.VLLMBatchChat:
+            self.batch_chat_size = (api_config.vllm_batch_chat or VLLMBatchChatConfig()).batch_size
+            inputs_per_request = self.batch_chat_size
         else:
             inputs_per_request = 1
         self.input_lengths = pregenerate_lengths(input_spec, total_count, self.rng, per_request=inputs_per_request)
         self.output_lengths = (
             pregenerate_lengths(output_spec, total_count, self.rng) if output_spec is not None else np.array([], dtype=np.int_)
         )
+        if api_config.type == APIType.VLLMBatchChat and (min_output := int(self.output_lengths.min())) < 1:
+            raise ValueError(f"Minimum output length ({min_output}) must be at least 1 with api.type: vllm_batch_chat")
         if api_config.type == APIType.TGIGenerate and (min_input := int(self.input_lengths.min())) < 1:
             raise ValueError(
                 f"Minimum input length ({min_input}) must be at least 1 with api.type: tgi_generate: "
@@ -128,6 +134,7 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
         return [
             APIType.Completion,
             APIType.Chat,
+            APIType.VLLMBatchChat,
             APIType.Responses,
             APIType.Embeddings,
             APIType.Rerank,
@@ -223,6 +230,18 @@ class SyntheticDataGenerator(DataGenerator, LazyLoadDataMixin):
             self._log_progress()
             return ChatCompletionAPIData(
                 messages=[ChatMessage(role="user", content=prompt_text)],
+                max_tokens=self.output_lengths[n % len(self.output_lengths)],
+            )
+        elif self.api_config.type == APIType.VLLMBatchChat:
+            # Draw one input per conversation, but one shared max_tokens per HTTP request.
+            start = (n * self.batch_chat_size) % len(self.input_lengths)
+            lengths = self.input_lengths[start : start + self.batch_chat_size]
+            conversations = [
+                [ChatMessage(role="user", content=self._generate_exact_length_text(length))] for length in lengths
+            ]
+            self._log_progress()
+            return VLLMBatchChatAPIData(
+                conversations=conversations,
                 max_tokens=self.output_lengths[n % len(self.output_lengths)],
             )
         elif self.api_config.type == APIType.Responses:

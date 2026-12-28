@@ -1083,6 +1083,7 @@ def summarize_requests(
     # fell short with ignore_eos set in their wire body are also counted in
     # ignore_eos_shortfalls so report validation can warn on them.
     finish_reason_counts: dict[str, int] = defaultdict(int)
+    completion_lengths: list[float] = []
     output_shortfalls = 0
     ignore_eos_shortfalls = 0
     for m in all_successful:
@@ -1092,10 +1093,20 @@ def summarize_requests(
             else:
                 mismatched_requests += 1
 
-        if (response_metrics := m.info.response_metrics) is not None and isinstance(response_metrics.finish_reason, str):
+        response_metrics = m.info.response_metrics
+        budget = m.max_tokens
+        if isinstance(response_metrics, UnaryResponseMetrics) and response_metrics.completions:
+            # The wire cap applies to each conversation. Usage and latency cover the whole request.
+            if isinstance(budget, int):
+                budget *= len(response_metrics.completions)
+            for completion in response_metrics.completions:
+                completion_lengths.append(float(completion.output_tokens))
+                if completion.finish_reason is not None:
+                    finish_reason_counts[completion.finish_reason] += 1
+        elif response_metrics is not None and isinstance(response_metrics.finish_reason, str):
             finish_reason_counts[response_metrics.finish_reason] += 1
-        delivered = reported_output_tokens(m.info.response_metrics)
-        if isinstance(m.max_tokens, int) and delivered is not None and delivered < m.max_tokens:
+        delivered = reported_output_tokens(response_metrics)
+        if isinstance(budget, int) and delivered is not None and delivered < budget:
             output_shortfalls += 1
             if m.ignore_eos is True:
                 ignore_eos_shortfalls += 1
@@ -1209,6 +1220,12 @@ def summarize_requests(
         "output_shortfalls": output_shortfalls,
         "ignore_eos_shortfalls": ignore_eos_shortfalls,
     }
+    if completion_lengths:
+        successes_dict["completions"] = {
+            "count": len(completion_lengths),
+            "output_len": summarize(completion_lengths, percentiles),
+        }
+        successes_dict["throughput"]["completions_per_sec"] = len(completion_lengths) / total_time if total_time > 0 else 0.0
     if goodput_metrics:
         successes_dict["goodput_metrics"] = goodput_metrics
     # Response media is reported only when some response returned it, so a text

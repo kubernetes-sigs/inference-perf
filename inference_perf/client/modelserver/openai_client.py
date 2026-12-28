@@ -30,6 +30,7 @@ from inference_perf.apis import (
     RequestLifecycleMetric,
     ErrorResponseInfo,
     StreamedResponseMetrics,
+    VLLMBatchChatAPIData,
 )
 from inference_perf.apis.anthropic_messages import ANTHROPIC_VERSION, parse_anthropic_content
 from inference_perf.apis.response_errors import InvalidResponseError
@@ -599,7 +600,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
             # Extract input and output following GenAI semantic conventions
             try:
                 # Extract input based on request type
-                if hasattr(data, "messages") and data.messages:
+                if isinstance(data, VLLMBatchChatAPIData):
+                    conversations = [[msg.to_dict() for msg in conversation] for conversation in data.conversations]
+                    otel_response_info["input_messages"] = json.dumps(summarize_media(conversations))
+                elif hasattr(data, "messages") and data.messages:
                     # Serialize each message, preserving tool_calls when present, with inline
                     # media summarized so a span never carries the full bytes.
                     input_messages = summarize_media([msg.to_dict() for msg in data.messages])
@@ -688,7 +692,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
                 elif response and response.status == 200 and response_content:
                     response_json = json.loads(response_content)
                     choices = response_json.get("choices", [])
-                    if choices:
+                    if isinstance(data, VLLMBatchChatAPIData):
+                        # A single span covers all indexed choices, even when the server returned them out of order.
+                        otel_response_info["output_message"] = json.dumps(choices)
+                    elif choices:
                         if "message" in choices[0]:
                             msg_out = choices[0].get("message", {})
                             output_text = msg_out.get("content") or ""
@@ -788,6 +795,8 @@ class openAIModelServerClientSession(ModelServerClientSession):
         # Determine operation name based on API type
         if self.client.api_config.type == APIType.Chat:
             operation_name = "chat.completions"
+        elif self.client.api_config.type == APIType.VLLMBatchChat:
+            operation_name = "chat.completions.batch"
         elif self.client.api_config.type == APIType.AnthropicMessages:
             operation_name = "messages"
         elif self.client.api_config.type == APIType.Responses:

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from typing import Generator, List, Optional
-from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig
+from inference_perf.config import APIConfig, APIType, DataConfig, RerankConfig, VLLMBatchChatConfig
 from inference_perf.datagen.base import DataGenerator
 from inference_perf.apis import (
     AnthropicMessagesAPIData,
@@ -22,6 +22,7 @@ from inference_perf.apis import (
     ChatMessage,
     CompletionAPIData,
     EmbeddingsAPIData,
+    VLLMBatchChatAPIData,
     VLLMGenerativeScoringAPIData,
     InferenceAPIData,
     OllamaChatAPIData,
@@ -44,6 +45,7 @@ class MockDataGenerator(DataGenerator):
         return [
             APIType.Completion,
             APIType.Chat,
+            APIType.VLLMBatchChat,
             APIType.AnthropicMessages,
             APIType.Responses,
             APIType.Embeddings,
@@ -68,6 +70,13 @@ class MockDataGenerator(DataGenerator):
             while True:
                 i += 1
                 yield ChatCompletionAPIData(messages=[ChatMessage(role="user", content=f"mock prompt {i}")])
+        elif self.api_config.type == APIType.VLLMBatchChat:
+            batch_size = (self.api_config.vllm_batch_chat or VLLMBatchChatConfig()).batch_size
+            while True:
+                i += 1
+                yield VLLMBatchChatAPIData(
+                    conversations=[[ChatMessage(role="user", content=f"mock prompt {i}-{j}")] for j in range(batch_size)]
+                )
         elif self.api_config.type == APIType.AnthropicMessages:
             while True:
                 i += 1
