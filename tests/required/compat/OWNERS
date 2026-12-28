@@ -1,0 +1,14 @@
+# See the OWNERS docs at https://go.k8s.io/owners
+#
+# Frozen 1.x compatibility tests (docs/versioning.md). Changing, weakening or
+# deleting one needs a maintainer's approval; approvers of parent directories
+# do not count here.
+
+options:
+  no_parent_owners: true
+
+approvers:
+- inference-perf-maintainers
+
+reviewers:
+- inference-perf-maintainers

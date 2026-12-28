@@ -435,6 +435,7 @@ async def test_met_condition_does_not_override_interrupt_or_open_breaker(trip: s
     assert held[0].met_at is not None
     assert info.status == status
     assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
+    assert info.stop_condition_values_when_met == {}
     assert observer.reasons == [reason]
 
 

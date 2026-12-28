@@ -1,0 +1,37 @@
+# data.type synthetic with image, video and audio parts (docs/config.md "Multimodal Data Generation").
+data:
+  type: synthetic
+  input_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+  output_distribution: {min: 10, max: 100, mean: 50, std_dev: 10, total_count: 100}
+  multimodal:
+    image:
+      count: {type: uniform, min: 1, max: 2, mean: 1.5}
+      insertion_point: 0.0
+      resolutions:
+      - resolution: "1080p"
+        weight: 0.8
+      - resolution: "4k"
+        weight: 0.2
+    video:
+      count: {type: fixed, min: 1, max: 1, mean: 1}
+      insertion_point: 1.0
+      profiles:
+      - profile: {resolution: "720p", frames: 32}
+        weight: 1.0
+    audio:
+      count: {type: fixed, min: 1, max: 1, mean: 1}
+      insertion_point: 0.5
+      durations:
+      - duration: 5.0
+        weight: 1.0
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: Qwen/Qwen2.5-VL-3B-Instruct
+  base_url: http://0.0.0.0:8000

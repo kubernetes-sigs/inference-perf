@@ -293,6 +293,10 @@ class Config(StrictBaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_stateful_responses(self) -> "Config":
+        return _validate_stateful_responses(self)
+
+    @model_validator(mode="after")
     def validate_batch_load(self) -> "Config":
         return _validate_batch_load(self)
 
@@ -305,8 +309,9 @@ def _validate_batch_load(config: Config) -> Config:
     """Reject the settings a batch run cannot honor.
 
     The Batch API takes completion, chat and embeddings lines, and it answers each line with a whole
-    response, so a batch run has no endpoint for the other API types and nothing to stream. Every line
-    names the run's one model, so no LoRA traffic split applies, and the mock and ollama server types have no Batch API.
+    response, so a batch run has no endpoint for the other API types, nothing to stream and no request to
+    poll. Every line names the run's one model, so no LoRA traffic split applies, and the mock and ollama
+    server types have no Batch API.
     Undecorated so mutation testing reaches it: mutmut skips the body of the validator that calls this.
     """
     if config.load.type != LoadType.BATCH:
@@ -318,6 +323,8 @@ def _validate_batch_load(config: Config) -> Config:
         )
     if config.api.streaming:
         raise ValueError("load.type 'batch' needs api.streaming false: a batch returns each response whole")
+    if config.api.async_polling is not None:
+        raise ValueError("load.type 'batch' does not support api.async_polling: a batch run polls its batches, not requests")
     if config.load.lora_traffic_split:
         raise ValueError("load.lora_traffic_split is not supported with load.type 'batch'")
     # Refused here rather than when the run starts, after the tokenizer and the data have loaded.
@@ -338,6 +345,21 @@ def _validate_ollama_metrics(config: Config) -> Config:
         return config
     if config.metrics is not None and config.metrics.type == MetricsClientType.PROMETHEUS:
         raise ValueError("metrics.type 'prometheus' is not supported with server.type 'ollama': Ollama exports no metrics")
+    return config
+
+
+def _validate_stateful_responses(config: Config) -> Config:
+    """Reject stateful responses where a request would have no earlier response to chain on.
+
+    Undecorated for mutation testing, as _validate_batch_load is.
+    """
+    if config.api.responses is None or not config.api.responses.stateful:
+        return config
+    shared_prefix = config.data.shared_prefix if config.data.type == DataGenType.SharedPrefix else None
+    if shared_prefix is None or not shared_prefix.enable_multi_turn_chat:
+        raise ValueError("api.responses.stateful requires data.type 'shared_prefix' with enable_multi_turn_chat")
+    if config.server is not None and config.server.type == ModelServerType.MOCK:
+        raise ValueError("api.responses.stateful is not supported with server.type 'mock', which returns no response")
     return config
 
 

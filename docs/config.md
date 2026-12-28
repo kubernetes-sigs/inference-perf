@@ -45,9 +45,13 @@ api:
   return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
 ```  
 
-`type: responses` sends each request to `/v1/responses` with the whole conversation as `input` and `store: false`, so the server keeps no state between requests (stateless mode). Streamed text comes from `response.output_text.delta` events and reasoning from `response.reasoning_text.delta`; usage and the finish reason come from the terminal `response.completed` or `response.incomplete` event (`max_output_tokens` when the output budget ran out). It works with the `random`, `synthetic`, `shareGPT` and `mock` data generators, on the `vllm` and `mock` server types. `response_format` is not supported for it.
+`type: responses` sends each request to `/v1/responses` with the whole conversation as `input` and `store: false`, so the server keeps no state between requests. Streamed text comes from `response.output_text.delta` events and reasoning from `response.reasoning_text.delta`; usage and the finish reason come from the terminal `response.completed` or `response.incomplete` event (`max_output_tokens` when the output budget ran out). It works with the `random`, `synthetic`, `shared_prefix`, `shareGPT` and `mock` data generators, on the `vllm` and `mock` server types. It sends text only, so `data.multimodal` and the `multimodal` block of `shared_prefix` are not supported for it, and neither is `response_format`.
+
+With `shared_prefix.enable_multi_turn_chat`, `api.responses.stateful: true` keeps each conversation on the server: a turn sends `store: true`, `previous_response_id` and only its own message. This key is experimental: it may change until [#765](https://github.com/kubernetes-sigs/inference-perf/issues/765) settles. It is not supported with `server.type: mock`, which returns no response to chain on. The default, `false`, resends the conversation every turn, so two runs that differ only in this flag compare the two modes. The resent conversation holds the answers without their reasoning. vLLM's Python frontend skips stored reasoning too when it chains, but another server may keep it, and then its stateful run reads more tokens. In both modes, a conversation that would outgrow `shared_prefix.max_model_len` starts over from the shared prefix, and a failed turn leaves it at the last answered one. A chained turn fails when the response has no `usage.input_tokens`, the only count of a conversation the server keeps. vLLM stores responses only when started with `VLLM_ENABLE_RESPONSES_API_STORE=1`; otherwise every turn after the first fails with a 404. Its store is per replica, so behind a router set `api.session_id_header_key` for session affinity.
 
 Tool parameter schemas (from trace replay or agentic datagen) are sent to the server unchanged by default. Some servers reject valid JSON Schema that they do not support. For example, vLLM with the xgrammar backend and llm-d-inference-sim reject `default`, `title`, numeric/array constraints, `anyOf`/`oneOf`, object-valued `additionalProperties` and `type: object` without `properties`. Set `clean_tool_schemas: true` to rewrite each schema into a subset these servers accept. This applies to `chat` (`tools[].function.parameters`) and `anthropic_messages` (`tools[].input_schema`). The rewrite changes the prompt the server tokenizes, so enable it only when the server rejects the recorded schemas. This also means the token count emitted from the server is different from the client-side tokenization.
+
+The value of an SLO header must be a positive number (in `slo_unit`) or `default`, which sets no threshold. Any other value in `api.headers` fails the config load. One that arrives with a request, for example from a traffic class, is ignored for that request, and each worker logs it once.
 
 Set `return_token_ids: true` to send `return_token_ids` with every request. A server that supports it (vLLM) then returns the ids of the tokens each streamed chunk generated, and the token timeline is built from those ids instead of from re-tokenized text. See [token ids from the server](metrics.md#token-ids-from-the-server). It needs `streaming: true` and `type: chat` or `completion`. The first chunk of each response also carries the prompt's ids, so responses to long prompts get larger. A server that does not know the field may reject the request.
 
@@ -433,6 +437,8 @@ A stage ended this way is COMPLETED. The load generator logs the stage second th
 
 Several criteria in one `|` expression share one `hold`, and the log does not say which of them fired. `stop_conditions` takes a list of named conditions instead, each with its own `hold`, in place of `stop_condition`. `duration` is then optional and is the stage's ceiling. Without it, at least one entry must hold on time alone (e.g. `t >= 600`), and the earliest such time is the deadline. An entry over measured terms alone, such as `errors >= 10`, is valid, since the deadline ends the stage anyway. Every entry is evaluated on every evaluation. The first to hold on `hold` consecutive evaluations ends the stage; on the same evaluation the earlier entry in the list wins. Its name is logged and recorded as `stop_condition_met_by`. Names must be unique within a stage, and each is a letter or digit followed by letters, digits, `_`, `.` or `-`. `duration`, `stop_condition`, `failed`, `timed_out` and `interrupted` are reserved: `inference_perf_stage_stops_total` counts each stage that ends under a `reason` label, which is the entry's name, `stop_condition` for a single `stop_condition`, `duration` for a stage that runs to its deadline, or the lowercase status of a stage that ends abnormally. A deadline that comes from a time-only entry, such as `name: cap` with `condition: "t >= 120"`, still records `reason="duration"`, not that entry's name.
 
+The same reason is written to the stage's report as `stop_reason`: at the top of `stage_N_lifecycle_metrics.json`, in `stage_metadata` of `stage_N_session_lifecycle_metrics.json`, and in `stage_metadata` of `stage_N_batch_lifecycle_metrics.json` for a batch stage that failed or was interrupted. It is left out for a stage nothing it was configured with ended, such as a concurrent stage that finished its requests or a session stage that finished its sessions. When a stop condition held, the report also carries `met_at`, the stage second it held at, and `values_when_met`, the value of each term it read, next to `stop_reason`. A term with no reading yet, such as `avg_over_last` before its window fills, is written as `null`.
+
 <!-- checked-example -->
 ```yaml
 load:
@@ -462,6 +468,26 @@ load:
 ```
 
 Under `load.type: trace_replay` the trace sets when each request is sent, so `stop_condition` is rejected there.
+
+#### Warmup Stages
+
+A stage with `warmup: true` sends and drains its load like any other stage, but its requests are left out of every lifecycle report (summary, per-stage, per-request, per-adapter and session), goodput and the BR0.2 partials. A backend that compiles or fills caches on first use then keeps that cost out of the measured tails. The other stages keep their numbers, so the stage reports below start at `stage_1_lifecycle_metrics.json`. Warmup requests still count on `/metrics` under their stage label.
+
+The run-wide Prometheus files do cover the warmup: `summary_prometheus_metrics.json`, `server_prometheus_time_series.json` and `runner_prometheus_time_series.json` span the whole run. A warmup stage has no `stage_N_prometheus_metrics.json`, so use those of the measured stages to see the server without the warmup.
+
+<!-- checked-example -->
+```yaml
+load:
+  type: constant
+  stages:
+    - rate: 2
+      duration: 30
+      warmup: true    # sent, then left out of the reports
+    - rate: 10
+      duration: 300
+```
+
+Every stage type except batch takes it. Warmup stages come first: one after a measured stage is rejected, since the summary's time span would include it, and at least one stage must be measured. `warmup` is also rejected with `load.sweep`, which generates its own stages and already leaves its probe out. On a constant or Poisson stage, a `stop_condition` such as `(t >= 60) | (completed >= 100)` warms up for a number of requests instead of a time.
 
 #### Traffic Classes
 
@@ -627,7 +653,8 @@ reports. The line is a warning when any line failed or got no answer. A stage wh
 complete is marked failed. The run writes [batch reports](reports.md#batch-reports) instead of request lifecycle
 reports, because a batch gives its lines no timings of their own.
 
-- `api.type` must be `completion`, `chat` or `embeddings`, and `api.streaming` must be `false`.
+- `api.type` must be `completion`, `chat` or `embeddings`, `api.streaming` must be `false`, and
+  `api.async_polling` must be unset.
 - A line's body is the one the HTTP path would send for the record, `api.response_format` and
   `api.clean_tool_schemas` included.
 - `server.type` must be an OpenAI-compatible type (`vllm`, `sglang` or `tgi`). The run sends to its base URL
@@ -793,7 +820,7 @@ report:
       computed_metrics: false # Include computed per-request latency metrics (TTFT/TPOT/ITL/...)
     per_adapter: false        # Generate metrics grouped by LoRA adapter
     per_adapter_stage: false  # Generate metrics grouped by adapter and stage
-    percentiles: [0.1, 1, 5, 10, 25, 50, 75, 90, 95, 99, 99.9] # List of percentiles to calculate
+    percentiles: [0.1, 1, 5, 10, 25, 50, 75, 90, 95, 99, 99.9] # List of percentiles to calculate, each from 0 to 100
     use_server_output_tokens: false # Treat the server's usage.completion_tokens as the source of truth for output tokens.
     max_error_messages: 100   # Max number of unique error messages retained per error label (failures.by_label) and per bad tool call substitution entry
     use_server_output_tokens: false # Treat the server's usage.completion_tokens as the source of truth for output tokens.

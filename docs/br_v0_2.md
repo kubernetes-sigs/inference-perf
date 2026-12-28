@@ -227,5 +227,5 @@ The merged document validates against `BenchmarkReportV021` in
 The pydantic models come from the
 [`llmd-benchmark-report`](https://pypi.org/project/llmd-benchmark-report/)
 package, published from `llm-d/llm-d-benchmark`. inference-perf depends on
-`>=0.2.1,<0.3`. Releases within a minor line only add optional fields, so a
+`>=0.2.2,<0.3`. Releases within a minor line only add optional fields, so a
 partial that validates today keeps validating on every later 0.2.x.

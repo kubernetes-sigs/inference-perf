@@ -1,0 +1,19 @@
+# api.type audio_translation on synthetic audio clips (examples/audio/config.yml).
+load:
+  type: concurrent
+  stages:
+  - concurrency_level: 4
+    num_requests: 100
+api:
+  type: audio_translation
+server:
+  type: vllm
+  model_name: openai/whisper-large-v3
+  base_url: http://0.0.0.0:8000
+tokenizer:
+  pretrained_model_name_or_path: openai/whisper-large-v3
+data:
+  type: synthetic
+  multimodal:
+    audio:
+      durations: 5.0

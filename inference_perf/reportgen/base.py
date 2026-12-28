@@ -15,6 +15,7 @@ import asyncio
 import heapq
 import logging
 import json
+import math
 import re
 from collections import defaultdict
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union, TYPE_CHECKING
@@ -214,6 +215,19 @@ def summarize(items: List[float], percentiles: List[float]) -> Optional[dict[str
     for p in percentiles:
         key = "median" if p == 50 else f"p{p:g}"
         result[key] = float(np.percentile(items, p))
+    return result
+
+
+def summarize_latency(items: List[float], percentiles: List[float]) -> Optional[dict[str, float]]:
+    """summarize() plus ``count``, the number of samples behind it.
+
+    TTFT, TPOT and ITL each come from a different subset of the successes (streamed
+    requests, requests with more than one output token, the gaps between tokens), so
+    successes.count does not say how many samples a latency percentile rests on.
+    """
+    result = summarize(items, percentiles)
+    if result is not None:
+        result["count"] = len(items)
     return result
 
 
@@ -1127,12 +1141,12 @@ def summarize_requests(
     successes_dict: dict[str, Any] = {
         "count": len(all_successful),
         "latency": {
-            "request_latency": summarize(request_latency_values, percentiles),
-            "normalized_time_per_output_token": summarize(valid_ntpot, percentiles),
-            "time_per_output_token": summarize(valid_tpot, percentiles),
-            "time_to_first_token": summarize(valid_ttft, percentiles),
-            "time_to_first_output_token": summarize(valid_ttfo, percentiles),
-            "inter_token_latency": summarize(inter_token_latencies, percentiles),
+            "request_latency": summarize_latency(request_latency_values, percentiles),
+            "normalized_time_per_output_token": summarize_latency(valid_ntpot, percentiles),
+            "time_per_output_token": summarize_latency(valid_tpot, percentiles),
+            "time_to_first_token": summarize_latency(valid_ttft, percentiles),
+            "time_to_first_output_token": summarize_latency(valid_ttfo, percentiles),
+            "inter_token_latency": summarize_latency(inter_token_latencies, percentiles),
         },
         "throughput": {
             "input_tokens_per_sec": (
@@ -1339,6 +1353,33 @@ def metric_from_per_request_entry(entry: Mapping[str, object]) -> RequestLifecyc
     return RequestLifecycleMetric.model_validate(fields)
 
 
+def _values_when_met(stage_info: StageRuntimeInfo) -> dict[str, Optional[float]]:
+    """The readings of the stop condition that held, as a report writes them.
+
+    A term with no reading yet, such as avg_over_last before its window fills, reads NaN. JSON has no
+    NaN, so such a reading is written as null and the file stays valid JSON.
+    """
+    return {term: value if math.isfinite(value) else None for term, value in stage_info.stop_condition_values_when_met.items()}
+
+
+def _with_stage_stop(contents: object, stage_info: Optional[StageRuntimeInfo]) -> object:
+    """A stage's request report with why the stage ended in front of it.
+
+    ``stop_reason`` is what ended the stage, as ``inference_perf_stage_stops_total`` counts it; it is
+    left out when nothing the stage was configured with ended it. ``met_at`` and ``values_when_met``
+    are added only when a stop condition held.
+    """
+    if stage_info is None or not isinstance(contents, dict):
+        return contents
+    stop: dict[str, object] = {}
+    if stage_info.stop_reason is not None:
+        stop["stop_reason"] = stage_info.stop_reason
+    if stage_info.stop_condition_met_at is not None:
+        stop["met_at"] = stage_info.stop_condition_met_at
+        stop["values_when_met"] = _values_when_met(stage_info)
+    return {**stop, **contents}
+
+
 def _copy_for_stage_report(metric: RequestLifecycleMetric) -> RequestLifecycleMetric:
     """Copy a metric deep enough that correcting its token timings leaves the original as it was."""
     response_metrics = metric.info.response_metrics
@@ -1446,9 +1487,23 @@ class ReportGenerator:
 
         tokenizer = self._get_tokenizer()
 
-        # Filter out the preprocessing stage -1
+        # The reports describe the run without its warmup stages, as they do without the sweep's probe (stage -1).
+        # Only summary_prometheus_metrics and the raw time series span the whole run.
+        warmup_stage_ids = {stage_id for stage_id, info in runtime_parameters.stages.items() if info.warmup}
+        if warmup_stage_ids:
+            logger.info(f"Leaving warmup stage(s) {sorted(warmup_stage_ids)} out of the reports")
+            runtime_parameters = PerfRuntimeParameters(
+                start_time=runtime_parameters.start_time,
+                duration=runtime_parameters.duration,
+                model_server_metrics=runtime_parameters.model_server_metrics,
+                stages={k: v for k, v in runtime_parameters.stages.items() if k not in warmup_stage_ids},
+            )
+
+        # Filter out the preprocessing stage -1 and the warmup stages
         request_metrics = [
-            metric for metric in self.metrics_collector.get_metrics() if metric.stage_id is not None and metric.stage_id >= 0
+            metric
+            for metric in self.metrics_collector.get_metrics()
+            if metric.stage_id is not None and metric.stage_id >= 0 and metric.stage_id not in warmup_stage_ids
         ]
 
         if report_config.request_lifecycle.summary:
@@ -1566,7 +1621,7 @@ class ReportGenerator:
         # partial has to match.
         session_stage_ids: set[int] = set()
         if self.session_metrics_collector and report_config.session_lifecycle:
-            session_metrics = self.session_metrics_collector.get_metrics()
+            session_metrics = [m for m in self.session_metrics_collector.get_metrics() if m.stage_id not in warmup_stage_ids]
             self._enrich_sessions(session_metrics, request_metrics, use_server_output_tokens)
             for session_metric in session_metrics:
                 session_metrics_by_stage[session_metric.stage_id].append(session_metric)
@@ -1654,13 +1709,16 @@ class ReportGenerator:
 
         Returns only the files the end-of-run pass writes for this stage, with the
         same contents: object storage keeps the first upload of a name, so these
-        are the copies that stay there. Returns none if some of the stage's
-        metrics have not reached the collector. Run-wide files (summaries, per-request and
+        are the copies that stay there. Returns none for a warmup stage, or if some of the
+        stage's metrics have not reached the collector. Run-wide files (summaries, per-request and
         per-session lists, Prometheus, validation) are left to the end of the run;
         so are the stage's Prometheus metrics, which are queried after the scrape
         that covers the end of the stage, and, when those are on, its BR0.2
         partial, which carries them.
         """
+        # The end-of-run pass leaves a warmup stage out, so a file written for it here would stay.
+        if stage_info.warmup:
+            return []
         # Workers have handed over this stage's metrics, but they can still be on
         # their way to this process.
         stage_id = stage_info.stage_id
@@ -1770,17 +1828,20 @@ class ReportGenerator:
         lifecycle_config = report_config.request_lifecycle
         return ReportFile(
             name=f"stage_{stage_id}_lifecycle_metrics",
-            contents=summarize_requests(
-                metrics,
-                lifecycle_config.percentiles,
-                stage_info.rate,
-                stage_info.concurrency_level,
-                goodput_config=report_config.goodput,
-                tokenizer=tokenizer,
-                use_server_output_tokens=lifecycle_config.use_server_output_tokens,
-                max_error_messages=lifecycle_config.max_error_messages,
-                stage_concurrency_expression=stage_info.concurrency_expression,
-            ).model_dump(),
+            contents=_with_stage_stop(
+                summarize_requests(
+                    metrics,
+                    lifecycle_config.percentiles,
+                    stage_info.rate,
+                    stage_info.concurrency_level,
+                    goodput_config=report_config.goodput,
+                    tokenizer=tokenizer,
+                    use_server_output_tokens=lifecycle_config.use_server_output_tokens,
+                    max_error_messages=lifecycle_config.max_error_messages,
+                    stage_concurrency_expression=stage_info.concurrency_expression,
+                ).model_dump(),
+                stage_info,
+            ),
         )
 
     def _adapter_stage_lifecycle_report(
@@ -2325,6 +2386,13 @@ class ReportGenerator:
                 "concurrent_sessions": stage_info.concurrency_level,
                 "session_rate": stage_info.rate if stage_info.rate > 0 else None,
             }
+
+            # Only a stage that a stop condition, its duration or an abnormal end ended has one.
+            if stage_info.stop_reason is not None:
+                stage_metadata["stop_reason"] = stage_info.stop_reason
+            if stage_info.stop_condition_met_at is not None:
+                stage_metadata["met_at"] = stage_info.stop_condition_met_at
+                stage_metadata["values_when_met"] = _values_when_met(stage_info)
 
             # Insert stage_metadata as first key
             stage_summary = {"stage_metadata": stage_metadata, **stage_summary}
