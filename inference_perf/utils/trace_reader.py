@@ -63,9 +63,10 @@ class AzurePublicDatasetReader(TraceReader):
                     if line.strip():  # Skip empty lines
                         entry_data = line.split(",")
                         timestamp = self.parse_timestamp(entry_data[0])
+                        input_tokens, output_tokens = int(entry_data[1].strip()), int(entry_data[2].strip())
                         if initial_timestamp is None:
                             initial_timestamp = timestamp
-                        traces.append((timestamp - initial_timestamp, int(entry_data[1].strip()), int(entry_data[2].strip())))
+                        traces.append((timestamp - initial_timestamp, input_tokens, output_tokens))
                 except Exception as e:
                     logger.warning(f"Error processing line {line_num}: {e}")
         after = time.time()
