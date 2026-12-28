@@ -25,6 +25,7 @@ from inference_perf.config import Config, DataConfig, DataGenType, Distribution,
 from inference_perf.config.datagen.multimodal import AudioDatagenConfig, ImageDatagenConfig, VideoDatagenConfig
 from inference_perf.config.datagen.replay import ContextCompactionConfig, ConversationReplayConfig, SyntheticAgenticConfig
 from inference_perf.config.datagen.visionarena import VisionArenaConfig
+from inference_perf.config.loadgen.config import TrafficClassData
 
 _AGENTIC_REQUIRED: Dict[str, object] = {
     "num_sessions": 1,
@@ -110,6 +111,10 @@ _AGENTIC = _alone(SyntheticAgenticConfig, _AGENTIC_REQUIRED)
 ROWS: List[Row] = [
     Row(DataConfig, "input_distribution", WHOLE, _io, minimum=1),
     Row(DataConfig, "output_distribution", WHOLE, _io, minimum=1),
+    *(
+        Row(TrafficClassData, f, WHOLE, _alone(TrafficClassData, {}), minimum=1)
+        for f in ("input_distribution", "output_distribution")
+    ),
     Row(SharedPrefix, "system_prompt_len", WHOLE, _alone(SharedPrefix, {}), minimum=0),
     *(Row(SharedPrefix, f, WHOLE, _alone(SharedPrefix, {}), minimum=1) for f in ("question_len", "output_len")),
     *(Row(m, "count", WHOLE, _alone(m, {})) for m in (ImageDatagenConfig, VideoDatagenConfig, AudioDatagenConfig)),

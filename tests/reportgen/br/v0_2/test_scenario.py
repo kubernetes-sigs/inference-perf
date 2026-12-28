@@ -205,6 +205,16 @@ def test_a_data_type_without_configured_lengths_reports_the_sent_mean(data: Dict
     assert "output_seq_len" not in standardized
 
 
+# Random data with configured lengths, and one traffic class with an input length of its own: no one distribution
+# describes the run's requests, so the block reports the sent mean of 200 and no output length.
+def test_lengths_set_by_a_traffic_class_report_the_sent_mean() -> None:
+    load = {"traffic_classes": [{"weight": 1}, {"weight": 1, "data": {"input_distribution": "300"}}]}
+    standardized = _standardized({"data": _RANDOM, "server": _SERVER, "load": load})
+
+    assert standardized["input_seq_len"] == {"distribution": "other", "value": 200.0}
+    assert "output_seq_len" not in standardized
+
+
 # A configured output length is left out when the server may stop at EOS (ignore_eos false), when the run has no
 # server to ask, when the server is Ollama, which has no such option, and for the API types whose requests do not
 # send ignore_eos or generate no tokens.
