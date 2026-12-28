@@ -22,18 +22,21 @@ import base64
 import io
 import json
 import logging
+from pathlib import Path
 from typing import Any, Dict, List
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import yaml
 from PIL import Image as PILImage
 
-from inference_perf.apis import LazyLoadInferenceAPIData
+from inference_perf.apis import LazyLoadInferenceAPIData, RequestLifecycleMetric
 from inference_perf.apis.anthropic_messages import build_anthropic_request_body
 from inference_perf.apis.chat import ChatMessage
 from inference_perf.apis.image_parts import count_missing_images, is_image_part, to_openai_image
 from inference_perf.client.modelserver.otel_instrumentation import summarize_media
-from inference_perf.config.datagen.replay import BadToolCallHandling, ToolChoiceMode
+from inference_perf.config import APIConfig, APIType, DataConfig, DataGenType
+from inference_perf.config.datagen.replay import BadToolCallHandling, OTelTraceReplayConfig, ToolChoiceMode
 from inference_perf.datagen.replay.otel_trace_replay_datagen import OTelTraceReplayDataGenerator
 from inference_perf.datagen.replay.otel_trace_to_replay_graph import (
     build_graph,
@@ -51,6 +54,8 @@ from inference_perf.datagen.replay.replay_graph_session_datagen import (
 )
 from inference_perf.datagen.replay.replay_graph_types import ComplexReplayMessage, InputSegment
 from inference_perf.datagen.replay.wire_trace_converter import convert_wire_record
+from inference_perf.reportgen.br.v0_2 import build_partial_report
+from inference_perf.reportgen.br.v0_2.schema import BenchmarkReportV021
 
 
 def _png(width: int, height: int, color: str = "red") -> str:
@@ -719,3 +724,124 @@ class TestPR900ReviewCoverage:
         tool_a, tool_b = next(iter(build_graph(calls, source_file="t").events.values())).call.messages[-2:]
         assert tool_a == {"role": "tool", "tool_call_id": "A", "content": "a"}
         assert tool_b == {"role": "tool", "tool_call_id": "B", "content": [{"type": "text", "text": "b"}, IMAGE]}
+
+
+def _jpeg(width: int, height: int, color: str) -> str:
+    buf = io.BytesIO()
+    PILImage.new("RGB", (width, height), color).save(buf, format="JPEG", quality=95)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class TestMultiTurnMultimodalBRReporting:
+    """Pin multi-turn OTel JSONL replay with mid-conversation image uploads through BR v0.2."""
+
+    @pytest.mark.asyncio
+    async def test_multiturn_images_survive_substitution_and_populate_br_v0_2(self, tmp_path: Path) -> None:
+        img1 = _jpeg(320, 240, "red")
+        img2 = _jpeg(640, 480, "blue")
+        blob1 = {"type": "blob", "modality": "image", "mime_type": "image/jpeg", "content": img1}
+        blob2 = {"type": "blob", "modality": "image", "mime_type": "image/jpeg", "content": img2}
+
+        m1 = [{"role": "user", "parts": [{"type": "text", "content": "Find shoes like this"}, blob1]}]
+        o1 = [{"role": "assistant", "parts": [{"type": "text", "content": "Recorded answer 1."}]}]
+        m2 = m1 + o1 + [{"role": "user", "parts": [{"type": "text", "content": "Do you have size 10?"}]}]
+        o2 = [{"role": "assistant", "parts": [{"type": "text", "content": "Recorded answer 2."}]}]
+        m3 = m2 + o2 + [{"role": "user", "parts": [{"type": "text", "content": "Compare with this pair"}, blob2]}]
+        o3 = [{"role": "assistant", "parts": [{"type": "text", "content": "Recorded answer 3."}]}]
+
+        spans = [
+            {
+                "trace_id": "mmshop_0",
+                "span_id": f"s{i}",
+                "name": "chat qwen-vl",
+                "start_time": f"2026-01-01T00:00:0{i * 3}.000000",
+                "end_time": f"2026-01-01T00:00:0{i * 3 + 1}.000000",
+                "attributes": {
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.request.model": "qwen-vl",
+                    "gen_ai.request.max_tokens": max_tok,
+                    "gen_ai.input.messages": json.dumps(inp),
+                    "gen_ai.output.messages": json.dumps(out),
+                    "gen_ai.usage.output_tokens": max_tok,
+                },
+            }
+            for i, (inp, out, max_tok) in enumerate([(m1, o1, 32), (m2, o2, 48), (m3, o3, 64)])
+        ]
+        trace_path = tmp_path / "mmshop.jsonl"
+        trace_path.write_text(json.dumps({"spans": spans}) + "\n", encoding="utf-8")
+
+        api_config = APIConfig(type=APIType.Chat, streaming=False)
+        data_config = DataConfig(
+            type=DataGenType.OTelTraceReplay,
+            otel_trace_replay=OTelTraceReplayConfig(
+                trace_files=[str(trace_path)],
+                max_wait_ms=0,
+            ),
+        )
+        gen = OTelTraceReplayDataGenerator(api_config, data_config, tokenizer=None)
+        session_items = gen.get_session_events(0)
+        assert len(session_items) == 3
+
+        tokenizer = MagicMock()
+        tokenizer.count_tokens.side_effect = lambda text, **_: max(1, len(str(text).split()))
+
+        metrics: List[RequestLifecycleMetric] = []
+        live_replies = ["Live answer 1", "Live answer 2", "Live answer 3"]
+        for idx, (lazy_item, live_reply) in enumerate(zip(session_items, live_replies, strict=True)):
+            api_data = gen.load_lazy_data(lazy_item)
+            assert isinstance(api_data, SessionChatCompletionAPIData)
+            await api_data.wait_for_predecessors_and_substitute()
+
+            # Verify live assistant text substituted cleanly while keeping prior/new images intact.
+            if idx >= 1:
+                assert api_data.messages[1].role == "assistant"
+                assert api_data.messages[1].content == "Live answer 1"
+                assert isinstance(api_data.messages[0].content, list)
+                assert any(is_image_part(p) for p in api_data.messages[0].content)
+            if idx == 2:
+                assert api_data.messages[3].role == "assistant"
+                assert api_data.messages[3].content == "Live answer 2"
+                assert isinstance(api_data.messages[4].content, list)
+                assert any(is_image_part(p) for p in api_data.messages[4].content)
+
+            body = await api_data.to_request_body("qwen-vl", api_data.max_tokens, ignore_eos=True, streaming=False)
+            resp = MagicMock()
+            resp.json = AsyncMock(
+                return_value={
+                    "choices": [{"message": {"role": "assistant", "content": live_reply}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100 + idx * 50, "completion_tokens": 10},
+                }
+            )
+            info = await api_data.process_response(resp, api_config, tokenizer)
+            assert info.request_metrics.image is not None
+            expected_count = 1 if idx < 2 else 2
+            assert info.request_metrics.image.count == expected_count
+
+            metrics.append(
+                RequestLifecycleMetric(
+                    stage_id=0,
+                    scheduled_time=float(idx * 2),
+                    start_time=float(idx * 2),
+                    end_time=float(idx * 2 + 1),
+                    request_data=json.dumps(body),
+                    response_data=live_reply,
+                    info=info,
+                    error=None,
+                )
+            )
+
+        partial = build_partial_report(metrics, tokenizer=None, run_uid="mmshop-test")
+        decoded = yaml.safe_load(yaml.safe_dump(partial))
+        BenchmarkReportV021.model_validate(decoded)
+
+        agg = decoded["results"]["request_performance"]["aggregate"]
+        img_stats = agg["requests"]["multimodal"]["image"]
+        # Turn 1: 1 image (320x240), Turn 2: 1 image (320x240), Turn 3: 2 images (320x240 + 640x480) -> total 4 instances
+        assert img_stats["count"]["mean"] == pytest.approx(4 / 3)
+        assert img_stats["pixels"]["min"] == 320 * 240
+        assert img_stats["pixels"]["max"] == 640 * 480
+        assert img_stats["aspect_ratio"]["min"] == pytest.approx(4 / 3)
+        assert img_stats["aspect_ratio"]["max"] == pytest.approx(4 / 3)
+        assert img_stats["filesize"]["min"] > 0
+        # Window is start=0.0 to end=5.0 -> 4 images / 5.0s = 0.8 images/s
+        assert agg["throughput"]["image_rate"] == {"units": "images/s", "mean": pytest.approx(4 / 5.0)}
