@@ -189,6 +189,15 @@ async def test_embeddings_process_response_raises_on_body_without_embeddings(bod
         await EmbeddingsAPIData(input=["a", "b"]).process_response(_make_response(body), _CONFIG, _make_tokenizer())
 
 
+# The API returns one entry per input, so fewer or more entries than texts sent is a failed request.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("texts", "entries"), [(["a", "b"], 1), (["a", "b"], 3), ("a", 2)])
+async def test_embeddings_process_response_raises_on_entry_count_mismatch(texts: str | list[str], entries: int) -> None:
+    body = {"data": [{"index": i, "embedding": [0.1]} for i in range(entries)], "usage": {"prompt_tokens": 9}}
+    with pytest.raises(ValueError, match=f"{entries} entries"):
+        await EmbeddingsAPIData(input=texts).process_response(_make_response(body), _CONFIG, _make_tokenizer())
+
+
 # encoding_format: base64 returns each vector as a string, and usage is optional: both are valid bodies.
 @pytest.mark.asyncio
 async def test_embeddings_process_response_accepts_float_and_base64_vectors() -> None:

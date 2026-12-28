@@ -67,7 +67,7 @@ class EmbeddingItem(_Body):
 
 
 class EmbeddingsResponse(_Body):
-    # one entry per input; a body with none carries no embeddings, whatever its usage says
+    # a body with no entry carries no embeddings, whatever its usage says; EmbeddingsAPIData checks the count
     data: List[EmbeddingItem] = Field(min_length=1)
     usage: Optional[Dict[str, object]] = None
 

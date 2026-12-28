@@ -82,7 +82,12 @@ class EmbeddingsAPIData(InferenceAPIData):
         if (error_payload := in_band_error(data)) is not None:
             raise InBandError(error_payload)
         # A body with no embeddings fails here instead of counting as a success.
-        server_usage = EmbeddingsResponse.model_validate(data).usage
+        body = EmbeddingsResponse.model_validate(data)
+        # The API returns one entry per input, so a different count is a partial or malformed result.
+        expected = 1 if isinstance(self.input, str) else len(self.input)
+        if len(body.data) != expected:
+            raise ValueError(f"embeddings response has {len(body.data)} entries for {expected} inputs")
+        server_usage = body.usage
         # The embedding vectors themselves are not kept: only latency and token
         # counts are measured. With no generated tokens there are no token
         # timestamps, so TTFT, TPOT and ITL stay unset in the reports.
