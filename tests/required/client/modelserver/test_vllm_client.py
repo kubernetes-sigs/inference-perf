@@ -15,7 +15,7 @@
 of vLLM's wire format (stop_reason/prompt_logprobs in every choice)."""
 
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from backend_client_suite import (
@@ -33,7 +33,7 @@ from backend_client_suite import (
     sse_stream,
 )
 
-from inference_perf.apis import StreamedResponseMetrics, VLLMGenerateAPIData
+from inference_perf.apis import ClassifyAPIData, StreamedResponseMetrics, VLLMGenerateAPIData
 from inference_perf.client.modelserver.vllm_client import vLLMModelServerClient
 from inference_perf.config import APIConfig, APIType
 
@@ -198,6 +198,7 @@ BACKEND = Backend(
         APIType.AnthropicMessages,
         APIType.Responses,
         APIType.Embeddings,
+        APIType.Classify,
         APIType.Rerank,
         APIType.AudioTranscription,
         APIType.AudioTranslation,
@@ -271,6 +272,50 @@ def generate_stream() -> list[dict[str, object]]:
 
 class TestVLLMClient(BackendClientSuite):
     backend = BACKEND
+
+    # A single text goes to /classify with the classify trace operation. As in vLLM 0.33.0,
+    # the response contains one winning label and a completion token count of zero.
+    async def test_classify_request(self) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.Classify))
+        body = {
+            "id": "classify-123",
+            "object": "list",
+            "model": MODEL,
+            "created": 1750000000,
+            "data": [{"index": 0, "label": "positive", "probs": [0.1, 0.9], "num_classes": 2}],
+            "usage": {"prompt_tokens": 5, "total_tokens": 5, "completion_tokens": 0},
+        }
+        session = await make_session(client, FakeUnaryResponse(json.dumps(body)))
+
+        with patch.object(client.otel, "trace_llm_request", wraps=client.otel.trace_llm_request) as trace:
+            await session.process_request(ClassifyAPIData(input="Great book"), stage_id=0, scheduled_time=0.0)
+
+        assert trace.call_args.kwargs["operation_name"] == "classify"
+        assert isinstance(session.session, MagicMock)
+        call = session.session.post.call_args
+        assert call.args[0] == f"{BASE_URI}/classify"
+        assert json.loads(call.kwargs["data"]) == {"model": MODEL, "input": "Great book"}
+        metric = recorded_metric(client)
+        assert metric.error is None
+        assert metric.max_tokens is None
+        assert metric.ignore_eos is None
+        assert metric.info.input_tokens == 5
+        assert metric.info.extra_info["classification_labels"] == ["positive"]
+        assert metric.info.response_metrics.output_tokens == 0
+
+    # An error body with HTTP 400 or disguised as HTTP 200 is recorded in full as a failed request.
+    @pytest.mark.parametrize(("status", "error_type"), [(400, "HTTP Error 400"), (200, "InBandError")])
+    async def test_classify_error(self, status: int, error_type: str) -> None:
+        client = make_client(self.backend, APIConfig(type=APIType.Classify))
+        body = json.dumps({"error": {"message": "Invalid input", "code": 400}})
+        session = await make_session(client, FakeUnaryResponse(body, status))
+
+        await session.process_request(ClassifyAPIData(input="text"), stage_id=0, scheduled_time=0.0)
+
+        metric = recorded_metric(client)
+        assert metric.error.error_type == error_type
+        assert metric.response_data == body
+        assert metric.info.response_metrics is None
 
     # 7 prompt ids, unary -> POST /inference/v1/generate with the ids, the model and sampling_params;
     # 7 prompt tokens from usage and 8 output tokens, one per returned id.

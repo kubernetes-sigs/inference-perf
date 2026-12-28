@@ -20,6 +20,7 @@ import pytest
 
 from inference_perf.apis import (
     ChatCompletionAPIData,
+    ClassifyAPIData,
     CompletionAPIData,
     EmbeddingsAPIData,
     VLLMGenerativeScoringAPIData,
@@ -35,6 +36,7 @@ from inference_perf.apis import (
 from inference_perf.config import (
     APIConfig,
     APIType,
+    ClassifyConfig,
     DataConfig,
     Distribution,
     DataGenType,
@@ -197,6 +199,41 @@ def test_synthetic_datagen_embeddings_batches_without_output_distribution() -> N
     assert isinstance(data, EmbeddingsAPIData)
     assert isinstance(data.input, list)
     assert [tokenizer.count_tokens(text) for text in data.input] == list(generator.input_lengths[4:8])
+
+
+# A zero-length draw produces an empty string for a single input and for each item in a batch.
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_synthetic_classify_empty_text(batch_size: int) -> None:
+    api = APIConfig(type=APIType.Classify, classify=ClassifyConfig(batch_size=batch_size))
+    config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=0, max=0, mean=0, std_dev=0, total_count=1),
+    )
+    generator = SyntheticDataGenerator(api, config, DummyCustomTokenizer())
+    data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=0))
+
+    assert isinstance(data, ClassifyAPIData)
+    assert data.input == ("" if batch_size == 1 else ["", ""])
+
+
+# Two requests of three texts use six input lengths and no output lengths.
+# The second request takes draws 3 through 5, and the third wraps to the first three.
+def test_synthetic_datagen_classify_batches() -> None:
+    api = APIConfig(type=APIType.Classify, classify=ClassifyConfig(batch_size=3))
+    config = DataConfig(
+        type=DataGenType.Synthetic,
+        input_distribution=Distribution(min=10, max=20, mean=15, std_dev=2, total_count=2),
+    )
+    tokenizer = DummyCustomTokenizer()
+    generator = SyntheticDataGenerator(api, config, tokenizer, seed=42)
+
+    assert len(generator.input_lengths) == 6
+    assert len(generator.output_lengths) == 0
+    for index, start in [(1, 3), (2, 0)]:
+        data = generator.load_lazy_data(LazyLoadInferenceAPIData(data_index=index))
+        assert isinstance(data, ClassifyAPIData)
+        assert isinstance(data.input, list)
+        assert [tokenizer.count_tokens(text) for text in data.input] == list(generator.input_lengths[start : start + 3])
 
 
 def test_synthetic_datagen_rerank_batches_without_output_distribution() -> None:

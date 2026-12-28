@@ -74,6 +74,7 @@ class vLLMModelServerClient(openAIModelServerClient):
             APIType.AnthropicMessages,
             APIType.Responses,
             APIType.Embeddings,
+            APIType.Classify,
             APIType.Rerank,
             APIType.AudioTranscription,
             APIType.AudioTranslation,

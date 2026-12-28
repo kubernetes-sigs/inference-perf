@@ -20,6 +20,7 @@ index, so a stage that draws more records than they built would read past the en
 from pathlib import Path
 import sys
 from typing import Optional
+from unittest.mock import Mock
 
 import pytest
 
@@ -103,3 +104,33 @@ def test_main_cli_passes_sweep_sample_count_to_datagen(
         main.main_cli()
 
     assert seen == [26]
+
+
+# Classify and pooling need only input lengths. A 2 req/s stage lasting 3 s must reach
+# the synthetic generator with six samples plus the extra draw reserved by main_cli.
+@pytest.mark.parametrize("api_type", ["classify", "pooling"])
+def test_main_cli_without_output_distribution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_type: str) -> None:
+    cfg_path = tmp_path / "input_only.yml"
+    cfg_path.write_text(
+        f"api: {{type: {api_type}}}\n"
+        "data:\n"
+        "  type: synthetic\n"
+        "  input_distribution: 'floor(Uniform(10, 20))'\n"
+        "load:\n"
+        "  type: constant\n"
+        "  num_workers: 0\n"
+        "  stages: [{rate: 2, duration: 3}]\n"
+        "server: {type: mock, base_url: 'http://localhost:8000'}\n"
+        "tokenizer: {pretrained_model_name_or_path: fake-tok}\n"
+    )
+    datagen = Mock(side_effect=_StopAfterDatagen)
+    monkeypatch.setattr(sys, "argv", ["inference-perf", "--config_file", str(cfg_path)])
+    monkeypatch.setattr(main, "CustomTokenizer", lambda _cfg: object())
+    monkeypatch.setattr(main, "SyntheticDataGenerator", datagen)
+
+    with pytest.raises(_StopAfterDatagen):
+        main.main_cli()
+
+    assert datagen.call_args.args[0].type.value == api_type
+    assert datagen.call_args.args[1].output_distribution is None
+    assert datagen.call_args.kwargs["total_count"] == 7

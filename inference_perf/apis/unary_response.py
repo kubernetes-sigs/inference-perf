@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The shape a unary chat or completion body must have to be read at all.
+"""The fields a unary response must have to be read at all.
 
 Only the fields ``process_response`` reads directly are declared. The envelope
 (``id``, ``object``, ``created``, ``model``), ``finish_reason`` values and every
@@ -23,7 +23,7 @@ client records the request as failed.
 
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class _Body(BaseModel):
@@ -52,6 +52,21 @@ class CompletionChoice(_Body):
 
 class CompletionResponse(_Body):
     choices: List[CompletionChoice] = []
+    usage: Optional[Dict[str, object]] = None
+
+
+class ClassificationResult(_Body):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+    index: int
+    # vLLM can return null when the model lacks a name for the winning class.
+    label: Optional[str]
+    # One probability per class, even for independent multi-label scores.
+    probs: List[float] = Field(min_length=1)
+
+
+class ClassifyResponse(_Body):
+    data: List[ClassificationResult]
     usage: Optional[Dict[str, object]] = None
 
 

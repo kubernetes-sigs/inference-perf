@@ -22,6 +22,7 @@ import pytest
 from inference_perf.apis import (
     ChatCompletionAPIData,
     ChatMessage,
+    ClassifyAPIData,
     CompletionAPIData,
     TGIGenerateAPIData,
     VLLMGenerateAPIData,
@@ -320,6 +321,20 @@ async def test_vllm_generate_request_runs_on_the_mock_client() -> None:
     metric = collector.record_metric.call_args[0][0]
     assert metric.error is None
     assert json.loads(metric.request_data)["token_ids"] == [5, 6, 7]
+
+
+# The mock client advertises classify and records both input texts without generating tokens.
+async def test_mock_classify_request() -> None:
+    collector = MagicMock()
+    client = MockModelServerClient(collector, APIConfig(type=APIType.Classify), mock_latency=0)
+    assert APIType.Classify in client.get_supported_apis()
+
+    await client.process_request(ClassifyAPIData(input=["a", "b"]), stage_id=0, scheduled_time=0.0)
+
+    metric = collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert json.loads(metric.request_data)["input"] == ["a", "b"]
+    assert metric.info.response_metrics.output_tokens == 0
 
 
 # A vllm_generative_scoring request of 2 items on the mock client -> recorded without an error, with its items.

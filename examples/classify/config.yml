@@ -1,0 +1,28 @@
+# Point this at a server running a sequence classification model.
+# The client reads the model name from /v1/models.
+server:
+  type: vllm  # /classify. Set to sglang for /v1/classify.
+  base_url: http://localhost:8000
+
+api:
+  type: classify
+  classify:
+    batch_size: 4
+
+data:
+  type: synthetic
+  input_distribution:
+    type: fixed
+    mean: 64  # Tokens per text
+
+load:
+  type: concurrent
+  stages:
+    - concurrency_level: 2
+      num_requests: 20
+
+report:
+  request_lifecycle:
+    per_request: true
+    per_request_fields:
+      computed_metrics: true

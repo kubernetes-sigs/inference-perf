@@ -30,7 +30,7 @@ Controls the API interaction behavior. If SLO headers are present, each request 
 
 ```yaml
 api:
-  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|tgi_generate|vllm_generative_scoring|pooling|vllm_generate)
+  type: completion             # API type (completion|chat|anthropic_messages|responses|embeddings|classify|rerank|sglang_generate|ollama_generate|ollama_chat|audio_transcription|audio_translation|tgi_generate|vllm_generative_scoring|pooling|vllm_generate)
   streaming: true             # Enable streaming for TTFT, ITL, and TPOT metrics
   headers:                     # Optional custom HTTP headers
     x-inference-model: llama
@@ -65,6 +65,37 @@ api:
     dimensions: 512            # Optional embedding size; default is the model's
     encoding_format: float     # Optional: float|base64; default is the server's
 ```
+
+Use `type: classify` for text classification. The client sends `model` and `input` to
+`/classify` on vLLM or `/v1/classify` on SGLang, according to `server.type`.
+The `mock` server accepts classification requests without predicting labels.
+The `synthetic` and `mock` data generators send one string by default or an array
+for a batch. With `synthetic`, `input_distribution` sets each text's length.
+Zero-length draws are sent as empty strings. Omit `output_distribution`.
+
+```yaml
+api:
+  type: classify
+  classify:
+    batch_size: 4              # Texts per request, defaults to 1
+```
+
+Each request contributes one latency measurement, regardless of batch size. The client
+uses the first nonnegative integer in `usage.prompt_tokens`, then `usage.input_tokens`.
+Zero is valid. If neither field provides a valid count, the client sums the token counts
+of the individual texts and the report records one prompt fallback for the request.
+Classification generates no tokens. Reports ignore nonzero output token counts from
+the server, even with `use_server_output_tokens` enabled. TTFT, TTFO, TPOT, ITL and
+NTPOT are unset. The API does not support `streaming` or `response_format`.
+
+Enable `report.request_lifecycle.per_request` as in the [example](../examples/classify/config.yml)
+to inspect predictions. The experimental `info.extra_info.classification_labels` field
+preserves the top label for each text in input order, with `null` for an unnamed class.
+Its location in the report may change as [#973](https://github.com/kubernetes-sigs/inference-perf/issues/973)
+defines how to report results for different output types.
+The raw `response` retains the class probabilities. On multi-label models, SGLang
+returns independent probabilities that need not sum to one. The client does not
+apply a threshold or support token-level classification.
 
 With `type: rerank`, requests go to `/v1/rerank` by default. A rerank request scores a query against a list of documents and generates no tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. There is no single rerank wire format across vendors, so the route and request field names are configurable under `rerank`:
 

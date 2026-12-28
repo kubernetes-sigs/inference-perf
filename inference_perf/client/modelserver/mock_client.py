@@ -184,6 +184,7 @@ class MockModelServerClient(ModelServerClient):
             APIType.AnthropicMessages,
             APIType.Responses,
             APIType.Embeddings,
+            APIType.Classify,
             APIType.Rerank,
             APIType.SGLangGenerate,
             APIType.OllamaGenerate,

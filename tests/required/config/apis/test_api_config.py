@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from inference_perf.config import (
     APIConfig,
     APIType,
+    ClassifyConfig,
     Config,
     EmbeddingsConfig,
     EmbeddingsEncodingFormat,
@@ -110,6 +111,30 @@ def test_embeddings_options_rejected_for_other_api_types() -> None:
     # Options that would be silently ignored are an error, like unknown keys.
     with pytest.raises(ValidationError, match="embeddings options are only valid when type is 'embeddings'"):
         APIConfig(type=APIType.Completion, embeddings=EmbeddingsConfig(batch_size=8))
+
+
+# The classify CLI options select a batch of four. Without a size, each request carries one text.
+def test_classify_config() -> None:
+    config = read_config(cli_overrides={"api": {"type": "classify", "classify": {"batch_size": 4}}})
+    assert config.api.type == APIType.Classify
+    assert config.api.text_batch_size == 4
+    assert APIConfig(type=APIType.Classify).text_batch_size == 1
+    assert ClassifyConfig().batch_size == 1
+
+
+# A classify request cannot stream or apply a structured generation format.
+@pytest.mark.parametrize("option", [{"streaming": True}, {"response_format": {"type": "json_object"}}])
+def test_classify_rejects_generation_options(option: dict[str, object]) -> None:
+    with pytest.raises(ValidationError, match="is not supported for the classify API"):
+        APIConfig.model_validate({"type": "classify", **option})
+
+
+# An empty batch or a classify block attached to embeddings is invalid.
+def test_classify_option_constraints() -> None:
+    with pytest.raises(ValidationError):
+        ClassifyConfig(batch_size=0)
+    with pytest.raises(ValidationError, match="classify options are only valid when type is 'classify'"):
+        APIConfig(type=APIType.Embeddings, classify=ClassifyConfig())
 
 
 def test_rerank_api_type_accepted() -> None:

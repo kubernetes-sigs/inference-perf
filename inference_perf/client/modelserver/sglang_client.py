@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 class SGlangModelServerClient(openAIModelServerClient):
+    classify_route = "/v1/classify"
+
     def __init__(
         self,
         metrics_collector: RequestMetricCollector,
@@ -69,6 +71,7 @@ class SGlangModelServerClient(openAIModelServerClient):
             APIType.Completion,
             APIType.Chat,
             APIType.Embeddings,
+            APIType.Classify,
             APIType.SGLangGenerate,
             APIType.AudioTranscription,
             APIType.AudioTranslation,

@@ -16,6 +16,7 @@ import pytest
 from inference_perf.apis import (
     AudioTranscriptionAPIData,
     AudioTranslationAPIData,
+    ClassifyAPIData,
     EmbeddingsAPIData,
     VLLMGenerativeScoringAPIData,
     OllamaChatAPIData,
@@ -29,6 +30,7 @@ from inference_perf.apis import (
 from inference_perf.config import (
     APIConfig,
     APIType,
+    ClassifyConfig,
     DataConfig,
     DataGenType,
     EmbeddingsConfig,
@@ -37,6 +39,18 @@ from inference_perf.config import (
 )
 from inference_perf.datagen.synthetic.mock_datagen import MockDataGenerator
 from inference_perf.payloads import SyntheticAudioSpec
+
+
+# Mock classification sends a single string by default and distinct strings for a batch of two.
+@pytest.mark.parametrize("options", [None, ClassifyConfig(batch_size=2)])
+def test_mock_datagen_classify(options: ClassifyConfig | None) -> None:
+    api = APIConfig(type=APIType.Classify, classify=options)
+    generator = MockDataGenerator(api, DataConfig(type=DataGenType.Mock), None)
+
+    data = next(generator.get_data())
+
+    assert isinstance(data, ClassifyAPIData)
+    assert data.input == ("mock prompt 1-0" if options is None else ["mock prompt 1-0", "mock prompt 1-1"])
 
 
 def test_mock_datagen_embeddings_single_input() -> None:
