@@ -29,6 +29,7 @@ import pytest
 
 from utils.benchmark import run_benchmark_minimal
 from utils.llm_d_inference_sim import LLMDInferenceSimRunner
+from utils.net import get_free_port
 from utils.testdata import extract_tarball
 
 from inference_perf.reportgen.br.v0_2.schema import BenchmarkReportV021
@@ -222,3 +223,53 @@ async def test_br_v0_2_partial_carries_server_component(prometheus_server) -> No
     assert component["aggregate"]["running_requests"]["units"] == "count"
     assert component["aggregate"]["waiting_requests"]["units"] == "count"
     BenchmarkReportV021.model_validate(partial)
+
+
+# A synthetic_agentic stage of 4 sessions, each 2 turns with a tool loop of 1: the partial reports the 4 requests of a
+# session and no output length, since requests with tools turn ignore_eos off, and the stage answered 4 x 4 requests.
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+async def test_br_v0_2_partial_counts_the_requests_of_an_agentic_session() -> None:
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+
+    async with LLMDInferenceSimRunner(TEST_MODEL_NAME, "--max-model-len", "8192", port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(
+            {
+                "data": {
+                    "type": "synthetic_agentic",
+                    "synthetic_agentic": {
+                        "num_sessions": 4,
+                        "theme_mix": {"generic": {"weight": 1.0}},
+                        "turns_per_session": {"type": "fixed", "mean": 2},
+                        "tool_loop_depth": {"type": "fixed", "mean": 1},
+                        "input_tokens_per_turn": {"type": "fixed", "mean": 50},
+                        "output_tokens_per_turn": {"type": "fixed", "mean": 10},
+                        "tool_call_latency_sec": {"type": "fixed", "mean": 0},
+                        "user_think_time_sec": {"type": "fixed", "mean": 0},
+                    },
+                },
+                "load": {
+                    "type": "trace_session_replay",
+                    "stages": [{"concurrent_sessions": 4, "num_sessions": 4}],
+                    "num_workers": 2,
+                },
+                "api": {"type": "chat", "streaming": True},
+                "server": {
+                    "type": "vllm",
+                    "model_name": TEST_MODEL_NAME,
+                    "base_url": f"http://{sim.host}:{sim.port}",
+                    "ignore_eos": True,
+                },
+                "tokenizer": {"pretrained_model_name_or_path": str(model_path)},
+                "report": {"request_lifecycle": {"summary": True, "per_stage": True}},
+            }
+        )
+
+    assert result.success, f"Benchmark failed: {result.stdout}"
+    assert result.reports, "No reports produced"
+    partial = result.reports["inference-perf.partial.stage_0.yaml"]
+    standardized = partial["scenario"]["load"]["standardized"]
+    assert standardized["multi_turn"] == {"enabled": True, "max_turns": {"distribution": "fixed", "value": 4}}
+    assert "output_seq_len" not in standardized
+    requests = partial["results"]["request_performance"]["aggregate"]["requests"]
+    assert (requests["total"], requests.get("failures", 0)) == (16, 0), requests

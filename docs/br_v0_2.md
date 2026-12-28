@@ -171,9 +171,20 @@ the stage itself:
 | `input_seq_len` | `data.input_distribution` for `synthetic`, and for `random` without a trace; otherwise the mean input length of the stage's successful requests, as `other`. A `synthetic` request with several inputs (an `embeddings` batch, a `rerank` query and its documents, a `vllm_generative_scoring` query and its items) also reports that mean, since its length is a sum of draws |
 | `output_seq_len` | `data.output_distribution` for `synthetic`, and for `random` without a trace (the dataset types read it as filter bounds, not as a length to generate), `shared_prefix.output_len` (or its legacy `output_distribution`) or `conversation_replay.output_tokens_per_turn`, only where the length is enforced: `server.ignore_eos` on, an API type that sends it (`completion`, `chat`, `responses`, `sglang_generate`, `vllm_generate`) and a server type other than `ollama` |
 | `prefix` | `shared_prefix`: the system prompt length, the groups and the prompts per group, one prefix per group |
-| `multi_turn` | `conversation_replay`, with `max_turns` from `turns_per_conversation`, and `shared_prefix` with `enable_multi_turn_chat`, without `max_turns`: each prompt is its own session, and its turns follow the stage's request count. The other data types with sessions (`synthetic_agentic`, `billsum_conversations`, session trace replay) do not report it yet |
+| `multi_turn` | `conversation_replay`, with `max_turns` from `turns_per_conversation`, and `shared_prefix` with `enable_multi_turn_chat`, without `max_turns`: each prompt is its own session, and its turns follow the stage's request count. `synthetic_agentic` is described below the table. The other data types with sessions (`billsum_conversations`, session trace replay) do not report it yet |
 | `rate_qps`, `concurrency` | the stage's rate for `constant` and `poisson` (left out at rate 0: the schema needs a positive rate), its concurrency level for `concurrent`; neither for the trace load types or `batch` |
 | `native.config` | the run's config as in `config.yaml`, without its null fields. `validation.json` checks the distributions under `results` only, since this copy keeps fields the run does not use, such as a `uniform` length's default `mean` |
+
+For `synthetic_agentic`, `max_turns` counts the requests of a session, as the
+schema does: `turns_per_session` times `tool_loop_depth` + 1, or
+`turns_per_session` alone when the agents have no tools
+(`tool_catalog_size_per_agent` fixed at 0). It is left out when sub-agents can
+spawn, when `tool_loop_depth` is not a constant, when only some tool catalogs
+are empty, and when `max_events_per_session` could cut a session short. A
+session of one request reports no `multi_turn`. `output_seq_len` is
+`output_tokens_per_turn` when the agents have neither tools nor sub-agents,
+because a request with tools turns `ignore_eos` off. `input_tokens_per_turn`
+sizes the new user message only, so `input_seq_len` stays the mean sent.
 
 Lengths map `normal` to `gaussian`, `uniform` to `uniform` (valued at the
 midpoint of `min` and `max`), `fixed` to `fixed`, and the other distribution
