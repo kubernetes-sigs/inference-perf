@@ -923,3 +923,45 @@ def test_over_sent_bound_follows_a_rate_expression() -> None:
     StandardLoadStage(rate="2*t", stop_condition="(t >= 10) | (avg_over_sent(ttft, 90, 100) > 1)")
     with pytest.raises(ValidationError, match="reads requests up to 101, but the stage sends 100 by its 10s deadline"):
         StandardLoadStage(rate="2*t", stop_condition="(t >= 10) | (avg_over_sent(ttft, 90, 101) > 1)")
+
+
+# warmup is a field of every stage type and off by default: a standard, a concurrent and a session run load with it on
+# their first two stages of three.
+def test_warmup_on_the_first_stages_of_each_type() -> None:
+    session = {"concurrent_sessions": 2, "num_sessions": 5}
+    for load_type, stage in (
+        ("constant", {"rate": 1, "duration": 5}),
+        ("concurrent", {"num_requests": 20, "concurrency_level": 4}),
+        ("trace_session_replay", session),
+    ):
+        config = LoadConfig.model_validate({"type": load_type, "stages": [{**stage, "warmup": True}] * 2 + [stage]})
+        assert [s.warmup for s in config.stages] == [True, True, False]
+
+
+# Rejected, naming the stage: warmup with load.sweep, which replaces load.stages; on a batch stage, which reports jobs;
+# on every stage, which would leave no request to report; and on a stage between two measured ones or after the last one.
+@pytest.mark.parametrize(
+    "load, message",
+    [
+        (
+            {"stages": [{"rate": 1, "duration": 5}, {"rate": 1, "duration": 5, "warmup": True}], "sweep": {"type": "linear"}},
+            "Stage 1: warmup cannot be used with load.sweep",
+        ),
+        (
+            {"type": "batch", "stages": [{"batches": [{"batch_size": 2}], "warmup": True}, {"batches": [{"batch_size": 2}]}]},
+            "Stage 0: warmup is not supported on BATCH stages",
+        ),
+        ({"stages": [{"rate": 1, "duration": 5, "warmup": True}] * 2}, "Every stage in load.stages is a warmup stage"),
+        (
+            {"stages": [{"rate": 1, "duration": 5, "warmup": warmup} for warmup in (True, False, True, False)]},
+            "Stage 2: a warmup stage must come before every measured stage",
+        ),
+        (
+            {"stages": [{"rate": 1, "duration": 5}, {"rate": 1, "duration": 5, "warmup": True}]},
+            "Stage 1: a warmup stage must come before every measured stage",
+        ),
+    ],
+)
+def test_warmup_is_rejected_where_the_reports_cannot_leave_it_out(load: dict[str, object], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        LoadConfig.model_validate(load)

@@ -11,11 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from enum import Enum
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from inference_perf.config.common import StrictBaseModel
 from pydantic import Field, NonNegativeInt, model_validator
+
+
+def parse_slo_header_value(value: str) -> Optional[float]:
+    """The threshold in an SLO header, in ``slo_unit``; None for ``default``.
+
+    Raises ValueError for anything that is not a positive, finite number.
+    """
+    if value == "default":
+        return None
+    threshold = float(value)
+    if not math.isfinite(threshold) or threshold <= 0:
+        raise ValueError(f"not a positive number: {value}")
+    return threshold
 
 
 class APIType(Enum):
@@ -116,6 +130,15 @@ class RerankConfig(StrictBaseModel):
         return self
 
 
+class ResponsesConfig(StrictBaseModel):
+    """Request options for the Responses API (type 'responses')."""
+
+    stateful: bool = Field(
+        default=False,
+        description="Experimental: chain each session's turns on the server (this key may change until #765 settles). A turn sends store true, previous_response_id and only its own message, instead of the whole conversation. Requires data.type shared_prefix with enable_multi_turn_chat. Not valid with server.type mock.",
+    )
+
+
 class VLLMGenerativeScoringConfig(StrictBaseModel):
     """Request options for vLLM's generative scoring API (type 'vllm_generative_scoring')."""
 
@@ -165,7 +188,7 @@ class APIConfig(StrictBaseModel):
     type: APIType = Field(
         default=APIType.Completion,
         description=(
-            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses (stateless), "
+            "API endpoint to benchmark: text completion, chat completion, Anthropic messages, Responses, "
             "embeddings, rerank, vLLM's /generative_scoring, vLLM's /pooling (experimental: its output fields may change "
             "until #1219 settles), SGLang's native /generate, Ollama's native /api/generate or /api/chat, "
             "audio transcription or audio translation, vLLM's /inference/v1/generate with token IDs, "
@@ -203,6 +226,9 @@ class APIConfig(StrictBaseModel):
     )
     rerank: Optional[RerankConfig] = Field(
         default=None, description="Rerank request options. Only valid when type is 'rerank'."
+    )
+    responses: Optional[ResponsesConfig] = Field(
+        default=None, description="Responses request options. Only valid when type is 'responses'."
     )
     vllm_generative_scoring: Optional[VLLMGenerativeScoringConfig] = Field(
         default=None,
@@ -260,9 +286,36 @@ class APIConfig(StrictBaseModel):
             raise ValueError("embeddings options are only valid when type is 'embeddings'")
         if self.type != APIType.Rerank and self.rerank is not None:
             raise ValueError("rerank options are only valid when type is 'rerank'")
+        if self.type != APIType.Responses and self.responses is not None:
+            raise ValueError("responses options are only valid when type is 'responses'")
         # /generative_scoring rejects a request without label_token_ids, and no default fits every model.
         if self.type == APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is None:
             raise ValueError("vllm_generative_scoring.label_token_ids is required when type is 'vllm_generative_scoring'")
         if self.type != APIType.VLLMGenerativeScoring and self.vllm_generative_scoring is not None:
             raise ValueError("vllm_generative_scoring options are only valid when type is 'vllm_generative_scoring'")
+        return self
+
+    def slo_headers(self) -> List[Tuple[str, str]]:
+        """Each per-request SLO threshold with the lower-cased name of the header that carries it."""
+        unit = self.slo_unit or "ms"
+        return [
+            ("TTFT", (self.slo_ttft_header or f"x-slo-ttft-{unit}").lower()),
+            ("TPOT", (self.slo_tpot_header or f"x-slo-tpot-{unit}").lower()),
+            ("request latency", (self.slo_request_latency_header or f"x-slo-request-latency-{unit}").lower()),
+        ]
+
+    @model_validator(mode="after")
+    def validate_slo_header_values(self) -> "APIConfig":
+        # api.headers go out with every request, so a bad SLO value would be dropped with a warning on every request.
+        labels = {header: label for label, header in self.slo_headers()}
+        for name, value in (self.headers or {}).items():
+            label = labels.get(name.lower())
+            if label is None:
+                continue
+            try:
+                parse_slo_header_value(value)
+            except ValueError:
+                raise ValueError(
+                    f"api.headers {name}: invalid {label} SLO value {value!r}; expected a positive number or 'default'"
+                ) from None
         return self

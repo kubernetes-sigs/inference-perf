@@ -148,3 +148,64 @@ async def test_deadline_slo_header_missed_reports_zero_attainment(tmp_path: Path
     assert goodput["request_latency_attainment_percentage"] == pytest.approx(0.0)
     assert goodput["good_output_tokens"] == 0
     assert goodput["output_token_goodput"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+# The sim fails about half of 20 requests with an invalid API key error; the rest answer well inside a 10 s
+# deadline. goodput_percentage counts the answered requests only (100%), submitted_attainment_percentage every
+# submitted one, so the failures pull it below. The chance that all 20 succeed or all 20 fail is about 1 in 500,000.
+async def test_deadline_slo_failed_responses_lower_submitted_attainment(tmp_path: Path) -> None:
+    dataset = tmp_path / "sharegpt.json"
+    dataset.write_text(
+        json.dumps([{"id": "1", "conversations": [{"from": "human", "value": "Testing"}, {"from": "gpt", "value": "OK"}]}])
+    )
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+
+    async with LLMDInferenceSimRunner(
+        TEST_MODEL_NAME,
+        "--mode",
+        "echo",
+        "--failure-injection-rate",
+        "50",
+        "--failure-types",
+        "invalid_api_key",
+        port=get_free_port(),
+    ) as sim:
+        result = await run_benchmark_minimal(
+            {
+                "data": {"type": "shareGPT", "path": str(dataset)},
+                "load": {"type": "constant", "stages": [{"rate": 10, "duration": 2}]},
+                "api": {
+                    "type": "completion",
+                    "streaming": False,
+                    "slo_unit": "s",
+                    "slo_request_latency_header": "x-llm-d-request-timeout-seconds",
+                    "headers": {"x-llm-d-request-timeout-seconds": "10"},
+                },
+                "server": {
+                    "type": "vllm",
+                    "model_name": TEST_MODEL_NAME,
+                    "base_url": f"http://{sim.host}:{sim.port}",
+                    "ignore_eos": False,
+                },
+                "tokenizer": {"pretrained_model_name_or_path": str(model_path)},
+                "report": {
+                    "request_lifecycle": {
+                        "summary": True,
+                        "per_stage": False,
+                        "per_request": False,
+                    },
+                },
+            }
+        )
+
+    assert result.success, f"Benchmark failed: {result.stdout}"
+    goodput = result.reports["summary_lifecycle_metrics.json"]["successes"]["goodput_metrics"]
+    assert goodput is not None
+    assert goodput["submitted_requests"] == 20
+    assert 0 < goodput["total_requests"] < 20
+    assert goodput["good_requests"] == goodput["total_requests"]
+    assert goodput["goodput_percentage"] == pytest.approx(100.0)
+    assert goodput["submitted_attainment_percentage"] == pytest.approx(goodput["total_requests"] / 20 * 100)
+    assert goodput["submitted_attainment_percentage"] < goodput["goodput_percentage"]

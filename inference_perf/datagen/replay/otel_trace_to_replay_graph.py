@@ -50,15 +50,17 @@ Falls back to len(text) // 4 (rough chars-per-token estimate) per message.
 """
 
 import argparse
+import io
 import json
 import logging
+import sys
 from enum import Enum
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from inference_perf.datagen.replay.export_replay_graph_to_dot import export_to_dot
+from inference_perf.datagen.replay.export_replay_graph_to_dot import export_to_dot, source_file_name
 from inference_perf.apis.image_parts import count_missing_images, is_image_part, to_openai_image
 from inference_perf.datagen.replay.otel_trace_utils import (
     reconstruct_llm_output,
@@ -1718,7 +1720,7 @@ def map_input_seq_to_messages(gc: Any) -> list[Any]:
 def print_graph(graph: ReplayGraph) -> None:
     """Pretty-print the replay graph to stdout with box-drawing characters."""
     order = _topo_order(graph)
-    source_name = graph.source_file.split("/")[-1] if graph.source_file else ""
+    source_name = source_file_name(graph.source_file) if graph.source_file else ""
 
     title = (
         f"REPLAY GRAPH   {len(graph.events)} events   source: {source_name}"
@@ -1815,6 +1817,16 @@ def visualize_graph(graph: Any, output_file: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def write_stdout_as_utf8() -> None:
+    """Make stdout UTF-8 so the graph summary and the DOT notice print under any locale.
+
+    They use box-drawing characters and an emoji. A redirected or piped stdout takes the locale
+    encoding (cp1252 on most Windows hosts), which has neither, so print() raised UnicodeEncodeError.
+    """
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+
 def main() -> None:
     """Main entry point."""
     ap = argparse.ArgumentParser(
@@ -1831,6 +1843,8 @@ def main() -> None:
         default=None,
         help="If provided, is the path to the graph structure to be displayed in https://viz-js.com/",
     )
+    # Before parse_args(): --help prints the module docstring, which has non-ASCII dashes.
+    write_stdout_as_utf8()
     args = ap.parse_args()
 
     data = json.loads(Path(args.input).read_text(encoding="utf-8"))
