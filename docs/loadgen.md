@@ -314,6 +314,8 @@ For example:
 ```
 
 The trace reader normalizes timestamps to start from 0, so only the relative timing between requests matters.
+Azure timestamps can include a UTC offset with or without fractional seconds. The reader ignores the offset
+and uses the clock time as written. Use the same time zone throughout a trace.
 
 #### Mooncake Traces
 
