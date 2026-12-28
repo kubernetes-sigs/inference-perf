@@ -519,10 +519,11 @@ Note that a stage's wall-clock time is `duration` plus however long teardown tak
 load:
   type: trace_session_replay
   stages:
-    # Stage 1: Warm-up with low concurrency
+    # Stage 1: Warm-up with low concurrency, left out of the reports
     - concurrent_sessions: 2
       num_sessions: 10
       session_rate: 1.0
+      warmup: true
     
     # Stage 2: Ramp up
     - concurrent_sessions: 4
@@ -640,7 +641,7 @@ After a run, three session report files are generated:
   - `total_events`, `total_events_completed`, `total_events_cancelled` — inclusive of truncated sessions. Their completed events really did complete, and the events they never got to are counted as cancelled, so a stage bounded by time does not appear to have lost work it simply ran out of time for
   - Distributions: `session_duration_sec`, `num_events`, `total_input_tokens`, `total_output_tokens`
   
-- **`stage_N_session_lifecycle_metrics.json`** — Same statistics grouped by stage, prefixed with a `stage_metadata` block describing the stage's configuration and outcome.
+- **`stage_N_session_lifecycle_metrics.json`** — Same statistics grouped by stage, prefixed with a `stage_metadata` block describing the stage's configuration and outcome. Written as soon as the stage ends, so it survives a run that dies in a later stage.
 
 - **`per_session_lifecycle_metrics.json`** — One entry per session with all fields (for detailed analysis)
 

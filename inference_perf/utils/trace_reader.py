@@ -40,11 +40,14 @@ class AzurePublicDatasetReader(TraceReader):
 
     def __init__(self) -> None:
         self.timestamp_format = "%Y-%m-%d %H:%M:%S.%f"
-        self.traces = None
+        self.traces: Optional[List[Tuple[float, int, int]]] = None
+        # The file the cached traces were parsed from. A reader handed a second
+        # trace file parses that one rather than replaying the first file's requests.
+        self._traces_file: Optional[Path] = None
 
     def load_traces(self, file_path: Path) -> List[Tuple[float, int, int]]:
-        """Load traces from file into memory."""
-        if self.traces is not None:
+        """Load traces from file into memory, once per file."""
+        if self.traces is not None and self._traces_file == Path(file_path):
             return self.traces
         logger.info(f"Loading traces from {file_path}")
         traces = []
@@ -67,6 +70,10 @@ class AzurePublicDatasetReader(TraceReader):
                     logger.warning(f"Error processing line {line_num}: {e}")
         after = time.time()
         logger.info(f"Time taken to load traces: {after - before} seconds")
+        # Every stage of a trace replay run asks for the same file: keep the parsed
+        # traces so the later stages do not parse it again.
+        self.traces = traces
+        self._traces_file = Path(file_path)
         return traces
 
     def parse_timestamp(self, timestamp: str) -> float:

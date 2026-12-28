@@ -87,7 +87,9 @@ class SharedPrefix(StrictBaseModel):
             "Defaults to 225000 when omitted, matching conversation_replay."
         ),
     )
-    seed: Optional[int] = Field(default=None, description="Random seed for reproducible prompt generation.")
+    seed: Optional[int] = Field(
+        default=None, description="Random seed for reproducible prompt generation. Defaults to load.base_seed."
+    )
 
     # Legacy distribution fields — kept for backward compatibility.
     # Prefer using inline distribution syntax on question_len/output_len instead.
@@ -102,7 +104,7 @@ class SharedPrefix(StrictBaseModel):
         default=False,
         description=(
             "Send each group's prompts as consecutive turns of one chat conversation. "
-            "Requires api.type completion or vllm_generate."
+            "Requires api.type completion, responses or vllm_generate."
         ),
     )
     multimodal: Optional[SyntheticMultimodalDatagenConfig] = Field(

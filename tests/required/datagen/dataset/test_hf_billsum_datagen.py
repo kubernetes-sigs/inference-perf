@@ -192,7 +192,7 @@ def test_get_data_completion_filters_by_io_distributions(monkeypatch: pytest.Mon
     assert item.max_tokens == 3
 
 
-# Chat mode yields ChatCompletionAPIData containing each turn's role and content in order.
+# Chat mode yields each turn in order, with the dataset's "human" and "gpt" sent as "user" and "assistant".
 def test_get_data_chat_emits_chat_messages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     rows: list[object] = [
         {"conversations": [{"from": "human", "value": "prime"}, {"from": "gpt", "value": "ok"}]},
@@ -208,9 +208,20 @@ def test_get_data_chat_emits_chat_messages(monkeypatch: pytest.MonkeyPatch, tmp_
     item = next(gen.get_data())
     assert isinstance(item, ChatCompletionAPIData)
     assert item.messages == [
-        ChatMessage(role="human", content="summarize bill"),
-        ChatMessage(role="gpt", content="bill summary"),
+        ChatMessage(role="user", content="summarize bill"),
+        ChatMessage(role="assistant", content="bill summary"),
     ]
+
+
+# Turns whose "from" is already a chat API role ("system", "user", "assistant") keep it.
+def test_get_data_chat_keeps_api_roles(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    roles = ["system", "user", "assistant"]
+    row: dict[str, object] = {"conversations": [{"from": role, "value": f"{role} text"} for role in roles]}
+    gen = _make_generator(monkeypatch, tmp_path, [row, row], api_type=APIType.Chat)
+
+    item = next(gen.get_data())
+    assert isinstance(item, ChatCompletionAPIData)
+    assert [message.role for message in item.messages] == roles
 
 
 # get_data raises an Exception if api_config.type is changed to an unsupported APIType after initialization.

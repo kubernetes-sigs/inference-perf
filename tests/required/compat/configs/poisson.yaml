@@ -1,0 +1,18 @@
+# load.type poisson with the stop_condition forms docs/config.md documents.
+load:
+  type: poisson
+  stages:
+  - rate: 5
+    duration: 30
+  - rate: 20
+    stop_condition: "t > 90.5"
+  - rate: 40
+    stop_condition: "(t >= 300) | (t >= 60)"
+api:
+  type: chat
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+data:
+  type: shareGPT

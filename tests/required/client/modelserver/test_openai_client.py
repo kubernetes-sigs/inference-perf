@@ -38,6 +38,8 @@ from inference_perf.apis import (
     ErrorResponseInfo,
     VLLMGenerativeScoringAPIData,
     InferenceInfo,
+    PoolingAPIData,
+    PoolingResponseMetrics,
     RerankAPIData,
     SessionLifecycleMetric,
     StreamedResponseMetrics,
@@ -506,6 +508,57 @@ async def test_generative_scoring_request_round_trip(mock_client: MagicMock) -> 
     assert metric.error is None
     assert metric.info.request_metrics.text.input_tokens == 21
     assert metric.info.response_metrics.output_tokens == 0
+
+
+# A /pooling request for "hello world" answered with one token-level output of 3 vectors of 2 values ->
+# POST /pooling with model and input, operation "pooling", 4 prompt tokens from usage, vector count 3 and
+# size 2, and the stored body cut to model and usage.
+@pytest.mark.asyncio
+async def test_pooling_request_round_trip(mock_client: MagicMock) -> None:
+    mock_client.api_config.type = APIType.Pooling
+    mock_client.api_config.streaming = False
+    mock_client.api_config.session_id_header_key = None
+    mock_client.api_key = None
+    mock_client.model_name = "pool-model"
+    mock_client.max_completion_tokens = 128
+    mock_client.ignore_eos = True
+
+    body = {
+        "id": "pool-1",
+        "object": "list",
+        "created": 1765200000,
+        "model": "pool-model",
+        "data": [{"index": 0, "object": "pooling", "data": [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]}],
+        "usage": {"prompt_tokens": 4, "total_tokens": 4, "completion_tokens": 0},
+    }
+    resp = MagicMock()
+    resp.status = 200
+    resp.headers = {}
+    resp.text = AsyncMock(return_value=json.dumps(body))
+    resp.json = AsyncMock(return_value=body)
+
+    session = openAIModelServerClientSession(mock_client)
+    session.session = MagicMock()
+    mock_post_ctx = MagicMock()
+    mock_post_ctx.__aenter__ = AsyncMock(return_value=resp)
+    mock_post_ctx.__aexit__ = AsyncMock(return_value=None)
+    session.session.post.return_value = mock_post_ctx
+
+    await session.process_request(PoolingAPIData(input="hello world"), stage_id=1, scheduled_time=0.0)
+
+    assert session.session.post.call_args.args[0] == "http://test-uri/pooling"
+    assert json.loads(session.session.post.call_args.kwargs["data"]) == {"model": "pool-model", "input": "hello world"}
+    assert mock_client.otel.trace_llm_request.call_args.kwargs["operation_name"] == "pooling"
+
+    metric = mock_client.metrics_collector.record_metric.call_args[0][0]
+    assert metric.error is None
+    assert metric.info.request_metrics.text.input_tokens == 4
+    assert isinstance(metric.info.response_metrics, PoolingResponseMetrics)
+    assert (metric.info.response_metrics.vector_count, metric.info.response_metrics.vector_size) == (3, 2)
+    assert json.loads(metric.response_data) == {
+        "model": "pool-model",
+        "usage": {"prompt_tokens": 4, "total_tokens": 4, "completion_tokens": 0},
+    }
 
 
 @pytest.mark.asyncio
@@ -1713,8 +1766,9 @@ async def test_process_request_failed_504_streaming_attaches_all_slo_thresholds(
     assert metric.request_latency_slo_sec == pytest.approx(4.0)
 
 
-# Non-finite or non-positive SLO header values ("nan", "inf", "-inf", "-5", "0") are
+# Non-finite or non-positive per-request SLO header values ("nan", "inf", "-inf", "-5", "0") are
 # rejected with None and a warning instead of serializing NaN or marking every request bad.
+# (The same values in api.headers fail when the config loads.)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf", "-5", "0"])
 async def test_process_request_rejects_non_finite_and_non_positive_slo_headers(
@@ -1723,17 +1777,12 @@ async def test_process_request_rejects_non_finite_and_non_positive_slo_headers(
     caplog: pytest.LogCaptureFixture,
     bad_value: str,
 ) -> None:
-    mock_client.api_config = APIConfig(
-        type=APIType.Completion,
-        streaming=True,
-        slo_unit="ms",
-        headers={
-            "x-slo-ttft-ms": bad_value,
-            "x-slo-tpot-ms": bad_value,
-            "x-slo-request-latency-ms": bad_value,
-        },
-    )
-    mock_data.headers = None
+    mock_client.api_config = APIConfig(type=APIType.Completion, streaming=True, slo_unit="ms")
+    mock_data.headers = {
+        "x-slo-ttft-ms": bad_value,
+        "x-slo-tpot-ms": bad_value,
+        "x-slo-request-latency-ms": bad_value,
+    }
     session = _retrying_session(mock_client, retries=0)
     _post(session).return_value = _ok_ctx()
 
@@ -1750,3 +1799,26 @@ async def test_process_request_rejects_non_finite_and_non_positive_slo_headers(
         f"Invalid TPOT SLO value: {bad_value}",
         f"Invalid request latency SLO value: {bad_value}",
     ]
+
+
+# Three requests of one session with the per-request TTFT SLOs "fast", "fast" and "0" -> one warning for
+# "fast" and one for "0", and no TTFT SLO on any of the three.
+@pytest.mark.asyncio
+async def test_process_request_warns_once_per_bad_slo_value(
+    mock_client: MagicMock,
+    mock_data: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion, streaming=True)
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).return_value = _ok_ctx()
+
+    with caplog.at_level(logging.WARNING, logger="inference_perf.client.modelserver.openai_client"):
+        for value in ("fast", "fast", "0"):
+            mock_data.headers = {"x-slo-ttft-ms": value}
+            await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    slo_warnings = [r.message for r in caplog.records if "SLO value" in r.message]
+    assert slo_warnings == ["Invalid TTFT SLO value: fast", "Invalid TTFT SLO value: 0"]
+    metrics = [call.args[0] for call in mock_client.metrics_collector.record_metric.call_args_list]
+    assert [metric.ttft_slo_sec for metric in metrics] == [None, None, None]

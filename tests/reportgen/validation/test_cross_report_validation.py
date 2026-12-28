@@ -154,6 +154,52 @@ def test_stage_reports_without_sweep_or_stages_are_undeclared() -> None:
     assert any(f.check == "cross_report.configured_stages" for f in result.global_findings.errors)
 
 
+# The config has stage 0 (warmup), 1 and 2, and only stage 1 has a report. The missing stage 2 is a warning, the missing
+# stage 0 is not.
+def test_a_warmup_stage_needs_no_stage_report() -> None:
+    stages = [{"rate": 1.0, "warmup": True}, {"rate": 1.0, "warmup": False}, {"rate": 1.0, "warmup": False}]
+    reports = [r for r in _with_load({"type": "constant", "stages": stages}) if r.get_filename() != STAGE_0_FILE]
+
+    warnings = {f.check: f.message for f in _validate(reports).global_findings.warnings}
+    assert "cross_report.stage_indices" not in warnings
+    assert "stage(s) [2] emitted no lifecycle report" in warnings["cross_report.configured_stages"]
+
+
+# Stage 0 is a warmup stage and has a stage report all the same: an error that names it.
+def test_a_stage_report_for_a_warmup_stage_is_an_error() -> None:
+    result = _validate(_with_load({"type": "constant", "stages": [{"rate": 1.0, "warmup": True}, {"rate": 1.0}]}))
+
+    assert [f.message for f in result.global_findings.errors if f.check == "cross_report.configured_stages"] == [
+        "per-stage report(s) for warmup stage(s) [0], whose requests the reports leave out"
+    ]
+
+
+# Stage 0 has no report and config.yaml does not mark it warmup: true. The config is missing or not a mapping, load.stages is
+# not a list, the stage is not a mapping, or its warmup is a truthy value other than true. Expects the usual warning about
+# the gap at stage 0, and no crashed check.
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(None, id="no-config"),
+        pytest.param(["load"], id="config-not-a-mapping"),
+        pytest.param({"load": {"stages": None}}, id="stages-not-a-list"),
+        pytest.param({"load": {"stages": [None, {"rate": 1.0}]}}, id="stage-not-a-mapping"),
+        pytest.param({"load": {"stages": [{"rate": 1.0, "warmup": "false"}, {"rate": 1.0}]}}, id="warmup-a-string"),
+        pytest.param({"load": {"stages": [{"rate": 1.0, "warmup": 1}, {"rate": 1.0}]}}, id="warmup-a-number"),
+    ],
+)
+def test_only_warmup_true_excuses_a_missing_stage_report(config: object) -> None:
+    reports = [r for r in make_report_set() if r.get_filename() not in (STAGE_0_FILE, "config.yaml")]
+    if config is not None:
+        reports.append(ReportFile(name="config", file_type="yaml", contents=config))
+
+    findings = _validate(reports).global_findings
+    assert [f.message for f in findings.warnings if f.check == "cross_report.stage_indices"] == [
+        "no per-stage lifecycle report for stage(s) [0] — those stages recorded no requests"
+    ]
+    assert not [f.message for f in findings.errors if f.check == "cross_report.internal"]
+
+
 def test_fewer_stage_reports_than_configured_stages_is_a_warning() -> None:
     reports = [r for r in make_report_set(with_br_partials=False) if r.get_filename() != "stage_1_lifecycle_metrics.json"]
 

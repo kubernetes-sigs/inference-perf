@@ -17,7 +17,9 @@ The block comes from the run's config and the stage's runtime info, with one
 exception: the schema requires an input length, so a data type without an input
 distribution in its config, or with one written as an expression whose mean
 cannot be derived, reports the mean input length of the stage's successful
-requests.
+requests. So does ``synthetic`` data when a request carries several inputs (an
+embeddings batch, or a rerank query and its documents): the configured
+distribution describes one input, not the request.
 ``scenario.stack`` is never inference-perf's to write.
 """
 
@@ -77,7 +79,9 @@ _SOURCES = {
 
 # The API types whose requests carry ignore_eos (at the top level or in sampling_params). The others generate no
 # tokens or have no such option, so a configured output length is a cap there, not the length generated.
-_IGNORE_EOS_APIS = frozenset({APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate})
+_IGNORE_EOS_APIS = frozenset(
+    {APIType.Completion, APIType.Chat, APIType.Responses, APIType.SGLangGenerate, APIType.VLLMGenerate}
+)
 
 _SHAPES = {
     DistributionType.NORMAL: Shape.GAUSSIAN,

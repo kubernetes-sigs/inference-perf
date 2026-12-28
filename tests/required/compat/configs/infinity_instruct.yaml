@@ -1,0 +1,15 @@
+# data.type infinity_instruct, which requires data.path (a local file, not read when the config loads).
+server:
+  type: vllm
+  model_name: Qwen/Qwen3-8B
+  base_url: http://0.0.0.0:8000
+api:
+  type: completion
+data:
+  type: infinity_instruct
+  path: ./data/infinity_instruct.json
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30

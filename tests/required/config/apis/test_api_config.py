@@ -186,6 +186,25 @@ def test_generative_scoring_read_from_cli() -> None:
     assert cfg.api.vllm_generative_scoring.label_token_ids == [9454, 2753]
 
 
+# api.type pooling, unary -> accepted.
+def test_pooling_api_type_accepted() -> None:
+    cfg = APIConfig(type=APIType.Pooling)
+    assert cfg.type == APIType.Pooling
+    assert cfg.streaming is False
+
+
+# api.type pooling with streaming on -> rejected: a pooling response is one body with no generated tokens.
+def test_pooling_rejects_streaming() -> None:
+    with pytest.raises(ValidationError, match="streaming is not supported for the pooling API"):
+        APIConfig(type=APIType.Pooling, streaming=True)
+
+
+# api.type pooling with a response_format -> rejected: nothing is generated to constrain.
+def test_pooling_rejects_response_format() -> None:
+    with pytest.raises(ValidationError, match="response_format is not supported for the pooling API"):
+        APIConfig(type=APIType.Pooling, response_format=ResponseFormat(type=ResponseFormatType.JSON_OBJECT))
+
+
 def test_rerank_config_defaults() -> None:
     cfg = RerankConfig()
     assert cfg.document_count == 10
@@ -418,3 +437,28 @@ def test_vllm_generative_scoring_read_from_cli_argv() -> None:
     assert cfg.api.vllm_generative_scoring is not None
     assert cfg.api.vllm_generative_scoring.label_token_ids == [9454, 2753]
     assert cfg.api.vllm_generative_scoring.item_count == 4
+
+
+# A bad SLO value in api.headers, under a default name (x-slo-*-<slo_unit>) or a slo_*_header one in any case
+# -> the config fails to load and names the header, the threshold and the value.
+@pytest.mark.parametrize("value", ["fast", "0", "-1", "nan", "inf"])
+@pytest.mark.parametrize(
+    "name, label",
+    [("x-slo-ttft-s", "TTFT"), ("x-slo-tpot-s", "TPOT"), ("X-Llm-D-Request-Timeout-Seconds", "request latency")],
+)
+def test_api_headers_reject_bad_slo_values(name: str, label: str, value: str) -> None:
+    with pytest.raises(ValidationError, match=f"api.headers {name}: invalid {label} SLO value '{value}'"):
+        APIConfig(slo_unit="s", slo_request_latency_header="X-LLM-D-Request-Timeout-Seconds", headers={name: value})
+
+
+# Positive numbers and 'default' load. So does any value under a header that is not read as an SLO:
+# x-slo-ttft-s while slo_unit is ms, or a routing header.
+def test_api_headers_accept_valid_slo_values() -> None:
+    headers = {
+        "x-slo-ttft-ms": "0.5",
+        "x-slo-tpot-ms": "default",
+        "x-slo-request-latency-ms": "1.5e3",
+        "x-slo-ttft-s": "0",
+        "x-routing-strategy": "fast",
+    }
+    assert APIConfig(headers=headers).headers == headers

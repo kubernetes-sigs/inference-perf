@@ -328,6 +328,23 @@ async def test_session_stages_slice_the_corpus_and_report_the_slice() -> None:
     assert _sample(recorder, "inference_perf_stages_completed") == 3
 
 
+# Two 1s stages at rate 4, run in process, the first one a warmup stage. Both finish their 4 requests, which /metrics counts
+# under each stage label, and the run records warmup on stage 0 only.
+async def test_warmup_stage_runs_like_any_other_and_is_recorded() -> None:
+    stages = [StandardLoadStage(rate=4, duration=1, warmup=True), StandardLoadStage(rate=4, duration=1)]
+    load_config = LoadConfig(type=LoadType.CONSTANT, stages=stages, interval=0, num_workers=0)
+    api_config = APIConfig(type=APIType.Completion)
+    loadgen, recorder = _wired_loadgen(load_config, MockDataGenerator(api_config, DataConfig(type=DataGenType.Mock), None))
+    try:
+        await loadgen.run(MockModelServerClient(LocalRequestMetricCollector(), api_config, mock_latency=0))
+    finally:
+        await loadgen.stop()
+
+    assert [loadgen.stage_runtime_info[stage_id].warmup for stage_id in (0, 1)] == [True, False]
+    finished = [_sample(recorder, "inference_perf_stage_requests_finished", {"stage": stage}) for stage in ("0", "1")]
+    assert finished == [4.0, 4.0]
+
+
 # A runner that raises after starting stage 0 with 5 planned requests.
 async def _raises_after_starting(loadgen: LoadGenerator) -> None:
     loadgen._stage_started(StageContext(stage_id=0, planned_requests=5))

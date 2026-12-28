@@ -210,11 +210,6 @@ _NO_GRACE_POLL_SECONDS = 0.02
 # up to float rounding. A request scheduled within this many seconds past the end still belongs to the stage.
 _STAGE_END_TOLERANCE = 1e-6
 
-# A wait for a request's scheduled time logs its remaining time at debug level before each chunk longer than this.
-_WAIT_LOG_AFTER_SEC = 1.0
-# A request scheduled further ahead than this waits in chunks of this length, so a long wait logs again at this interval.
-_WAIT_LOG_INTERVAL_SEC = 60.0
-
 # Log-line verb for each terminal StageStatus; anything not listed reads as "failed".
 _STAGE_STATUS_LOG_VERB: dict[StageStatus, str] = {
     StageStatus.COMPLETED: "completed",
@@ -302,13 +297,10 @@ async def _wait_until(deadline: float, cancel_event: Optional[Event] = None) -> 
     Returns True once the deadline has passed, or False as soon as cancel_event is set.
     uvloop timers count whole milliseconds and can wake up to about 1 ms early, so the clock is re-checked after each wake.
     uvloop also runs a delay of 0.5 ms or less at once, so each wait is rounded up to the next millisecond and never spins.
-    A wait longer than _WAIT_LOG_INTERVAL_SEC is split into chunks of that length.
-    A debug line gives the remaining time before each chunk when more than _WAIT_LOG_AFTER_SEC remains.
+    Nothing is logged here, since a worker runs one of these waits for every request it has prefetched.
     """
     while (remaining := deadline - time.perf_counter()) > 0:
-        if remaining > _WAIT_LOG_AFTER_SEC:
-            logger.debug("waiting %.1fs more for a request's scheduled time", remaining)
-        timeout = min(math.ceil(remaining * 1000.0) / 1000.0, _WAIT_LOG_INTERVAL_SEC)
+        timeout = math.ceil(remaining * 1000.0) / 1000.0
         if cancel_event is None:
             await sleep(timeout)
             continue
@@ -1107,6 +1099,10 @@ class LoadGenerator:
         # flight immediately (reported as cancelled), so no teardown grace applies.
         self.hard_stop = load_config.hard_stop
         self.teardown_grace_seconds = 0.0 if self.hard_stop else load_config.stage_teardown_grace_seconds
+        # Awaited after every stage that recorded its runtime info, before the
+        # next stage starts; InferencePerfRunner sets it to write the stage's
+        # reports. Not called for the sweep's preprocessing stage.
+        self.after_stage: Optional[Callable[[StageRuntimeInfo], Awaitable[None]]] = None
         # Set by mp_run; broadcast to workers when the teardown grace expires
         # so they cancel whatever is still in flight.
         self._force_stop_signal: Optional[SyncEvent] = None
@@ -1301,6 +1297,8 @@ class LoadGenerator:
                 self._stage_started(StageContext(stage_id=stage_id))
             if self._open_stage is not None:
                 self._stage_ended(self._open_stage)
+            if (info := self.stage_runtime_info.get(stage_id)) is not None:
+                info.warmup = self.stages[stage_id].warmup
 
     def _interrupt_handler(self, _signum: int, _frame: Optional[FrameType]) -> None:
         """Ends the run after the current stage's teardown, so its reports are still written."""
@@ -1984,6 +1982,12 @@ class LoadGenerator:
             sessions_not_completed_pending=sessions_not_completed_pending,
             stop_condition_met_at=stop_condition_met_at,
             stop_condition_met_by=stop_condition_met_by,
+            stop_condition_values_when_met=(
+                dict(stop_monitor.values_when_met) if stop_monitor is not None and stop_condition_met_at is not None else {}
+            ),
+        )
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
+            self.stage_runtime_info[stage_id], duration is not None and not ran_short
         )
         logger.info("Stage %d - session-based run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         self._stage_ended(stage_context)
@@ -2324,13 +2328,17 @@ class LoadGenerator:
                 follower_stop.set()
                 follower_thread.join()
 
+        # Only a stage still RUNNING here can have ended on its stop condition, as on the session and
+        # in-process paths; an abnormal status stays the stop reason.
+        ended_on_condition = stage_status == StageStatus.RUNNING
         if stage_status == StageStatus.RUNNING:
             stage_status = StageStatus.COMPLETED
 
         # The metrics window ends here: the teardown tail carries no offered
         # load, so including it would stretch every server-side rate average.
         end_time_epoch = time.time()
-        met_at = stop_monitor.met_at if stop_monitor is not None else None
+        met_at = stop_monitor.met_at if stop_monitor is not None and ended_on_condition else None
+        met_by = stop_monitor.met_by if stop_monitor is not None and ended_on_condition else None
         report_rate = _reported_stage_rate(rate, stage_status, time.perf_counter() - start_time, met_at)
 
         # Bounded teardown: stop dispatching, give in-flight requests the
@@ -2354,7 +2362,13 @@ class LoadGenerator:
             dropped_requests=teardown.dropped_requests,
             dropped_requests_exact=teardown.dropped_requests_exact,
             stop_condition_met_at=met_at,
-            stop_condition_met_by=stop_monitor.met_by if stop_monitor is not None else None,
+            stop_condition_met_by=met_by,
+            stop_condition_values_when_met=dict(stop_monitor.values_when_met)
+            if stop_monitor is not None and met_at is not None
+            else {},
+        )
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
+            self.stage_runtime_info[stage_id], concurrency is None and not is_trace_replay
         )
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
@@ -2763,12 +2777,18 @@ class LoadGenerator:
                 # Stage rendezvous already happened inside _teardown_stage
                 # (bounded, liveness-aware), so no barrier is needed here.
 
+                # Runs while no load is in flight, alongside the interval below,
+                # so it only lengthens the gap between stages when it takes longer.
+                after_stage = create_task(self._run_after_stage(stage_id))
+
                 # If we were interrupted by a signal, we can break out of run stages loop
                 if self.interrupt_sig:
+                    await after_stage
                     break
                 progress.refresh(force=True)
                 if self.stageInterval:
                     await sleep(self.stageInterval)
+                await after_stage
 
         # Reset the request phase to get workers out of their final wait()
         request_phase.set()
@@ -2821,10 +2841,24 @@ class LoadGenerator:
                 await self._run_reported_stage(stage_id, self._run_in_process_stage(client, stage_id, stage, progress))
                 progress.refresh(force=True)
                 LocalUserSession.clear_instances()
+                after_stage = create_task(self._run_after_stage(stage_id))
                 if self.interrupt_sig:
+                    await after_stage
                     break
                 if self.stageInterval and stage_id < len(self.stages) - 1:
                     await sleep(self.stageInterval)
+                await after_stage
+
+    async def _run_after_stage(self, stage_id: int) -> None:
+        # A session stage that found no sessions left returns without runtime info.
+        stage_info = self.stage_runtime_info.get(stage_id)
+        if self.after_stage is None or stage_info is None:
+            return
+        try:
+            await self.after_stage(stage_info)
+        except Exception:
+            # The remaining stages still run, and the end-of-run reports are still written.
+            logger.exception("Stage %d: post-stage hook failed; continuing", stage_id)
 
     async def _wait_in_process_until(
         self,
@@ -3058,6 +3092,13 @@ class LoadGenerator:
             concurrency_level=None,
             stop_condition_met_at=met_at,
             stop_condition_met_by=met_by,
+            stop_condition_values_when_met=dict(stop_monitor.values_when_met)
+            if stop_monitor is not None and met_at is not None
+            else {},
+        )
+        # a trace_replay stage sends the trace's requests rather than running its duration
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
+            self.stage_runtime_info[stage_id], self.load_type != LoadType.TRACE_REPLAY
         )
 
     def _cancel_in_flight(self, tasks: Collection["Task[None]"]) -> None:
@@ -3152,6 +3193,8 @@ class LoadGenerator:
         self.stage_runtime_info[stage_id] = StageRuntimeInfo(
             stage_id=stage_id, rate=0.0, start_time=start_time, end_time=time.time(), status=stage_status, batches=job_records
         )
+        # A batch stage has no time window, so only a failed or interrupted one has a stop reason.
+        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(self.stage_runtime_info[stage_id], False)
 
     async def _run_batch_job(
         self,

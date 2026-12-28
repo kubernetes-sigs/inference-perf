@@ -598,6 +598,52 @@ def test_refusals_carry_named_reasons(argv: List[str], reason_fragment: str) -> 
     assert any(reason_fragment in refusal for refusal in conversion.refusals), conversion.refusals
 
 
+# --goodput time_to_first_token:0.5 is a valid 0.5 ms threshold and converts to 0.0005 s.
+def test_goodput_sub_millisecond_value_converts() -> None:
+    conversion = convert(["--model", "m", "--osl", "64", "--goodput", "time_to_first_token:0.5"])
+    assert conversion.config is not None
+    assert conversion.config.report.goodput is not None
+    assert conversion.config.report.goodput.constraints == {"ttft": 0.0005}
+
+
+# aiperf accepts any number, but GoodputConfig needs a positive, finite threshold:
+# 0, negatives, nan, inf and 1e-322 (which underflows to 0 s) are refused, not a ValidationError.
+@pytest.mark.parametrize("value", ["0", "-5", "-0.5", "-inf", "nan", "inf", "1e-322"])
+def test_goodput_value_goodputconfig_cannot_hold_is_refused(value: str) -> None:
+    conversion = convert(["--model", "m", "--osl", "64", "--goodput", f"time_to_first_token:{value}"])
+    assert conversion.config is None
+    assert len(conversion.refusals) == 1, conversion.refusals
+    assert conversion.refusals[0].startswith("--goodput:")
+    assert "not a positive, finite threshold" in conversion.refusals[0]
+    assert not any("goodput" in assumption for assumption in conversion.assumptions)
+
+
+# --goodput time_to_first_token:0 with request_latency:x is a usage error in either
+# order: a refused entry does not stop the loop before the unparsable one is seen.
+@pytest.mark.parametrize(
+    "entries", [["time_to_first_token:0", "request_latency:x"], ["request_latency:x", "time_to_first_token:0"]]
+)
+def test_unparsable_goodput_value_wins_over_refusal_in_any_order(entries: List[str]) -> None:
+    argv = ["--model", "m", "--osl", "64"]
+    for entry in entries:
+        argv += ["--goodput", entry]
+    with pytest.raises(PeerUsageError, match="not a number"):
+        convert(argv)
+
+
+# --goodput output_token_throughput_per_user:100, time_to_first_token:0 and
+# request_latency:nan are all reported, not only the first; the unknown tag
+# comes first so a refused tag does not end the loop either.
+def test_goodput_refusals_are_collected_for_every_entry() -> None:
+    argv = ["--model", "m", "--osl", "64"]
+    for entry in ["output_token_throughput_per_user:100", "time_to_first_token:0", "request_latency:nan"]:
+        argv += ["--goodput", entry]
+    conversion = convert(argv)
+    assert conversion.config is None
+    assert len(conversion.refusals) == 3, conversion.refusals
+    assert all(refusal.startswith("--goodput:") for refusal in conversion.refusals)
+
+
 # Even fixed 512x512 JPEG images would be ignored by the random completions
 # generator. Refuse the conversion instead of emitting an unused media block.
 def test_multimodal_image_refuses_on_completions() -> None:
@@ -768,6 +814,22 @@ def test_malformed_header_name_refuses(entry: str, bad_name: str) -> None:
     conversion = convert(_HEADER_BASE + ["--header", entry])
     assert conversion.config is None
     assert any(item.startswith("--header:") and f"'{bad_name}'" in item for item in conversion.refusals), conversion.refusals
+
+
+# aiperf sends any string as x-slo-ttft-ms; api.headers takes a positive number or 'default' there. "fast" and "0"
+# are both refused in one run, and "0.5" converts.
+def test_header_with_a_bad_slo_value_refuses() -> None:
+    conversion = convert(_HEADER_BASE + ["--header", "x-slo-ttft-ms: fast", "--header", '{"x-slo-tpot-ms": "0"}'])
+    assert conversion.config is None
+    assert conversion.refusals == [
+        "--header: api.headers x-slo-ttft-ms: invalid TTFT SLO value 'fast'; expected a positive number or 'default'",
+        "--header: api.headers x-slo-tpot-ms: invalid TPOT SLO value '0'; expected a positive number or 'default'",
+    ]
+
+    conversion = convert(_HEADER_BASE + ["--header", '{"x-slo-ttft-ms": "0.5"}'])
+    assert conversion.refusals == []
+    assert conversion.config is not None
+    assert conversion.config.api.headers == {"x-slo-ttft-ms": "0.5"}
 
 
 # --header X-A:a X-B:b --streaming: one consume_multiple occurrence carries

@@ -1022,4 +1022,5 @@ async def test_met_condition_does_not_override_an_abnormal_session_exit(trip: st
     assert datagen.monitor_met
     assert info.status == status
     assert (info.stop_condition_met_at, info.stop_condition_met_by) == (None, None)
+    assert info.stop_condition_values_when_met == {}
     assert observer.reasons == [reason]

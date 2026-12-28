@@ -1,0 +1,71 @@
+# docs/config.md "Advanced Configuration", with every report option except the experimental batch_lifecycle.
+load:
+  type: constant
+  stages:
+  - rate: 1
+    duration: 30
+api:
+  type: completion
+server:
+  type: vllm
+  model_name: HuggingFaceTB/SmolLM2-135M-Instruct
+  base_url: http://0.0.0.0:8000
+  ignore_eos: true
+tokenizer:
+  pretrained_model_name_or_path: HuggingFaceTB/SmolLM2-135M-Instruct
+  trust_remote_code: true
+  load_timeout: 300.0
+data:
+  type: random
+  use_chat_template: false
+  input_distribution:
+    min: 10
+    max: 100
+    mean: 50
+    std_dev: 10
+    total_count: 100
+  output_distribution:
+    min: 10
+    max: 100
+    mean: 50
+    std_dev: 10
+    total_count: 100
+metrics:
+  type: prometheus
+  prometheus:
+    url: http://localhost:9090
+    scrape_interval: 15
+    google_managed: false
+    bearer_token: test-bearer-token
+    verify_ssl: true
+    headers: {}
+    filters: []
+report:
+  request_lifecycle:
+    summary: true
+    per_stage: true
+    per_request: true
+    per_request_fields:
+      request: false
+      response: false
+      info: false
+      response_chunks: false
+      computed_metrics: true
+    per_adapter: false
+    per_adapter_stage: false
+    percentiles: [0.1, 1, 5, 10, 25, 50, 75, 90, 95, 99, 99.9]
+    use_server_output_tokens: false
+    max_error_messages: 100
+  prometheus:
+    summary: true
+    per_stage: true
+    raw_time_series: false
+    raw_time_series_interval: null
+    runtime_metric_filters: null
+  session_lifecycle:
+    summary: true
+    per_stage: true
+    per_session: false
+  goodput:
+    constraints:
+      ttft: 0.5
