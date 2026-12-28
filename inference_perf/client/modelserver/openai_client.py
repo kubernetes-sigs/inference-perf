@@ -804,6 +804,10 @@ class openAIModelServerClientSession(ModelServerClientSession):
             operation_name = "generative_scoring"
         elif self.client.api_config.type == APIType.Pooling:
             operation_name = "pooling"
+        elif self.client.api_config.type == APIType.KServeV2Infer:
+            operation_name = "kserve_v2.infer"
+        elif self.client.api_config.type == APIType.KServeV2Generate:
+            operation_name = "kserve_v2.generate"
         else:
             operation_name = "completions"
 

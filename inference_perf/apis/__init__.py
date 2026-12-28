@@ -36,6 +36,7 @@ from .vllm_generate import VLLMGenerateAPIData
 from .vllm_generative_scoring import VLLMGenerativeScoringAPIData
 from .tgi_generate import TGIGenerateAPIData
 from .pooling import PoolingAPIData, PoolingResponseMetrics
+from .kserve_v2 import KServeV2GenerateAPIData, KServeV2InferAPIData
 
 __all__ = [
     "InferenceAPIData",
@@ -63,6 +64,8 @@ __all__ = [
     "TGIGenerateAPIData",
     "PoolingAPIData",
     "PoolingResponseMetrics",
+    "KServeV2InferAPIData",
+    "KServeV2GenerateAPIData",
     "UnaryResponseMetrics",
     "StreamedResponseMetrics",
 ]

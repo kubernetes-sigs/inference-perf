@@ -29,9 +29,12 @@ from inference_perf.apis import (
     PoolingAPIData,
     RerankAPIData,
     ResponsesAPIData,
+    KServeV2GenerateAPIData,
+    KServeV2InferAPIData,
     SGLangGenerateAPIData,
     TGIGenerateAPIData,
 )
+from inference_perf.apis.kserve_v2 import is_integer_input_datatype
 from inference_perf.payloads import SyntheticAudioSpec
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 
@@ -56,6 +59,8 @@ class MockDataGenerator(DataGenerator):
             APIType.VLLMGenerativeScoring,
             APIType.TGIGenerate,
             APIType.Pooling,
+            APIType.KServeV2Infer,
+            APIType.KServeV2Generate,
         ]
 
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
@@ -122,6 +127,21 @@ class MockDataGenerator(DataGenerator):
             while True:
                 i += 1
                 yield PoolingAPIData(input=f"mock prompt {i}")
+        elif self.api_config.type == APIType.KServeV2Infer:
+            infer_options = self.api_config.kserve_v2_infer
+            use_ids = infer_options is not None and is_integer_input_datatype(infer_options.input_datatype)
+            while True:
+                i += 1
+                yield KServeV2InferAPIData.from_prompt(
+                    prompt=f"1 2 3 {i}",
+                    options=infer_options,
+                    prompt_token_ids=[1, 2, 3, i] if use_ids else None,
+                )
+        elif self.api_config.type == APIType.KServeV2Generate:
+            gen_options = self.api_config.kserve_v2_generate
+            while True:
+                i += 1
+                yield KServeV2GenerateAPIData.from_prompt(prompt=f"1 2 3 {i}", options=gen_options)
         else:
             raise Exception("Unsupported API type")
 

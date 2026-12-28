@@ -301,8 +301,18 @@ class Config(StrictBaseModel):
         return _validate_batch_load(self)
 
     @model_validator(mode="after")
+    def validate_kserve_v2_lora(self) -> "Config":
+        if self.api.type in (APIType.KServeV2Infer, APIType.KServeV2Generate) and self.load.lora_traffic_split:
+            raise ValueError(f"load.lora_traffic_split is not supported with api.type '{self.api.type.value}'")
+        return self
+
+    @model_validator(mode="after")
     def validate_ollama_metrics(self) -> "Config":
         return _validate_ollama_metrics(self)
+
+    @model_validator(mode="after")
+    def validate_triton_metrics(self) -> "Config":
+        return _validate_triton_metrics(self)
 
 
 def _validate_batch_load(config: Config) -> Config:
@@ -328,7 +338,11 @@ def _validate_batch_load(config: Config) -> Config:
     if config.load.lora_traffic_split:
         raise ValueError("load.lora_traffic_split is not supported with load.type 'batch'")
     # Refused here rather than when the run starts, after the tokenizer and the data have loaded.
-    if config.server is not None and config.server.type in (ModelServerType.MOCK, ModelServerType.OLLAMA):
+    if config.server is not None and config.server.type in (
+        ModelServerType.MOCK,
+        ModelServerType.OLLAMA,
+        ModelServerType.TRITON,
+    ):
         raise ValueError(
             f"load.type 'batch' needs an OpenAI-compatible server.type (vllm, sglang or tgi), not {config.server.type.value}"
         )
@@ -345,6 +359,17 @@ def _validate_ollama_metrics(config: Config) -> Config:
         return config
     if config.metrics is not None and config.metrics.type == MetricsClientType.PROMETHEUS:
         raise ValueError("metrics.type 'prometheus' is not supported with server.type 'ollama': Ollama exports no metrics")
+    return config
+
+
+def _validate_triton_metrics(config: Config) -> Config:
+    """Reject metrics.type prometheus with server.type triton until Triton metrics are mapped."""
+    if config.server is None or config.server.type != ModelServerType.TRITON:
+        return config
+    if config.metrics is not None and config.metrics.type == MetricsClientType.PROMETHEUS:
+        raise ValueError(
+            "metrics.type 'prometheus' is not supported with server.type 'triton': Triton metrics are not mapped yet"
+        )
     return config
 
 

@@ -50,8 +50,8 @@ See [docs/design.md](./docs/design.md) for a detailed walkthrough of each compon
 - **Automatic Saturation Detection**: Find the limits of your system via linear or geometric sweeps.
 
 ### 🔌 Engine & Protocol Agnostic
-- Verified support for **vLLM**, **SGLang**, **TGI**, and **Ollama** (plus Mock), with Prometheus / Google Managed Prometheus server-side metrics for vLLM, SGLang, and TGI.
-- Supports OpenAI Completion, Chat, Responses, Embeddings, Rerank, Audio Transcription/Translation, and Batch APIs, Anthropic Messages, vLLM native `/inference/v1/generate` (token IDs), SGLang native `/generate`, Ollama native `/api/generate` & `/api/chat`, TGI native `/generate` & `/generate_stream` (experimental), structured outputs, async HTTP 202 polling, and any OpenAI-compatible serving stack (e.g., llm-d, Dynamo, Gateway API Inference Extension).
+- Verified support for **vLLM**, **SGLang**, **TGI**, **Ollama**, and **Triton** (plus Mock), with Prometheus / Google Managed Prometheus server-side metrics for vLLM, SGLang, and TGI.
+- Supports OpenAI Completion, Chat, Responses, Embeddings, Rerank, Audio Transcription/Translation, and Batch APIs, Anthropic Messages, vLLM native `/inference/v1/generate` (token IDs), SGLang native `/generate`, Ollama native `/api/generate` & `/api/chat`, TGI native `/generate` & `/generate_stream` (experimental), KServe v2 HTTP (`/v2/models/{model}/infer`, `/generate` & `/generate_stream`), structured outputs, async HTTP 202 polling, and any OpenAI-compatible serving stack (e.g., llm-d, Dynamo, Gateway API Inference Extension).
 
 ---
 
