@@ -769,6 +769,36 @@ async def test_stage_short_of_metrics_is_left_to_the_end_of_the_run(caplog: pyte
     assert "Stage 0: its reports will be written at the end of the run" in caplog.text
 
 
+class _WaitRecorder(LocalRequestMetricCollector):
+    """Notes the stages whose metrics were waited for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited: List[int] = []
+
+    async def wait_for_recorded(self, stage_id: int) -> bool:
+        self.waited.append(stage_id)
+        return True
+
+
+# Stage 0 is a warmup stage with requests and a session on record, stage 1 is measured. Stage 0 writes no file when it ends,
+# and is not waited for either (10s when some of its metrics are missing). Stage 1 writes its files as always.
+async def test_warmup_stage_writes_nothing_at_stage_end() -> None:
+    collector = _WaitRecorder()
+    stage_infos = _stage_infos()
+    stage_infos[0].warmup = True
+    report_config = ReportConfig(session_lifecycle=SessionLifecycleReportConfig(per_stage=True))
+
+    stage_reports, end_of_run = await _run_stages(
+        _generator(collector, with_sessions=True), report_config, [0, 1], _request_metrics(), _sessions(), stage_infos
+    )
+
+    assert stage_reports.pop(0) == []
+    assert collector.waited == [1]
+    _assert_stage_files_match_end_of_run(stage_reports, end_of_run)
+    assert not [r.name for r in end_of_run if _is_per_stage_file(r.name, 0)]
+
+
 async def test_stage_reports_build_off_the_event_loop() -> None:
     """Tokenizing a stage's streams can take seconds; it runs in a worker thread so
     the event loop keeps draining the metrics queue and timing the stage interval."""
