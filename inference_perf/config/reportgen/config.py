@@ -44,8 +44,9 @@ class RequestLifecycleMetricsReportConfig(StrictBaseModel):
     per_adapter_stage: Optional[bool] = Field(
         default=False, description="Generate a report for each LoRA adapter within each load stage."
     )
-    percentiles: List[float] = Field(
-        default=[0.1, 1, 5, 10, 25, 50, 75, 90, 95, 99, 99.9], description="Percentiles reported for each metric."
+    percentiles: List[Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]] = Field(
+        default=[0.1, 1, 5, 10, 25, 50, 75, 90, 95, 99, 99.9],
+        description="Percentiles reported for each metric, each from 0 to 100.",
     )
     use_server_output_tokens: bool = Field(
         default=False,

@@ -231,6 +231,21 @@ def test_metric_percentiles_map() -> None:
     assert conversion.config.report.request_lifecycle.percentiles == [50, 90, 99]
 
 
+# vllm fails on --metric-percentiles 50,999 (or -1, nan, inf) in np.percentile, so it is a
+# usage error, not a ValidationError from the report config.
+@pytest.mark.parametrize("value", ["999", "-1", "nan", "inf"])
+def test_metric_percentiles_out_of_range_is_a_usage_error(value: str) -> None:
+    with pytest.raises(PeerUsageError, match="outside 0 to 100"):
+        convert(["--model", "m", "--metric-percentiles", f"50,{value}"])
+
+
+# --metric-percentiles 0,100 are the ends of the range and convert.
+def test_metric_percentiles_range_ends_convert() -> None:
+    conversion = convert(["--model", "m", "--metric-percentiles", "0,100"])
+    assert conversion.config is not None
+    assert conversion.config.report.request_lifecycle.percentiles == [0, 100]
+
+
 def test_lora_split_that_cannot_sum_to_one_refuses() -> None:
     # Left-fold float addition makes most equal splits sum to exactly 1.0
     # (even 3), so the guard trips only where the validator itself would.

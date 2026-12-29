@@ -63,6 +63,13 @@ class StageRuntimeInfo(BaseModel):
     # The stop condition that held at stop_condition_met_at: a stop_conditions entry's
     # name, or "stop_condition" for a stage with a single one. None when none held.
     stop_condition_met_by: Optional[str] = None
+    # The readings of the terms the stop condition read when it held, as logged; empty when none held.
+    stop_condition_values_when_met: dict[str, float] = Field(default_factory=dict)
+    # Why the stage ended, as inference_perf_stage_stops_total counts it: the stop condition that held,
+    # "duration" for a time-bounded stage that ran to its deadline, or the lowercase status of a stage
+    # that ended abnormally. None when nothing it was configured with ended it (a request, batch or
+    # session count, a replayed trace, a corpus that ran out).
+    stop_reason: Optional[str] = None
     # Session-replay stages only: sessions still active (dispatched but not finished) or
     # pending (never dispatched) when the stage ended.
     sessions_not_completed_active: int = 0
@@ -73,6 +80,8 @@ class StageRuntimeInfo(BaseModel):
     duration: Optional[float] = None
     # Batch stages only: the stage's batch jobs, in the order the stage lists them.
     batches: list[BatchJobRecord] = []
+    # The stage was configured with warmup: true, so the reports leave its requests out.
+    warmup: bool = False
 
 
 class PerfRuntimeParameters:

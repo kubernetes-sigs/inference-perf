@@ -221,6 +221,7 @@ class TestAzureTimestampPrecision:
             "blank line after the header": header + "\n" + rows,
             "blank first line, no header": "\n" + rows,
             "malformed first timestamp": header + "N/A,100,10\n" + rows,
+            "bad token count in the first row": header + "2023-01-01 00:00:00.000000,N/A,10\n" + rows,
         }.items():
             trace.write_text(content)
             assert AzurePublicDatasetReader().load_traces(trace) == [(0.0, 150, 20), (1.5, 300, 15)], name
