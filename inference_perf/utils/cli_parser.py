@@ -31,6 +31,30 @@ def parse_bool(value: str) -> bool:
         raise argparse.ArgumentTypeError(f"invalid boolean value: {value!r} (use true or false)") from e
 
 
+def parse_json_or_plain_string(value: str) -> typing.Any:
+    """Read a flag that is either a plain string or a JSON value.
+
+    ``json.loads`` runs first, so a JSON object or a quoted JSON string keeps
+    its current meaning. A value that is not JSON, such as a dataset name
+    ``someuser/somedataset``, is returned as that string.
+    """
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def _union_contains_json_container(args: typing.Tuple[typing.Any, ...]) -> bool:
+    """True when a union member is a list or a dict, including ``List`` and ``Dict``."""
+    for arg in args:
+        origin = typing.get_origin(arg)
+        if origin in (list, dict, typing.List, typing.Dict):
+            return True
+        if isinstance(arg, type) and issubclass(arg, (list, dict)):
+            return True
+    return False
+
+
 def unwrap_type(annotation: typing.Any) -> typing.Tuple[typing.Any, bool]:
     origin = typing.get_origin(annotation)
     if origin is typing.Union:
@@ -161,17 +185,28 @@ def add_pydantic_args(
             docs.append(f"| `{arg_name}` | {annotation.__name__} | {help_text} |")
         else:
             is_json = False
+            accepts_plain_string = False
             if origin in (list, dict, typing.List, typing.Dict) or (
                 isinstance(annotation, type) and issubclass(annotation, (list, dict))
             ):
                 is_json = True
             elif origin is typing.Union:
                 args = typing.get_args(annotation)
-                if any(typing.get_origin(arg) in (list, dict, typing.List, typing.Dict) for arg in args):
+                if _union_contains_json_container(args):
                     is_json = True
+                    # A plain dataset name is not JSON. Try JSON first, then keep the string.
+                    accepts_plain_string = any(arg is str for arg in args)
 
             if is_json:
-                parser.add_argument(arg_name, type=json.loads, help=f"{arg_help} (JSON string)", default=argparse.SUPPRESS)
+                if accepts_plain_string:
+                    parser.add_argument(
+                        arg_name,
+                        type=parse_json_or_plain_string,
+                        help=f"{arg_help} (plain string or JSON)",
+                        default=argparse.SUPPRESS,
+                    )
+                else:
+                    parser.add_argument(arg_name, type=json.loads, help=f"{arg_help} (JSON string)", default=argparse.SUPPRESS)
                 docs.append(f"| `{arg_name}` | JSON | {help_text} |")
             else:
                 parser.add_argument(arg_name, type=str, help=f"{arg_help} (handled as string)", default=argparse.SUPPRESS)
