@@ -20,7 +20,7 @@ from inference_perf.datagen.base import BaseGenerator
 from inference_perf.utils.numeric.rate_schedule import RateSchedule
 from inference_perf.utils.trace_reader import AzurePublicDatasetReader
 from inference_perf.utils.trace_reader import MooncakeTraceReader, TraceReader
-from inference_perf.utils.request_queue import RequestQueue
+from inference_perf.utils.request_queue import Drained, RequestQueue
 from .load_timer import LoadTimer, ConstantLoadTimer, PoissonLoadTimer, TraceReplayLoadTimer
 from inference_perf.datagen import DataGenerator, SessionGenerator, LazyLoadDataMixin
 from inference_perf.apis import ErrorResponseInfo, InferenceAPIData, RequestLifecycleMetric
@@ -1275,7 +1275,7 @@ class LoadGenerator:
         return True
 
     def _stop_monitor_for(
-        self, stage_id: int, stage: Union[StandardLoadStage, TraceSessionReplayLoadStage]
+        self, stage_id: int, stage: Union[StandardLoadStage, ConcurrentLoadStage, TraceSessionReplayLoadStage]
     ) -> Optional[StopConditionMonitor]:
         """A monitor for a stage whose stop condition reads measured terms; None when it ends on its deadline alone."""
         predicate, settings = stage.predicate, stage.stop_settings
@@ -1998,6 +1998,7 @@ class LoadGenerator:
         request_queue: RequestQueue[RequestQueueData],
         request_phase: SyncEvent,
         cancel_signal: Optional[SyncEvent],
+        never_queued: int = 0,
     ) -> TeardownResult:
         """Bounded stage teardown; always returns, so reports always generate.
 
@@ -2008,7 +2009,8 @@ class LoadGenerator:
         event loop is wedged) is terminated and respawned so subsequent stages
         run at full capacity. Returns clean=True when every worker wound down
         cleanly, clean=False when the stage had to be forced, plus the number
-        of never-dispatched requests dropped from the queue.
+        of never-dispatched requests: those dropped from the queue and the
+        never_queued ones the stage ended before queuing.
         """
         event_loop = get_event_loop()
         forced: Set[int] = set()
@@ -2067,7 +2069,8 @@ class LoadGenerator:
                 await sleep(0.25)
 
         # Nobody is pulling anymore: remove undispatched items left in the queue.
-        dropped = request_queue.drain()
+        drained = request_queue.drain()
+        dropped = Drained(removed=drained.removed + never_queued, exact=drained.exact)
         if dropped:
             logger.warning(
                 "Stage %d: dropped %s%d request(s) that were never dispatched to the model server",
@@ -2169,12 +2172,17 @@ class LoadGenerator:
         report_stage: bool = True,
         stop_monitor: Optional[StopConditionMonitor] = None,
         stop_at_deadline: bool = False,
+        stop_after: Optional[float] = None,
     ) -> None:
         """Run one constant/poisson/trace_replay/concurrent stage on the worker pool.
 
         stop_at_deadline, when True, stops the stage at start + duration as COMPLETED
         even if requests are still pending (load.hard_stop), unlike timeout, which
         reports TIMED_OUT.
+
+        stop_after, when set, stops a concurrent stage that many seconds after its start,
+        also as COMPLETED (its stop_condition's deadline). It is not ``duration``: on a
+        concurrent stage that is one second, in which every request is scheduled, however long the stage runs.
         """
         logger.info("Stage %d - run started", stage_id)
 
@@ -2214,6 +2222,7 @@ class LoadGenerator:
             idle_until = start_time + duration
 
         stage_status = StageStatus.RUNNING
+        ended_on_deadline = False
         # Reported from here, not from the driver loop, because the planned
         # count the progress metrics need is only known once it is computed.
         # worker_failures accumulates across the whole run, so remember where this
@@ -2225,10 +2234,11 @@ class LoadGenerator:
             requests_finished=lambda: int(finished_requests_counter.value),
             requests_skipped=lambda: int(skipped_requests_counter.value),
             workers_lost=lambda: tuple(f.cause_label() for f in self.worker_failures[failures_before_stage:]),
-            # a standard stage runs a time window; a concurrent stage (the only caller with a level) a request count,
-            # and a trace_replay stage the trace's requests whatever its duration
+            # a standard stage runs a time window; a concurrent stage (the only caller with a level) a request count
+            # unless its deadline came first, and a trace_replay stage the trace's requests whatever its duration
             stop_reason=lambda: _stage_stop_reason(
-                self.stage_runtime_info.get(stage_id), concurrency is None and not is_trace_replay
+                self.stage_runtime_info.get(stage_id),
+                ended_on_deadline if concurrency is not None else not is_trace_replay,
             ),
         )
         if report_stage:
@@ -2252,8 +2262,17 @@ class LoadGenerator:
 
         stage_task = None
         stage_status = StageStatus.RUNNING
+        if stop_at_deadline:
+            stop_after = duration
+        deadline = start_time + stop_after if stop_after is not None else None
+        never_queued = 0
         try:
             for i in range(num_requests):
+                # Queuing blocks the event loop, so a stage that cannot queue every request by its
+                # deadline has to end here, not after the last one.
+                if deadline is not None and time.perf_counter() >= deadline:
+                    never_queued = num_requests - i
+                    break
                 request_data = next(data_generator)
                 request_data.stage_id = stage_id
                 lora_adapter = self._get_lora_adapter()
@@ -2277,7 +2296,6 @@ class LoadGenerator:
             if progress_ctx:
                 stage_task = progress_ctx.open(STAGE_REQUESTS_BAR, stage=str(stage_id))
 
-            deadline = start_time + duration if stop_at_deadline else None
             while finished_requests_counter.value < num_requests or (
                 idle_until is not None and time.perf_counter() < idle_until
             ):
@@ -2305,9 +2323,10 @@ class LoadGenerator:
                     stage_status = StageStatus.FAILED  # Trigger cleanup
                     break
                 if deadline is not None and time.perf_counter() >= deadline:
-                    logger.info(f"Stage {stage_id} reached its planned end after {duration:0.2f}s")
+                    logger.info(f"Stage {stage_id} reached its planned end after {stop_after:0.2f}s")
+                    ended_on_deadline = True
                     break
-                # Poll once a second, but wake exactly at idle_until or a hard_stop deadline.
+                # Poll once a second, but wake exactly at idle_until or the deadline.
                 next_sleep = 1.0
                 now = time.perf_counter()
                 if idle_until is not None and now < idle_until:
@@ -2344,7 +2363,7 @@ class LoadGenerator:
         # Bounded teardown: stop dispatching, give in-flight requests the
         # configured grace to complete, then force the stage boundary.
         teardown_start = time.perf_counter()
-        teardown = await self._teardown_stage(stage_id, request_queue, request_phase, cancel_signal)
+        teardown = await self._teardown_stage(stage_id, request_queue, request_phase, cancel_signal, never_queued)
         teardown_duration = time.perf_counter() - teardown_start
         if not teardown.clean and stage_status == StageStatus.COMPLETED:
             stage_status = StageStatus.FAILED
@@ -2367,9 +2386,7 @@ class LoadGenerator:
             if stop_monitor is not None and met_at is not None
             else {},
         )
-        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
-            self.stage_runtime_info[stage_id], concurrency is None and not is_trace_replay
-        )
+        self.stage_runtime_info[stage_id].stop_reason = stage_context.stop_reason()
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
             self._stage_ended(stage_context)
@@ -2751,6 +2768,8 @@ class LoadGenerator:
                             cancel_signal,
                             concurrency=concurrency,
                             progress_ctx=progress,
+                            stop_monitor=self._stop_monitor_for(stage_id, stage),
+                            stop_after=stage.effective_duration,
                         ),
                     )
                 elif self.load_type != LoadType.CONCURRENT and isinstance(stage, StandardLoadStage):
