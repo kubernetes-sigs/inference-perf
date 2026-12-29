@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
+import json
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -22,7 +23,7 @@ from pydantic import BaseModel, Field
 from inference_perf import main
 from inference_perf.config import Config
 from inference_perf.utils import ReportFile
-from inference_perf.utils.cli_parser import add_global_args, add_pydantic_args
+from inference_perf.utils.cli_parser import add_global_args, add_pydantic_args, parse_json_or_plain_string
 
 
 def test_add_global_args_documents_every_flag() -> None:
@@ -449,3 +450,49 @@ def test_main_cli_rejects_a_value_that_is_not_boolean(
 
     assert exit_info.value.code == 2
     assert f"argument --api.streaming: invalid boolean value: {value!r}" in capsys.readouterr().err
+
+
+_DATASET_PATH_FLAGS = (
+    "--data.otel_trace_replay.hf_dataset_path",
+    "--data.weka_trace_replay.hf_dataset_path",
+    "--data.tracelab_trace_replay.hf_dataset_path",
+)
+
+
+# A plain HuggingFace name and a JSON object both parse for the otel, weka, and tracelab
+# dataset-path flags. Input: someuser/somedataset, the quoted form '"someuser/somedataset"',
+# and {"path": "someuser/somedataset", "split": "train"}. Expected: the bare name as a string,
+# the quoted form as that same string, and the object as a dict.
+@pytest.mark.parametrize("flag", _DATASET_PATH_FLAGS)
+def test_hf_dataset_path_accepts_a_plain_name_and_a_json_object(flag: str) -> None:
+    parser = argparse.ArgumentParser()
+    add_pydantic_args(parser, Config)
+    dest = flag.removeprefix("--")
+
+    plain = vars(parser.parse_args([flag, "someuser/somedataset"]))
+    assert plain[dest] == "someuser/somedataset"
+
+    quoted = vars(parser.parse_args([flag, '"someuser/somedataset"']))
+    assert quoted[dest] == "someuser/somedataset"
+
+    raw = '{"path": "someuser/somedataset", "split": "train"}'
+    parsed = vars(parser.parse_args([flag, raw]))
+    assert parsed[dest] == {"path": "someuser/somedataset", "split": "train"}
+
+    action = parser._option_string_actions[flag]
+    assert action.type is parse_json_or_plain_string
+    assert action.help is not None and action.help.endswith("(plain string or JSON)")
+
+
+# A list flag is still JSON only. Input: --load.stages not-json. Expected: argparse exits 2
+# and does not keep the plain string.
+def test_json_list_flag_still_rejects_a_plain_string() -> None:
+    parser = argparse.ArgumentParser()
+    add_pydantic_args(parser, Config)
+
+    stages = parser._option_string_actions["--load.stages"]
+    assert stages.type is json.loads
+
+    with pytest.raises(SystemExit) as exit_info:
+        parser.parse_args(["--load.stages", "not-json"])
+    assert exit_info.value.code == 2
