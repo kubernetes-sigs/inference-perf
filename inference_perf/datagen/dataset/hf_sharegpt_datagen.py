@@ -165,11 +165,10 @@ class HFShareGPTDataGenerator(DataGenerator):
                 completion = self.get_conversation_turn_content(data, 1)
                 if not prompt:
                     continue
-                prompt_ids = self.tokenizer.get_tokenizer().encode(prompt)
-                prompt_tokens = len(prompt_ids)
                 completion_tokens = self.tokenizer.count_tokens(completion)
 
                 if self.input_distribution:
+                    prompt_tokens = len(self.tokenizer.get_tokenizer().encode(prompt))
                     if prompt_tokens < self.input_distribution.min:
                         continue
                     if prompt_tokens > self.input_distribution.max:
