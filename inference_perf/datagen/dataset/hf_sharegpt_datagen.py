@@ -50,6 +50,8 @@ class HFShareGPTDataGenerator(DataGenerator):
         self._dataset_ready = True
 
     def _load_dataset(self) -> Iterator[Any]:
+        self._rows_per_pass: Optional[int] = None
+
         def load_and_prime() -> Iterator[Any]:
             dataset = self._open_dataset()
             # Keep both the Hub download and first parsed row inside the deadline.
@@ -86,7 +88,7 @@ class HFShareGPTDataGenerator(DataGenerator):
 
     def _repeat_dataset(self, paths: List[str]) -> Iterator[Any]:
         while True:
-            has_rows = False
+            row_count = 0
             for path in paths:
                 # Reopen the local or cached file instead of retaining rows in cycle.
                 # No network reads remain while requests are generated between stages.
@@ -97,10 +99,11 @@ class HFShareGPTDataGenerator(DataGenerator):
                         stream.read(1)
                     is_array = first == b"["
                     for row in ijson.items(stream, "item" if is_array else "", multiple_values=not is_array):
-                        has_rows = True
+                        row_count += 1
                         yield row
-            if not has_rows:
+            if not row_count:
                 raise ValueError("ShareGPT dataset contains no records")
+            self._rows_per_pass = row_count
 
     def __getstate__(self) -> Dict[str, Any]:
         # The streaming iterator is unpicklable, so a spawn/forkserver worker
@@ -150,8 +153,13 @@ class HFShareGPTDataGenerator(DataGenerator):
     def get_completion_data(self) -> Generator[InferenceAPIData, None, None]:
         if self.tokenizer is None:
             raise Exception("Tokenizer is required for completion API of HFShareGPTDataGenerator")
+        examined = 0
         while True:
+            # Priming consumed the first row, so a full search includes it after wraparound.
+            if self._rows_per_pass is not None and examined >= self._rows_per_pass:
+                raise ValueError("No usable ShareGPT completion rows. Check the conversations and token length filters.")
             data = next(self.sharegpt_dataset)
+            examined += 1
             if (
                 data is None
                 or data.get(self.data_key) is None
@@ -180,6 +188,7 @@ class HFShareGPTDataGenerator(DataGenerator):
                     if completion_tokens > self.output_distribution.max:
                         continue
 
+                examined = 0
                 yield CompletionAPIData(prompt=prompt, max_tokens=completion_tokens)
 
             except (KeyError, TypeError) as e:
