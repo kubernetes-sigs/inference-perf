@@ -178,6 +178,11 @@ request generation does not depend on a network connection staying open between
 stages. Parsed turns remain JSON objects, allowing Chat and Anthropic Messages
 to consume the default dataset as well as Completion.
 
+For ShareGPT completions, if a full pass yields no usable conversation, request
+generation raises an error. Check that at least one conversation has a prompt
+and a reply that meet `data.input_distribution` and `data.output_distribution`.
+Matching conversations repeat when the benchmark needs more requests.
+
 `data.load_timeout` bounds Hub dataset initialization for ShareGPT, CNN/DailyMail,
 VisionArena, and OTel trace replay (300 seconds by default). For ShareGPT and
 CNN/DailyMail, this includes loading and reading the first row, when streaming

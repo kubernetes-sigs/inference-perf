@@ -207,6 +207,38 @@ def test_requests_keep_filtering_and_order(api: APIType, tmp_path: Path) -> None
         ] == ["hello", "bye", "prime", "hello"]
 
 
+@pytest.mark.parametrize("filter_input", [True, False])
+def test_completion_rejects_dataset_with_no_matching_rows(tmp_path: Path, filter_input: bool) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(json.dumps([conversation("one"), conversation("two")]))
+    tokenizer = Mock()
+    tokenizer.get_tokenizer.return_value.encode.side_effect = list
+    tokenizer.count_tokens.side_effect = len
+    limit = Distribution(min=10, max=20)
+    config = DataConfig(
+        path=str(path),
+        input_distribution=limit if filter_input else None,
+        output_distribution=None if filter_input else limit,
+    )
+    generator = sharegpt.HFShareGPTDataGenerator(APIConfig(type=APIType.Completion), config, tokenizer)
+    # Bound the real reader so a regression fails instead of hanging the test suite.
+    generator.sharegpt_dataset = itertools.islice(generator.sharegpt_dataset, 2)
+    with pytest.raises(ValueError, match="ShareGPT"):
+        next(generator.get_data())
+
+
+def test_completion_repeats_when_only_the_primed_row_matches(tmp_path: Path) -> None:
+    path = tmp_path / "rows.json"
+    path.write_text(json.dumps([conversation("first"), conversation("no")]))
+    tokenizer = Mock()
+    tokenizer.get_tokenizer.return_value.encode.side_effect = list
+    tokenizer.count_tokens.side_effect = len
+    config = DataConfig(path=str(path), input_distribution=Distribution(min=4, max=6))
+    generator = sharegpt.HFShareGPTDataGenerator(APIConfig(type=APIType.Completion), config, tokenizer)
+    requests = list(itertools.islice(generator.get_data(), 3))
+    assert [request.prompt for request in requests if isinstance(request, CompletionAPIData)] == ["first"] * 3
+
+
 # Unpickling must not download the Hub file; lazy reload resolves the cache and primes once.
 def test_hub_pickle_does_not_reopen_until_needed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "cached.json"
