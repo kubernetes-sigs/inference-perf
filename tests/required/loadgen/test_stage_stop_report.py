@@ -212,6 +212,21 @@ async def test_concurrent_stage_that_finishes_its_requests_has_no_stop_reason() 
     assert _stop_fields(report) == {}
 
 
+# 2000 requests at 2 in flight, 50ms each, take 50s. 't >= 1' ends the concurrent stage first, so the stage and its
+# report say stop_reason 'duration', with no met_at or values_when_met.
+@pytest.mark.timeout(60)
+async def test_concurrent_stage_ended_by_its_time_bound_reports_duration() -> None:
+    from inference_perf.config import ConcurrentLoadStage
+
+    # rate and duration filled in the way main.py fills them; the stage does not end on this duration
+    stage = ConcurrentLoadStage(concurrency_level=2, num_requests=2000, stop_condition="t >= 1", rate=2000, duration=1)
+    load_config = LoadConfig(type=LoadType.CONCURRENT, stages=[stage], num_workers=1, stage_teardown_grace_seconds=10.0)
+    loadgen, collector = await _run(load_config, _mock_datagen(), mock_latency=0.05)
+    assert loadgen.stage_runtime_info[0].stop_reason == "duration"
+    report = (await _reports(loadgen, collector, load_config))["stage_0_lifecycle_metrics"]
+    assert _stop_fields(report) == {"stop_reason": "duration"}
+
+
 # One completed session in the given stage.
 def _session(stage_id: int) -> SessionLifecycleMetric:
     return SessionLifecycleMetric(

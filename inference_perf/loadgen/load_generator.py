@@ -2386,9 +2386,7 @@ class LoadGenerator:
             if stop_monitor is not None and met_at is not None
             else {},
         )
-        self.stage_runtime_info[stage_id].stop_reason = _stage_stop_reason(
-            self.stage_runtime_info[stage_id], concurrency is None and not is_trace_replay
-        )
+        self.stage_runtime_info[stage_id].stop_reason = stage_context.stop_reason()
         logger.info("Stage %d - run %s", stage_id, _STAGE_STATUS_LOG_VERB.get(stage_status, "failed"))
         if report_stage:
             self._stage_ended(stage_context)
