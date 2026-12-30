@@ -23,6 +23,7 @@ acted on: a bug here does not fail the run, it ships wrong results.
 `generate_session_reports` and `generate_prometheus_metrics_report`.
 """
 
+import json
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import Mock, patch
 
@@ -33,7 +34,7 @@ from inference_perf.apis.base import SessionLifecycleMetric
 from inference_perf.client.modelserver.metrics import BaseMetrics
 from inference_perf.client.modelserver.metrics.counter.base import CounterResult
 from inference_perf.client.modelserver.metrics.gauge.base import GaugeResult
-from inference_perf.client.modelserver.metrics.histogram.base import HistogramResult
+from inference_perf.client.modelserver.metrics.histogram.base import HistogramMetric, HistogramResult
 from inference_perf.client.server_metrics.base import (
     ModelServerMetrics,
     PerfRuntimeParameters,
@@ -603,6 +604,33 @@ class TestGeneratePrometheusMetricsReport:
             )
 
         assert reports[0].contents["successes"]["prefix_cache_hit_percent"]["mean"] is None
+
+    # One output token per request leaves inter-token latency without observations. Prometheus
+    # then answers NaN for the quantiles and no series for the mean, which is divided by a
+    # "> 0" count. All four must be null: a bare NaN makes the whole file invalid JSON.
+    def test_histogram_without_observations_keeps_the_report_valid_json(self) -> None:
+        def answer(url: str, headers: Dict[str, str], params: Dict[str, str], verify: bool) -> Mock:
+            query = params["query"]
+            value = "NaN" if "histogram_quantile" in query else "0"
+            result = [] if "> 0" in query else [{"metric": {}, "value": [1632741820.781, value]}]
+            return Mock(json=lambda: {"status": "success", "data": {"resultType": "vector", "result": result}})
+
+        gen = _make_generator(metrics_client=_prometheus_client())
+        runtime = _runtime({})
+        runtime.model_server_metrics = BaseMetrics(
+            custom_metrics={"inter_token_latency": HistogramMetric("vllm:inter_token_latency_seconds")}
+        )
+
+        with (
+            patch.object(PrometheusMetricsClient, "wait"),
+            patch("inference_perf.client.server_metrics.prometheus_client.base.requests.get", side_effect=answer),
+        ):
+            reports = gen.generate_prometheus_metrics_report(
+                runtime, PrometheusMetricsReportConfig(summary=True, per_stage=False)
+            )
+
+        contents = json.loads(json.dumps(reports[0].contents, allow_nan=False))
+        assert contents["successes"]["inter_token_latency"] == {"mean": None, "median": None, "p90": None, "p99": None}
 
     def test_per_stage_emits_one_report_per_configured_stage(self) -> None:
         client = _prometheus_client()

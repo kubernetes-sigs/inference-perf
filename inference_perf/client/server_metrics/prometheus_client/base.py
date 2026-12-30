@@ -203,8 +203,8 @@ class PrometheusMetricsClient(ServerMetricsClient):
         Returns:
         The first query result, or None when the query fails (HTTP error, connection
         error, non-success status, or unparseable value) or when a successful query
-        returns no series. A failed query is reported as missing instead of a
-        real-looking zero (#822).
+        returns no series or a non-finite value. A failed query is reported as missing
+        instead of a real-looking zero (#822).
         """
         try:
             logger.debug(f"making PromQL query: '{query}'")
@@ -261,6 +261,10 @@ class PrometheusMetricsClient(ServerMetricsClient):
                     query_result = round(float(result[0]["value"][1]), 6)
                 except (ValueError, TypeError):
                     logger.error("error converting value to float: %s" % (result[0]["value"][1]))
+                    return None
+                if not math.isfinite(query_result):
+                    # E.g. histogram_quantile without observations. JSON has no NaN, so report it as missing.
+                    logger.debug(f"query '{query}' returned no finite value: {query_result}")
                     return None
                 logger.debug(f"inferred result from query '{query}': {query_result}")
                 return query_result
