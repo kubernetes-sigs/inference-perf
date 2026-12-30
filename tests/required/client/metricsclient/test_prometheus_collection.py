@@ -25,7 +25,7 @@ Two behaviours make this mostly a silent-wrongness surface rather than a crash s
 - every failure path `execute_query` handles returns None, so a non-200, an error body,
   an unparseable value or a malformed result shape reaches the report as missing rather
   than as a real-looking zero, and each leaves an error log behind. An empty result set
-  also returns None, but silently. The handling has holes, pinned in
+  or a non-finite value also returns None, but silently. The handling has holes, pinned in
   `TestExecuteQueryRaisingPaths`: a 200 whose body is not JSON, or a body that is not a
   JSON object, raises out of `execute_query` instead (only `raise_for_status` and the
   float conversion are guarded).
@@ -34,7 +34,6 @@ Two behaviours make this mostly a silent-wrongness surface rather than a crash s
   and reports numbers that belong to another stage.
 """
 
-import math
 from typing import Any, Dict, Optional, cast
 from unittest.mock import Mock, patch
 
@@ -185,22 +184,6 @@ class TestExecuteQueryHappyPath:
 
         assert result == 7.0
 
-    # Prometheus legitimately returns "NaN" (e.g. histogram_quantile over a window with no
-    # samples) and "+Inf"; both parse under float(), so they come back as-is rather than
-    # as None, and the report then carries non-finite numbers. Documented, not endorsed:
-    # pinned so a change in either direction is a conscious one.
-    def test_nan_and_inf_pass_through(self) -> None:
-        client = _client()
-
-        with patch("inference_perf.client.server_metrics.prometheus_client.base.requests.get") as get:
-            get.return_value = _response(_vector("NaN"))
-            nan_result = client.execute_query("up", "100")
-        assert nan_result is not None and math.isnan(nan_result)
-
-        with patch("inference_perf.client.server_metrics.prometheus_client.base.requests.get") as get:
-            get.return_value = _response(_vector("+Inf"))
-            assert client.execute_query("up", "100") == float("inf")
-
 
 class TestExecuteQueryReturnsNoneOnFailure:
     """Every one of these returns None, which the report shows as missing rather than 0.0.
@@ -208,9 +191,9 @@ class TestExecuteQueryReturnsNoneOnFailure:
     Pinning them documents that the handled failure mode is a missing value rather than
     an exception or a real-looking zero, and pins which failures leave an error log
     behind: the HTTP, status, parse and malformed-shape failures do. A query that matches
-    no series returns None silently; that None is also the signal the collector uses to
-    retry with an underscore-escaped name. If a future change makes any of these raise or
-    return a number instead, these tests are the ones to update.
+    no series or answers a non-finite value returns None silently; that None is also the
+    signal the collector uses to retry with an underscore-escaped name. If a future change
+    makes any of these raise or return a number instead, these tests are the ones to update.
     """
 
     # A query that matches no series (an empty result list, or a body with no "data" key
@@ -291,8 +274,8 @@ class TestExecuteQueryReturnsNoneOnFailure:
         assert "error executing query: connection refused" in caplog.text
 
     # A sample value float() cannot parse at all fails the conversion, is logged, and
-    # yields None. Real "NaN"/"+Inf" strings DO parse and are not this case; they pass
-    # through unconverted (see test_nan_and_inf_pass_through).
+    # yields None. Real "NaN"/"+Inf" strings DO parse and are not this case (see
+    # test_non_finite_value).
     def test_non_numeric_value(self, caplog: pytest.LogCaptureFixture) -> None:
         client = _client()
 
@@ -302,6 +285,20 @@ class TestExecuteQueryReturnsNoneOnFailure:
                 assert client.execute_query("up", "100") is None
 
         assert "error converting value to float: not-a-number" in caplog.text
+
+    # Prometheus legitimately returns "NaN" (e.g. histogram_quantile over a window with no
+    # observations). JSON cannot hold a non-finite number, so it is reported as missing.
+    # The server did nothing wrong, so there is no error record.
+    @pytest.mark.parametrize("value", ["NaN", "+Inf", "-Inf"])
+    def test_non_finite_value(self, value: str, caplog: pytest.LogCaptureFixture) -> None:
+        client = _client()
+
+        with caplog.at_level("ERROR"):
+            with patch("inference_perf.client.server_metrics.prometheus_client.base.requests.get") as get:
+                get.return_value = _response(_vector(value))
+                assert client.execute_query("up", "100") is None
+
+        assert caplog.text == ""
 
     # The defensive branch for a None response object (requests.get does not do this, but
     # the code guards for it) yields None. The guard's own log line names the query ("up"),
