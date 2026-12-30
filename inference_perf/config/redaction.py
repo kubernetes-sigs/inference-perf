@@ -153,7 +153,8 @@ def _visit(
             _visit(container[key], nested, location, on_secret, on_headers)
 
 
-def _is_credential_header(name: Any) -> bool:
+def is_credential_header(name: Any) -> bool:
+    """True if a header's name contains one of ``CREDENTIAL_HEADER_FRAGMENTS``, ignoring case."""
     lowered = str(name).lower()
     return any(fragment in lowered for fragment in CREDENTIAL_HEADER_FRAGMENTS)
 
@@ -170,7 +171,7 @@ def _mask_credential(value: Any) -> Any:
 def _mask_credential_headers(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
-    return {name: (_mask_credential(header) if _is_credential_header(name) else header) for name, header in value.items()}
+    return {name: (_mask_credential(header) if is_credential_header(name) else header) for name, header in value.items()}
 
 
 def redact(data: Mapping[str, Any], model: type[BaseModel]) -> dict[str, Any]:
@@ -210,7 +211,7 @@ def redacted_credentials(data: Mapping[str, Any], model: type[BaseModel]) -> lis
             return
         sent = {str(name).lower(): (name, header) for name, header in container[key].items()}
         for name, header in sent.values():
-            if _is_credential_header(name) and _is_placeholder(header):
+            if is_credential_header(name) and _is_placeholder(header):
                 found.add(".".join(location + (str(name),)))
 
     _visit(dict(data), model, (), check, check_headers)

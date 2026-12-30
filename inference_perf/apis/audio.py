@@ -24,6 +24,7 @@ from aiohttp import ClientResponse
 from pydantic import Field
 
 from inference_perf.apis.base import InferenceAPIData, InferenceInfo, MultipartFile, UnaryResponseMetrics
+from inference_perf.apis.request_phase import report_server_request_id
 from inference_perf.apis.response_errors import InBandError, in_band_error
 from inference_perf.apis.unary_response import AudioTranscriptionResponse
 from inference_perf.config import APIConfig, APIType
@@ -108,6 +109,7 @@ class _AudioEndpointAPIData(InferenceAPIData):
         self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
     ) -> InferenceInfo:
         body: object = await response.json()
+        report_server_request_id(body)
         return self.parse_response_body(body, tokenizer, lora_adapter=lora_adapter)
 
 

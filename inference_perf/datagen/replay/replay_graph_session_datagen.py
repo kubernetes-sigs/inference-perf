@@ -62,6 +62,7 @@ from inference_perf.apis.anthropic_messages import (
 )
 from inference_perf.apis.chat import ChatMessage, reasoning_field
 from inference_perf.apis.image_parts import base64_size, image_bytes, is_image_part, to_otel_part
+from inference_perf.apis.request_phase import report_server_request_id
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.payloads import Image, Images, RequestMetrics, Text
 from inference_perf.apis.streaming_parser import finish_reason_of, parse_sse_stream
@@ -1285,6 +1286,7 @@ class SessionChatCompletionAPIData(ChatCompletionAPIData):
             actual_tool_names = [call["function"]["name"] for call in parsed.tool_calls]
         else:
             data = await response.json()
+            report_server_request_id(data)
             # A 200 whose body is an error payload is that error, not a success.
             if (error_payload := in_band_error(data)) is not None:
                 raise InBandError(error_payload)
@@ -1501,6 +1503,7 @@ class SessionAnthropicMessagesAPIData(SessionChatCompletionAPIData):
             )
         else:
             data = await response.json()
+            report_server_request_id(data)
             # A 200 whose body is an error payload is that error, not a success.
             if (error_payload := in_band_error(data)) is not None:
                 raise InBandError(error_payload)

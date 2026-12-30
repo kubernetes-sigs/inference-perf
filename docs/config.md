@@ -43,6 +43,7 @@ api:
   slo_request_latency_header: "x-slo-request-latency-ms" # Optional header name for request latency/deadline SLO, default is x-slo-request-latency-<slo_unit>
   clean_tool_schemas: false    # Optional: rewrite tool schemas for strict servers (see below), default is false
   return_token_ids: false      # Optional: build the token timeline from token ids the server returns (see below), default is false
+  request_id_header_key: "x-request-id"  # Optional header carrying each request's ID, generated unless api.headers or the data's headers set one (see reports.md); default is x-request-id; "" turns request_id off (server_request_id is still reported). A credential header name (containing auth, key, token, secret or cookie) is rejected, as is the name of a session or SLO header or of an empty api.headers entry; named x-request-id, the key turns itself off in those cases instead
 ```  
 
 `type: responses` sends each request to `/v1/responses` with the whole conversation as `input` and `store: false`, so the server keeps no state between requests. Streamed text comes from `response.output_text.delta` events and reasoning from `response.reasoning_text.delta`; usage and the finish reason come from the terminal `response.completed` or `response.incomplete` event (`max_output_tokens` when the output budget ran out). It works with the `random`, `synthetic`, `shared_prefix`, `shareGPT` and `mock` data generators, on the `vllm` and `mock` server types. It sends text only, so `data.multimodal` and the `multimodal` block of `shared_prefix` are not supported for it, and neither is `response_format`.
@@ -867,6 +868,9 @@ be grouped by load stage. These fields are included regardless of `per_request_f
 In `trace_session_replay` runs, each entry also carries a top-level
 `session_id` naming the session the request belongs to, regardless of
 `per_request_fields`. Other workloads do not set it.
+
+When available, `request_id` and `server_request_id` are included as top-level
+fields, regardless of `per_request_fields`. See [Report Files](reports.md#report-files).
 
 `computed_metrics` (off by default) adds a `computed_metrics` block to each
 successful entry with `request_latency`, `normalized_time_per_output_token`,

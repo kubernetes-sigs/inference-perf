@@ -92,6 +92,26 @@ def test_read_config_decodes_utf8_regardless_of_locale(tmp_path: Path, monkeypat
     assert config.api.headers == {"X-Team": "caf\u00e9 \u6771\u4eac"}
 
 
+# Config files written before request_id_header_key existed, using x-request-id as the
+# session_token_header_key, the slo_ttft_header or an empty api.headers entry, still load,
+# with request_id_header_key None.
+@pytest.mark.parametrize(
+    "api_yaml",
+    [
+        "  session_token_header_key: x-request-id\n",
+        "  slo_ttft_header: x-request-id\n",
+        '  headers:\n    X-Request-Id: ""\n',
+    ],
+)
+def test_read_config_using_x_request_id_still_loads(tmp_path: Path, api_yaml: str) -> None:
+    config_path = tmp_path / "config.yml"
+    config_path.write_text("api:\n" + api_yaml, encoding="utf-8")
+
+    config = read_config(str(config_path))
+
+    assert config.api.request_id_header_key is None
+
+
 def test_read_config_no_file_returns_defaults() -> None:
     assert read_config() == Config()
 

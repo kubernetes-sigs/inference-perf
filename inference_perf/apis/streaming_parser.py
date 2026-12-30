@@ -28,7 +28,7 @@ from typing import Any, Callable, List, Mapping, NamedTuple, Optional
 
 from aiohttp import ClientResponse
 
-from inference_perf.apis.request_phase import notify_first_token
+from inference_perf.apis.request_phase import notify_first_token, notify_server_request_id, server_request_id_of
 from inference_perf.apis.response_errors import InBandError, in_band_error
 from inference_perf.apis.tool_output import chat_tool_call_deltas, tool_argument_deltas, tool_name_deltas
 
@@ -182,12 +182,17 @@ class _SSEStreamParser:
         self.skip_lf = False
         self.done = False
         self._generating = False
+        self._server_request_id_seen = False
 
     def process_data_payload(self, data_bytes: bytes, message_time: float) -> None:
         """Parse JSON payload, extract usage, extract text content, and record metrics."""
         try:
             data_str = data_bytes.decode("utf-8", errors="ignore")
             data = json.loads(data_str)
+            # Reported once read, so the ID survives an error raised later in the stream.
+            if not self._server_request_id_seen and (request_id := server_request_id_of(data)) is not None:
+                self._server_request_id_seen = True
+                notify_server_request_id(request_id)
             if self.error_payload is None:
                 self.error_payload = in_band_error(data)
             if reason := finish_reason_of(data):

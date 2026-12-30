@@ -21,6 +21,7 @@ from inference_perf.apis.unary_response import CompletionResponse
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig, APIType
+from inference_perf.apis.request_phase import report_server_request_id
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.apis.streaming_parser import finish_reason_of, parse_sse_stream
 
@@ -105,6 +106,7 @@ class CompletionAPIData(InferenceAPIData):
             )
         else:
             body = await response.json()
+            report_server_request_id(body)
             # A 200 whose body is an error payload is that error, not a success.
             if (error_payload := in_band_error(body)) is not None:
                 raise InBandError(error_payload)

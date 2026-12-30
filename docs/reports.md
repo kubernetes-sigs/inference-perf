@@ -18,6 +18,37 @@ adds `request_session_id` for the wire identity sent through
 `api.session_id_header_key`. Parent requests omit `request_session_id` because their
 wire identity is already the enclosing `session_id`.
 
+Each entry from a model server (any `server.type` but `mock`) also carries `request_id`,
+the ID sent through `api.request_id_header_key` (`x-request-id` by default), so the entry
+can be matched to the logs of a server that records that header, even for a request that
+timed out after it was sent. An ID already set under that header through `api.headers` or
+the data's own headers (OTel trace replay's `attribute_to_header_map` or
+`load.traffic_classes[].headers`) is sent as is and reported without surrounding
+whitespace. A traffic class that sets it, or an OTel span missing the mapped attribute
+(whose value is then `default`), gives all those requests the same ID. An empty one in the
+data's headers is replaced by a generated ID. With an empty `api.request_id_header_key`,
+no `request_id` is generated or reported; `server_request_id` still is. The key may not
+name a credential, session or SLO header, or an empty `api.headers` entry; named
+`x-request-id`, it turns off for a session or SLO header or an empty entry instead, so a
+config written before it existed still loads. Name a header used for nothing else: under
+another one, such as `Content-Type`, the ID is sent as that header when the request does
+not set it, and that header's value is reported as the ID when it does.
+
+Entries also carry `server_request_id`, the ID the server reported, which matters most for
+servers that ignore that header: the response body's `id` (from the first streamed event
+that has one; at the top level, or in `message`, `meta_info` or `response`, where
+Anthropic's `message_start` event, SGLang's `/generate` and the Responses API's stream
+events carry it; a field named `request_id` is not read), else the `x-request-id` response
+header. With `api.session_id_header_key` set to `x-request-id`, that response header is
+never read (the body's `id` and the `async_polling` job ID still are; a server that builds
+its `id` from `x-request-id` then gives every request of a session the same one); with
+`api.session_token_header_key` set to it, no entry carries `server_request_id`, so a token
+cannot reach the report through it. With `api.async_polling`, the body is the final
+poll's, and the job ID from the `202` body (`async_polling.id_json_field`) stands in,
+ahead of the response header, when that body has no `id` or no poll returned a final
+result (polling timed out, was cancelled or hit a connection error). Entries omit it when
+no ID can be read, including when no response came back.
+
 A request that carried a per-request SLO (see [Goodput](goodput.md#2-per-request-via-headers))
 has `ttft_slo_sec`, `tpot_slo_sec` or `request_latency_slo_sec` at the top level of its
 per-request entry, in seconds. They are written whatever `per_request_fields` is set to, and for
