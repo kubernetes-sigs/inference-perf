@@ -32,6 +32,7 @@ from typing import Dict, List, Mapping, Optional
 from aiohttp import ClientResponse
 
 from inference_perf.apis import ChatMessage, InferenceAPIData, InferenceInfo, StreamedResponseMetrics, UnaryResponseMetrics
+from inference_perf.apis.request_phase import report_server_request_id
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.apis.streaming_parser import parse_ndjson_stream
 from inference_perf.config import APIConfig, APIType
@@ -190,6 +191,7 @@ class _OllamaAPIData(InferenceAPIData):
             )
 
         data = await response.json()
+        report_server_request_id(data)
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data)) is not None:
             raise InBandError(error_payload)

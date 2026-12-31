@@ -34,6 +34,7 @@ from pydantic import PrivateAttr
 
 from inference_perf.apis.base import InferenceAPIData, InferenceInfo, StreamedResponseMetrics, UnaryResponseMetrics
 from inference_perf.apis.chat import ChatMessage
+from inference_perf.apis.request_phase import report_server_request_id
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.apis.streaming_parser import parse_sse_stream
 from inference_perf.config import APIConfig, APIType
@@ -248,6 +249,7 @@ class ResponsesAPIData(InferenceAPIData):
             )
 
         data = await response.json()
+        report_server_request_id(data)
         if not isinstance(data, dict):
             raise EmptyResponseError()
         # A 200 whose body is an error payload is that error, not a success.

@@ -32,6 +32,7 @@ from typing import Dict, List, Optional
 from aiohttp import ClientResponse
 
 from inference_perf.apis import InferenceAPIData, InferenceInfo, UnaryResponseMetrics
+from inference_perf.apis.request_phase import report_server_request_id
 from inference_perf.apis.response_errors import EmptyResponseError, InBandError, in_band_error
 from inference_perf.config import APIConfig, APIType, VLLMGenerativeScoringConfig
 from inference_perf.payloads import RequestBody, RequestMetrics, Text
@@ -90,6 +91,7 @@ class VLLMGenerativeScoringAPIData(InferenceAPIData):
         self, response: ClientResponse, config: APIConfig, tokenizer: CustomTokenizer, lora_adapter: Optional[str] = None
     ) -> InferenceInfo:
         data = await response.json()
+        report_server_request_id(data)
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data)) is not None:
             raise InBandError(error_payload)

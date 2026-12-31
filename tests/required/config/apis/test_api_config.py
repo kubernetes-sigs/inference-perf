@@ -14,6 +14,7 @@
 """Validity rules for ``inference_perf.config.apis``."""
 
 from argparse import ArgumentParser
+from typing import Optional
 
 import pytest
 from pydantic import ValidationError
@@ -39,6 +40,97 @@ def test_api_config_defaults() -> None:
     assert cfg.type == APIType.Completion
     assert cfg.streaming is False
     assert cfg.response_format is None
+
+
+# APIConfig() with no request_id_header_key defaults it to "x-request-id".
+def test_api_config_request_id_header_key_defaults_to_x_request_id() -> None:
+    assert APIConfig().request_id_header_key == "x-request-id"
+
+
+# request_id_header_key "Authorization", "x-api-key", "x-access-token", "x-client-secret" or "Cookie"
+# is rejected.
+@pytest.mark.parametrize("key", ["Authorization", "x-api-key", "x-access-token", "x-client-secret", "Cookie"])
+def test_api_config_request_id_header_key_rejects_credential_headers(key: str) -> None:
+    with pytest.raises(ValidationError, match="looks like a credential header"):
+        APIConfig(request_id_header_key=key)
+
+
+# request_id_header_key "X-Session-Affinity", set explicitly, with session_token_header_key or
+# session_id_header_key "x-session-affinity" is rejected.
+@pytest.mark.parametrize("field", ["session_token_header_key", "session_id_header_key"])
+def test_api_config_request_id_header_key_rejects_a_session_header(field: str) -> None:
+    with pytest.raises(ValidationError, match=f"is also {field}"):
+        APIConfig.model_validate({"request_id_header_key": "X-Session-Affinity", field: "x-session-affinity"})
+
+
+# A config that leaves request_id_header_key unset and sends its session_token_header_key or
+# session_id_header_key as "X-Request-Id" still loads, with request_id_header_key None.
+@pytest.mark.parametrize("field", ["session_token_header_key", "session_id_header_key"])
+def test_api_config_default_request_id_header_key_yields_to_a_session_header(field: str) -> None:
+    assert APIConfig.model_validate({field: "X-Request-Id"}).request_id_header_key is None
+
+
+# request_id_header_key set to "X-Request-Id", the default name, with session_token_header_key
+# or session_id_header_key "x-request-id" also loads, with request_id_header_key None.
+@pytest.mark.parametrize("field", ["session_token_header_key", "session_id_header_key"])
+def test_api_config_default_name_set_explicitly_yields_to_a_session_header(field: str) -> None:
+    cfg = APIConfig.model_validate({"request_id_header_key": "X-Request-Id", field: "x-request-id"})
+    assert cfg.request_id_header_key is None
+
+
+# request_id_header_key None or "" (with session_token_header_key "x-session-affinity" also set)
+# passes validation and is kept as given.
+@pytest.mark.parametrize("key", [None, ""])
+def test_api_config_request_id_header_key_off_is_accepted_with_a_session_token_header(key: Optional[str]) -> None:
+    assert APIConfig(request_id_header_key=key, session_token_header_key="x-session-affinity").request_id_header_key == key
+
+
+# request_id_header_key "x-trace-id" with session_token_header_key "x-session-affinity" is accepted.
+def test_api_config_request_id_header_key_accepts_other_headers() -> None:
+    cfg = APIConfig(request_id_header_key="x-trace-id", session_token_header_key="x-session-affinity")
+    assert cfg.request_id_header_key == "x-trace-id"
+
+
+# A config that leaves request_id_header_key unset and names "X-Request-Id" as its slo_ttft_header,
+# slo_tpot_header or slo_request_latency_header still loads, with request_id_header_key None.
+@pytest.mark.parametrize("field", ["slo_ttft_header", "slo_tpot_header", "slo_request_latency_header"])
+def test_api_config_default_request_id_header_key_yields_to_an_slo_header(field: str) -> None:
+    assert APIConfig.model_validate({field: "X-Request-Id"}).request_id_header_key is None
+
+
+# request_id_header_key "X-Slo-Ttft-Ms" (the default TTFT SLO header for slo_unit ms) or "x-deadline"
+# with slo_request_latency_header "X-Deadline" is rejected, naming that SLO header.
+@pytest.mark.parametrize(
+    "fields, label",
+    [
+        ({"request_id_header_key": "X-Slo-Ttft-Ms"}, "TTFT"),
+        ({"request_id_header_key": "x-deadline", "slo_request_latency_header": "X-Deadline"}, "request latency"),
+    ],
+)
+def test_api_config_request_id_header_key_rejects_an_slo_header(fields: dict[str, str], label: str) -> None:
+    with pytest.raises(ValidationError, match=f"is also the {label} SLO header"):
+        APIConfig.model_validate(fields)
+
+
+# A config that leaves request_id_header_key unset and sets api.headers X-Request-Id to "" or "  "
+# still loads, with request_id_header_key None and that header kept.
+@pytest.mark.parametrize("value", ["", "  "])
+def test_api_config_default_request_id_header_key_yields_to_an_empty_api_header(value: str) -> None:
+    cfg = APIConfig(headers={"X-Request-Id": value})
+    assert cfg.request_id_header_key is None
+    assert cfg.headers == {"X-Request-Id": value}
+
+
+# request_id_header_key "x-trace-id" with api.headers X-Trace-Id "" or "  " is rejected.
+@pytest.mark.parametrize("value", ["", "  "])
+def test_api_config_rejects_an_empty_request_id_in_api_headers(value: str) -> None:
+    with pytest.raises(ValidationError, match="api.headers X-Trace-Id: empty request ID"):
+        APIConfig(request_id_header_key="x-trace-id", headers={"X-Trace-Id": value})
+
+
+# api.headers X-Request-Id "" with request_id_header_key "" loads, with that header kept.
+def test_api_config_accepts_an_empty_request_id_header_when_request_ids_are_off() -> None:
+    assert APIConfig(request_id_header_key="", headers={"X-Request-Id": ""}).headers == {"X-Request-Id": ""}
 
 
 def test_response_format_json_schema_is_default() -> None:

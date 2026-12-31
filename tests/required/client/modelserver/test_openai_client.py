@@ -14,6 +14,7 @@
 import json
 import logging
 import random
+import re
 import ssl
 from types import SimpleNamespace
 from typing import FrozenSet, Iterator, Sequence
@@ -46,6 +47,9 @@ from inference_perf.apis import (
 )
 from inference_perf.apis.anthropic_messages import ANTHROPIC_VERSION
 from inference_perf.apis.base import STAGE_TEARDOWN_CANCELLED_ERROR_TYPE
+from inference_perf.apis.request_phase import notify_server_request_id, report_server_request_id
+from inference_perf.apis.response_errors import EmptyResponseError
+from inference_perf.apis.streaming_parser import StreamInterruptedError
 from inference_perf.config import APIConfig, APIType
 from inference_perf.payloads import RequestMetrics, Text
 
@@ -60,6 +64,7 @@ def mock_client() -> MagicMock:
     client.api_config.streaming = False
     client.api_config.clean_tool_schemas = False
     client.api_config.return_token_ids = False
+    client.api_config.request_id_header_key = "x-request-id"
     client.tokenizer = MagicMock()
     client.metrics_collector = MagicMock()
     client.cert_path = None
@@ -1822,3 +1827,522 @@ async def test_process_request_warns_once_per_bad_slo_value(
     assert slo_warnings == ["Invalid TTFT SLO value: fast", "Invalid TTFT SLO value: 0"]
     metrics = [call.args[0] for call in mock_client.metrics_collector.record_metric.call_args_list]
     assert [metric.ttft_slo_sec for metric in metrics] == [None, None, None]
+
+
+# --- Client-generated request ID (#685) ---
+
+
+# With request_id_header_key "x-request-id" and a 200 response, the POST carries a
+# 32-character hex x-request-id and metric.request_id holds that same value.
+@pytest.mark.asyncio
+async def test_request_id_sent_and_reported(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    sent = _post(session).call_args.kwargs["headers"]["x-request-id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", sent)
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is None
+    assert metric.request_id == sent
+
+
+# With request_id_header_key "x-benchmark-id", the POST carries the generated ID under
+# x-benchmark-id and no x-request-id, and metric.request_id holds that value.
+@pytest.mark.asyncio
+async def test_request_id_sent_under_the_configured_header(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config.request_id_header_key = "x-benchmark-id"
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    headers = _post(session).call_args.kwargs["headers"]
+    assert re.fullmatch(r"[0-9a-f]{32}", headers["x-benchmark-id"])
+    assert "x-request-id" not in headers
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id == headers["x-benchmark-id"]
+
+
+# A request that times out never gets a response, but metric.request_id still holds
+# the x-request-id that was sent.
+@pytest.mark.asyncio
+async def test_request_id_reported_when_request_times_out(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_failing_ctx(asyncio.TimeoutError())]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    sent = _post(session).call_args.kwargs["headers"]["x-request-id"]
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is not None
+    assert metric.error.error_type == "TimeoutError"
+    assert metric.request_id == sent
+
+
+# Two requests sent through the same session carry two different x-request-id values.
+@pytest.mark.asyncio
+async def test_request_id_differs_between_requests(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx(), _ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    first, second = (call.kwargs["headers"]["x-request-id"] for call in _post(session).call_args_list)
+    assert first != second
+
+
+# A dropped connection retried once makes two POSTs; both carry the same x-request-id,
+# and metric.request_id holds that one value.
+@pytest.mark.asyncio
+async def test_request_id_kept_across_retries(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=1)
+    attempts = iter([_failing_ctx(aiohttp.ServerDisconnectedError()), _ok_ctx()])
+    sent: list[str] = []
+
+    # Records the ID as each POST is made: the mock keeps the headers dict itself, which a later attempt could change.
+    def post(*args: object, headers: dict[str, str], **kwargs: object) -> MagicMock:
+        sent.append(headers["x-request-id"])
+        return next(attempts)
+
+    _post(session).side_effect = post
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    first, second = sent
+    assert first == second
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id == first
+
+
+# With request_id_header_key set to None or "", the POST carries no x-request-id
+# header and metric.request_id is None.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_key", [None, ""])
+async def test_request_id_not_sent_when_header_key_is_empty(
+    mock_client: MagicMock, mock_data: MagicMock, header_key: Optional[str]
+) -> None:
+    mock_client.api_config.request_id_header_key = header_key
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    headers = _post(session).call_args.kwargs["headers"]
+    assert not any(name.lower() == "x-request-id" for name in headers)
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id is None
+
+
+# When api.headers already sets X-Request-Id to "fixed-id", the POST carries that header
+# once, unchanged, and metric.request_id is "fixed-id".
+@pytest.mark.asyncio
+async def test_request_id_from_api_headers_is_kept(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion, headers={"X-Request-Id": "fixed-id"})
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    headers = _post(session).call_args.kwargs["headers"]
+    assert [value for name, value in headers.items() if name.lower() == "x-request-id"] == ["fixed-id"]
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id == "fixed-id"
+
+
+# When api.headers sets X-Request-Id to " fixed-id ", the POST carries it as set and
+# metric.request_id is "fixed-id".
+@pytest.mark.asyncio
+async def test_request_id_from_api_headers_is_reported_stripped(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion, headers={"X-Request-Id": " fixed-id "})
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    assert _post(session).call_args.kwargs["headers"]["X-Request-Id"] == " fixed-id "
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id == "fixed-id"
+
+
+# With request_id_header_key "" and api.headers setting X-Request-Id to "fixed-id", the
+# POST still carries X-Request-Id "fixed-id", but metric.request_id is None.
+@pytest.mark.asyncio
+async def test_request_id_from_api_headers_sent_but_not_reported_when_header_key_is_empty(
+    mock_client: MagicMock, mock_data: MagicMock
+) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion, request_id_header_key="", headers={"X-Request-Id": "fixed-id"})
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    headers = _post(session).call_args.kwargs["headers"]
+    assert [value for name, value in headers.items() if name.lower() == "x-request-id"] == ["fixed-id"]
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id is None
+
+
+# When the data's own headers set x-request-id to "trace-42" and the configured key is
+# "X-Request-ID", the lowercase header is sent unchanged with no second copy added, and
+# metric.request_id is "trace-42".
+@pytest.mark.asyncio
+async def test_request_id_from_data_headers_is_kept(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion, request_id_header_key="X-Request-ID")
+    mock_data.headers = {"x-request-id": "trace-42"}
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    headers = _post(session).call_args.kwargs["headers"]
+    assert [value for name, value in headers.items() if name.lower() == "x-request-id"] == ["trace-42"]
+    assert "x-request-id" in headers
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id == "trace-42"
+
+
+# When the data's headers set X-Request-Id to "" or "  ", that header is dropped and the POST
+# carries one generated 32-character hex x-request-id instead, which metric.request_id holds.
+@pytest.mark.parametrize("value", ["", "  "])
+@pytest.mark.asyncio
+async def test_empty_request_id_from_data_headers_is_replaced(
+    mock_client: MagicMock, mock_data: MagicMock, value: str
+) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion)
+    mock_data.headers = {"X-Request-Id": value}
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_ok_ctx()]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    headers = _post(session).call_args.kwargs["headers"]
+    sent = [value for name, value in headers.items() if name.lower() == "x-request-id"]
+    assert len(sent) == 1 and re.fullmatch(r"[0-9a-f]{32}", sent[0])
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.request_id == sent[0]
+
+
+# --- Server-reported request ID (#685) ---
+
+
+# A response with status 200 unless given, `body` as its text and parsed JSON, and
+# `headers` as its headers, e.g. _body_ctx('{"id": "chatcmpl-1"}', {"x-request-id": "srv-1"}).
+def _body_ctx(body: str, headers: Optional[dict[str, str]] = None, status: int = 200) -> MagicMock:
+    response = MagicMock()
+    response.status = status
+    response.headers = headers or {}
+    response.text = AsyncMock(return_value=body)
+    response.json = AsyncMock(side_effect=lambda: json.loads(body))
+    ctx = MagicMock()
+    ctx.__aenter__ = AsyncMock(return_value=response)
+    ctx.__aexit__ = AsyncMock(return_value=None)
+    return ctx
+
+
+# A unary 200 whose API parser reports id "chatcmpl-abc" from the body {"id": "chatcmpl-abc"}
+# (a stand-in for the real parser) gives metric.server_request_id "chatcmpl-abc", next to the
+# generated metric.request_id that was sent as x-request-id.
+@pytest.mark.asyncio
+async def test_server_request_id_reported_by_the_unary_parser(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    # Reports the body's ID the way an API's unary path does, then returns an empty result.
+    async def parse(**_: object) -> InferenceInfo:
+        report_server_request_id({"id": "chatcmpl-abc"})
+        return InferenceInfo(request_metrics=RequestMetrics(text=Text(input_tokens=0)))
+
+    mock_data.process_response = AsyncMock(side_effect=parse)
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx('{"id": "chatcmpl-abc", "choices": [{"text": "ok"}]}')]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id == "chatcmpl-abc"
+    assert metric.request_id == _post(session).call_args.kwargs["headers"]["x-request-id"]
+
+
+# A unary 200 recorded as a success whose parser reports nothing, with body {"id": "body-1"} and
+# response header x-request-id "srv-7". Expects "srv-7".
+@pytest.mark.asyncio
+async def test_server_request_id_not_parsed_again_from_a_unary_body(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx('{"id": "body-1"}', {"x-request-id": "srv-7"})]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is None
+    assert metric.server_request_id == "srv-7"
+
+
+# A streaming 200 whose parser found no ID and raised EmptyResponseError on the JSON body
+# {"id": "chatcmpl-e1", "object": "error"}. Expects that failure with server_request_id
+# "chatcmpl-e1".
+@pytest.mark.asyncio
+async def test_server_request_id_read_from_a_200_recorded_as_a_failure(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config.streaming = True
+    body = '{"id": "chatcmpl-e1", "object": "error"}'
+    mock_data.process_response = AsyncMock(side_effect=EmptyResponseError(body))
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx("")]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is not None
+    assert metric.error.error_type == "EmptyResponseError"
+    assert metric.server_request_id == "chatcmpl-e1"
+
+
+# A streaming 200 whose parser reports "chatcmpl-s1" (a stand-in for the real parser) and
+# whose raw body is {"id": "body-1"}, with response header x-request-id "srv-7". Expects
+# metric.server_request_id "chatcmpl-s1".
+@pytest.mark.asyncio
+async def test_server_request_id_reported_by_the_stream_parser(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config.streaming = True
+
+    # Reports chatcmpl-s1 the way the stream parser does, then returns the raw body {"id": "body-1"}.
+    async def parse(**_: object) -> InferenceInfo:
+        notify_server_request_id("chatcmpl-s1")
+        return InferenceInfo(
+            request_metrics=RequestMetrics(text=Text(input_tokens=0)), extra_info={"raw_response": '{"id": "body-1"}'}
+        )
+
+    mock_data.process_response = AsyncMock(side_effect=parse)
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx("", {"x-request-id": "srv-7"})]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id == "chatcmpl-s1"
+
+
+# A streaming 200 whose parser reports nothing, whose raw body is the JSON object
+# {"id": "body-1"}, with response header x-request-id "srv-7". Expects "srv-7".
+@pytest.mark.asyncio
+async def test_server_request_id_not_parsed_again_from_a_streamed_body(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config.streaming = True
+    mock_data.process_response = AsyncMock(
+        return_value=InferenceInfo(
+            request_metrics=RequestMetrics(text=Text(input_tokens=0)), extra_info={"raw_response": '{"id": "body-1"}'}
+        )
+    )
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx("", {"x-request-id": "srv-7"})]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id == "srv-7"
+
+
+# A streaming request answered with HTTP 500 and body {"id": "err-1"}. Expects
+# metric.server_request_id "err-1".
+@pytest.mark.asyncio
+async def test_server_request_id_read_from_an_error_body_when_streaming(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config.streaming = True
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx('{"id": "err-1"}', status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is not None
+    assert metric.server_request_id == "err-1"
+
+
+# A stream whose parser reports "chatcmpl-s1" and then breaks with a ClientPayloadError.
+# Expects a ClientPayloadError failure whose metric.server_request_id is still "chatcmpl-s1".
+@pytest.mark.asyncio
+async def test_server_request_id_kept_when_the_stream_breaks(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    mock_client.api_config.streaming = True
+
+    # Reports chatcmpl-s1 the way the stream parser does, then breaks like a dropped connection.
+    async def parse(**_: object) -> InferenceInfo:
+        notify_server_request_id("chatcmpl-s1")
+        raise StreamInterruptedError(aiohttp.ClientPayloadError("Response payload is not completed"), "")
+
+    mock_data.process_response = AsyncMock(side_effect=parse)
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx("")]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is not None
+    assert metric.error.error_type == "ClientPayloadError"
+    assert metric.server_request_id == "chatcmpl-s1"
+
+
+# An HTTP 500 with body {"error": "boom"} and response header x-request-id "srv-7" is
+# reported as a failure with metric.server_request_id "srv-7".
+@pytest.mark.asyncio
+async def test_server_request_id_falls_back_to_response_header(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx('{"error": "boom"}', {"x-request-id": "srv-7"}, status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is not None
+    assert metric.error.error_type == "HTTP Error 500"
+    assert metric.server_request_id == "srv-7"
+
+
+# An HTTP 500 with body {"error": "boom"} and response header x-request-id " srv-7 " gives
+# metric.server_request_id "srv-7"; a header of only spaces gives None.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header, expected", [(" srv-7 ", "srv-7"), ("  ", None)])
+async def test_server_request_id_header_is_stripped(
+    mock_client: MagicMock, mock_data: MagicMock, header: str, expected: Optional[str]
+) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx('{"error": "boom"}', {"x-request-id": header}, status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id == expected
+
+
+# A session request answered HTTP 500, header x-request-id "srv-7", body E {"error": "boom"} or I {"id": "chatcmpl-sess-1"}.
+# session_token_header_key x-request-id with E, or X-Request-Id with I, gives None; session_id_header_key X-Request-Id with E
+# gives None and x-request-id with I gives "chatcmpl-sess-1"; session_token_header_key "x-session-token" with E gives "srv-7".
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field, key, body, expected",
+    [
+        ("session_token_header_key", "x-request-id", '{"error": "boom"}', None),
+        ("session_token_header_key", "X-Request-Id", '{"id": "chatcmpl-sess-1"}', None),
+        ("session_id_header_key", "X-Request-Id", '{"error": "boom"}', None),
+        ("session_id_header_key", "x-request-id", '{"id": "chatcmpl-sess-1"}', "chatcmpl-sess-1"),
+        ("session_token_header_key", "x-session-token", '{"error": "boom"}', "srv-7"),
+    ],
+)
+async def test_server_request_id_with_a_session_header_named_x_request_id(
+    mock_client: MagicMock, mock_data: MagicMock, field: str, key: str, body: str, expected: Optional[str]
+) -> None:
+    mock_client.api_config = APIConfig(type=APIType.Completion, **{field: key})
+    mock_data.request_session_id = "sess-1"
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx(body, {"x-request-id": "srv-7"}, status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id == expected
+
+
+# An HTTP 500 with body id "chatcmpl-abc" and a response header x-request-id "srv-7" gives
+# metric.server_request_id "chatcmpl-abc".
+@pytest.mark.asyncio
+async def test_server_request_id_prefers_body_over_header(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx('{"id": "chatcmpl-abc"}', {"x-request-id": "srv-7"}, status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id == "chatcmpl-abc"
+
+
+# An HTTP 500 body with id 42 gives server_request_id "42". Body id true, "  " or null gives None.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, expected",
+    [('{"id": 42}', "42"), ('{"id": true}', None), ('{"id": "  "}', None), ('{"id": null}', None)],
+)
+async def test_server_request_id_kept_only_when_a_string_or_number(
+    mock_client: MagicMock, mock_data: MagicMock, body: str, expected: Optional[str]
+) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx(body, status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id == expected
+
+
+# An HTTP 502 whose body is not JSON, "upstream timeout", gives metric.server_request_id None.
+@pytest.mark.asyncio
+async def test_server_request_id_absent_when_body_is_not_json(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx("upstream timeout", status=502)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id is None
+
+
+# An HTTP 500 whose body is JSON but not an object (a list, or null) gives
+# metric.server_request_id None and still records the request.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ['[{"index": 0, "score": 0.9}]', "null"])
+async def test_server_request_id_absent_when_body_is_not_a_json_object(
+    mock_client: MagicMock, mock_data: MagicMock, body: str
+) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx(body, status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id is None
+
+
+# An HTTP 500 whose body is 100000 nested "[", too deep for the JSON parser, is still
+# recorded as a failure, with metric.server_request_id None.
+@pytest.mark.asyncio
+async def test_server_request_id_absent_when_body_nests_too_deeply(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx("[" * 100_000, status=500)]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is not None
+    assert metric.error.error_type == "HTTP Error 500"
+    assert metric.server_request_id is None
+
+
+# A request that times out gives metric.server_request_id None.
+@pytest.mark.asyncio
+async def test_server_request_id_absent_when_request_times_out(mock_client: MagicMock, mock_data: MagicMock) -> None:
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_failing_ctx(asyncio.TimeoutError())]
+
+    await session.process_request(mock_data, stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.server_request_id is None
+
+
+# An embeddings response with id "embd-1" gives metric.server_request_id "embd-1", even
+# though the stored body keeps only model and usage.
+@pytest.mark.asyncio
+async def test_server_request_id_kept_when_embeddings_body_is_stripped(mock_client: MagicMock) -> None:
+    mock_client.api_config.type = APIType.Embeddings
+    mock_client.model_name = "embed-model"
+    mock_client.max_completion_tokens = 128
+    mock_client.ignore_eos = True
+    body = {
+        "id": "embd-1",
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+        "model": "embed-model",
+        "usage": {"prompt_tokens": 4, "total_tokens": 4},
+    }
+    session = _retrying_session(mock_client, retries=0)
+    _post(session).side_effect = [_body_ctx(json.dumps(body))]
+
+    await session.process_request(EmbeddingsAPIData(input=["hello world"]), stage_id=0, scheduled_time=0.0)
+
+    metric = mock_client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is None
+    assert "id" not in json.loads(metric.response_data)
+    assert metric.server_request_id == "embd-1"

@@ -22,6 +22,7 @@ from inference_perf.apis.tool_output import count_tool_tokens, message_tool_text
 from inference_perf.apis.base import InferenceAPIData, InferenceInfo, StreamedResponseMetrics, UnaryResponseMetrics
 from inference_perf.apis.chat import ChatMessage
 from inference_perf.apis.image_parts import is_image_part, openai_image_to_part
+from inference_perf.apis.request_phase import report_server_request_id
 from inference_perf.apis.response_errors import InBandError, in_band_error
 from inference_perf.apis.streaming_parser import ParsedSSEStream, finish_reason_of, parse_sse_stream
 from inference_perf.config import APIConfig, APIType
@@ -399,6 +400,7 @@ class AnthropicMessagesAPIData(InferenceAPIData):
             )
 
         data = await response.json()
+        report_server_request_id(data)
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data)) is not None:
             raise InBandError(error_payload)

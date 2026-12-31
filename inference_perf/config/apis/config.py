@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Any, List, Optional, Tuple
 
 from inference_perf.config.common import StrictBaseModel
+from inference_perf.config.redaction import is_credential_header
 from pydantic import Field, NonNegativeInt, model_validator
 
 
@@ -253,6 +254,44 @@ class APIConfig(StrictBaseModel):
         default=None,
         description="Response header carrying a server-assigned session token, replayed as a request header on later requests of the same session to keep router session affinity.",
     )
+    request_id_header_key: Optional[str] = Field(
+        default="x-request-id",
+        description="Header that carries a request's ID, reported as request_id in its per-request entry: the value api.headers or the data's headers set, else a generated one. An empty string turns this off; a request ID set through api.headers is then still sent but not reported. Set to x-request-id (the default), it turns itself off when that is also a session or SLO header or an empty api.headers entry; any other such name, or a name containing auth, key, token, secret or cookie, is rejected.",
+    )
+
+    @model_validator(mode="after")
+    def validate_request_id_header_key(self) -> "APIConfig":
+        key = self.request_id_header_key
+        if not key:
+            return self
+        if is_credential_header(key):
+            raise ValueError(
+                f"request_id_header_key {key!r} looks like a credential header (its name contains auth, key, token, secret"
+                " or cookie), whose value would be written to the per-request report"
+            )
+        if (conflict := self._request_id_header_conflict(key)) is not None:
+            # An older config may use x-request-id for one of these headers; the default name then
+            # yields so it still loads. Judged by name, as read_config fills in every default.
+            if key.lower() == "x-request-id":
+                self.request_id_header_key = None
+                return self
+            raise ValueError(conflict)
+        return self
+
+    def _request_id_header_conflict(self, key: str) -> Optional[str]:
+        """Why ``key`` clashes with a session or SLO header or an empty api.headers entry, or None if it does not."""
+        others = [
+            ("session_id_header_key", self.session_id_header_key),
+            ("session_token_header_key", self.session_token_header_key),
+        ]
+        others += [(f"the {label} SLO header", header) for label, header in self.slo_headers()]
+        for field, other in others:
+            if other and other.lower() == key.lower():
+                return f"request_id_header_key {key!r} is also {field}, whose value would be reported as request_id"
+        for name, value in (self.headers or {}).items():
+            if name.lower() == key.lower() and not value.strip():
+                return f"api.headers {name}: empty request ID; set one or remove the header so one is generated"
+        return None
 
     @model_validator(mode="after")
     def validate_no_generation_options(self) -> "APIConfig":

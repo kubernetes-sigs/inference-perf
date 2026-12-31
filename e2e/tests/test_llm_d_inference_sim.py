@@ -26,6 +26,7 @@ automatically be skipped.
 """
 
 import os
+import re
 import pytest
 from typing import NotRequired, TypedDict
 
@@ -236,3 +237,51 @@ async def test_chat_successful_run() -> None:
         assert server_usage is not None, "Missing server_usage; expected with stream_options.include_usage=true"
         completion_tokens = server_usage["completion_tokens"]
         assert completion_tokens == 30, f"Expected 30 output tokens, got {completion_tokens}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not LLMDInferenceSimRunner.is_available(), reason="local environment missing llm-d-inference-sim")
+@pytest.mark.parametrize("request_id_header_key", [None, ""], ids=["default", "off"])
+# A three-request streaming chat benchmark against a simulator that builds its own ID from x-request-id. By default
+# each entry carries a 32-hex request_id and server_request_id "chatcmpl-<request_id>"; with api.request_id_header_key
+# "", no request_id and a server_request_id starting "chatcmpl-".
+async def test_request_ids_reported(request_id_header_key: str | None) -> None:
+    model_name = TEST_MODEL_NAME
+    model_path = extract_tarball(TEST_MODEL_TARBALL)
+
+    api: dict[str, object] = {"type": "chat", "streaming": True}
+    if request_id_header_key is not None:
+        api["request_id_header_key"] = request_id_header_key
+
+    async with LLMDInferenceSimRunner(model_name, "--enable-request-id-headers", port=get_free_port()) as sim:
+        result = await run_benchmark_minimal(
+            {
+                "data": {"type": "mock"},
+                "load": {"type": "constant", "stages": [{"rate": 1, "duration": 3}], "num_workers": 1},
+                "api": api,
+                "server": {
+                    "type": "vllm",
+                    "model_name": model_name,
+                    "base_url": f"http://{sim.host}:{sim.port}",
+                    "ignore_eos": True,
+                },
+                "tokenizer": {
+                    "pretrained_model_name_or_path": str(model_path),
+                },
+                "report": {"request_lifecycle": {"summary": True, "per_request": True}},
+            }
+        )
+
+    assert result.success, "Benchmark failed"
+    assert result.reports, "No reports generated from benchmark"
+    requests_report = result.reports["per_request_lifecycle_metrics.json"]
+    assert requests_report and len(requests_report) == 3, "Unexpected number of requests in report"
+
+    for request in requests_report:
+        assert request.get("error") is None, f"Request failed: {request.get('error')}"
+        if request_id_header_key == "":
+            assert "request_id" not in request
+            assert request["server_request_id"].startswith("chatcmpl-")
+        else:
+            assert re.fullmatch(r"[0-9a-f]{32}", request["request_id"])
+            assert request["server_request_id"] == f"chatcmpl-{request['request_id']}"

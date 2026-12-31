@@ -633,3 +633,226 @@ async def test_http_202_without_async_polling_records_http_error_202() -> None:
     recorded: RequestLifecycleMetric = client.metrics_collector.record_metric.call_args.args[0]
     assert recorded.error is not None
     assert recorded.error.error_type == "HTTP Error 202"
+
+
+# --- server_request_id under async polling (#685) ---
+
+COMPLETION_WITHOUT_ID = json.dumps({"choices": [{"text": "done"}], "usage": {"prompt_tokens": 4, "completion_tokens": 1}})
+
+
+# A completion API config that polls every 5 ms, with the given job ID field.
+def _polling_config(id_json_field: str = "id") -> APIConfig:
+    return APIConfig(
+        type=APIType.Completion,
+        streaming=False,
+        async_polling=AsyncPollingConfig(id_json_field=id_json_field, poll_interval_sec=0.005),
+    )
+
+
+# Sends one completion request through the session and returns its recorded metric.
+async def _send(session: openAIModelServerClientSession, client: MagicMock) -> RequestLifecycleMetric:
+    await session.process_request(CompletionAPIData(prompt="p", max_tokens=8), stage_id=0, scheduled_time=0.0)
+    metric: RequestLifecycleMetric = client.metrics_collector.record_metric.call_args.args[0]
+    return metric
+
+
+# Enqueued as "job-1"; the final poll returns a completion with id "cmpl-9". Expects
+# server_request_id "cmpl-9", and the poll carrying the same x-request-id as the request_id.
+@pytest.mark.asyncio
+async def test_server_request_id_from_the_final_poll() -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-1"}))
+    completion = json.dumps(
+        {"id": "cmpl-9", "choices": [{"text": "done"}], "usage": {"prompt_tokens": 4, "completion_tokens": 1}}
+    )
+    mock_http.get.return_value = _MockHttpContext(200, completion)
+
+    metric = await _send(session, client)
+
+    assert metric.error is None
+    assert metric.server_request_id == "cmpl-9"
+    assert metric.request_id is not None
+    assert mock_http.get.call_args.kwargs["headers"]["x-request-id"] == metric.request_id
+
+
+# Enqueued as "job-1"; the final poll returns a completion without an id and header
+# x-request-id "srv-poll". Expects server_request_id "job-1".
+@pytest.mark.asyncio
+async def test_server_request_id_falls_back_to_the_enqueued_job() -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-1"}))
+    mock_http.get.return_value = _MockHttpContext(200, COMPLETION_WITHOUT_ID, {"x-request-id": "srv-poll"})
+
+    metric = await _send(session, client)
+
+    assert metric.error is None
+    assert metric.server_request_id == "job-1"
+
+
+# With id_json_field "job.request_id", enqueued as {"job": {"request_id": "job-7"}}; the final
+# poll has no id. Expects server_request_id "job-7".
+@pytest.mark.asyncio
+async def test_server_request_id_falls_back_to_a_nested_job_id() -> None:
+    client = _make_mock_client(_polling_config("job.request_id"))
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"job": {"request_id": "job-7"}}))
+    mock_http.get.return_value = _MockHttpContext(200, COMPLETION_WITHOUT_ID)
+
+    metric = await _send(session, client)
+
+    assert metric.server_request_id == "job-7"
+
+
+# Enqueued as "job-stuck" with 202 header x-request-id "srv-202"; every poll returns 202 until
+# the 25 ms deadline. Expects a TimeoutError with server_request_id "job-stuck".
+@pytest.mark.asyncio
+async def test_server_request_id_is_the_job_when_polling_times_out() -> None:
+    client = _make_mock_client(_polling_config(), timeout=0.025)
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-stuck"}), {"x-request-id": "srv-202"})
+    mock_http.get.return_value = _MockHttpContext(202, json.dumps({"id": "job-stuck", "status": "pending"}))
+
+    metric = await _send(session, client)
+
+    assert metric.error is not None
+    assert metric.error.error_type == "TimeoutError"
+    assert metric.server_request_id == "job-stuck"
+
+
+# Enqueued as "job-1"; the poll's connection is refused. Expects a ClientConnectionError
+# failure with server_request_id "job-1".
+@pytest.mark.asyncio
+async def test_server_request_id_is_the_job_when_a_poll_fails() -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-1"}))
+    mock_http.get.side_effect = aiohttp.ClientConnectionError("refused")
+
+    metric = await _send(session, client)
+
+    assert metric.error is not None
+    assert metric.error.error_type == "ClientConnectionError"
+    assert metric.server_request_id == "job-1"
+
+
+# With id_json_field "job.request_id", enqueued as {"id": "envelope-1", "job": {"request_id": "job-7"}};
+# the poll's connection is refused. Expects server_request_id "job-7".
+@pytest.mark.asyncio
+async def test_server_request_id_is_not_read_from_the_202_body_when_a_poll_fails() -> None:
+    client = _make_mock_client(_polling_config("job.request_id"))
+    session, mock_http = await _make_session(client)
+    enqueue_body = json.dumps({"id": "envelope-1", "job": {"request_id": "job-7"}})
+    mock_http.post.return_value = _MockHttpContext(202, enqueue_body)
+    mock_http.get.side_effect = aiohttp.ClientConnectionError("refused")
+
+    metric = await _send(session, client)
+
+    assert metric.error is not None
+    assert metric.server_request_id == "job-7"
+
+
+# Enqueued with job id " job-1 " or "   " and 202 header x-request-id "srv-202"; the poll's connection
+# is refused. Expects server_request_id " job-1 ", or "srv-202" for a job id of only spaces.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_id, expected", [(" job-1 ", " job-1 "), ("   ", "srv-202")])
+async def test_server_request_id_blank_job_id_is_skipped(job_id: str, expected: str) -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": job_id}), {"x-request-id": "srv-202"})
+    mock_http.get.side_effect = aiohttp.ClientConnectionError("refused")
+
+    metric = await _send(session, client)
+
+    assert metric.error is not None
+    assert metric.server_request_id == expected
+
+
+# Enqueued with job id "   "; the final poll returns a completion without an id and header x-request-id
+# "srv-poll". Expects server_request_id "srv-poll".
+@pytest.mark.asyncio
+async def test_server_request_id_from_the_final_poll_header_when_the_job_id_is_blank() -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "   "}), {"x-request-id": "srv-202"})
+    mock_http.get.return_value = _MockHttpContext(200, COMPLETION_WITHOUT_ID, {"x-request-id": "srv-poll"})
+
+    metric = await _send(session, client)
+
+    assert metric.error is None
+    assert metric.server_request_id == "srv-poll"
+
+
+# Enqueued as "job-cancel"; stage teardown cancels the request while it waits to poll.
+# Expects StageTeardownCancelled with server_request_id "job-cancel".
+@pytest.mark.asyncio
+async def test_server_request_id_is_the_job_when_polling_is_cancelled() -> None:
+    api_cfg = APIConfig(
+        type=APIType.Completion,
+        streaming=False,
+        async_polling=AsyncPollingConfig(poll_interval_sec=5.0),
+    )
+    client = _make_mock_client(api_cfg, timeout=30.0)
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-cancel"}))
+
+    task = asyncio.create_task(session.process_request(CompletionAPIData(prompt="p", max_tokens=8), 0, 0.0))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    metric: RequestLifecycleMetric = client.metrics_collector.record_metric.call_args.args[0]
+    assert metric.error is not None
+    assert metric.error.error_type == "StageTeardownCancelled"
+    assert metric.server_request_id == "job-cancel"
+
+
+# A 202 whose body {} names no job, with header x-request-id "srv-202". Expects an
+# InvalidEnqueueResponse failure with server_request_id "srv-202".
+@pytest.mark.asyncio
+async def test_server_request_id_from_the_202_header_when_no_job_is_named() -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, "{}", {"x-request-id": "srv-202"})
+
+    metric = await _send(session, client)
+
+    mock_http.get.assert_not_called()
+    assert metric.error is not None
+    assert metric.error.error_type == "InvalidEnqueueResponse"
+    assert metric.server_request_id == "srv-202"
+
+
+# Enqueued as "job-1"; the final poll answers HTTP 500 with body {"id": "err-p"}, or with
+# {"error": "boom"}. Expects an HTTP Error 500 with server_request_id "err-p", or "job-1".
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, expected", [('{"id": "err-p"}', "err-p"), ('{"error": "boom"}', "job-1")])
+async def test_server_request_id_when_the_final_poll_is_an_http_error(body: str, expected: str) -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-1"}))
+    mock_http.get.return_value = _MockHttpContext(500, body)
+
+    metric = await _send(session, client)
+
+    assert metric.error is not None
+    assert metric.error.error_type == "HTTP Error 500"
+    assert metric.server_request_id == expected
+
+
+# Enqueued as "job-1"; the final poll is a 200 whose body {"id": "cmpl-x", "error": {...}} is an
+# in-band error. Expects InBandError with server_request_id "cmpl-x".
+@pytest.mark.asyncio
+async def test_server_request_id_when_the_final_poll_is_an_in_band_error() -> None:
+    client = _make_mock_client(_polling_config())
+    session, mock_http = await _make_session(client)
+    mock_http.post.return_value = _MockHttpContext(202, json.dumps({"id": "job-1"}))
+    mock_http.get.return_value = _MockHttpContext(200, json.dumps({"id": "cmpl-x", "error": {"message": "boom"}}))
+
+    metric = await _send(session, client)
+
+    assert metric.error is not None
+    assert metric.error.error_type == "InBandError"
+    assert metric.server_request_id == "cmpl-x"
