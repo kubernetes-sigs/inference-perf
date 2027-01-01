@@ -193,3 +193,18 @@ def test_config_yaml_distributions_sample_cleanly(rel_path: str) -> None:
         else:
             draws = sample_values(dist, 5, rng, integer=True)
         assert len(draws) == 5 and np.all(np.isfinite(draws)), f"{rel_path}:{path} produced non-finite draws"
+
+
+def test_interactive_chat_long_pauses_only_changes_waits() -> None:
+    """Keep the two profiles comparable as the catalog evolves."""
+    chat = REPO_ROOT / "workload-catalog" / "interactive-chat"
+    default = yaml.safe_load((chat / "inference-perf.yaml").read_text(encoding="utf-8"))
+    long_pauses = yaml.safe_load((chat / "inference-perf-long-pauses.yaml").read_text(encoding="utf-8"))
+    default["data"]["conversation_replay"]["tool_call_latency_sec"] = {
+        "type": "lognormal",
+        "min": 1,
+        "max": 1200,
+        "mean": 300,
+        "std_dev": 900,
+    }
+    assert long_pauses == default
