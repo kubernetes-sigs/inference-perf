@@ -15,6 +15,7 @@ from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tup
 import logging
 import pytest
 from pydantic import ValidationError
+from requests.exceptions import ConnectionError as RequestsConnectionError, ReadTimeout
 from unittest.mock import Mock, patch
 from inference_perf.client.server_metrics.prometheus_client.base import PrometheusMetricsClient
 from inference_perf.client.server_metrics.base import ModelServerMetrics
@@ -392,3 +393,55 @@ def test_verify_ssl_enabled_logs_no_warning(caplog: pytest.LogCaptureFixture) ->
     with caplog.at_level(logging.WARNING, logger="inference_perf.client.server_metrics.prometheus_client.base"):
         PrometheusMetricsClient(PrometheusClientConfig(url="http://localhost:9090"))
     assert caplog.messages == []
+
+
+_REQUESTS_GET = "inference_perf.client.server_metrics.prometheus_client.base.requests.get"
+
+
+# A Prometheus reply with one series of value 7.
+def _seven() -> Mock:
+    response = Mock()
+    response.json.return_value = {"status": "success", "data": {"result": [{"metric": {}, "value": [1.0, "7"]}]}}
+    return response
+
+
+# Two gauges, and a Prometheus that times out on the first query. That is the only query sent: no retry under the
+# underscored name and none of the later ones. Both gauges are missing, and the log names the timeout.
+def test_collection_stops_querying_after_a_timeout(caplog: pytest.LogCaptureFixture) -> None:
+    client = PrometheusMetricsClient(PrometheusClientConfig(url="http://localhost:9090"))
+    metadata = BaseMetrics(custom_metrics={"queue_length": GaugeMetric("fake:q"), "kv_cache_usage": GaugeMetric("fake:kv")})
+
+    with patch(_REQUESTS_GET, side_effect=ReadTimeout("read timed out")) as mock_get:
+        result = client.get_model_server_metrics(metadata, query_duration=30, query_eval_time=100)
+
+    assert mock_get.call_count == 1
+    assert result is not None
+    assert result.queue_length.is_missing() and result.kv_cache_usage.is_missing()
+    assert "Prometheus query timed out" in caplog.text
+
+
+# A timeout in one stage's collection does not carry over: the next collection queries Prometheus again and reads 7.
+def test_collection_after_a_timed_out_one_queries_again() -> None:
+    client = PrometheusMetricsClient(PrometheusClientConfig(url="http://localhost:9090"))
+    metadata = BaseMetrics(custom_metrics={"queue_length": GaugeMetric("fake:q")})
+
+    with patch(_REQUESTS_GET, side_effect=ReadTimeout("read timed out")):
+        client.get_model_server_metrics(metadata, query_duration=30, query_eval_time=100)
+    with patch(_REQUESTS_GET, return_value=_seven()):
+        result = client.get_model_server_metrics(metadata, query_duration=30, query_eval_time=100)
+
+    assert result is not None
+    assert result.queue_length.avg == 7.0
+
+
+# A refused connection fails at once, so the collection goes on: each gauge is queried under both of its names.
+def test_collection_goes_on_after_a_connection_error() -> None:
+    client = PrometheusMetricsClient(PrometheusClientConfig(url="http://localhost:9090"))
+    metadata = BaseMetrics(custom_metrics={"queue_length": GaugeMetric("fake:q"), "kv_cache_usage": GaugeMetric("fake:kv")})
+
+    with patch(_REQUESTS_GET, side_effect=RequestsConnectionError("refused")) as mock_get:
+        client.get_model_server_metrics(metadata, query_duration=30, query_eval_time=100)
+
+    queries = [call.kwargs["params"]["query"] for call in mock_get.call_args_list]
+    assert any("fake:kv" in query for query in queries)
+    assert any("fake_kv" in query for query in queries)
