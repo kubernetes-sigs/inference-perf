@@ -41,7 +41,9 @@ class GoogleCloudStorageClient(StorageClient):
 
         for _, report in enumerate(reports):
             filename = report.get_filename()
-            blob_path = f"{self.config.path if self.config.path else ''}/{self.config.report_file_prefix if self.config.report_file_prefix else ''}{filename}"
+            blob_path = f"{self.config.path if self.config.path else ''}/{self.config.report_file_prefix if self.config.report_file_prefix else ''}{filename}".lstrip(
+                "/"
+            )  # a leading slash would put the object in a folder with an empty name
             blob = self.bucket.blob(blob_path)
 
             if blob.exists():
