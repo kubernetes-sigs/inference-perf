@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for BillsumConversationsDataGenerator loading, cycling, filtering, and emission."""
 
+import itertools
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -235,3 +236,77 @@ def test_get_data_rejects_unsupported_api_type(monkeypatch: pytest.MonkeyPatch, 
 
     with pytest.raises(Exception, match="Unsupported API type"):
         next(gen.get_data())
+
+
+# Serves `rows` for the first `passes` loads of the file, then fails the load with RuntimeError, so a get_data that
+# never gives up fails the test instead of hanging it.
+def _limit_passes(monkeypatch: pytest.MonkeyPatch, rows: list[object], passes: int) -> None:
+    loads = itertools.count(1)
+
+    def fake_load(*args: object, **kwargs: object) -> list[object]:
+        if next(loads) > passes:
+            raise RuntimeError(f"still reading after {passes} passes")
+        return list(rows)
+
+    monkeypatch.setattr(hf_billsum_datagen, "load_dataset", fake_load)
+
+
+# Three rows of a 2-word bill and a 1-word summary. An input range of 10-20 words, or an output range of 10-20 words,
+# matches none of them: the first request raises ValueError after a full pass over the file.
+@pytest.mark.parametrize("filtered", ["input", "output"])
+def test_get_data_raises_when_no_row_passes_the_filters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filtered: str
+) -> None:
+    limit = Distribution(type=DistributionType.FIXED, min=10, max=20, mean=10, std_dev=0)
+    rows: list[object] = [
+        {"conversations": [{"from": "human", "value": f"bill {i}"}, {"from": "gpt", "value": "summary"}]} for i in range(3)
+    ]
+    gen = _make_generator(
+        monkeypatch,
+        tmp_path,
+        rows,
+        input_distribution=limit if filtered == "input" else None,
+        output_distribution=limit if filtered == "output" else None,
+    )
+    _limit_passes(monkeypatch, rows, 5)
+
+    with pytest.raises(ValueError, match="No billsum_conversations row can be sent"):
+        next(gen.get_data())
+
+
+# Chat has no length filter, but it skips a conversation of one turn. A file with no other kind raises ValueError.
+def test_get_data_chat_raises_when_every_conversation_is_too_short(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    rows: list[object] = [{"conversations": [{"from": "human", "value": "a bill"}]}] * 2
+    gen = _make_generator(monkeypatch, tmp_path, rows, api_type=APIType.Chat)
+    _limit_passes(monkeypatch, rows, 5)
+
+    with pytest.raises(ValueError, match="No billsum_conversations row can be sent"):
+        next(gen.get_data())
+
+
+# Only row 0 of two can be sent, and startup already read it. Every later pass reaches it, so four requests all carry
+# it, for completion (row 1 is under the 3-word input minimum) and chat (row 1 has one turn).
+@pytest.mark.parametrize("api_type", [APIType.Completion, APIType.Chat])
+def test_get_data_repeats_the_only_usable_row(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, api_type: APIType) -> None:
+    reply = {"from": "gpt", "value": "summary"}
+    short: list[object] = [{"from": "human", "value": "short"}]
+    rows: list[object] = [
+        {"conversations": [{"from": "human", "value": "a long bill"}, reply]},
+        {"conversations": short if api_type == APIType.Chat else [*short, reply]},
+    ]
+    gen = _make_generator(
+        monkeypatch,
+        tmp_path,
+        rows,
+        api_type=api_type,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=3, max=5, mean=3, std_dev=0),
+    )
+
+    sent: list[object] = []
+    for item in itertools.islice(gen.get_data(), 4):
+        if isinstance(item, CompletionAPIData):
+            sent.append(item.prompt)
+        elif isinstance(item, ChatCompletionAPIData):
+            sent.append(item.messages[0].content)
+
+    assert sent == ["a long bill"] * 4
