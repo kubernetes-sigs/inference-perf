@@ -23,6 +23,8 @@ from inference_perf.config import PrometheusClientConfig
 from ..base import ServerMetricsClient, PerfRuntimeParameters, ModelServerMetrics
 
 PROMETHEUS_SCRAPE_BUFFER_SEC = 2
+# How long one query may wait for Prometheus to connect or to send data.
+PROMETHEUS_QUERY_TIMEOUT_SEC = 30
 # Match only PromQL metric selectors, leaving colons in label values untouched.
 _PROMQL_METRIC_SELECTOR = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]*(?=\{)")
 
@@ -57,6 +59,9 @@ class _RangeResponse(BaseModel):
 
 
 class PrometheusMetricsClient(ServerMetricsClient):
+    # Set by execute_query when a query times out, and cleared when a collection starts.
+    _query_timed_out: bool = False
+
     def __init__(self, config: PrometheusClientConfig) -> None:
         if config:
             if not config.url:
@@ -150,10 +155,16 @@ class PrometheusMetricsClient(ServerMetricsClient):
         A ModelServerMetrics object containing the summary metrics.
         """
 
+        self._query_timed_out = False
+
         def execute(query: str) -> Optional[float]:
+            # One collection sends up to a few hundred queries, one after the other. After a timeout
+            # the rest are left out: waiting for each of them would hold the reports back for hours.
+            if self._query_timed_out:
+                return None
             eval_time = str(query_eval_time)
             result = self.execute_query(query, eval_time)
-            if result is None:
+            if result is None and not self._query_timed_out:
                 fallback_query = _PROMQL_METRIC_SELECTOR.sub(lambda match: match.group().replace(":", "_"), query)
                 if fallback_query != query:
                     result = self.execute_query(fallback_query, eval_time)
@@ -202,20 +213,28 @@ class PrometheusMetricsClient(ServerMetricsClient):
 
         Returns:
         The first query result, or None when the query fails (HTTP error, connection
-        error, non-success status, or unparseable value) or when a successful query
+        error, timeout, non-success status, or unparseable value) or when a successful query
         returns no series. A failed query is reported as missing instead of a
         real-looking zero (#822).
         """
         try:
             logger.debug(f"making PromQL query: '{query}'")
             response = requests.get(
-                self.query_url, headers=self.get_headers(), params={"query": query, "time": eval_time}, verify=self.verify_ssl
+                self.query_url,
+                headers=self.get_headers(),
+                params={"query": query, "time": eval_time},
+                verify=self.verify_ssl,
+                timeout=PROMETHEUS_QUERY_TIMEOUT_SEC,
             )
             if response is None:
                 logger.error("error executing query: %s" % (query))
                 return None
 
             response.raise_for_status()
+        except requests.exceptions.Timeout as e:
+            self._query_timed_out = True
+            logger.error("Prometheus query timed out, skipping the other queries of this collection: %s", e)
+            return None
         except Exception as e:
             logger.error("error executing query: %s" % (e))
             return None
@@ -286,7 +305,11 @@ class PrometheusMetricsClient(ServerMetricsClient):
         params: dict[str, str | float] = {"query": query, "start": start, "end": end, "step": step}
         try:
             response = requests.post(
-                self.range_query_url, headers=self.get_headers(), data=params, verify=self.verify_ssl, timeout=30
+                self.range_query_url,
+                headers=self.get_headers(),
+                data=params,
+                verify=self.verify_ssl,
+                timeout=PROMETHEUS_QUERY_TIMEOUT_SEC,
             )
         except Exception as exc:
             logger.error("Prometheus range query failed: %s: %s", type(exc).__name__, exc)
