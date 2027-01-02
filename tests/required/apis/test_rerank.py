@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from pydantic import ValidationError
 import pytest
 
 from inference_perf.apis import RequestLifecycleMetric, RerankAPIData, UnaryResponseMetrics
@@ -29,7 +29,8 @@ def _make_tokenizer() -> MagicMock:
     return tok
 
 
-def _make_response(body: dict[str, Any]) -> MagicMock:
+# Return the supplied JSON body unchanged, including top-level arrays.
+def _make_response(body: object) -> MagicMock:
     response = MagicMock()
     response.json = AsyncMock(return_value=body)
     return response
@@ -179,3 +180,62 @@ async def test_rerank_leaves_token_latency_metrics_unset() -> None:
     assert latency["time_per_output_token"] is None
     assert latency["inter_token_latency"] is None
     assert latency["inter_token_latency_deltas"] == []
+
+
+# TEI returns a bare array of ranks without usage.
+# The tokenizer counts both query-document pairs, totaling 7 tokens.
+@pytest.mark.asyncio
+async def test_rerank_process_response_accepts_rank_array() -> None:
+    data = RerankAPIData(
+        query="one two",
+        documents=["three four", "five"],
+        route="/rerank",
+        documents_field="texts",
+    )
+
+    response = _make_response(
+        [
+            {"index": 1, "score": 0.9},
+            {"index": 0, "score": 0.1},
+        ]
+    )
+
+    info = await data.process_response(
+        response,
+        _CONFIG,
+        _make_tokenizer(),
+    )
+
+    assert info.request_metrics.text.input_tokens == 7
+    assert isinstance(info.response_metrics, UnaryResponseMetrics)
+    assert info.response_metrics.output_tokens == 0
+    assert info.response_metrics.server_usage is None
+
+
+# Empty arrays and malformed ranks must raise a ValidationError
+# so they are not counted as successful rerank requests.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        [0.1, 0.2],
+        [{"score": 0.5}],
+        [{"index": -1, "score": 0.5}],
+        [{"index": True, "score": 0.5}],
+        [{"index": 0, "score": "0.5"}],
+        [{"index": 0, "score": float("nan")}],
+        [{"index": 0, "score": 0.5}, {"index": 1}],
+    ],
+)
+async def test_rerank_process_response_rejects_invalid_rank_array(
+    body: object,
+) -> None:
+    data = RerankAPIData(query="q", documents=["a", "b"])
+
+    with pytest.raises(ValidationError):
+        await data.process_response(
+            _make_response(body),
+            _CONFIG,
+            _make_tokenizer(),
+        )
