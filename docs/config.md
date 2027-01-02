@@ -185,6 +185,10 @@ downloads begin. For VisionArena, it includes building the entire startup row po
 For OTel, it bounds the non-streaming `load_dataset()` call. Later streaming
 iteration and local JSON streaming loaders have no deadline.
 
+CNN/DailyMail and `billsum_conversations` start over when a run needs more requests than they have rows. If a
+whole pass has no row to send, for example because every row is outside `data.input_distribution` or
+`data.output_distribution`, the run stops with an error.
+
 The value must be positive and finite; YAML `null` disables the deadline. The
 `--data.load_timeout` CLI flag accepts a number, not `null`. Increase the timeout
 for large datasets or slow connections. A timed-out loader runs in a daemon thread

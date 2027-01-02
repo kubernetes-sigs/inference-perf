@@ -96,10 +96,18 @@ class BillsumConversationsDataGenerator(DataGenerator):
     def get_data(self) -> Generator[InferenceAPIData, None, None]:
         self._ensure_dataset_loaded()
         if self.billsum_dataset is not None:
+            # True while a pass that began at the first row has given no request.
+            pass_without_request = False
             while True:
                 try:
                     data = next(self.billsum_dataset)
                 except StopIteration:
+                    if pass_without_request:
+                        raise ValueError(
+                            "No billsum_conversations row can be sent: each one has fewer than two turns or an empty prompt, "
+                            "or has a length outside data.input_distribution or data.output_distribution."
+                        ) from None
+                    pass_without_request = True
                     self._initialize_dataset()
                     data = next(self.billsum_dataset)
 
@@ -132,6 +140,7 @@ class BillsumConversationsDataGenerator(DataGenerator):
                             ):
                                 continue
 
+                        pass_without_request = False
                         yield CompletionAPIData(prompt=prompt, max_tokens=completion_tokens)
                     except (KeyError, TypeError) as e:
                         logger.warning(f"Skipping invalid completion data: {e}")
@@ -144,6 +153,7 @@ class BillsumConversationsDataGenerator(DataGenerator):
                         role = BILLSUM_CHAT_ROLE_MAP.get(speaker, speaker)
                         content = conversation[self.content_key]
                         messages.append(ChatMessage(role=role, content=content))
+                    pass_without_request = False
                     yield ChatCompletionAPIData(messages=messages)
                 else:
                     raise Exception("Unsupported API type")

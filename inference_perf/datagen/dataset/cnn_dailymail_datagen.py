@@ -11,14 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import itertools
 import logging
 from inference_perf.apis import InferenceAPIData, CompletionAPIData
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.utils.dataset import load_dataset_with_deadline
 from ..base import DataGenerator
 from inference_perf.config import APIConfig, APIType, DataConfig
-from typing import Any, Dict, Generator, Iterator, List, Optional
+from typing import Any, Dict, Generator, Iterable, Iterator, List, Optional
 from datasets import load_dataset
 import os
 
@@ -37,6 +36,9 @@ class CNNDailyMailDataGenerator(DataGenerator):
         self._dataset_ready = True
 
     def _load_dataset(self) -> Iterator[Any]:
+        # Rows in one pass over the dataset, known once the first pass has ended.
+        self._rows_per_pass: Optional[int] = None
+
         def load_and_prime() -> Iterator[Any]:
             dataset = self._open_dataset()
             # Streaming downloads start when the first row is read.
@@ -56,14 +58,14 @@ class CNNDailyMailDataGenerator(DataGenerator):
             # depending on whether the dataset is a single file or a directory, we need to load it differently
             # TODO: add support for other file types
             if os.path.isfile(config.path) and config.path.endswith(".json"):
-                return itertools.cycle(load_dataset("json", data_files=config.path, streaming=True, split="train"))
+                return self._repeat_rows(load_dataset("json", data_files=config.path, streaming=True, split="train"))
             elif os.path.isdir(config.path):
                 json_files = [os.path.join(config.path, f) for f in os.listdir(config.path) if f.endswith(".json")]
-                return itertools.cycle(load_dataset("json", data_files=json_files, streaming=True, split="train"))
+                return self._repeat_rows(load_dataset("json", data_files=json_files, streaming=True, split="train"))
             else:
                 raise ValueError(f"Invalid dataset path: {config.path}")
         else:
-            return itertools.cycle(
+            return self._repeat_rows(
                 load_dataset(
                     "abisee/cnn_dailymail",
                     "3.0.0",
@@ -72,9 +74,19 @@ class CNNDailyMailDataGenerator(DataGenerator):
                 )
             )
 
+    def _repeat_rows[RowT](self, dataset: Iterable[RowT]) -> Iterator[RowT]:
+        """itertools.cycle, which also records how many rows one pass has."""
+        rows: List[RowT] = []
+        for row in dataset:
+            rows.append(row)
+            yield row
+        self._rows_per_pass = len(rows)
+        while rows:
+            yield from rows
+
     def __getstate__(self) -> Dict[str, Any]:
-        # itertools.cycle wraps the streaming dataset's iterator, which holds an
-        # unpicklable generator internally, so a spawn/forkserver worker fails to
+        # _repeat_rows is a generator over the streaming dataset, and a generator
+        # cannot be pickled, so a spawn/forkserver worker fails to
         # unpickle the whole generator (#589). Drop it here; __setstate__ leaves
         # it unloaded, and _ensure_dataset_loaded() rebuilds it lazily the first
         # time get_data() actually needs it in this process.
@@ -110,8 +122,16 @@ class CNNDailyMailDataGenerator(DataGenerator):
         if self.api_config.type != APIType.Completion:
             raise Exception("Unsupported API type")
 
+        # Rows read since the last request. A whole pass without one means no later pass has one either.
+        rows_without_request = 0
         while True:
+            if self._rows_per_pass is not None and rows_without_request >= self._rows_per_pass:
+                raise ValueError(
+                    "No cnn_dailymail row can be sent: each one lacks an article or highlights, or has a length outside "
+                    "data.input_distribution or data.output_distribution."
+                )
             data = next(self.cnn_dailymail_dataset)
+            rows_without_request += 1
             if data is None or data[self.article_key] is None or data[self.highlights_key] is None:
                 continue
 
@@ -136,6 +156,7 @@ class CNNDailyMailDataGenerator(DataGenerator):
                     if completion_tokens > self.output_distribution.max:
                         continue
 
+                rows_without_request = 0
                 yield CompletionAPIData(prompt=prompt, max_tokens=completion_tokens)
 
             except (KeyError, TypeError) as e:

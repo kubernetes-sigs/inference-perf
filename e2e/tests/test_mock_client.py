@@ -116,6 +116,32 @@ async def test_billsum_chat_sends_api_roles(tmp_path: Path) -> None:
         assert [(m["role"], m["content"]) for m in messages] == [("user", "A bill."), ("assistant", "A summary.")]
 
 
+# A billsum_conversations file of two short bills with an input range of 500-600 tokens, which neither is in.
+# The run exits 1 and its log says that no row can be sent, where it used to read the file forever.
+@pytest.mark.asyncio
+async def test_billsum_run_stops_when_no_row_passes_the_filters(tmp_path: Path) -> None:
+    data_file = tmp_path / "rows.json"
+    row = {"conversations": [{"from": "human", "value": "A bill."}, {"from": "gpt", "value": "A summary."}]}
+    data_file.write_text(json.dumps([row, row]), encoding="utf-8")
+    config = {
+        "data": {
+            "type": "billsum_conversations",
+            "path": data_file.as_posix(),
+            "input_distribution": {"min": 500, "max": 600},
+        },
+        "load": {"type": "constant", "stages": [{"rate": 2, "duration": 1}], "num_workers": 1},
+        "api": {"type": "completion"},
+        "server": {"type": "mock", "base_url": "http://0.0.0.0:8000"},
+        "tokenizer": {"pretrained_model_name_or_path": "gpt2"},
+    }
+
+    result = await run_benchmark_minimal(config, timeout_sec=120)
+
+    assert not result.timed_out, result.stdout
+    assert result.return_code == 1, result.stdout
+    assert "No billsum_conversations row can be sent" in result.stdout
+
+
 # OTel replay of the two sample chains (6 requests) against the mock server, with one span
 # attribute the traces carry and one they lack mapped to labels. Every per-request entry
 # records provider=openai and the missing attribute's fallback, tier=default.

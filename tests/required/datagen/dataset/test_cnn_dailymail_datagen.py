@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for CNNDailyMailDataGenerator loading, filtering, and emission."""
 
+import itertools
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -216,3 +217,46 @@ def test_get_data_rejects_unsupported_api_type(monkeypatch: pytest.MonkeyPatch, 
 
     with pytest.raises(Exception, match="Unsupported API type"):
         next(gen.get_data())
+
+
+# Cuts the generator's row stream off after `reads` more rows, so a get_data that never gives up fails the test
+# ("generator raised StopIteration") instead of hanging it.
+def _limit_reads(gen: CNNDailyMailDataGenerator, reads: int) -> None:
+    gen.cnn_dailymail_dataset = itertools.islice(gen.cnn_dailymail_dataset, reads)
+
+
+# Three rows of 2-word articles and 1-word highlights. An input range of 10-20 words, or an output range of 10-20
+# words, matches none of them: the first request raises ValueError after one pass over the file.
+@pytest.mark.parametrize("filtered", ["input", "output"])
+def test_get_data_raises_when_no_row_passes_the_filters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filtered: str
+) -> None:
+    limit = Distribution(type=DistributionType.FIXED, min=10, max=20, mean=10, std_dev=0)
+    gen = _make_generator(
+        monkeypatch,
+        tmp_path,
+        [{"article": f"article {i}", "highlights": "summary"} for i in range(3)],
+        input_distribution=limit if filtered == "input" else None,
+        output_distribution=limit if filtered == "output" else None,
+    )
+    _limit_reads(gen, 30)
+
+    with pytest.raises(ValueError, match="No cnn_dailymail row can be sent"):
+        next(gen.get_data())
+
+
+# Only row 0 of three passes the 3-word input minimum, and startup already read it. The passes after the first one
+# reach it, so four requests all carry it.
+def test_get_data_repeats_the_only_row_that_passes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    rows: list[object] = [{"article": text, "highlights": "summary"} for text in ("a long article", "short", "brief")]
+    gen = _make_generator(
+        monkeypatch,
+        tmp_path,
+        rows,
+        input_distribution=Distribution(type=DistributionType.FIXED, min=3, max=5, mean=3, std_dev=0),
+    )
+    _limit_reads(gen, 30)
+
+    items = list(itertools.islice(gen.get_data(), 4))
+
+    assert [item.prompt for item in items if isinstance(item, CompletionAPIData)] == ["a long article"] * 4
