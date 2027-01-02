@@ -29,6 +29,7 @@ def _make_tokenizer() -> MagicMock:
     return tok
 
 
+# Return the supplied JSON body unchanged, including top-level arrays.
 def _make_response(body: object) -> MagicMock:
     response = MagicMock()
     response.json = AsyncMock(return_value=body)
@@ -181,6 +182,8 @@ async def test_rerank_leaves_token_latency_metrics_unset() -> None:
     assert latency["inter_token_latency_deltas"] == []
 
 
+# TEI returns a bare array of ranks without usage.
+# The tokenizer counts both query-document pairs, totaling 7 tokens.
 @pytest.mark.asyncio
 async def test_rerank_process_response_accepts_rank_array() -> None:
     data = RerankAPIData(
@@ -209,6 +212,8 @@ async def test_rerank_process_response_accepts_rank_array() -> None:
     assert info.response_metrics.server_usage is None
 
 
+# Empty arrays and malformed ranks must raise a ValidationError
+# so they are not counted as successful rerank requests.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body",
