@@ -21,6 +21,17 @@ from inference_perf.payloads import RequestBody, RequestMetrics, Text
 from inference_perf.utils.custom_tokenizer import CustomTokenizer
 from inference_perf.config import APIConfig, APIType, RerankConfig
 
+from pydantic import BaseModel, Field, RootModel
+
+
+class _Rank(BaseModel):
+    index: int = Field(strict=True, ge=0)
+    score: float = Field(strict=True, allow_inf_nan=False)
+
+
+class _RankArray(RootModel[List[_Rank]]):
+    root: List[_Rank] = Field(min_length=1)
+
 
 class RerankAPIData(InferenceAPIData):
     query: str
@@ -84,7 +95,11 @@ class RerankAPIData(InferenceAPIData):
         # A 200 whose body is an error payload is that error, not a success.
         if (error_payload := in_band_error(data)) is not None:
             raise InBandError(error_payload)
-        server_usage = data.get("usage")
+        if isinstance(data, list):
+            _RankArray.model_validate(data)
+            server_usage = None
+        else:
+            server_usage = data.get("usage")
         # Scores and document indices are not kept: only latency and token counts
         # are measured. With no generated tokens there are no token timestamps, so
         # TTFT, TPOT and ITL stay unset in the reports.

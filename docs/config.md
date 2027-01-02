@@ -66,7 +66,7 @@ api:
     encoding_format: float     # Optional: float|base64; default is the server's
 ```
 
-With `type: rerank`, requests go to `/v1/rerank` by default. A rerank request scores a query against a list of documents and generates no tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. There is no single rerank wire format across vendors, so the route and request field names are configurable under `rerank`:
+With `type: rerank`, requests go to `/v1/rerank` by default. A rerank request scores a query against a list of documents and generates no tokens, so `streaming` and `response_format` are not supported and TTFT, TPOT, ITL and NTPOT are not reported. A non-empty JSON array of ranks such as [{"index": 0, "score": 0.9}] has no usage, so the client estimates input tokens by counting the query once per document plus each document's tokens. There is no single rerank wire format across vendors, so the route and request field names are configurable under `rerank`:
 
 ```yaml
 api:
