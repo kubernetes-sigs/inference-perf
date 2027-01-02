@@ -112,3 +112,22 @@ def test_save_report_logs_google_cloud_error_and_continues(
     assert "Failed to upload run1/first.json:" in caplog.text
     assert "quota exceeded" in caplog.text
     ok_blob.upload_from_string.assert_called_once_with(json.dumps({"b": 2}), content_type="application/json")
+
+
+# An object name has no leading slash, as in S3: path "" uploads to "summary.json" and path "/runs/a" to
+# "runs/a/summary.json". A path without one, "runs/a", is used as it is.
+@pytest.mark.parametrize(
+    ("path", "blob_name"),
+    [("", "summary.json"), ("/runs/a", "runs/a/summary.json"), ("runs/a", "runs/a/summary.json")],
+)
+def test_save_report_strips_leading_slash(monkeypatch: pytest.MonkeyPatch, path: str, blob_name: str) -> None:
+    mock_bucket = MagicMock()
+    mock_bucket.blob.return_value.exists.return_value = False
+    mock_gcs = MagicMock()
+    mock_gcs.lookup_bucket.return_value = mock_bucket
+    monkeypatch.setattr(_STORAGE_CLIENT, MagicMock(return_value=mock_gcs))
+    storage = GoogleCloudStorageClient(GoogleCloudStorageConfig(bucket_name="bench-bucket", path=path))
+
+    storage.save_report([ReportFile("summary", {"v": 1})])
+
+    mock_bucket.blob.assert_called_once_with(blob_name)
